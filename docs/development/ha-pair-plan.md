@@ -1,6 +1,10 @@
 # HA pair plan: two independent replicas
 
-Status: design only. No product code in this branch. Based on `origin/main` `63a9cf1`.
+Status: shipped (tasks H0 to H8). The behavior is documented in
+[high-availability.md](../operations/high-availability.md). This file keeps the design
+record, the facts it relied on, and the UAT result.
+
+The design was based on `origin/main` `63a9cf1`.
 Decision (2026-11-19): the operator chose an independent replica pair over
 leader/follower buddy peering. The earlier leader/follower plan is in this file's git
 history (`9dca08c`).
@@ -93,7 +97,7 @@ owns grouping, silences and fan-out. Keep Parqtel's native receivers for single-
 ## Tasks
 
 Each task is one PR, delegated to the lowest-cost model that passes its gate,
-reviewed, gated and committed as `sonu202604 <sonu202604@gmail.com>`.
+reviewed, gated and committed.
 
 ### H0 — Design doc
 This document. Gate: `make docs-check`.
@@ -213,16 +217,12 @@ its PVC and data.
 
 ## Open decisions
 
+Recorded at design time. The Alertmanager receiver shipped in H2; see
+[high-availability.md](../operations/high-availability.md) for the choices in effect.
+
 - Alertmanager for all channels (recommended) or keep direct Slack/Teams and accept
   duplicates.
 - Collector persistent queue size, which sets how long a replica can be down without a
   permanent gap.
 - Whether queries should prefer replica 0 (fewer gaps after replica 1 restarts) via a
   second Service, or use both.
-
-## Goal text for the coding agent
-
-> Implement HA pair tasks H1–H7 from `docs/development/ha-pair-plan.md` on branch
-> `feat/ha-pair`, in order, one task per subagent. Review each diff, run its gate,
-> commit as `sonu202604 <sonu202604@gmail.com>`. Single-replica behavior must stay
-> unchanged. Do not change UAT (H8) without approval.

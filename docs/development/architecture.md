@@ -56,7 +56,8 @@ crates/
 ```
 
 The invariant that keeps the graph acyclic: **`parqtel-core` depends on no
-other workspace crate**. Signal crates depend on core; the server composes
+other workspace crate**. Signal crates depend on core (`parqtel-ingest` also
+depends on `parqtel-pipeline` for live log pipelines); the server composes
 them. MCP servers are separate processes and never link the engine.
 
 ## 3. Runtime components
@@ -282,7 +283,7 @@ written with the Arrow/Parquet 60 stack (PARQUET_2_0, configured codec).
   Legacy blocks remain readable.
 - **Logs (19 columns):** timestamps, severity, body, trace/span ids, flags,
   scope, attributes, resource attributes and the correlation columns.
-- **Traces (25 columns):** span and parent ids, name, kind, correlation
+- **Traces (24 columns):** span and parent ids, name, kind, correlation
   columns, status, start/end/duration, flags, trace state, events, links and
   attributes.
 

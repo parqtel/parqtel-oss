@@ -2,6 +2,8 @@
 
 Research note · 2026-11-15
 
+**Status: historical (2026-11-15).** The index and footer-cache findings still match code (192 MiB `DEFAULT_FOOTER_CACHE_BYTES`, eager `SeriesIndex`, 16 interner shards). Several risk factors it cites were fixed afterwards: the per-call 16-permit semaphore and `MAX_BLOCKS=128` are replaced by the process-wide scan budget (`query.max_concurrent_scans`, `query.max_scan_blocks`=1024, `query.compaction_scan_slots`=2); `parqtel compact` is no longer a stub; metric compaction is the streaming L0/L1/L2 path. Its line-number links may have drifted. The UAT figures are operator-supplied and were not reproduced.
+
 Scope: primary-source review and repository-code assessment. No product code or deployment changes were made. UAT measurements below were supplied by the operator and were not independently reproduced.
 
 ## Conclusion

@@ -72,4 +72,4 @@ This document defines key terms and concepts used within the Parqtel ecosystem.
 - **Provenance Footer**: The list of source blocks an output block was merged from (`parqtel.compacted_sources`). Reconcile drops superseded sources after a crash; sources are deleted after a 5-minute grace period.
 
 ### Z
-- **Zstd**: A high-performance compression algorithm used by Parqtel to reduce disk usage by up to 90%.
+- **Zstd**: A high-performance compression algorithm. Parqtel uses it for Parquet column data to reduce disk usage.

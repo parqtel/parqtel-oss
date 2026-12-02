@@ -23,7 +23,7 @@ Our E2E tests are written in Go and reside in the `tests/e2e/` directory. They v
 
 Run E2E tests (the Go suite carries a `//go:build e2e` tag, so it must be enabled or nothing compiles):
 ```bash
-cd e2e && go test -tags e2e ./...
+cd tests/e2e && go test -tags e2e ./...
 ```
 The PromQL functional suite needs no cluster — `make e2e-promql` runs it against the local compose stack. The Kubernetes suite (`-tags e2e`) requires a running cluster (Go + client-go).
 
@@ -67,7 +67,7 @@ the block layout:
 ## 6. Automated Validation (CI)
 
 Our GitHub Actions workflows gate every PR:
-- **Detect Changes** — path filtering gates the expensive jobs (docs-only PRs finish in ~10 s)
+- **Detect Changes** — path filtering skips the expensive jobs on pushes to `main`; pull requests always run every job
 - **Lint** — `cargo fmt --check` + `cargo clippy --workspace --all-targets --locked -- -D warnings` (also forbids `unsafe` code workspace-wide)
 - **Test** — `cargo test --workspace` plus doc tests, all `--locked`
 - **MSRV** — checks the pinned minimum Rust version (1.88)

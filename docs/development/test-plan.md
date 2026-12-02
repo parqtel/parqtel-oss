@@ -131,7 +131,7 @@ Record results in the pull request or the test run that produced them.
 make test
 
 # Run E2E tests (requires Go)
-cd e2e && go test ./...
+cd tests/e2e && go test ./...
 
 # Run performance audit
 ./scripts/bench/run_perf_audit.sh

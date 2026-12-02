@@ -1,6 +1,7 @@
 # ADR 0001: Object storage uses a block-store seam, not `StorageEngine`
 
-Status: accepted and implemented; one writer per prefix
+Status: accepted and implemented. Later revisions allow several writers per prefix (see
+[object-storage.md](../operations/object-storage.md)); the missing writer fencing noted below still applies.
 
 ## Context
 
@@ -93,6 +94,7 @@ deleted.
 - P2-05 ported compaction/retention and is where most object-store edge cases
   live.
 - The Helm single-writer guard remains because there is **no writer fencing**.
-  One writer per prefix is the supported topology.
+  At the time of this decision, one writer per prefix was the supported topology. The
+  sharded roles later added several writers, each with a unique `node_id`, and one compactor.
 - GCS and Azure Blob are still out of scope; the seam is generic, but only S3 is
   wired.

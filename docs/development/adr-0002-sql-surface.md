@@ -1,6 +1,8 @@
 # ADR 0002: SQL surface — measure DataFusion before hand-rolling
 
-Status: proposed (Phase 2 decision spike)
+Status: proposed. The decision spike described here has not been run. This build ships
+no SQL surface: there is no DataFusion dependency and no SQL route. The query languages
+are PromQL, ParqtelQL and PQL pipelines.
 
 ## Context
 
