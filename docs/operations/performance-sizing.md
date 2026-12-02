@@ -11,6 +11,14 @@
 > one staging cluster (RKE2, 1 CPU / 3 GiB cgroup) with the built-in
 > self-telemetry (`parqtel_process_rss_bytes`) and the embedded CPU profiler
 > (`/debug/pprof/summary`); re-measure rather than reusing them.
+>
+> **Verification status (docs audit):** the `parqtel_*` metric names, config keys
+> and defaults below match the code. The measured figures (2309/1272/1174 MiB
+> RSS, 6.3 KiB/point, 1.15 GiB baseline, 80-140 MiB flush transient, the
+> allocator and interner tables, "logs ~10x cheaper", "traces ~2x") come from the
+> oman-stg run described here. They have no entry in `docs/performance/` and no
+> script in `scripts/bench`, so treat them as **UNVERIFIED**. `perf_bench.rs`
+> exists in `crates/parqtel-server/examples/` but this audit did not run it.
 
 ## 1. Root cause of the >2 GiB RSS (measured, not guessed)
 
@@ -71,8 +79,8 @@ BASELINE          ≈ 1.15 GiB   (runtime, OTel SDK, query engine, block index,
 KiB_PER_POINT     ≈ 6.3 KiB    (slope between the 251k-pt and 98k-pt configs:
                                 (2309−1174) MiB / (251k−98k) pts ≈ 6.3 KiB)
 FLUSH_TRANSIENT   ≈ 80–140 MiB (Arrow record batches + Parquet encode of one
-                                block; see parqtel_flush_rows histogram for
-                                the block size driving it)
+                                block; see `parqtel_flush_rows_total` for
+                                the rows written per flush)
 peak_buffered_points ≈ ingest_rate_pts_per_sec × block_duration_secs
 ```
 

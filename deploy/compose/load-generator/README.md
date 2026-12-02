@@ -12,13 +12,13 @@ This service continuously generates synthetic OpenTelemetry metric data and send
 ## Modes
 
 ### Normal Mode (Default)
-Targets 1,000 distinct series and approximately 167 samples per second.
+Targets 1,000 series and 167 samples per second (the defaults of `GENERATOR_NORMAL_SERIES` and `GENERATOR_NORMAL_RPS`). These are generator targets, not measured output.
 Good for general exploration and dashboard testing.
 
 ### Load Test Mode
 Activated by setting `LOAD_TEST_MODE=true`.
 Targets 10,000 distinct series and up to 17,000 samples per second (1 million/min).
-Includes a 60-second ramp-up period to prevent cold-start bottlenecks.
+Includes a 60-second linear ramp-up period to prevent cold-start bottlenecks.
 
 ## Configuration
 
@@ -35,4 +35,4 @@ Controlled via environment variables:
 
 ## Output
 
-In load test mode, performance data is written to `/results/load_test_results.csv` every 10 seconds.
+In load test mode, performance data is written to `/results/load_test_results.csv` every 10 seconds. The Compose file does not mount a volume at `/results`, so the CSV stays inside the container unless you add one.

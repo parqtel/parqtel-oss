@@ -26,12 +26,12 @@ PARQTEL__TELEMETRY__LOG_LEVEL=debug parqtel serve
 - **Tip:** Ensure your system clocks are synchronized via NTP.
 
 ### WAL Recovery
-If Parqtel crashed, it might be recovering from the Write-Ahead Log (WAL). Check logs for "Recovering from WAL...".
+If Parqtel crashed, it might be recovering from the Write-Ahead Log (WAL). Startup logs `WAL replay: ...` error lines (`WAL replay: re-ingest failed`, `WAL replay: bad record`, `WAL replay failed`) only when replay hits a problem.
 
 ## 2. Query Failures
 
 ### Timeout Errors
-If a query times out (default 30s), it might be scanning too many blocks.
+If a query times out (HTTP 408 `query timed out`, default 30s), it might be scanning too many blocks.
 - **Solution:** Increase `PARQTEL__QUERY__TIMEOUT_SECS` or narrow your time range.
 
 ### "No such metric"
@@ -48,7 +48,7 @@ Queries involving high cardinality (thousands of series) or large time ranges ca
 Block scans share a process-wide budget of `query.max_concurrent_scans` slots
 (default `min(cpus, 8)`). When all are busy, a query waits for one. A query
 wider than `query.max_scan_blocks` (default 1024) is truncated and says so in
-`warnings` / `X-Parqtel-Truncated`.
+`warnings` and the `x-parqtel-truncated: true` response header.
 
 | Metric | What it tells you |
 |--------|-------------------|
@@ -76,7 +76,7 @@ Parqtel will fail to rotate blocks if the disk is full.
 
 ### Slow Compaction
 If the compactor cannot keep up with the ingestion rate, you will have many small Parquet files, slowing down queries.
-- **Diagnostic:** Check `parqtel_storage_blocks` / `parqtel_storage_bytes` / `parqtel_storage_rows` on `/metrics` for block accumulation, and watch server logs for `Compaction failed` errors.
+- **Diagnostic:** Check `parqtel_storage_blocks` / `parqtel_storage_bytes` / `parqtel_storage_rows` on `/metrics` for block accumulation, and watch server logs for `Log compaction failed`, `Metrics compaction failed` and `Tiered compaction failed` errors.
 - **Solution:** Decrease `PARQTEL__STORAGE__COMPACTION_INTERVAL_SECS` (more frequent passes) or provide more CPU/IOPS.
 
 ### Many small metric files
@@ -91,8 +91,8 @@ coalesced 5-minute window and `m_l2_` a coalesced 2-hour window.
   when it cannot reserve its own compaction slots
   (`query.compaction_scan_slots`, default 2), or when the sources' WAL ranges
   are mixed or not contiguous — see
-  `parqtel_scan_low_priority_skips_total` and the `Compaction failed` log
-  line.
+  `parqtel_scan_low_priority_skips_total` and the `... compaction failed` log
+  lines.
 - **`m_n_` files** are legacy blocks being normalised, one per pass. They
   disappear as the store converges.
 
@@ -153,8 +153,9 @@ Raise `PARQTEL__SERVER__INDEX_PERSIST_INTERVAL_SECS` to write less often, and
 - **`catalog publish failed` with 403/404** — check the bucket policy
   (`PutObject`/`GetObject`/`ListBucket` on the prefix) and the region. The
   process stays up; local ingest continues.
-- **`catalog publish failed ... redirect without LOCATION`** — the configured
-  region is wrong for the bucket.
+- **A redirect error from the S3 client** — the configured region is usually
+  wrong for the bucket. The message comes from the S3 library, not Parqtel, so
+  it is not quoted here.
 - **`.tmp_` keys in the bucket** — an old build uploaded before the atomic
   rename. Upgrade; do not query those keys.
 - **A query skips a block with a warning** — the object is missing. The scan
@@ -222,11 +223,11 @@ internals.
 
 ### "Connection Refused"
 Ensure the MCP server is running and bound to the correct address.
-- **Check:** `curl http://localhost:3001/health` (for Slack MCP).
+- **Check:** `curl http://localhost:3007/health` (the Compose stack's `mcp-parqtel`; port set by `MCP_PARQTEL_PORT`).
 
 ### "Rate Limit Exceeded"
 MCP servers have built-in rate limiting.
-- **Solution:** Increase `MCP_RATE_LIMIT` in the environment variables of the MCP server.
+- **Solution:** Increase `MCP_RATE_LIMIT` in the environment variables of the MCP server (Compose default 600).
 
 ## 7. Built-in UI Issues
 
