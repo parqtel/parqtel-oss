@@ -15,7 +15,12 @@ default). The Docker Compose stack publishes Parqtel on `9090` — see
 | `8080` | HTTP | `server.bind_address` = `0.0.0.0:8080` | API, embedded UI, Prometheus scrape |
 | `4317` | gRPC | `server.grpc_bind_address` = `0.0.0.0:4317` | OTLP gRPC, the OTel SDK default. Empty string disables it. No token layer |
 
-Authentication adds `/auth/login` and `/auth/callback` when OIDC is enabled.
+Authentication adds `/auth/login` and `/auth/callback`. Both answer `404` unless
+`[auth.oidc]` is configured.
+
+Which routes a process mounts depends on `server.role`. A `writer` serves ingest
+and `/internal/v1/buffer`, a `reader` serves the query API and console, and a
+`compactor` serves neither. See [Node roles](../operations/configuration.md#node-roles).
 
 The Compose stack overrides the HTTP port to **`9090`**
 (`deploy/compose/parqtel/config/dev.toml`) so it does not collide with
@@ -75,6 +80,10 @@ final partial step is not evaluated — the same as Prometheus.
 | GET | `/api/v1/alerts/:id` | Get alert details |
 | POST | `/api/v1/alerts/:id/acknowledge` | Acknowledge an alert |
 | POST | `/api/v1/alerts/:id/resolve` | Resolve an alert |
+| GET | `/api/v1/alerts/:id/evidence.json` | Evidence and root-cause analysis for an alert |
+| GET | `/api/v1/alerts/:id/evidence.svg` | Evidence graph rendered as SVG |
+| POST | `/api/v1/alerts/:id/noise` | Mark a firing alert as noise (state `noise_flagged`, `noise_score` 1). Returns `409` for any other state |
+| POST | `/api/v1/alerts/:id/signal` | Clear the noise flag and restore the alert to firing |
 | GET | `/api/v1/alerts/routes` | List notification routes (plus the redacted `[alerting.routing]` tree) |
 | POST | `/api/v1/alerts/routes` | Replace notification routes |
 | POST | `/api/v1/alerts/test_route` | Dry-run route/group/silence/inhibition evaluation for a label set |
@@ -144,6 +153,19 @@ final partial step is not evaluated — the same as Prometheus.
 | GET | `/ui` | Built-in web console |
 
 `/` redirects to `/ui`.
+
+## Authentication
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/auth/login` | Start the OIDC authorization-code login. Public. `404` without `[auth.oidc]` |
+| GET | `/auth/callback` | OIDC redirect target that completes the login. Public. `404` without `[auth.oidc]` |
+
+## Internal (writer to reader)
+
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/internal/v1/buffer` | Returns a writer's unflushed rows above the reader's watermark. Requires `Authorization: Bearer <query.internal_auth_token>`. Answers `404` while that token is unset. Mounted on `all` and `writer` only |
 
 ## Response envelope
 
