@@ -32,7 +32,9 @@ To build the container image locally instead of pulling a release:
 
 ```bash
 docker build -t parqtel:local .
-docker run -p 8080:8080 -p 4317:4317 -v parqtel_data:/var/lib/parqtel parqtel:local
+docker run -p 8080:8080 -p 4317:4317 \
+  -v parqtel_data:/data \
+  parqtel:local
 ```
 
 For the full local stack with Grafana, Prometheus and a load generator, use
@@ -46,7 +48,7 @@ make dev-setup     # first-time local stack: copies .env, starts Compose
 make build         # debug build (auto-fetches protoc into .tools/)
 make release       # optimised build (thin LTO, stripped)
 make test          # cargo test --workspace
-make lint          # rustfmt check + clippy -D warnings
+make lint          # cargo fmt --check + cargo clippy --workspace -- -D warnings
 make run           # start the server from source
 make docker        # build the production image and report its size
 make local-up      # start the Compose stack and wait until healthy
@@ -71,8 +73,8 @@ Run `make` with no target for the annotated list.
 2. **Branch**: Create a feature branch (`git checkout -b feat/my-awesome-feature`).
 3. **Prerequisites**: Rust **1.88** (MSRV — the workspace `Cargo.toml`, `Dockerfile`, and `ci.yml` move together) and `protoc` for the OTLP schema (`make build`/`make test` auto-fetch it, or `sudo apt-get install protobuf-compiler`).
 4. **Develop**: Make your changes. Ensure you follow the [Developer Guide](docs/development/developer-guide.md).
-5. **Test**: Run `make test` (or `cargo test --workspace`) to ensure no regressions.
-6. **Lint**: Run `make lint` — the exact command CI uses: `cargo fmt --check` + `cargo clippy --workspace --all-targets --locked -- -D warnings`. Note `unsafe` code is forbidden workspace-wide.
+5. **Test**: Run `make test` (`cargo test --workspace`) to ensure no regressions. CI adds `--locked` and runs doc tests (`cargo test --workspace --doc --locked`).
+6. **Lint**: Run `make lint` (`cargo fmt --check` + `cargo clippy --workspace -- -D warnings`). CI is stricter: it adds `--all-targets --locked`, so also run `cargo clippy --workspace --all-targets --locked -- -D warnings` before pushing. `unsafe` code is forbidden workspace-wide.
 7. **Commit**: Use [Conventional Commits](https://www.conventionalcommits.org/) (e.g., `feat: add support for S3 storage`).
 8. **Submit**: Open a Pull Request against the `main` branch using the [PR template](.github/PULL_REQUEST_TEMPLATE.md).
 
@@ -82,7 +84,7 @@ If your PR claims to improve performance, it needs a measurement. State the
 number, the command that produced it, and the dataset. "Improves performance"
 without a before/after is not reviewable.
 
-The repository has three benchmark harnesses, all runnable in release mode:
+The repository has these benchmark harnesses, all runnable in release mode (more are in each crate's `examples/`):
 
 ```bash
 cargo run --release -p parqtel-core    --example bench_bloom       # pruning and projection

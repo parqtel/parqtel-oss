@@ -55,7 +55,7 @@ dashboards, alerting, a web console and MCP. Local disk is the default; an
 S3-compatible bucket with a shared catalog is optional.
 
 **Key design goals:**
-- **Minimal footprint** — one static binary, scratch-based container, no shell
+- **Minimal footprint** — one binary, scratch-based container, no shell
 - **Columnar storage** — Parquet + Zstd, with series and log skip indexes
 - **Drop-in compatibility** — Prometheus API, Grafana SimpleJSON, OTLP
 - **Durable by default** — WAL before acknowledgement, crash-safe replay
@@ -66,7 +66,7 @@ S3-compatible bucket with a shared catalog is optional.
 
 | Use Case | Solution |
 |----------|----------|
-| **Low-cost Archiving** | Stream OTel data to Parquet for long-term storage with 90% compression vs Prometheus TSDB. |
+| **Low-cost Archiving** | Stream OTel data to Zstd-compressed Parquet for long-term storage. |
 | **Edge Observability** | Deploy on resource-constrained edge devices (IoT, ARM) to local-first telemetry. |
 | **Log-to-Metric Pipelines** | Extract business metrics from high-volume Nginx or app logs using YAML pipelines. |
 | **AI Incident Response** | Use MCP servers to give LLMs direct access to your telemetry for automated RCAs. |
@@ -99,7 +99,7 @@ S3-compatible bucket with a shared catalog is optional.
 | **Tail sampling** | Trace-coherent: errors/slow traces kept; deterministic per-service ratio; RED metrics stay unsampled |
 | **Security** | Optional scoped bearer tokens, OIDC login, in-process TLS, dataset isolation, audit trail, fail-closed alert egress |
 | **Visualization** | Built-in web UI, Grafana SimpleJSON, Prometheus-compatible `/api/v1/*` |
-| **MCP** | 7 AI tool servers (Slack, PagerDuty, Jira, Notion, Discord, Google Docs, Parqtel) |
+| **MCP** | `parqtel-mcp-parqtel`: 10 read-only tools over Streamable HTTP (`POST /mcp`) for metrics, logs, traces, alerts and topology |
 | **Operations** | Health/readiness, `/metrics`, self-telemetry, profiling, graceful shutdown, CLI subcommands |
 
 ## Built-in Web UI
@@ -118,7 +118,7 @@ Parqtel ships with a zero-dependency embedded web console at `/ui` — no CDNs, 
 |---------------------|-------------|
 | ![Alerts View](docs/assets/screenshots/ui-alerts.png) | ![Rules View](docs/assets/screenshots/ui-alerts-rules.png) |
 
-**Features:** Overview pane with live per-signal ingestion-rate cards (60s average, spike/gap sparkline, status dot — backed by `/api/v1/ingest_rates`), deep-linkable URLs (share the exact query + time range), a metrics query builder with a **92-function catalog** covering the full engine surface — typed argument editors, `by`/`without` grouping, window-function wrapping, live PromQL preview, and label filters with bounded high-cardinality autocomplete — plus a Builder⇄Code toggle that reverse-parses a typed query, log field facets, trace-grouped browse list + waterfall, alert stream with Evidence tab (incident-window metric chart + correlated logs), form-based rule editor with YAML escape hatch, saved views, keyboard shortcuts (`?` for the reference), WCAG AA contrast and reduced-motion support.
+**Features:** Overview pane with live per-signal ingestion-rate cards (60s average, spike/gap sparkline, status dot — backed by `/api/v1/ingest_rates`), deep-linkable URLs (share the exact query + time range), a metrics query builder with a **91-function catalog** covering the full engine surface — typed argument editors, `by`/`without` grouping, window-function wrapping, live PromQL preview, and label filters with bounded high-cardinality autocomplete — plus a Builder⇄Code toggle that reverse-parses a typed query, log field facets, trace-grouped browse list + waterfall, alert stream with Evidence tab (incident-window metric chart + correlated logs), form-based rule editor with YAML escape hatch, saved views, keyboard shortcuts (`?` for the reference), WCAG AA contrast and reduced-motion support.
 
 
 ## Performance
@@ -135,6 +135,8 @@ Benchmarked with sustained 1000 samples/sec (metrics + logs + traces) for 15 min
 | **Query p99 (range)** | 160ms |
 | **Immediate queryability** | 1.7ms (in-memory buffer) |
 | **Data durability** | ✅ Survives container restart |
+
+> The figures above come from a single benchmark run; no raw output or harness for this table is stored in the repository, so treat them as indicative. Reproducible harnesses are listed in [CONTRIBUTING.md](CONTRIBUTING.md#performance-changes).
 
 Hot-path optimizations (non-blocking flushes, row-group pruning, label caching) are detailed in [docs/performance/README.md](docs/performance/README.md) — scan throughput +39%, narrow-range queries decode only matching row groups, and Parquet writes no longer stall async workers.
 
@@ -164,15 +166,17 @@ cargo build --release
 # Start the server
 ./target/release/parqtel serve
 
-# Or with configuration
-./target/release/parqtel --config config/default.toml serve
+# Or with a configuration file (global flags go before `serve`)
+./target/release/parqtel --config /path/to/parqtel.toml serve
 ```
 
 ### Run with Docker
 
 ```bash
 docker build -t parqtel:local .
-docker run -p 8080:8080 -v parqtel_data:/var/lib/parqtel parqtel:local
+docker run -p 8080:8080 -p 4317:4317 \
+  -v parqtel_data:/data \
+  parqtel:local
 ```
 
 ### Install with Homebrew (Linux & macOS)
@@ -183,7 +187,7 @@ brew install parqtel-oss
 parqtel serve
 ```
 
-The formula downloads the compiled release binary for your platform (linux-amd64/arm64, darwin-amd64/arm64) from [GitHub releases](https://github.com/parqtel/parqtel-oss/releases) — no Rust toolchain required. The tap is updated automatically on every release.
+The formula downloads the compiled release binary for your platform (linux-amd64/arm64, darwin-amd64/arm64) from a release — no Rust toolchain required. Each release workflow notifies the `parqtel/homebrew-tap` repository (when the `HOMEBREW_TAP_DISPATCH_TOKEN` secret is set), which opens a formula-bump pull request that a maintainer merges.
 
 ### Run with Docker Compose (full stack)
 
@@ -193,10 +197,10 @@ make dev-setup
 
 # Or manually
 cp .env.example .env
-docker compose -f deploy/compose/docker-compose.yml up -d
+docker compose --env-file .env -f deploy/compose/docker-compose.yml up -d
 ```
 
-This starts Parqtel (port 9090), Grafana (port 3000), Prometheus (port 9091), a load generator and the Parqtel MCP server (port 3007). Additional MCP integrations use the same compose file; add their tokens to `.env` before enabling them.
+This starts Parqtel (HTTP `9090`, OTLP gRPC `4317`), Grafana (`3000`), Prometheus (`9091`), a load generator and the Parqtel MCP server (`3007`). Ports are set in `.env`.
 
 ### Verify
 
@@ -262,8 +266,12 @@ OTel SDKs can export directly via **gRPC** at `:4317` (all three collector servi
 |----------|--------|-------------|
 | `/api/v1/alerts` | GET | List all alerts |
 | `/api/v1/alerts/:id` | GET | Get alert details |
+| `/api/v1/alerts/:id/evidence.json` | GET | Incident-window evidence (metrics and correlated logs) |
+| `/api/v1/alerts/:id/evidence.svg` | GET | Evidence chart as SVG |
 | `/api/v1/alerts/:id/acknowledge` | POST | Acknowledge an alert |
 | `/api/v1/alerts/:id/resolve` | POST | Resolve an alert |
+| `/api/v1/alerts/:id/noise` | POST | Mark an alert as noise |
+| `/api/v1/alerts/:id/signal` | POST | Mark an alert as signal |
 | `/api/v1/alerts/routes` | GET/POST | List or replace notification routes (secrets redacted) |
 | `/api/v1/alerts/test_route` | POST | Dry-run route, group, silence and inhibition evaluation |
 | `/api/v1/alerts/silences` | GET/POST | List or create silences |
@@ -311,12 +319,18 @@ OTel SDKs can export directly via **gRPC** at `:4317` (all three collector servi
 | `/debug/pprof/memory` | GET | Memory snapshot: process RSS high-water mark + in-memory buffer occupancy (always available) |
 | `/oas` | GET | OpenAPI 3.0 specification |
 | `/ui` | GET | Built-in web UI |
+| `/auth/login`, `/auth/callback` | GET | OIDC login flow (when `[auth.oidc]` is configured) |
+| `/internal/v1/buffer` | POST | Writer buffer fan-out for readers (needs `query.internal_auth_token`) |
+
+Routes are mounted by process role (`server.role`): ingest and `/internal/v1/buffer`
+only on `all`/`writer`; query, console and dashboards on `all`/`reader`; alert and
+rule routes only where the alert evaluator runs. An unmounted route returns 404.
 
 ## CLI Commands
 
 ```bash
 parqtel serve              # Start the HTTP server (default)
-parqtel compact            # Run one compaction pass and exit
+parqtel compact            # Run bounded metrics compaction passes and exit (stop the server first)
 parqtel inspect            # Print storage summary as JSON
 parqtel export             # Export metric data to CSV
   --metric <name>
@@ -325,11 +339,18 @@ parqtel export             # Export metric data to CSV
   --output <path>
 ```
 
+`--config`/`-c` (`PARQTEL_CONFIG`), `--bind`/`-b` (`PARQTEL_BIND`), `--data-dir`/`-d`
+(`PARQTEL_DATA_DIR`) and `--log-level` (`RUST_LOG`) go before the subcommand, for example
+`parqtel --config parqtel.toml serve`. `--role` (`PARQTEL_ROLE`) and `--node-id`
+(`PARQTEL_NODE_ID`) are global and also work after the subcommand.
+
 ### Environment Variables
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `PARQTEL_CONFIG` | Path to TOML config file | `config/default.toml` |
+| `PARQTEL_CONFIG` | Path to TOML config file | unset; `./config/default.toml` is read only if it exists (the repository does not ship one) |
+| `PARQTEL_ROLE` | Process role: `all`, `writer`, `reader`, `compactor` | `all` |
+| `PARQTEL_NODE_ID` | Node identity for the shared block catalog | `HOSTNAME` |
 | `PARQTEL_BIND` | TCP bind address | `0.0.0.0:8080` |
 | `PARQTEL__SERVER__GRPC_BIND_ADDRESS` | OTLP gRPC bind address (`""` disables) | `0.0.0.0:4317` |
 | `PARQTEL__INGEST__TAIL_SAMPLING__SAMPLING_RATIO` | Fraction of traces kept after error/slow rules | `1.0` |
@@ -347,19 +368,9 @@ parqtel export             # Export metric data to CSV
 
 ## MCP Integrations
 
-Parqtel ships with 7 Model Context Protocol (MCP) servers that enable LLM-driven incident response:
+Parqtel ships one Model Context Protocol (MCP) server, `parqtel-mcp-parqtel`, which gives LLM agents read access to Parqtel for incident response. It exposes ten tools (`query_metrics`, `query_metrics_labels`, `query_logs`, `query_traces`, `ingest_rates`, `get_alert_history`, `get_topology`, `get_noise_statistics`, `get_storage_stats`, `get_pipelines`) at `POST /mcp` on port `3007` in the Compose stack. Notification integrations for Slack, PagerDuty, Jira, Notion, Discord and Google Docs are not part of this repository; alert delivery uses the built-in Alertmanager-compatible receivers instead.
 
-| Server | Port | Purpose |
-|--------|------|---------|
-| `parqtel-mcp-slack` | 3001 | Post alerts, RCA updates, and postmortems to Slack |
-| `parqtel-mcp-pagerduty` | 3002 | Create/manage incidents, escalate, add notes |
-| `parqtel-mcp-jira` | 3003 | Create issues, update tickets, link incidents |
-| `parqtel-mcp-notion` | 3004 | Create/update postmortem pages, knowledge base |
-| `parqtel-mcp-discord` | 3005 | Post alerts and updates to Discord channels |
-| `parqtel-mcp-gdocs` | 3006 | Create/update Google Docs for postmortems |
-| `parqtel-mcp-parqtel` | 3007 | Query Parqtel metrics/logs via MCP tools |
-
-See [docs/guides/mcp.md](docs/guides/mcp.md) for detailed configuration and tool schemas.
+See [docs/guides/mcp.md](docs/guides/mcp.md) for configuration and tool schemas.
 
 ## Deployment
 

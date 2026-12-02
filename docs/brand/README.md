@@ -30,7 +30,7 @@ the surface allows colour.
 | Asset | File | Use |
 |---|---|---|
 | Primary lockup | [`parqtel-logo-primary.svg`](../assets/brand/parqtel-logo-primary.svg) | Documentation, white papers, light backgrounds |
-| Reverse lockup | [`parqtel-logo-reverse.svg`](../assets/brand/parqtel-logo-reverse.svg) | Midnight Navy banners, dark slides, README hero |
+| Reverse lockup | [`parqtel-logo-reverse.svg`](../assets/brand/parqtel-logo-reverse.svg) | Midnight Navy banners and dark slides |
 | Icon | [`parqtel-icon.svg`](../assets/brand/parqtel-icon.svg) | Favicons, compact navigation, diagrams |
 | App icon | [`parqtel-app-icon.svg`](../assets/brand/parqtel-app-icon.svg) | Rounded-square contexts, store listings |
 
@@ -63,6 +63,8 @@ that, use the app icon or drop the mark and set the name in Inter.
 | Slate | `#64748B` | Secondary text, captions, the category line |
 | Border Gray | `#E2E8F0` | Hairlines, dividers, card borders |
 
+The reverse lockup also uses `#94A3B8` for its category line; it is a tint of Slate for dark surfaces, not a ninth token.
+
 **Balance.** Aim for roughly 60 % Midnight Navy or Cloud White, 30 % white and
 Slate structure, 10 % Electric Blue, Signal Cyan and Intelligence Violet
 combined. Accents mark the telemetry path, not the page frame.
@@ -72,6 +74,8 @@ Blue passes for links. Signal Cyan reaches only about 2.4:1 on white and
 Intelligence Violet about 4.2:1 — use both for graphics, large headings and
 labels at 18 px or more, never for small body copy. On Midnight Navy, Cloud
 White and Signal Cyan both pass comfortably.
+
+> **Unverified proof points.** The hero's "25× cheaper storage" and "<20 MB binary" have no measurement, command or dataset in this repository, which the Voice section below requires of every number. The container image is documented as roughly 60 MB in [deployment](../operations/deployment.md). Substantiate or reword both before using them in new material.
 
 ## Typography
 

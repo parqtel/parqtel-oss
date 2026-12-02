@@ -106,7 +106,7 @@ inspect: | tools ## Inspect local storage index
 	cargo run --bin parqtel -- inspect
 
 # ─── Docker ────────────────────────────────────────────────────────────────────
-docker: ## Build production Docker image (distroless) and report size
+docker: ## Build production Docker image (scratch-based) and report size
 	$(DOCKER) buildx build --load -t parqtel:local .
 	@echo "Image size:"
 	@$(DOCKER) images parqtel:local --format "{{.Size}}"

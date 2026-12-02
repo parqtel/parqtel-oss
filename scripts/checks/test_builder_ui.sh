@@ -3,7 +3,7 @@
 # test_builder_ui.sh — headless-browser E2E of the metrics UI query builder.
 #
 # Drives the real UI (Chrome DevTools Protocol, no synthetic page state) and
-# verifies: builder toggle, 92-function catalog, metric dropdown, live
+# verifies: builder toggle, 91-function catalog, metric dropdown, live
 # PromQL preview for every arg shape (range/scalar/grouping/window-fn),
 # label-filter rows, and the bounded high-cardinality autocomplete
 # (user_id: top-10 recent values; typing narrows server-side via match=).

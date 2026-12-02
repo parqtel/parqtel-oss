@@ -59,10 +59,11 @@ def markdown_files() -> list[str]:
             text=True,
             check=True,
         )
+        # Skip paths deleted from the working tree but still in the index.
         return [
             os.path.normpath(os.path.join(ROOT, name))
             for name in result.stdout.split()
-            if name.endswith(".md")
+            if name.endswith(".md") and os.path.exists(os.path.join(ROOT, name))
         ]
     except Exception:  # noqa: BLE001 - fall back to a filesystem walk
         out = []
