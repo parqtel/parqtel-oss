@@ -4,9 +4,11 @@ Parqtel supports multiple deployment methods, from a single Docker container to
 production Kubernetes clusters. The default mode is **single-writer per data
 root**: each process owns its WAL, buffer, indexes and compaction. An optional
 S3-compatible bucket shares a catalog and lets reader nodes adopt blocks, but
-there is no writer fencing. Keep one writer per prefix. The Helm chart also
-supports an independent two-replica HA mode with separate PVCs; see the
-[high-availability guide](high-availability.md) before enabling it.
+there is no writer fencing: use a unique `node_id` per writer and one
+compactor per prefix. The Helm chart also supports an independent two-replica
+HA mode with separate PVCs (see the
+[high-availability guide](high-availability.md)) and a sharded
+writer/reader/compactor mode.
 
 ## Docker (Single Container)
 
@@ -28,12 +30,14 @@ docker run -d \
   --name parqtel \
   -p 8080:8080 \
   -p 4317:4317 \
-  -v parqtel_data:/var/lib/parqtel \
-  -e PARQTEL__STORAGE__DATA_DIR=/var/lib/parqtel/data \
-  -e PARQTEL__LOGS__DATA_DIR=/var/lib/parqtel/logs \
+  -v parqtel_data:/data \
   -e PARQTEL__TELEMETRY__LOG_FORMAT=json \
   parqtel:local
 ```
+
+Data is stored under `/data`, which the image creates for the non-root user (UID 65532), so
+mount the volume there. A volume mounted at a path the image does not create is owned by root,
+and the server cannot write to it.
 
 Publish `4317` if you ingest over OTLP gRPC (the default; set `server.grpc_bind_address = ""` to disable it). The container runs as a non-root UID with a read-only rootfs and no shell — there is nothing to `docker exec` into.
 
@@ -145,7 +149,7 @@ Pre-configured value files for different environments:
 |------|----------|
 | `deploy/k8s/overlays/minimal/values.yaml` | Minimal resources, single replica |
 | `deploy/k8s/overlays/dev/values.yaml` | Development with debug logging |
-| `deploy/k8s/overlays/production/values.yaml` | Production with PDB and NetworkPolicy (single replica) |
+| `deploy/k8s/overlays/production/values.yaml` | k3d SRE-validation values: 5 Gi PVC, `local-path` storage class, `LoadBalancer` on 9090. Not hardened: no PDB or NetworkPolicy, and tiny resource limits |
 | `deploy/k8s/overlays/load-test/values.yaml` | High-resource for load testing |
 | `deploy/k8s/overlays/ci/values.yaml` | CI/CD pipeline testing |
 | `deploy/k8s/overlays/orbstack/values.yaml` | OrbStack local development |
@@ -157,8 +161,8 @@ The chart (`deploy/helm/parqtel`) includes:
 - **Deployment** with configurable resources and probes; default mode caps `replicaCount` at 1
 - **Independent HA StatefulSet** — opt in with `ha.enabled: true`; see the [HA guide](high-availability.md) for per-pod ingest and operational requirements
 - **Sharded topology** — `mode: sharded` renders writer StatefulSet, reader Deployment + HPA, compactor Deployment and optionally one alert-evaluator Deployment; see [Sharded writers and stateless readers](#sharded-writers-and-stateless-readers)
-- **PodDisruptionBudget** — ensures availability during rollouts
-- **NetworkPolicy** — restricts ingress/egress traffic
+- **PodDisruptionBudget** — `podDisruptionBudget.enabled` (off by default; HA mode renders its own)
+- **NetworkPolicy** — `networkPolicy.enabled` (off by default)
 - **ServiceMonitor** — Prometheus Operator integration
 - **PrometheusRule** — built-in alerting rules
 - **Ingress** — optional with TLS support
@@ -242,7 +246,7 @@ without the internal token, or together with `ha.enabled`.
 ### Custom Values Example
 
 ```yaml
-replicaCount: 1  # single-writer; >1 is rejected by values.schema.json
+replicaCount: 1  # >1 is rejected by values.schema.json unless ha.enabled=true
 
 resources:
   requests:
@@ -252,10 +256,10 @@ resources:
     cpu: 2000m
     memory: 2Gi
 
-persistence:
+storage:
   enabled: true
   size: 50Gi
-  storageClass: gp3
+  storageClassName: gp3
 
 networkPolicy:
   enabled: true
@@ -315,12 +319,13 @@ sudo chown -R parqtel:parqtel /var/lib/parqtel
 
 ### Configuration
 
-Parqtel runs with built-in defaults if no config file is supplied. For a
-systemd deployment, write the config file referenced by `parqtel.service`
-(see [Configuration](configuration.md) for all keys):
+Parqtel runs with built-in defaults if no config file is supplied. The shipped
+unit (`deploy/systemd/parqtel.service`) reads `default.toml` and an optional
+`env` file from the `/etc/parqtel` directory (see [Configuration](configuration.md) for
+all keys):
 
 ```bash
-sudo tee /etc/parqtel/parqtel.toml >/dev/null <<'EOF'
+sudo tee /etc/parqtel/default.toml >/dev/null <<'EOF'
 [server]
 bind_address = "0.0.0.0:8080"
 grpc_bind_address = "0.0.0.0:4317"
@@ -335,34 +340,24 @@ EOF
 
 ### Service File
 
-The service file is at `deploy/systemd/parqtel.service`:
+Install `deploy/systemd/parqtel.service`, but change three settings before you start it:
 
-```ini
-[Unit]
-Description=Parqtel Observability Engine
-After=network-online.target
-Wants=network-online.target
+- `ExecStart` passes `--config` after `serve`, which clap rejects with
+  `unexpected argument '--config'`. Write
+  `ExecStart=/usr/local/bin/parqtel --config /etc/parqtel/default.toml serve`.
+- `Type=notify` must become `Type=simple`. The binary has no `sd_notify`
+  integration, so systemd waits for a readiness signal that never arrives and the
+  start times out.
+- `MemoryMax=60M` is far below the [memory guidance](#memory) (512 MB minimum)
+  and the default 2 GiB buffer bound. Raise it, or the kernel OOM-kills the
+  process under load.
 
-[Service]
-Type=simple
-User=parqtel
-Group=parqtel
-ExecStart=/usr/local/bin/parqtel --config /etc/parqtel/parqtel.toml serve
-Restart=on-failure
-RestartSec=5
-LimitNOFILE=65536
-
-Environment=RUST_LOG=info
-Environment=PARQTEL__STORAGE__DATA_DIR=/var/lib/parqtel/data
-Environment=PARQTEL__LOGS__DATA_DIR=/var/lib/parqtel/logs
-# Optional: export Parqtel's own traces + SLI metrics to an OTLP collector
-#Environment=PARQTEL__TELEMETRY__OTLP_ENABLED=true
-#Environment=PARQTEL__TELEMETRY__OTLP_ENDPOINT=http://collector:4317
-#Environment=PARQTEL__TELEMETRY__OTLP_TRACE_LEVEL=info
-
-[Install]
-WantedBy=multi-user.target
-```
+The unit also reads `default.toml` from `/etc/parqtel` and an optional `env` file
+from the same directory, sets `RUST_LOG=info`, `WorkingDirectory` and
+`ReadWritePaths` to `/var/lib/parqtel`, uses `Restart=on-failure`,
+`RestartSec=10s`, `TimeoutStopSec=30s` and `LimitNOFILE=65536`, and applies the
+hardening options `NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`,
+`ProtectKernelTunables` and `RestrictRealtime`.
 
 ### Enable and Start
 
@@ -387,8 +382,8 @@ sudo journalctl -u parqtel -f
   Typical compression ratio with Zstd: 10-20x.
 - `storage.data_dir` holds metrics and trace blocks; `logs.data_dir` is
   separate. Trace blocks live under `<data_dir>/traces`.
-- For object storage, follow [Object storage](object-storage.md). One writer per
-  prefix; readers may adopt blocks; compaction/retention stay on the writer.
+- For object storage, follow [Object storage](object-storage.md). No fencing:
+  unique `node_id` per writer, one compactor; readers may adopt blocks.
 - The cache is bounded by `object_store.cache_bytes`; size it for the working
   set of blocks a query touches, not the whole bucket.
 
@@ -422,12 +417,12 @@ sudo journalctl -u parqtel -f
 - Key metrics to watch:
   - `parqtel_batches_received_total` — batches accepted
   - `parqtel_ingested_points_total` — ingestion throughput
-  - `parqtel_query_duration_seconds` — query latency
+  - `parqtel_query_duration_ms` — query latency histogram
   - `parqtel_query_errors_total` — query failures
   - `parqtel_storage_blocks` / `parqtel_storage_bytes` — compaction keeping up (unbounded growth = lagging compaction)
   - `parqtel_process_rss_bytes` — memory footprint vs. your request limit
   - `parqtel_scan_slots_in_use` / `parqtel_scan_slots_limit` — block scans
-    against the process-wide budget (4)
+    against the process-wide budget (`query.max_concurrent_scans`, default `min(cpus, 8)`)
   - `parqtel_scan_low_priority_skips_total` — alert evaluations and compaction
     passes deferred because no scan slot was free
   - `parqtel_index_sidecar_bytes{signal}` — size of the block-index sidecar
@@ -439,6 +434,7 @@ sudo journalctl -u parqtel -f
 - Block files are immutable once written — safe to copy while running
 - Back up the `index.json` sidecars (per signal directory) for fast recovery (otherwise the index rebuilds from Parquet files)
 - Use filesystem snapshots or rsync for consistent backups
-- A sidecar written by this version has the shape
-  `{"blocks": [...], "label_values": {...}}`. An older binary cannot parse it;
-  a newer one reads the legacy bare-array shape and migrates it on first start
+- A sidecar written by this version is `{"blocks": [...]}`, with the
+  autocomplete dictionary in a sibling `label_values.json` (back that up too).
+  An older binary cannot parse the object shape; a newer one reads the legacy
+  bare-array shape and migrates it on first start

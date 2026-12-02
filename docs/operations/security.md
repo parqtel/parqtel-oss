@@ -33,12 +33,12 @@ header = "authorization"
 
 [[auth.tokens]]
 name = "grafana"
-token = "${PARQTEL_READ_TOKEN}"
+token_sha256 = "<sha256 of the read token>"
 actions = ["read"]
 
 [[auth.tokens]]
 name = "otel-collector"
-token = "${PARQTEL_WRITE_TOKEN}"
+token_sha256 = "<sha256 of the write token>"
 actions = ["write"]
 
 [[auth.tokens]]
@@ -47,7 +47,8 @@ token_sha256 = "<64 lowercase hex characters>"
 actions = ["admin"]
 ```
 
-- A plaintext `token` is hashed at startup and never stored.
+- A plaintext `token` is hashed at startup and never stored. Token values are used
+  literally: `${ENV_VAR}` is not expanded, so store the hash in the file.
 - `token_sha256` is the lowercase hex SHA-256 of the raw token.
 - `Bearer <token>` and a raw value are both accepted.
 - Token names are unique and become the audit actor.
@@ -62,7 +63,8 @@ printf %s "$TOKEN" | sha256sum
 ### Public routes
 
 `/health`, `/ready`, `/ui`, `/oas`, `/`, `/auth/login`, `/auth/callback`, and
-CORS preflight stay public. The `/ui` shell is public; the data it requests is
+CORS preflight (`OPTIONS`) stay public. `/metrics` and `/debug/pprof/*` are not
+in this list and require a token when auth is on. The `/ui` shell is public; the data it requests is
 not.
 
 ### Scope mapping
@@ -82,7 +84,7 @@ The OTLP gRPC listener is outside HTTP middleware. A token cannot protect
 [auth.oidc]
 issuer = "https://idp.example.com"
 client_id = "parqtel"
-client_secret = "${OIDC_CLIENT_SECRET}"
+client_secret = "<secret>"   # or set PARQTEL__AUTH__OIDC__CLIENT_SECRET (not expanded from ${VAR})
 redirect_url = "https://parqtel.example.com/auth/callback"
 scopes = ["openid", "profile", "email"]
 roles_claim = "roles"
@@ -93,8 +95,10 @@ write_role = "parqtel-write"
 - Discovery is read from `<issuer>/.well-known/openid-configuration`.
 - JWKS is cached and refreshed once when a new key id appears.
 - Tokens must carry `exp`, `iss` and the configured client id as `aud`.
-- The console uses the authorization-code flow and an HttpOnly
-  `parqtel_session` cookie.
+- The console uses the authorization-code flow (`/auth/login`, `/auth/callback`)
+  and an HttpOnly, `SameSite=Lax` `parqtel_session` cookie with a 3600 s
+  `Max-Age` (`Secure` is added on HTTPS). The token must also carry a `sub`
+  claim, used as the audit actor.
 - API clients send the ID token as `Authorization: Bearer <id_token>`.
 - Every authenticated user gets `read`; `admin_role` adds `admin`,
   `write_role` adds `write`.
@@ -126,7 +130,7 @@ dataset = "api-prod"
 
 [[auth.tokens]]
 name = "api-prod-reader"
-token = "${TENANT_TOKEN}"
+token_sha256 = "<sha256 of the tenant token>"
 actions = ["read"]
 datasets = ["api-*"]
 ```
@@ -135,7 +139,10 @@ datasets = ["api-*"]
   `<logs.data_dir>/<dataset>`.
 - A token with a non-empty `datasets` list may access only matching names;
   `*` is a glob.
-- A conflicting `X-Parqtel-Dataset` header returns 403.
+- A conflicting `X-Parqtel-Dataset` header returns 403. Dataset names allow
+  letters, digits, `-`, `_` and `.`.
+- `datasets` applies to configured tokens only. An OIDC identity is not
+  checked against token dataset globs.
 - One process serves one dataset. Run separate processes for independent
   datasets; there is no cross-dataset query path.
 
@@ -183,10 +190,16 @@ allow_private = false
 allow_hosts = ["*.internal.example"]
 ```
 
-- Default rejects loopback, private, link-local, CGNAT, ULA, multicast and
-  reserved addresses.
+- Default rejects unspecified, loopback, private, link-local, CGNAT
+  (100.64.0.0/10), benchmarking (198.18.0.0/15), IETF-assignment (192.0.0.0/24),
+  ULA, multicast, documentation (2001:db8::/32) and reserved (240.0.0.0/4)
+  addresses. IPv4-mapped IPv6 addresses are checked as IPv4.
 - HTTP redirects are disabled.
-- `allow_hosts` accepts exact hosts or `*.suffix` patterns.
+- `allow_hosts` accepts exact hosts (case-insensitive) or `*.suffix` patterns
+  (`*.example.com` also matches `example.com`). A matching host skips the
+  address check entirely, including for private addresses.
+- Only `http` and `https` URLs without embedded credentials are accepted.
+  A host that fails DNS resolution is rejected.
 - `allow_private = true` disables the address-class check; use it only for a
   trusted receiver network.
 
@@ -214,10 +227,12 @@ exposes process/buffer counts. Restrict all three with a NetworkPolicy.
 
 - OTLP gRPC has no token authentication.
 - No per-query row-level authorization; the dataset boundary is the process.
-- No writer fencing for object storage; one writer per prefix.
+- No writer fencing for object storage. Give each writer a unique `node_id` and run one
+  compactor per prefix.
 - Audit covers configuration mutations, not queries.
-- Secrets in TOML are resolved at startup; there is no secret manager
-  integration beyond environment substitution.
+- Only `[alerting.routing]` receivers expand `${VAR}` and `{env:VAR}` at startup. Other
+  secrets are literal values in the TOML file or `PARQTEL__…` environment overrides. There is
+  no secret manager integration.
 
 See [Configuration](configuration.md#auth) for every auth key and
 [Object storage](object-storage.md) for bucket permissions.

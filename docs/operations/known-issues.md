@@ -173,17 +173,53 @@ while you repair it. See [Object storage](object-storage.md#failure-behaviour).
 
 ---
 
-## Object storage is one-writer-per-prefix
+## Object storage has no writer fencing
 
-**Symptom.** Two Parqtel writers publish to the same bucket prefix and blocks
-or catalog entries intermittently disappear.
+**Symptom.** Two compactors, or two nodes sharing a `server.node_id`, run on
+one bucket prefix and blocks or catalog entries intermittently disappear.
 
-**Why.** The shared catalog uses compare-and-swap and writer-owned retirement,
-but there is no lease/fencing protocol. Concurrent writers can overwrite each
-other's compaction outputs.
+**Why.** The shared catalog uses compare-and-swap and writer-owned retirement.
+The `writer_lease` field is recorded but not enforced. Several writers with
+distinct `node_id` values are supported (sharded topology), but a duplicate
+identity or a second compactor can retire blocks another process still serves.
 
-**Mitigating now.** Use one writer per prefix. Reader nodes may adopt blocks
-from that prefix. Run compaction and retention only on the writer.
+**Mitigating now.** Give every writer a unique `node_id` (the pod name under
+Helm), run exactly one `compactor`, and never run compaction on readers. A
+single `role = "all"` node with read-only peers remains the simplest shape.
+
+---
+
+## Range `offset` is parsed but not applied
+
+**Symptom.** `rate(http_requests_total[5m] offset 1h)` returns the same result as the
+query without `offset`. A bare selector with `offset`, such as
+`http_requests_total offset 5m`, fails with "range vector cannot be used directly".
+
+**Why.** The parser stores `offset_ns` on the AST, but the evaluation context always
+starts with an offset of zero (`crates/parqtel-query/src/eval/mod.rs`), so no path
+shifts the evaluation time.
+
+**Mitigating now.** Move the evaluation time yourself: pass `time` to
+`/api/v1/query`, or use `/api/v1/query_range` over the window you need.
+
+---
+
+## `${VAR}` placeholders are expanded only for alert receivers
+
+**Symptom.** A value written as `${VAR}` in `[auth]` tokens, the OIDC
+`client_secret`, `query.internal_auth_token`, `[object_store]` keys, or the legacy
+`[[alerts.notifications.routes]]` table reaches the server as the literal string.
+Clients then get `401` (tokens), OIDC token exchange fails, object-store requests are
+rejected, or the webhook URL is invalid.
+
+**Why.** Only `[alerting.routing]` receivers call `resolve_secret`. The other
+sections read their values as written.
+
+**Mitigating now.** Store static tokens as `token_sha256`. Set the OIDC secret, the
+internal token and the object-store keys through `PARQTEL__AUTH__OIDC__CLIENT_SECRET`,
+`PARQTEL__QUERY__INTERNAL_AUTH_TOKEN`, `PARQTEL__OBJECT_STORE__ACCESS_KEY` and
+`PARQTEL__OBJECT_STORE__SECRET_KEY`. Use `[alerting.routing]` receivers when a webhook
+URL must come from the environment.
 
 ---
 

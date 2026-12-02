@@ -3,7 +3,7 @@
 Parqtel uses [Figment](https://github.com/SergioBenitez/Figment) for layered
 configuration. Settings resolve in this order, highest priority first:
 
-1. **CLI flags** — `--bind`, `--data-dir`, `--config`, `--log-level`
+1. **CLI flags** — `--bind`, `--data-dir`, `--log-level`, `--role`, `--node-id` (and `--config`, which selects the TOML file)
 2. **Environment variables** — prefix `PARQTEL__`, separator `__`
    (`PARQTEL_SERVER__BIND_ADDRESS` with a single underscore is accepted as an
    alias)
@@ -29,7 +29,7 @@ dataset = "default"                 # one dataset per process; non-default prefi
 # alert_evaluator = false           # run alerting on a reader; ignored by the other roles
 bind_address = "0.0.0.0:8080"
 grpc_bind_address = "0.0.0.0:4317"  # "" disables OTLP gRPC
-max_connections = 1024
+max_connections = 1024              # parsed; not enforced in this build
 shutdown_timeout_secs = 30
 flush_interval_secs = 5
 alert_interval_secs = 15
@@ -120,11 +120,11 @@ max_scan_blocks = 1024              # per-metric scan cap; must be greater than 
 compaction_scan_slots = 2           # background compaction scan budget; must be greater than 0
 # Reader-tier buffer fan-out (sharded mode). Both are required for it to work:
 # writer_endpoints = ["http://parqtel-writer-0.parqtel-writer:8080"]
-# internal_auth_token = "${PARQTEL_INTERNAL_TOKEN}"
+# internal_auth_token = "<shared secret>"   # literal value; or set PARQTEL__QUERY__INTERNAL_AUTH_TOKEN
 # writer_fanout_timeout_ms = 2000
 
 [ui]
-enabled = true
+enabled = true                      # parsed; the console is always mounted at /ui in this build
 
 [telemetry]
 log_level = "info"
@@ -142,8 +142,8 @@ profiling_frequency = 99            # clamped 10..999
 # bucket = "parqtel-blocks"
 # region = "eu-north-1"
 # endpoint = "http://127.0.0.1:9000" # MinIO; omit for AWS
-# access_key = "${AWS_ACCESS_KEY_ID}"
-# secret_key = "${AWS_SECRET_ACCESS_KEY}"
+# access_key = "<access key id>"   # optional; unset uses the AWS credential chain
+# secret_key = "<secret access key>"   # or set PARQTEL__OBJECT_STORE__SECRET_KEY
 # prefix = "parqtel"
 # cache_dir = "/var/lib/parqtel/cache"
 # cache_bytes = 1073741824
@@ -156,14 +156,14 @@ profiling_frequency = 99            # clamped 10..999
 #
 # [[auth.tokens]]
 # name = "grafana"
-# token = "${PARQTEL_READ_TOKEN}"    # or token_sha256 = "<64 lowercase hex>"
+# token_sha256 = "<64 lowercase hex>"   # sha256 of the token; plaintext `token` is also accepted
 # actions = ["read"]
 # datasets = ["api-*"]
 #
 # [auth.oidc]
 # issuer = "https://idp.example.com"
 # client_id = "parqtel"
-# client_secret = "${OIDC_CLIENT_SECRET}"
+# client_secret = "<secret>"   # literal; or set PARQTEL__AUTH__OIDC__CLIENT_SECRET
 # redirect_url = "https://parqtel.example.com/auth/callback"
 # scopes = ["openid", "profile", "email"]
 # roles_claim = "roles"
@@ -266,9 +266,10 @@ tls_secret_name = "parqtel-provider-tls"
 | `dataset` | String | `"default"` | Logical dataset served by this process. Non-default values prefix the metrics and logs data directories. Allowed characters: letters, digits, `-`, `_`, `.`. |
 | `role` | String | `"all"` | Subsystems this process runs: `all`, `writer`, `reader` or `compactor`. See [Node roles](#node-roles). Invalid values stop startup. |
 | `node_id` | String | unset | Identity written as this node's block-catalog writer lease. Falls back to `HOSTNAME`, then a process-local id. |
+| `replica_id` | String | `$HOSTNAME`, else empty | Operator-visible replica identity. Reported by `/api/v1/stats` and as a label on self-metrics. |
 | `bind_address` | String | `"0.0.0.0:8080"` | HTTP listen address. Must not be empty. |
 | `grpc_bind_address` | String | `"0.0.0.0:4317"` | OTLP gRPC listen address; empty disables it. |
-| `max_connections` | Integer | `1024` | Maximum simultaneous TCP connections. |
+| `max_connections` | Integer | `1024` | Parsed but not enforced in this build: the server sets no TCP connection cap. Use `ingest.max_concurrent_requests` to shed ingest load, or a proxy to cap connections. |
 | `shutdown_timeout_secs` | Integer | `30` | Grace period for in-flight requests. |
 | `flush_interval_secs` | Integer | `5` | How often the flush tick asks each rotator whether its block duration elapsed. It bounds flush lateness, not write frequency. |
 | `alert_interval_secs` | Integer | `15` | Alert evaluation interval. |
@@ -451,7 +452,7 @@ and traces.
 | `query.writer_endpoints` | Array of strings | `[]` | Writer base URLs a `reader` asks for its unflushed buffer, e.g. `["http://parqtel-writer-0.parqtel-writer:8080"]`. Empty on a reader means it answers from the bucket alone; ignored by every other role. |
 | `query.internal_auth_token` | String | unset | Bearer token for `/internal/v1/buffer`. The writers reject the endpoint with `404` while it is unset, so an unauthenticated buffer is impossible. Set it on every sharded pod. |
 | `query.writer_fanout_timeout_ms` | Integer | `2000` | Per-writer timeout for one buffer query. A writer that misses it is skipped with a warning; the query still answers from the bucket. |
-| `ui.enabled` | Boolean | `true` | Serve the embedded console at `/ui`. |
+| `ui.enabled` | Boolean | `true` | Parsed but not read in this build. The console is always served at `/ui`. |
 
 `GET /api/v1/query` accepts `lookback_delta` as a duration or float seconds
 (positive, maximum 30 days), overriding the configured default for that request.
@@ -509,7 +510,7 @@ needs a token or OIDC identity. Public routes: `/health`, `/ready`, `/ui`,
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `name` | String | required | Actor name used in logs and audit records. Must be unique. |
-| `token` | String | unset | Plaintext token; hashed at startup. Prefer `${ENV_VAR}`. |
+| `token` | String | unset | Plaintext token, hashed at startup. Used literally: `${ENV_VAR}` is not expanded for auth tokens. Prefer `token_sha256` so the secret stays out of the file. |
 | `token_sha256` | String | unset | Lowercase hex SHA-256 instead of `token`. |
 | `actions` | Array | `["read"]` | `read`, `write`, `admin`. Empty means read. |
 | `datasets` | Array | `[]` | Allowed dataset names or `*` globs. Empty means all. |
@@ -523,7 +524,7 @@ At least one of `token` or `token_sha256` is required for each token.
 |-----|------|---------|-------------|
 | `issuer` | String | required | Issuer URL; discovery from `/.well-known/openid-configuration`. |
 | `client_id` | String | required | OIDC client id and expected token audience. |
-| `client_secret` | String | unset | Required for the authorization-code flow. |
+| `client_secret` | String | unset | Required for the authorization-code flow. Used literally; set `PARQTEL__AUTH__OIDC__CLIENT_SECRET` to keep it out of the file. |
 | `redirect_url` | String | required | Registered callback URL. |
 | `scopes` | Array | `["openid","profile","email"]` | Requested scopes. |
 | `roles_claim` | String | `"roles"` | Claim carrying role names. |
@@ -562,7 +563,7 @@ before/after values. Webhook URLs and secrets are redacted.
 | `refinement_enabled` | Boolean | `true` | Parsed; not read by this build. |
 | `noise_suppression_threshold` | Float | `0.7` | Default suppression threshold for rules that do not override it. |
 | `allow_runtime_updates` | Boolean | `false` | Permit REST mutations of notification routes, recording rules and pipelines. Alert-rule and silence endpoints are not gated by this key. |
-| `recording_rules_enabled` | Boolean | `true` | Evaluate `rules/recording/` groups and write results through ingest. |
+| `recording_rules_enabled` | Boolean | `true` | Evaluate `<rules_dir>/recording/` groups and write results through ingest. Only roles that run ingest (`all`, `writer`) evaluate them. |
 
 `noise_score` is **implemented**: it is derived from the recent window of an alert instance's
 transition history (unacknowledged firing→resolved events raise it). The global
@@ -584,24 +585,26 @@ same id in `rules_dir` or via the API always wins.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `send_timeout_secs` | Integer | `0` in a running default config | Effective webhook timeout, clamped to at least 1 s. Set it explicitly. |
-| `dedup_flush_interval_secs` | Integer | `0` | Parsed; not read by this build. |
-| `max_concurrent_sends` | Integer | `0` | Parsed; not read by this build. |
-| `self_monitoring_failure_threshold` | Float | `0.0` | Parsed; not read by this build. |
+| `send_timeout_secs` | Integer | `0` without an `[alerts.notifications]` table; `30` when the table is present and the key is omitted | Effective webhook timeout, clamped to at least 1 s. Set it explicitly. |
+| `dedup_flush_interval_secs` | Integer | `0` without the table; `300` when present | Parsed; not read by this build. |
+| `max_concurrent_sends` | Integer | `0` without the table; `10` when present | Parsed; not read by this build. |
+| `self_monitoring_failure_threshold` | Float | `0.0` without the table; `0.5` when present | Parsed; not read by this build. |
 | `routes` | Array | `[]` | Legacy severity/label webhook table. |
 | `egress` | Table | fail-closed | Outbound destination policy. |
 
 `[[alerts.notifications.routes]]` fields: `name`, `match_severity` (minimum
 severity, default `info`), `match_labels`, `webhook_url`, `repeat_minutes`
 (parsed; repeats are tracked by the router). The first matching route wins.
-This table is used only when `[alerting.routing]` is absent.
+This table is used only when `[alerting.routing]` is absent. Its `webhook_url` is
+used as written. `${VAR}` placeholders are expanded only in `[alerting.routing]`
+receivers.
 
 ```toml
 [[alerts.notifications.routes]]
 name = "slack-critical"
 match_severity = "critical"
 match_labels = { team = "platform" }
-webhook_url = "${SLACK_WEBHOOK_URL}"
+webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
 repeat_minutes = 240
 ```
 
@@ -640,8 +643,10 @@ inert: `enabled`, `auto_draft`, `postmortem_delay_minutes`,
 Alertmanager-compatible routing, grouping, inhibition, silences and native
 receivers. When present, firing and resolved alerts flow through it; the legacy
 `[alerts.notifications.routes]` table is disabled. Configuring both logs a
-warning. Validation rejects bad matchers, bad durations, or a route naming an
-unknown receiver.
+warning. Validation rejects `max_active_groups = 0`, bad matchers or durations, empty or
+duplicate receiver names, a route naming an unknown receiver, a leaf route with
+no receiver, and an Alertmanager receiver whose `resend_ttl` is not longer than
+the route's `repeat_interval`.
 
 Startup is fail-fast: a routing section that cannot be built — an unresolved
 `${VAR}` secret, an invalid receiver URL — aborts the process instead of
@@ -654,7 +659,7 @@ notifications have nowhere to go.
 | `max_active_groups` | Integer | `10000` | Bound on in-memory alert groups. |
 | `route` | Table | unset | Hierarchical route tree. |
 | `inhibit_rules` | Array | `[]` | Source/target matcher rules. |
-| `receivers` | Array | `[]` | Named Slack, PagerDuty, Teams and webhook receivers. |
+| `receivers` | Array | `[]` | Named Slack, PagerDuty, Teams, webhook and Alertmanager receivers. |
 | `egress` | Table | fail-closed | Outbound policy for receivers. |
 
 ### `[alerting.routing.global]`
@@ -696,6 +701,9 @@ source alert matches and every `equal` label has the same value.
 - `pagerduty_configs`: `routing_key`, `url`, `severity`, `send_resolved`.
 - `teams_configs`: `webhook_url`, `title`, `send_resolved`.
 - `webhook_configs`: `url`, `headers`, `send_resolved`.
+- `alertmanager_configs`: `url` (base URL, without `/api/v2/alerts`),
+  `resend_ttl` (default `"1m"`). The route that targets it must set a
+  `repeat_interval` shorter than `resend_ttl`.
 
 Transient failures (`429` honoring `Retry-After`, `5xx`, timeouts) retry with
 exponential backoff and jitter; `400`/`401`/`403`/`404` fail immediately.
@@ -774,8 +782,8 @@ export PARQTEL__OBJECT_STORE__CACHE_BYTES=4294967296
 
 # Auth
 export PARQTEL__AUTH__ENABLED=true
-export PARQTEL_READ_TOKEN="..."
 export PARQTEL__AUTH__OIDC__ISSUER="https://idp.example.com"
+export PARQTEL__AUTH__OIDC__CLIENT_SECRET="..."
 
 # Telemetry
 export PARQTEL__TELEMETRY__LOG_LEVEL="debug"
@@ -788,8 +796,11 @@ export PARQTEL__ALERTS__PRESETS__MODE=auto
 export PARQTEL__ALERTS__PRESETS__INCLUDE=kubernetes,parqtel
 ```
 
-Array values in environment variables are comma-separated (`include`,
-`exclude`, `scopes`, `actions`). Nested tables use the same `__` path.
+Only `alerts.presets.include` and `alerts.presets.exclude` accept a bare
+comma-separated string. Other array settings (`scopes`, `writer_endpoints`) need
+Figment's bracket syntax, for example `PARQTEL__QUERY__WRITER_ENDPOINTS='[http://w-0:8080]'`.
+Entries of `[[auth.tokens]]` cannot be set from the environment; use the TOML
+file. Nested tables use the same `__` path.
 
 ## CLI
 
@@ -801,23 +812,29 @@ Options:
   -b, --bind <ADDRESS>     TCP bind address [env: PARQTEL_BIND]
   -d, --data-dir <PATH>    Data directory [env: PARQTEL_DATA_DIR]
       --log-level <LEVEL>  Log level [env: RUST_LOG]
+      --role <ROLE>        all | writer | reader | compactor [env: PARQTEL_ROLE]
+      --node-id <ID>       Catalog identity [env: PARQTEL_NODE_ID]
   -h, --help
   -V, --version
 
 Commands:
   serve     Start the HTTP server (default)
-  compact   Run one compaction pass and exit
-  inspect   Print storage summary as JSON
-  export    Export metric data to CSV
+  compact   Run bounded metrics compaction passes and exit; stop serving first
+  inspect   Load the index and print a storage summary
+  export    Export a metric range to CSV (--metric, --start, --end, -o/--output)
 ```
 
-`--data-dir` overrides `storage.data_dir`; it does not automatically move the
-logs directory. Set `PARQTEL__LOGS__DATA_DIR` or `[logs].data_dir` separately.
+`--role` and `--node-id` are global and also work after a subcommand.
+
+`--data-dir` (and `PARQTEL_DATA_DIR`) overrides `storage.data_dir` and sets
+`logs.data_dir` to `<data-dir>/logs`. A non-default `server.dataset` is then
+appended to both directories.
 
 ## Alert rule YAML
 
-Rules live in `alerts.rules_dir` (non-recursive) and are loaded at startup and
-on change. One rule per `---` document.
+Rules live in `alerts.rules_dir` (non-recursive, `.yaml` and `.yml`) and are
+loaded once at startup; restart to pick up file edits. Use `---` between rules
+in one file.
 
 ```yaml
 id: http-error-rate-high
@@ -846,7 +863,8 @@ are a single selector with optional aggregation; cross-metric arithmetic and
 `histogram_quantile` are not available in the alert plan path.
 
 Learned anomaly rules use a `source` block with `type: learned_anomaly`,
-`baseline_window_days` and `sensitivity`. The loop queries the baseline, computes
+`model`, `baseline_window_days`, `sensitivity` and `updated_at` (all required).
+The rule still needs a `condition`, which is ignored. The loop queries the baseline, computes
 median + MAD per series, and requires at least five samples. `noise_score` is
 computed over the recent `alerts.noise_window_firings` window. After at least
 three firing cycles, a score at or above the global or per-rule threshold
@@ -857,7 +875,7 @@ Presets ship under `rules/presets/` (embedded). See
 
 ## Recording rule YAML
 
-Files under `rules/recording/` contain a `groups:` list. Each group runs on its
+Files under `<alerts.rules_dir>/recording/` contain a `groups:` list. Each group runs on its
 `interval`; each rule writes its expression result under `record` through the
 normal metrics ingest path.
 
@@ -874,7 +892,9 @@ groups:
 ```
 
 Invalid expressions are rejected at creation and logged/skipped on file load.
-Ruler state is persisted under `data/ruler/state.json`.
+Optional rule fields are `labels`, `description`, `retention_override_days` and
+`for`; a group's `interval` defaults to `1m`. Ruler state is persisted under
+`<storage.data_dir>/ruler/state.json`.
 
 ## Pipeline YAML
 
@@ -942,12 +962,12 @@ they are validated and compiled before storage.
 | `server.tls` | Both `cert_path` and `key_path` set |
 | `storage` / `logs` | `data_dir` non-empty; codec in `zstd`, `snappy`, `lz4`, `none`; zstd level 1–22; `row_group_size` > 0 and ≤ `max_rows_per_block` |
 | `object_store` | Enabled requires bucket, region, prefix, `cache_bytes > 0`, `catalog_interval_secs > 0` |
-| `query` | `footer_cache_bytes > 0` |
+| `query` | Zero values for `footer_cache_bytes`, `max_scan_blocks`, `max_concurrent_scans` and `compaction_scan_slots` are rejected while the file is parsed, before `validate()` runs |
 | `ingest.kafka` | Enabled requires brokers, a log topic (`topic` or `logs_topic`), a non-empty group, format `json` or `otlp_proto`, and distinct signal topics |
 | `ingest.tail_sampling` | Every ratio in `[0.0, 1.0]` |
 | `telemetry` | `log_format` is `text` or `json` |
 | `auth` | Enabled requires a token or OIDC; token names unique; each token has a secret; OIDC issuer/client/redirect set |
-| `alerting.routing` | Matchers, regexes, durations and receiver names valid; route receivers exist |
+| `alerting.routing` | `max_active_groups > 0`; matchers, regexes and durations parse; receiver names non-empty and unique; route receivers exist and every leaf route has one; Alertmanager `resend_ttl` > route `repeat_interval` |
 
 Errors are joined into one startup message, for example:
 
