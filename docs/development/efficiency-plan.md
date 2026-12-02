@@ -3,6 +3,12 @@
 Date: 2026-11-15. Scope: metrics, logs and traces. Inputs: uat-oman measurements,
 the code paths cited below, and [the index research note](../research/parqtel-query-index-research.md).
 
+Status: the phase sections record the plan and the measurements taken when each
+phase ran. Current behavior is documented in [configuration.md](../operations/configuration.md),
+[compaction.md](../performance/compaction.md), [series-index.md](../performance/series-index.md)
+and [log-index.md](../performance/log-index.md). Phase 2b (binary footer) and Phase 3b are
+parked and not implemented.
+
 ## Goal and budget
 
 One pod, 2 CPU / 4 GiB, ~9.4K OTel points/s (~26.6K Prometheus samples/s
@@ -281,7 +287,8 @@ validation or rollout.
 
 Exit: memory per query scales with returned series, not scanned rows.
 
-Execution: [phase3-execution-plan.md](phase3-execution-plan.md). The Phase 0 soak
+Execution: the phase 3 task list was an internal execution record and is no longer kept in
+the docs tree (see git history). The Phase 0 soak
 showed footer-cache churn (33% misses, ~0.93 s each) as the larger latency cost, so
 the plan adds a configurable cache budget and a compact in-memory table before the
 series-limited scan, and defers range-function pushdown to Phase 3b.

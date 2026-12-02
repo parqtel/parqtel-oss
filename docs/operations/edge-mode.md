@@ -29,9 +29,9 @@ network is not trusted. TLS and scoped bearer tokens are available if needed.
 
 ## Deliberate non-goals
 
-- No replication, sharding, or multi-writer operation. Object storage can
-  share a catalog and serve read replicas, but there is no writer fencing; use
-  one writer per prefix.
+- No replication or sharding in edge mode itself. Those exist as separate
+  Helm topologies (see below). There is no writer fencing on a shared bucket;
+  give every writer a unique `server.node_id`.
 - No per-tenant isolation. Use one instance per team/dataset if that matters.
 - No DataFusion/SQL surface. PromQL, ParqtelQL, and the API are the contract.
 - The console is a query/alert surface, not a full dashboard builder. Use
@@ -40,17 +40,24 @@ network is not trusted. TLS and scoped bearer tokens are available if needed.
 
 ## When to leave edge mode
 
-The object-storage `BlockStore` and shared catalog are implemented. A reader
-node can adopt blocks from the same prefix, but production still needs one
-writer and an external load balancer. For a multi-writer design, keep separate
-prefixes/data roots and aggregate at query time or with recording rules.
+Two multi-node shapes are implemented in the Helm chart:
+
+- [Independent replica pair](high-availability.md) (`ha.enabled`): two
+  separate PVC-backed pods, each ingesting everything. Costs double, no
+  shared state.
+- [Sharded writers and readers](deployment.md#sharded-writers-and-stateless-readers)
+  (`mode: sharded`): `server.role` splits writer, reader and compactor over
+  one S3 bucket. Use it when ingest outgrows one disk or reads outgrow one pod.
+
+Outside Kubernetes, the same roles can be run by hand with `--role`, an
+object store, and `query.writer_endpoints` on the readers.
 
 ## Operating checks
 
 ```bash
 curl -s localhost:8080/health
 curl -s localhost:8080/ready
-curl -s localhost:8080/metrics | grep -E 'parqtel_(buffer|scan|ingest_rejected|series_rejected)'
+curl -s localhost:8080/metrics | grep -E 'parqtel_(buffer|scan|ingest_rejected_total|series_rejected_total)'
 ```
 
 Watch buffer drops, series rejections, scan admission skips, and RSS. A flat

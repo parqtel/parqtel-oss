@@ -11,7 +11,7 @@ you do not need this availability and can accept one pod's resource cost.
 | | Two independent replicas |
 |---|---|
 | Availability | Ingest, queries, and alerting continue when one replica is down. |
-| Storage, CPU, memory | Doubled: two PVCs, two 4 GiB pods, and collector egress ×2. |
+| Storage, CPU, memory | Doubled: two PVCs, two pods (sized by `resources`; the chart default limit is 256 Mi) and collector egress ×2. |
 | Consistency | Replicas hold the same data except gaps when one was down longer than the collector queue covers. No backfill between replicas. |
 | Query results | Can differ slightly by replica after an outage, because one side may have a gap. |
 | Ingest scaling | None. Each replica ingests everything. |

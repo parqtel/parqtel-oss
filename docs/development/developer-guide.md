@@ -109,7 +109,7 @@ Parqtel's AI-native capabilities come from its MCP servers. To add a new tool (e
 
 - **Lints**: Every crate opts into `[workspace.lints]` (`[lints] workspace = true`): `unsafe_code` is forbidden, and `unwrap`/`expect`/`panic` are denied outside tests. New crates inherit `version`, `edition`, `rust-version`, `license` and `authors` from `[workspace.package]`.
 - **Error Handling**: Always use `Result` and the `thiserror` crate for library errors. Avoid `unwrap()` at all costs.
-- **Concurrency**: Use `tokio` primitives. Prefer `mpsc` channels for communication between services. Run blocking I/O (Parquet encode, file scans) on `spawn_blocking` with a pre-acquired semaphore. Block scans additionally share a process-wide 4-slot admission budget — reserve a slot with `Scanner::try_reserve_scan_slot()` for background work and skip the cycle when none is free.
+- **Concurrency**: Use `tokio` primitives. Prefer `mpsc` channels for communication between services. Run blocking I/O (Parquet encode, file scans) on `spawn_blocking` with a pre-acquired semaphore. Block scans additionally share a process-wide admission budget (`query.max_concurrent_scans`, default `min(cpus, 8)`) — reserve a slot with `Scanner::try_reserve_scan_slot()` for background work and skip the cycle when none is free.
 - **Documentation**: All public functions must have doc comments (`///`).
 - **Module layout**: Split a file once it covers several concerns (roughly 600+ lines of production code). Make it a directory module, keep the public API re-exported from `mod.rs`, mark items shared between sibling files `pub(super)`, and describe the split in the `mod.rs` doc comment.
 

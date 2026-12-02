@@ -6,17 +6,18 @@ Security fixes land on the latest minor release only.
 
 | Version | Supported |
 |---|---|
-| 0.2.x | :white_check_mark: |
-| < 0.2   | :x: |
+| 0.5.x | :white_check_mark: |
+| < 0.5 | :x: |
 
-> `0.2.0` is the initial **public beta**. It has no authentication or
-> authorization: do not expose the HTTP (`8080`) or OTLP gRPC (`4317`) ports
-> publicly without a reverse proxy that provides it. See
-> [KNOWN_ISSUES.md](docs/operations/known-issues.md).
+> `0.5.0` is a public beta. Authentication is **off by default**: optional
+> scoped bearer tokens and OIDC protect the HTTP port (`8080`) when enabled, but
+> OTLP gRPC (`4317`) has no token layer. Do not expose either port to an
+> untrusted network without a private listener or a proxy. See
+> [docs/operations/security.md](docs/operations/security.md) and
+> [known issues](docs/operations/known-issues.md).
 
-The eight `parqtel-mcp-*` crates do not currently inherit the workspace lint
-table, so `unsafe_code` is not formally forbidden there. A full audit found
-**zero** `unsafe` uses in them, but the guarantee is not enforced and should be.
+`unsafe_code` is forbidden workspace-wide, including the `parqtel-mcp-core` and
+`parqtel-mcp-parqtel` crates, which inherit the workspace lint table.
 
 ## Reporting a Vulnerability
 

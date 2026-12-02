@@ -2,7 +2,7 @@
 
 ## Design goals
 
-1. **Fast PR feedback** — contributors get lint/test results in minutes, not an hour. Expensive jobs (Docker, Helm) are skipped unless their inputs changed.
+1. **Fast PR feedback** — contributors get lint/test results in minutes, not an hour. On pushes to `main`, jobs are skipped unless their inputs changed; on pull requests every job runs, because the required checks must report.
 2. **No wasted compute** — jobs that duplicate release work (cross-platform binary builds) were removed from PRs entirely.
 3. **Quality releases** — a tag can never publish untested binaries: the release workflow re-runs clippy + the full test suite as a hard gate before any artifact is built or pushed.
 
@@ -10,25 +10,25 @@
 
 ### `ci.yml` — pull requests & pushes to `main`
 
-| Job | Runs when | Typical duration |
+| Job | Runs when (push to `main`; every job also runs on every pull request) | Typical duration |
 |-----|-----------|------------------|
 | `changes` | always | ~10 s |
 | `lint` | Rust sources / manifests changed | ~4–6 min |
 | `test` | Rust sources changed | ~5–7 min |
 | `msrv` | Rust sources changed | ~4 min |
-| `security` | Rust sources changed, or push to `main` | ~2 min |
+| `security` | Rust sources changed | ~2 min |
 | `helm-lint` | `deploy/helm/**` or `deploy/compose/**` changed | <1 min |
 | `docs` | Documentation, Markdown, the router or the docs checker changed | <1 min |
 | `release-metadata` | always | <1 min |
 | `docker` + smoke test | Dockerfile/sources/deps changed **and** lint+test pass | ~10–15 min |
 
-Typical docs-only PR: ~20 s (changes detection plus the docs check — `security` is gated on Rust sources, so it is skipped too).
+Typical docs-only push to `main`: ~20 s (changes detection plus the docs check; Rust-gated jobs are skipped). A docs-only PR runs every job, because a skipped required check is never satisfied.
 Typical code PR: ~15–20 min wall clock, ~35–45 worker-minutes.
 
 Key mechanics:
 
 - **Concurrency**: `cancel-in-progress` kills superseded runs on the same branch — pushing five commits in a row bills once.
-- **Path gating** (`dorny/paths-filter`): Helm lint doesn't run because you edited a README; Docker doesn't build because you touched a chart.
+- **Path gating** (`dorny/paths-filter`): on pushes to `main`, Helm lint doesn't run because you edited a README, and Docker doesn't build because you touched a chart. Pull requests always run every job (`github.event_name == 'pull_request'`), since a skipped required check blocks the merge.
 - **Docker smoke test**: after building the image, the job boots it, waits for `/health`, and checks `/metrics`. A scratch-based image that compiles but doesn't serve fails the PR.
 - **Docs check**: `scripts/checks/check_docs.py` (run locally with `make docs-check`) verifies that every relative link, anchor, embedded image and quoted repository path resolves, that the OpenAPI spec and the Axum router describe the same endpoints, and that no Markdown file contains a Mermaid fence. Diagrams render as self-contained animated SVG.
 - **`--locked` everywhere**: CI builds exactly what's pinned in `Cargo.lock`; dependency drift fails loudly instead of silently changing the tested surface.
@@ -62,7 +62,17 @@ Supply chain guarantees retained: build provenance attestation, SBOM, cosign sig
 
 Regenerates the marked block of `CHANGELOG.md` from the conventional commits now on `main` and reports whether it changed. Committing needs the `CHANGELOG_PUSH_TOKEN` secret: the `main` ruleset rejects the Actions integration, and a bot pull request cannot satisfy the required review. Without it the job posts a notice and `ci.yml` → `Release Metadata` (a required check) fails the run, so a stale block still blocks. Details: [Release process → Changelog](release.md#changelog).
 
-### `scorecard.yml` — weekly OpenSSF Scorecard analysis
+### `scorecard.yml` — OpenSSF Scorecard analysis
+
+Runs on push to `main` and weekly (Monday 06:00 UTC).
+
+### `codeql.yml` — CodeQL analysis
+
+Runs on push to `main`, weekly (Monday 06:00 UTC) and on demand. Findings go to the Security tab; the `main` ruleset's `code_scanning` rule gates merges.
+
+### `chart-visibility.yml` — manual
+
+`workflow_dispatch` only: makes the `charts/parqtel` GHCR package public (needs a classic PAT in the `token` input).
 
 ## Worker-hour impact (approx., per typical code PR)
 
@@ -101,7 +111,7 @@ Local builds of `parqtel-ingest` need `protoc` (prost-build compiles the OTLP sc
   leaves the PR permanently blocked: the required context can never be
   produced. When the MSRV moved to 1.88, the ruleset still required
   `MSRV (1.87)` and every PR to `main` was stuck until it was fixed.
-- **MSRV is 1.88** and lives in three places that must move together: `ci.yml` (`MSRV` env + toolchain matrix), `Cargo.toml` `[workspace.package].rust-version`, `Dockerfile` `RUST_VERSION`, the compose Dockerfiles under `deploy/compose/`, and the `main` ruleset's required-check name. It's pinned by the lockfile: arrow 60.2.0 requires rustc 1.88, so lowering it needs precise dependency pins.
+- **MSRV is 1.88** and lives in several places that must move together: `ci.yml` (`MSRV` env + toolchain matrix), `Cargo.toml` `[workspace.package].rust-version`, `Dockerfile` `RUST_VERSION`, the compose Dockerfiles under `deploy/compose/`, and the `main` ruleset's required-check name. It's pinned by the lockfile: arrow 60.2.0 requires rustc 1.88, so lowering it needs precise dependency pins.
 - CI installs `cargo-audit` via `taiki-e/install-action` and runs `cargo audit --deny warnings` plus a Trivy filesystem scan (CRITICAL/HIGH). Both read `Cargo.lock`/the tree only — run `cargo update` deliberately and review the audit diff. (The old `rustsec/audit-check` action was dropped: its embedded cargo exited 101 under the Node 24 runner migration.)
 - If runner minutes ever matter less than latency again, the Docker job is safe to promote back to always-on via the `changes.outputs.docker` condition.
 - **The image scan is advisory and must not gate the release.** `trivy-scan`

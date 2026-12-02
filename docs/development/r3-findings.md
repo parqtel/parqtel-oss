@@ -1,5 +1,8 @@
 # R3 findings and Phase 2b design
 
+Status: the probe measurements are historical (2026-11). The Phase 2b binary-footer design
+is parked. No code implements it (no `footer_version` or sectioned footer in `crates/`).
+
 ## R3-1 probe
 
 The probe used image `sha256:54f4a7be…`, based on main `2b2ce43` with R1
@@ -72,4 +75,4 @@ and approval-gated.
 | **D2 — Reader** | Prefer binary, fall back to JSON, and access series lazily. | Pass `indexed_scan_equals_unindexed_scan`; prove byte-identical query results; record open HWM and approximate bytes on the 283K-series fixture. Approval required before implementation. |
 | **D3 — UAT measurement** | Measure footer-miss cost and memory. | If UAT shows at least 70% reduction in index bytes and load time, propose removing JSON after one release. Approval required before implementation. |
 
-This PR documents the design only. Gate: `make docs-check`.
+This section records the design only.

@@ -22,7 +22,6 @@ Documentation for Parqtel, an open-source SRE telemetry store.
 | [Ingestion on-ramps](guides/ingestion.md) | OTLP, generic JSON, remote_write, Kafka, pipelines, limits |
 | [PQL guide](guides/pql-guide.md) | ParQL metrics, ParqtelQL log/trace search, pipelines |
 | [Query functions](guides/query-functions.md) | Supported function surface and gaps |
-| [Alerting](operations/alerting.md) | Evaluation, routing, grouping, inhibition, receivers |
 | [MCP](guides/mcp.md) | Model Context Protocol servers and tool schemas |
 | [Best practices](guides/best-practices.md) | Sizing and operating guidance |
 | [Argo Rollouts](guides/argo-rollouts.md) | Progressive delivery on Kubernetes |
@@ -56,10 +55,11 @@ Documentation for Parqtel, an open-source SRE telemetry store.
 | [CI/CD](development/ci-cd.md) | Pipelines, gates, workflow layout |
 | [Release process](development/release.md) | Semver policy, cutting and verifying a release, changelog automation |
 | [Efficiency plan](development/efficiency-plan.md) | Measured engine performance and optimisation backlog |
-| [R2b UAT result](development/r2b-result.md) | Six-hour 1 GiB footer-cache soak and decision |
 | [R3 findings and Phase 2b design](development/r3-findings.md) | R3 probe evidence, memory conclusion and gated binary-footer design |
-| [Memomainry backlog](development/memory-backlog.md) | Measured query and ingest memory findings |
-| [HA pair plan](development/ha-pair-plan.md) | Two independent replicas with collector fan-out and alert dedupe |
+| [Memory backlog](development/memory-backlog.md) | Measured query and ingest memory findings |
+| [HA pair design record](development/ha-pair-plan.md) | Design and UAT record for the two-replica mode (shipped) |
+| [ADR 0001: object storage](development/adr-0001-object-storage.md) | Decision record for the S3-compatible block store (accepted) |
+| [ADR 0002: SQL surface](development/adr-0002-sql-surface.md) | Proposed; not pursued in this build |
 | [Glossary](development/glossary.md) | Terminology |
 
 ## Reference
@@ -72,6 +72,11 @@ Documentation for Parqtel, an open-source SRE telemetry store.
 | [Durability](performance/durability.md) | WAL, flush ordering, crash recovery |
 | [Hot path](performance/hot-path.md) | Measured hot-path optimisations |
 | [Compaction](performance/compaction.md) | Compaction behaviour and tuning |
+| [Block pruning](performance/block-pruning.md) | Time and series pruning inside block files |
+| [Query evaluation](performance/query-evaluation.md) | Evaluator cost and measured query paths |
+| [Series index](performance/series-index.md) | Lazy series table and its footer format |
+| [Log index](performance/log-index.md) | Log skip-index granules and prefilters |
+| [Query index research](research/parqtel-query-index-research.md) | Historical research note (2026-11) on index and scan designs |
 
 ## Brand
 
@@ -88,8 +93,8 @@ sits relative to other tools, see the [FAQ](getting-started/faq.md).
 
 ## Accuracy
 
-Every performance number in these docs was measured against a running build and
-says so. Where a measurement showed that an optimisation was not worth doing,
+Performance numbers say how they were measured. A figure with no stored output or
+benchmark harness is marked UNVERIFIED. Where a measurement showed that an optimisation was not worth doing,
 that is recorded too. The
 [historical labels-column dictionary experiment](performance/block-pruning.md#row-level-label-storage-historical-dictionary-experiment)
 measured **0 %** benefit from Arrow dictionary encoding because Parquet already

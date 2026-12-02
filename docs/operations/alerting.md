@@ -8,7 +8,9 @@ through an Alertmanager-compatible route tree.
 
 ## Evaluation
 
-- Rules load from `alerts.rules_dir` at startup and on change.
+- Rules load from `alerts.rules_dir` (`*.yaml` and `*.yml`, non-recursive) at
+  startup. There is no file watcher; restart after editing a file, or use the
+  `/api/v1/rules` API.
 - The loop runs every `server.alert_interval_secs` (default 15 s).
 - Alert evaluation reserves its **own** scan slot. It never waits behind
   dashboard queries; if the previous cycle still holds the slot, the cycle is
@@ -220,10 +222,9 @@ trusted context.
 | Metric | Meaning |
 |---|---|
 | `parqtel_alert_notifications_total{receiver,channel,status}` | Delivery attempts |
-| `parqtel_alert_notification_duration_seconds{receiver,channel}` | Delivery latency |
+| `parqtel_alert_notification_duration_seconds{receiver,channel}` | Delivery latency histogram |
 | `parqtel_alert_active_groups` | Current grouped alerts |
 | `parqtel_alert_eval_skipped_total` | Evaluation cycles skipped because the dedicated slot was busy |
-| `parqtel_alert_eval_duration_seconds` | Evaluation cycle duration |
 | `parqtel_alert_dropped_notifications_total` | Batches dropped after a receiver queue stayed full for 1s |
 | `parqtel_alert_evicted_groups_total` | Resolved groups evicted at `max_active_groups` |
 | `parqtel_alert_rejected_groups_total` | New groups rejected because the active-group budget was full |

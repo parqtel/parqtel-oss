@@ -26,8 +26,8 @@ for that measurement before it is reviewed.
 
 <!-- How you checked this. Delete what does not apply. -->
 
-- [ ] `make lint` (`cargo fmt --check` + `cargo clippy --workspace --all-targets --locked -- -D warnings`)
-- [ ] `make test` (`cargo test --workspace --locked`)
+- [ ] `make lint` (`cargo fmt --check` + `cargo clippy --workspace -- -D warnings`); CI also runs clippy with `--all-targets --locked`
+- [ ] `make test` (`cargo test --workspace`); CI also runs it with `--locked` plus doc tests
 - [ ] Tested against a running instance (`make local-rebuild` + the suites in `make help`)
 
 <!--

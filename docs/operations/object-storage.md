@@ -17,14 +17,21 @@ cache before a scan opens it.
 | Upload on block close | Yes |
 | Shared catalog with compare-and-swap | Yes |
 | Multi-node block adoption | Yes |
-| Writer fencing / lease enforcement | **No** — use one writer per prefix |
+| Several writers on one prefix (`server.role`: writer, reader, compactor) | Yes, with a unique `server.node_id` per writer and a single compactor |
+| Writer fencing / lease enforcement | **No** — the catalog records `writer_lease` but nothing enforces it |
 | GCS / Azure Blob | No |
 | Object Lock / immutability policy | Not enforced by Parqtel |
 | SSE-KMS | Depends on bucket policy; not managed by Parqtel |
 
-Object storage is **not** a distributed consensus system. Run one writer per
-prefix. Additional nodes may read from the same prefix and adopt blocks; run
-compaction and retention on the writer, not on every reader.
+Object storage is **not** a distributed consensus system. There is no fencing.
+Supported shapes on one prefix:
+
+- one `role = "all"` node, optionally with extra read-only nodes; or
+- the sharded topology: N `writer` nodes, each with a unique `server.node_id`,
+  any number of `reader` nodes, and exactly one `compactor`
+  ([Deployment](deployment.md#sharded-writers-and-stateless-readers)).
+
+Do not run two compactors, or two nodes with the same `node_id`, on one prefix.
 
 ## Minimal configuration
 
@@ -42,11 +49,15 @@ catalog_interval_secs = 5
 Credentials come from the standard AWS chain. To pin static credentials:
 
 ```toml
-access_key = "${AWS_ACCESS_KEY_ID}"
-secret_key = "${AWS_SECRET_ACCESS_KEY}"
+access_key = "<access key id>"
+secret_key = "<secret access key>"
 ```
 
-`${ENV_VAR}` is resolved at startup. Do not commit secrets to TOML.
+`${ENV_VAR}` is **not** expanded in `[object_store]`; the string is passed to
+the S3 client as written. Use the AWS credential chain (`AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY` in the environment), or set
+`PARQTEL__OBJECT_STORE__ACCESS_KEY` and `PARQTEL__OBJECT_STORE__SECRET_KEY`.
+Do not commit secrets to TOML.
 
 For MinIO or another local S3 endpoint:
 
@@ -112,9 +123,11 @@ The catalog merge:
 
 - keys blocks by filename;
 - increments `generation`;
-- records a `writer` (the node's `HOSTNAME`);
-- lets a writer retire only blocks it wrote;
-- retries on `Precondition`/`AlreadyExists` up to eight races.
+- records a `writer` (`server.node_id`, default `HOSTNAME`);
+- lets a writer retire only blocks it wrote; the compactor can also retire the
+  sources it merges (`publish_with_retirements`);
+- retries on `Precondition`/`AlreadyExists` up to 16 times with jittered
+  5-200 ms backoff.
 
 A reader polls the catalog every `catalog_interval_secs`, adopts keys it has not
 seen, and marks its sidecar dirty. Local indexes remain authoritative for the
@@ -145,8 +158,10 @@ Compaction and retention operate through the same `BlockStore`:
 - the output is written and published like any other block;
 - sources are deleted from the bucket and local cache after the five-minute
   query grace period;
-- a node retires only blocks it wrote: the scoped ownership registry limits
-  both compaction and retention to locally produced keys;
+- a writer retires only blocks it wrote: the scoped ownership registry limits
+  both compaction and retention to locally produced keys. The `compactor` role
+  is the exception: it is the single authority for the prefix and retires the
+  sources it merges;
 - a reader fetches the writers' unflushed rows over
   `POST /internal/v1/buffer` (`query.writer_endpoints`), so object storage alone
   does not decide query recency.
@@ -184,8 +199,9 @@ and cache space for the blocks it touches.
 | Cache disk full | Cache materialisation fails; query fails for that remote block. Free space or raise the cache disk |
 | Cache eviction race | Active block is retained; another cached block is evicted |
 
-Readiness (`/ready`) checks the local storage path, not S3 reachability. Use
-the catalog/upload error warnings and object-store metrics for alerting.
+Readiness (`/ready`) checks the local storage path, not S3 reachability. Parqtel exports no object-store-specific metrics (`/metrics` has only
+`parqtel_scan_footer_cache_*` for footer caching). Alert on the catalog and
+upload warnings in the log.
 
 ## Docker and TLS trust
 
@@ -225,11 +241,12 @@ QA results in the project workspace (outside this repository).
 
 ## Limits and operational rules
 
-- One writer per prefix. There is no fencing; two writers can race catalog
-  updates and compaction.
+- No fencing. Unique `node_id` per writer and one compactor per prefix; a
+  duplicate can race catalog updates and compaction.
 - The manifest is eventually consistent for readers; expect one
   `catalog_interval_secs` propagation delay.
-- Compaction and retention should run only on the writer.
+- Compaction and retention run on the writer (`role = "all"`) or on the single
+  `compactor`, never on readers.
 - The cache is a read cache, not a second durable copy. Losing it is safe.
 - Retention deletes objects; bucket lifecycle rules must not delete live
   blocks behind Parqtel's back.

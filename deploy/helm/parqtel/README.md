@@ -5,7 +5,7 @@ parqtel is an ultra-lightweight SRE observability engine — streaming OTel metr
 ## Features
 
 - **OTLP Ingestion**: Native support for Protobuf and JSON OTLP over HTTP and gRPC (port 4317).
-- **Kubernetes Custom Metrics Provider**: Direct integration with the HPA via API aggregation.
+- **Kubernetes Custom Metrics Provider**: Not implemented in this build. The `provider.*` values render an APIService, Service, RBAC and config for a provider listener that the `parqtel` binary does not start (`[k8s_provider]` is parsed but inert). Leave `provider.enabled` set to `false`.
 - **Resource Efficient**: Hard memory targets (<50MB RSS at idle).
 - **Parquet Storage**: Columnar storage with built-in compression (zstd, snappy, lz4, none).
 - **Prometheus Compatible**: Drop-in replacement for Prometheus datasources in Grafana (SimpleJSON).
@@ -53,7 +53,7 @@ Refer to [values.yaml](values.yaml) for a full list of configuration options.
 | `storage.storageClassName` | string | `""` | Storage class (empty = cluster default) |
 | `service.port` | int | `8080` | HTTP service port |
 | `ingestion.grpc.enabled` | bool | `true` | Enable OTLP gRPC ingestion on port 4317 |
-| `provider.enabled` | bool | `false` | Enable the Kubernetes custom metrics provider API |
+| `provider.enabled` | bool | `false` | **Not implemented in this build.** Renders an APIService and Service that point at a listener the binary does not start, which leaves the aggregated API unavailable. Keep `false` |
 | `provider.port` | int | `6443` | Port for the provider HTTPS listener |
 | `provider.tlsSecretName` | string | `parqtel-provider-tls` | Name of the Secret to store/load provider TLS certificates |
 | `parqtel.telemetry.logLevel` | string | `info` | Server log level |

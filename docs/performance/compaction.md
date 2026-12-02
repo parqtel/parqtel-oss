@@ -40,7 +40,7 @@ key`).
 
 ## Merge limits are configuration, and a cycle can converge
 
-- `compaction_max_merge_blocks` (default 12) replaces the literals 8 and 12.
+- `compaction_max_merge_blocks` (default 12) replaces the literals 8 and 12. The streaming metric path clamps it to 2..=8 (`MAX_MERGE_FAN_IN` in `stream_compactor.rs`), so metrics merge at most 8 sources per group; the setting's full range applies to the classic log/trace merge.
 - `compaction_max_merges_per_pass` (default 8) replaces `break`ing after the
   first merge per signal. One merge per signal per hour cannot keep up with a
   cluster whose small blocks arrive faster than that; the cycle is now bounded
@@ -66,7 +66,7 @@ merge** coalesces canonical blocks into one 5-minute window:
   `parqtel.compacted_sources`; reconcile drops superseded sources after a
   crash, and sources are deleted after a 5-minute grace period.
 
-One pass is bounded: 8 sources, 2 groups, 1 normalisation, 16 M rows, and its
+One pass is bounded (constants in `stream_compactor.rs`: `MAX_MERGE_FAN_IN`=8, `MAX_LEVEL_MERGES_PER_PASS`=2 groups, `MAX_NORMALIZATIONS_PER_PASS`=1, `MAX_NORMALIZE_ROWS`=500 000, `MAX_COMPACTION_ROWS_PER_PASS`=16 M, `MAX_TIER_TWO_MERGES_PER_PASS`=2): 8 sources, 2 groups, 1 normalisation, 16 M rows, and its
 own scan slots (`query.compaction_scan_slots`, default 2). A pass that cannot
 reserve them is deferred rather than competing with interactive queries.
 

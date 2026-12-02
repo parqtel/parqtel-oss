@@ -23,32 +23,51 @@ fit Parqtel's evaluation model, with per-rule runbooks and tuning notes.
 
 ## Enabling a pack
 
-Parqtel loads every `*.yaml` file in `alerts.rules_dir` (default `rules/`)
-at startup, non-recursively. This `presets/` subdirectory is intentionally
-**not** scanned, so the presets ship inert — enable only what you want.
+The five packs are embedded in the binary (`crates/parqtel-alert/src/builtin.rs`)
+and controlled by `[alerts.presets]`. The YAML files in this directory are the
+source of those embedded packs. Parqtel does not scan `rules/presets/` itself
+(`alerts.rules_dir` is read non-recursively), so copying a file is a separate,
+optional path.
 
-Copy the pack into the live rules directory:
+| Pack key | File | Canary metrics (any one activates the pack in `auto` mode) |
+|---|---|---|
+| `kubernetes` | `kubernetes-cluster.yaml` | `kube_node_status_condition`, `k8s.node.cpu.utilization` |
+| `coredns` | `coredns.yaml` | `coredns_dns_requests_total`, `coredns_dns_responses_total` |
+| `external-secrets` | `external-secrets.yaml` | `externalsecret_status_condition`, `externalsecret_created` |
+| `service-red` | `service-red.yaml` | `traces_service_requests_total` |
+| `parqtel` | `parqtel-self.yaml` | `parqtel_ingested_points_total`, `parqtel_ingest_gap_secs` |
+
+```toml
+[alerts.presets]
+mode = "auto"              # off | auto (default) | all
+include = ["coredns"]      # optional include-only list; wins over exclude
+exclude = ["service-red"]  # skipped when include is empty
+```
+
+- `auto` (default): a pack activates once one of its canary metrics is seen.
+  Startup and a periodic retry check for it. A pack that has activated stays
+  active, and a rule you disable or delete over the API is not re-inserted.
+- `all`: every selected pack activates at startup.
+- `off`: no built-in packs.
+- Rules from a pack carry the label `pack=<key>`. A rule id that already exists
+  wins over the pack's copy.
+- Unknown keys are logged as `unknown built-in alert pack key in config` and
+  ignored. Env form: `PARQTEL__ALERTS__PRESETS__INCLUDE=coredns,kubernetes`.
+
+To use a pack file directly instead (for example to edit thresholds), copy it
+into the live rules directory:
 
 ```bash
 cp rules/presets/coredns.yaml rules/          # or your mounted rules volume
 docker restart parqtel                         # or: helm upgrade … --reuse-values
 ```
 
-Or point the whole deployment at a presets-only directory:
-
-```bash
-parqtel serve --rules-dir rules/presets
-```
-
-```yaml
-# config.toml — or PARQTEL__ALERTS__RULES_DIR
-[alerts]
-rules_dir = "/etc/parqtel/rules/presets"
-```
-
-In Kubernetes, mount the pack as a ConfigMap and set `alerts.rulesDir` to
-the mount path (the Helm chart supports this via `extraVolumes` /
-`extraVolumeMounts`).
+Set `alerts.rules_dir` (or `PARQTEL__ALERTS__RULES_DIR`) to change the
+directory. In Kubernetes, mount the file as a ConfigMap and set
+`alerts.rulesDir` to the mount path (the Helm chart supports this via
+`extraVolumes` / `extraVolumeMounts`). Copy a file only when you also exclude
+its pack key, otherwise the same rule ids load from both places and the file
+copy wins.
 
 ## Feeding the metrics
 
@@ -121,6 +140,7 @@ It needs `curl`, `jq`, and `python3`.
   CPU/memory utilization rules assume 0–1 ratios from the OTel
   `k8sclusterreceiver`; if you collect byte gauges instead, swap the query
   to the byte metric and set the value to the matching fraction of capacity.
-- **noise_suppression_threshold** is reserved; no noise detector is implemented
-  in 0.3.x, so the value has no effect. Tune the threshold/`for_duration_secs`
-  instead.
+- **noise_suppression_threshold** is honoured. A rule that has fired at least
+  three times is suppressed when its noise score is at or above the threshold
+  (rule value, else `alerts.noise_suppression_threshold`, default `0.7`). A
+  value of `1.0` disables suppression for the rule.
