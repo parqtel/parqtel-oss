@@ -11,7 +11,7 @@ docker run -d \
   --name parqtel \
   -p 8080:8080 \
   -p 4317:4317 \
-  -v parqtel_data:/var/lib/parqtel \
+  -v parqtel_data:/data \
   ghcr.io/parqtel/parqtel-oss:0.5.0
 ```
 
@@ -27,6 +27,8 @@ Verify it's running:
 ```bash
 curl http://localhost:8080/health
 ```
+
+The image keeps data under `/data` (the default `data` directory, resolved from the image root), so the volume at `/data` persists it. The Docker Compose stack listens on `9090` instead of `8080`.
 
 ## 2. Your First Metric
 
@@ -138,7 +140,7 @@ curl http://localhost:8080/metrics | grep parqtel_ingest
 
 The console includes:
 - **Deep-linkable URLs** — the query, time range, and view are encoded in the page URL; share it to restore the exact state
-- **Metrics Builder** — a 92-function catalog covering the full engine surface, with typed argument editors, `by`/`without` grouping, window-function wrapping, and a live PromQL preview; label filters use bounded high-cardinality autocomplete (top-10 recent values with server-side prefix match). Toggle to Code mode to edit the PromQL directly — opening the builder from a typed query reverse-parses it, preserving the metric and its filters
+- **Metrics Builder** — a 91-function catalog covering the full engine surface, with typed argument editors, `by`/`without` grouping, window-function wrapping, and a live PromQL preview; label filters use bounded high-cardinality autocomplete (top-10 recent values with server-side prefix match). Toggle to Code mode to edit the PromQL directly — opening the builder from a typed query reverse-parses it, preserving the metric and its filters
 - **Log facets** — click "Fields" in the Logs view to browse field values and inject filters
 - **Trace browse list** — grouped by trace with root service, duration, and error counts; click a trace for the waterfall
 - **Alerts** — stream with severity/status filters, Evidence tab (metric chart + correlated logs), and an inline rule editor

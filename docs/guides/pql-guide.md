@@ -43,9 +43,12 @@ irate(cpu_usage[1m])                     # instant rate (last 2 samples)
 delta(memory_usage[10m])                 # raw difference (gauges)
 ```
 
-Ranges: `5m`, `1h30m`, `2d`, `250ms`, or bare seconds (`[300]`).
+Ranges combine `ms`, `s`, `m`, `h`, `d` and `w` units: `5m`, `1h30m`, `2d`,
+`250ms`. A bare number of seconds (`[300]`) is accepted only for a plain
+`rate`/`irate`/`increase`/`delta` over one selector.
 Counter resets inside a window are handled **per-segment** (multi-reset
-safe), with Prometheus-style edge extrapolation.
+safe). `rate` divides the increase between the first and last sample by the
+time between them; it does not extrapolate to the window edges.
 
 > `rate(x[1m])` and `rate(x[1h])` return different numbers — the window
 > is the query's contract.
@@ -62,10 +65,17 @@ stddev_over_time(latency_ms[30m])
 changes(config_reloads[1h])              # value-change count
 resets(counter_with_crashes[1d])         # counter-reset count
 deriv(trend_gauge[6h])                   # per-second slope
-predict_linear(disk_free[1h], 4*3600)    # value 4h from now
+predict_linear(disk_free[1h], 14400)     # value 4h (14400 s) from now
 double_exponential_smoothing(trendy[1h], 0.1, 0.3)
+quantile_over_time(0.9, latency_ms[5m])
 absent_over_time(job_missing{team="core"}[10m])  # 1 if no data
 ```
+
+The horizon of `predict_linear`, the φ of `quantile_over_time` and the
+factors of `double_exponential_smoothing` must be number literals. An
+expression such as `4*3600` is read as `0`.
+
+Subqueries work inside range functions: `max_over_time(rate(x[1m])[10m:1m])`.
 
 ### 1.4 Aggregations with `by` / `without`
 
@@ -78,6 +88,12 @@ bottomk(3, memory_usage)
 quantile(0.99, http_request_duration_ms)
 count_values("value", up)                # series count per distinct value
 ```
+
+Aggregations combine series at each step; they do not average samples over
+time (use `avg_over_time` for that). `count` is the number of series.
+`topk`, `bottomk`, `quantile` and `count_values` ignore `by`/`without` and
+work across all input series, so aggregate first (`topk(5, sum by (...) (...))`)
+to rank groups. `sum(x) by (l)` and `sum by (l) (x)` are both accepted.
 
 ### 1.5 Composition — the reason the AST engine exists
 
@@ -93,14 +109,18 @@ sum by (service.name) (rate(http_requests_errors_total[5m]))
 histogram_quantile(0.9,
   sum by (le, service.name) (rate(http_request_duration_bucket[5m])))
 
-# Join two metrics on shared labels (keep only service in the result):
+# Join two metrics on shared labels (result keeps service.name and adds team):
 errors_total * on(service.name) group_left(team) team_info
 ```
 
 Binary operators: `+ - * / % ^`, comparisons (`> >= < <= == !=`, with
 optional `bool` modifier returning 0/1), set ops (`and or unless`),
 and vector matching (`on(labels)`, `ignoring(labels)`,
-`group_left/right`).
+`group_left/right`, which must follow `on` or `ignoring`).
+
+Limits: a scalar operand must be a number literal (`2 * x`, `x > 5`).
+`x * (2+3)` and `x * scalar(sum(x))` return nothing. `and`, `or` and
+`unless` compare full label sets and ignore `on`/`ignoring`.
 
 ### 1.6 Instant transforms
 
@@ -108,28 +128,42 @@ and vector matching (`on(labels)`, `ignoring(labels)`,
 abs(-x)  ceil(x)  floor(x)  round(x, 0.5)
 clamp(x, 0, 100)  clamp_min(x, 0)  clamp_max(x, 10)
 sqrt(x)  exp(x)  ln(x)  log2(x)  log10(x)  sgn(x)
+sin(x) cos(x) tan(x) asin(x) acos(x) atan(x) atan2(x, 2) deg(x) rad(x) pi()
 label_replace(x, "team", "$1-tls", "service", "(.*)-gateway")
 label_join(x, "endpoint", "/", "service", "route")
-sort(x)  sort_desc(x)
+sort(x)  sort_desc(x)  sort_by_label(x, "service")
 scalar(x)  vector(42)  time()
+label_del(x, "host")             # non-standard: remove labels
 absent(nonexistent{job="x"})     # 1 with {job="x"} when no series match
 ```
 
-Date helpers over the evaluation timestamp:
-`hour() day_of_week() day_of_month() day_of_year() days_in_month() month() year()`
+Date helpers over the evaluation timestamp (UTC):
+`minute() hour() day_of_week() day_of_month() day_of_year() days_in_month() month() year()`
+
+The full list of 91 functions is in [Query Functions](query-functions.md) and
+in the console's query builder. Not implemented: the `offset` modifier (parsed,
+never applied) and the `@` modifier (rejected).
 
 ---
 
 ## 2. ParqtelQL — Log & Trace Search
 
-A lenient, search-box-first grammar (ClickStack-inspired). **It never
-errors on input** — unknown tokens become body search terms.
+A lenient, search-box-first grammar (ClickStack-inspired). Search queries do
+not return a syntax error: input the parser cannot read (an unbalanced quote or
+a non-numeric value after `>`) falls back to body search terms. Pipeline
+`filter` stages, by contrast, report parse errors.
 
 ### 2.1 Logs
 
 ```
 GET /api/v1/logs?query=<ParqtelQL>&start=<unix_s>&end=<unix_s>&limit=500
 ```
+
+`query`, `start` and `end` are required. `limit` defaults to 1000 and is capped
+at 10000. `order=asc|desc` (default `desc`), `severity_min=<1-24>` (OTLP
+severity number) and `search=<text>` add a severity floor and a body term.
+An empty query, `{}`, or a selector such as `{service_name="api"}` is read as a
+label-matcher selector, not as ParqtelQL.
 
 **Terms** (case-insensitive body search):
 
@@ -152,11 +186,20 @@ severity>=WARN
 attr.http.status_code=500            # span/log attributes
 res.k8s.pod_name=api-7f9-xyz          # resource attributes
 url:https://api.example.com:8443/health   # colons inside values work
-duration_ms:>500
-duration_ms:200-500                   # numeric range
+duration_ms>500                       # numeric comparison: > >= < <=
+duration_ms:200-500                   # numeric range (also duration_ms:[200..500])
+latency!=0                            # not equal
+path=~"^/api/.*"                      # regex
 trace_id:*                            # field exists
 body:timeout                          # explicit body-contains search
 ```
+
+Write numeric comparisons as `field>500`. `field:>500` is not a comparison: the
+`>500` after the colon is read as a literal value. Every severity comparison
+(`>`, `<`, `<=`) is treated as `>=`, and `severity:WARN` also means `>= WARN`.
+`FATAL` ranks the same as `ERROR`. Field equality on logs is case-sensitive; on
+spans it ignores case. A numeric range works on any numeric log field but only
+on `duration` and `duration_ms` for spans.
 
 Fields resolve in order: dedicated columns (`body`, `severity`,
 `service`, `trace_id`, `span_id`) → `attr.KEY` (attributes) → `res.KEY`
@@ -170,15 +213,22 @@ Fields resolve in order: dedicated columns (`body`, `severity`,
 GET /v1/traces/search?start=…&end=…&q=<ParqtelQL>
 ```
 
-Same grammar, span fields:
+`start` defaults to `0` and `end` to now. Optional: `limit` (default 200, max
+10000) and `trace_id` to fetch one trace. Same grammar, span fields:
 
 ```
 service=checkout-service status=ERROR
-duration>500                          # milliseconds
+duration>500                          # milliseconds (duration_ms also works)
 duration:100-2000 kind=server
-operation="GET /orders/{id}"
+operation="GET /orders/{id}"        # name is an alias
 attr.db.system=postgresql
 ```
+
+Span fields: `service`, `name`/`operation`/`operation_name`, `status`
+(`ERROR`, `OK`, `UNSET`), `kind` (`internal`, `server`, `client`, `producer`,
+`consumer`), `trace_id`, `duration`/`duration_ms`, and any attribute (with or
+without the `attr.` prefix). Bare terms match the span name and attribute
+values. Severity filters have no effect on spans.
 
 Predicates are pushed **into the scan** — filters don't lose matches to
 result caps.
@@ -189,6 +239,9 @@ result caps.
 POST /api/v1/saved_searches   {"name": "api errors", "signal": "logs", "query": "service=api severity>=ERROR", "range_minutes": 60}
 GET  /api/v1/saved_searches
 DELETE /api/v1/saved_searches/{id}
+```
+
+Persisted server-side; shared across browsers and restarts.
 
 ### 2.4 Persisted dashboards
 
@@ -212,10 +265,6 @@ DELETE /api/v1/dashboards/{id}
 `render` returns one entry per panel, with either `result` (the same shape the
 query API returns) or `error`; one failing panel does not blank the dashboard.
 
-```
-
-Persisted server-side; shared across browsers and restarts.
-
 ---
 
 ## 3. PQL Pipeline — Cross-Signal Analytics
@@ -238,6 +287,21 @@ fetch <logs|metrics|traces>
   | correlate <traces|logs> [window=<dur>]
 ```
 
+`fetch` must come first and appears once. `parse` uses the **first capture
+group** of the regex on the `body` field; a numeric match is stored as a
+number. Inside the JSON request, escape backslashes (`"duration_ms=(\\d+)"`).
+Write `interval=` last in a `stats` stage, because anything after it is ignored.
+
+Row fields by signal:
+
+| Signal | Fields |
+|--------|--------|
+| logs | `timestamp_ns`, `body`, `severity`, `severity_number`, `trace_id`, `service`, every attribute (bare and as `attr.KEY`) and resource attribute |
+| metrics (one row per point) | `timestamp_ns`, `__name__`, `value`, `service`, every label |
+| traces (one row per span, at most 10,000) | `timestamp_ns`, `name`, `trace_id`, `duration_ms`, `status`, `kind`, `service`, every attribute |
+
+Equality in `filter` ignores case.
+
 ### 3.2 Examples
 
 **Log error rate by service:**
@@ -257,7 +321,7 @@ fetch logs
   | stats p95(duration_ms) by service
 ```
 
-**Error ratio + trace context (the cross-signal headline):**
+**Trace context for metric rows (the cross-signal headline):**
 
 ```
 fetch metrics
@@ -270,8 +334,8 @@ fetch metrics
 
 ```
 fetch traces
-  | filter status=ERROR duration>500
-  | stats count() by service, operation interval=1h
+  | filter status=ERROR duration_ms>500
+  | stats count() by service, name interval=1h
 ```
 
 **Join logs onto metrics for context enrichment:**
@@ -287,14 +351,26 @@ fetch metrics
 
 `count()`, `avg(f)`, `min(f)`, `max(f)`, `sum(f)`, `p50(f)`, `p95(f)`,
 `p99(f)` — with `as` aliases (`count() as total`) and `interval=` for
-time-bucketed (timeseries) output.
+time-bucketed (timeseries) output. Every function except `count()` needs a
+field argument. Percentiles interpolate between sorted values.
 
 ### 3.4 Rules
 
-- `fetch` first, once; `stats` is terminal for row filters
+- `fetch` first, once; `stats` is terminal: `filter` and `parse` after it are
+  rejected, and a `limit` or `correlate` after it is ignored
 - `filter` accepts the full ParqtelQL boolean tree (OR/NOT/parens)
-- `correlate` joins by `trace_id` first, service+window fallback
+- Only the first `correlate` stage runs, and it runs before the other stages,
+  so later `filter` and `stats` stages can use the `correlated.*` fields
+- `correlate traces` joins by `trace_id` first, then service plus window, and
+  adds `correlated.trace_services`, `correlated.span_count` and
+  `correlated.trace_duration_ms`. `correlate logs` joins by service plus window
+  and adds `correlated.log_count` and `correlated.max_severity_number`
+- The default `window` is 5m
 - Buckets are wall-clock snapped to `interval` boundaries
+- Response: `{"status":"success","data":{"type":"rows","rows":[...]}}` without
+  `stats`, or `{"type":"table","columns":[...],"rows":[...]}` with it. With
+  `interval=`, `rows` is empty and `timeseries` holds `timestamps` and
+  per-group `series`
 
 ---
 
@@ -314,8 +390,11 @@ lookback_delta_ns = 300000000000     # instant lookback (5m, Prometheus default)
 |---|---|---|
 | Instant lookback | 5m (configurable) | 5m |
 | Bare-word log queries | Body search (ClickStack parity) | n/a |
-| `timestamp()` | Not yet (needs per-sample time retention) | Yes |
+| `timestamp()` | Returns the evaluation time, not the sample time | Sample time |
 | `@` modifier | Rejected with clear error | Yes |
+| `offset` modifier | Parsed but not applied | Yes |
+| Scalar operands | Number literals only | Any scalar expression |
+| `topk`/`quantile` with `by` | `by` ignored | Per group |
 
 See [Query Functions](query-functions.md) for the supported surface and its
 *Not Yet Supported* section, and [Troubleshooting](../operations/troubleshooting.md) for

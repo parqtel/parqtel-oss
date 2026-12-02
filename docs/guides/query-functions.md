@@ -1,6 +1,6 @@
 # Query Functions
 
-> **Comprehensive guide:** the full query-language reference (metrics ParQL, ParqtelQL search, pipelines) now lives in [PQL_GUIDE.md](pql-guide.md). This page covers the classic metric function set.
+> **Comprehensive guide:** the full query-language reference (metrics ParQL, ParqtelQL search, pipelines) now lives in [PQL Guide](pql-guide.md). This page covers the classic metric function set.
 
 Parqtel exposes a Prometheus-compatible query API at `/api/v1/query` (instant) and `/api/v1/query_range` (range). All examples below use `localhost:9090` — the default compose port.
 
@@ -25,85 +25,76 @@ Special label `__name__` matches the metric name: `{__name__="cpu_usage"}`.
 
 ---
 
-## Range Aggregations
+## Aggregation Operators
 
-Applied per time-step window. Require a `step` parameter on range queries.
+Aggregations combine **series** at each evaluation step. They do not average samples inside a time window; use the `_over_time` functions below for that. Wrap the selector in `rate()` or another range function first when you want a per-second value.
 
-### avg
-
-Mean of all sample values in the window.
+Supported: `sum`, `avg`, `min`, `max`, `count`, `group`, `stddev`, `stdvar`, `topk`, `bottomk`, `quantile`, `count_values`. Grouping can be written before or after the arguments:
 
 ```
-avg(metric_name{labels})
-avg(http_requests_total{method="GET"})
-sum(http_requests_total by (service))   # leading by() form
-```
-
-```bash
-curl "http://localhost:9090/api/v1/query_range?query=avg(http_requests_total{method=%22GET%22})&start=1700000000&end=1700003600&step=60s"
-```
-
-### sum
-
-Sum of all values in the window, with optional `by`/`without` grouping.
-
-```
-sum(metric_name{labels})
-sum(http_requests_total{} by (service, method))
+sum by (service) (http_requests_total)
+sum(http_requests_total) by (service)
 sum without (instance) (http_requests_total)
 ```
 
-```bash
-curl "http://localhost:9090/api/v1/query_range?query=sum(http_requests_total%7B%7D%20by%20(service))&start=1700000000&end=1700003600&step=60s"
-```
+A legacy form with the clause inside the parentheses, `sum(http_requests_total{} by (service))`, is still accepted when the argument is a plain selector. It is not valid PromQL and fails with nested expressions, so prefer the forms above.
 
-### min / max
+### avg / sum / min / max
 
-Minimum or maximum value across the window.
+Mean, total, minimum or maximum of the values of the series in each group.
 
 ```
+avg(http_requests_total{method="GET"})
+sum by (service, method) (http_requests_total)
 min(cpu_usage{host=~"prod-.*"})
 max(memory_bytes{service="api"})
 ```
 
 ```bash
-curl "http://localhost:9090/api/v1/query?query=max(cpu_usage{host%3D~%22prod-.*%22})"
+curl "http://localhost:9090/api/v1/query_range?query=avg(http_requests_total%7Bmethod%3D%22GET%22%7D)&start=1700000000&end=1700003600&step=60s"
+curl "http://localhost:9090/api/v1/query?query=sum%20by%20(service)%20(http_requests_total)"
 ```
 
-### count
+### count / group
 
-Number of data points in the window.
+`count` is the number of series in each group, not the number of samples. `group` returns `1` for each group.
 
 ```
 count(http_requests_total{status="500"})
-```
-
-```bash
-curl "http://localhost:9090/api/v1/query?query=count(http_requests_total{status=%22500%22})"
+group by (service) (up)
 ```
 
 ### stddev / stdvar
 
-Population standard deviation and variance.
+Population standard deviation and variance across the series in each group. A group with a single series produces no sample (Prometheus returns `0`).
 
 ```
 stddev(response_time_ms{service="checkout"})
-stdvar(cpu_usage{})
+stdvar(cpu_usage)
 ```
 
-```bash
-curl "http://localhost:9090/api/v1/query_range?query=stddev(response_time_ms)&start=1700000000&end=1700003600&step=60s"
+### quantile / count_values
+
+`quantile(φ, v)` is the φ-quantile of the values of all series. `count_values("label", v)` returns one series per distinct value, with the value in `label` and the number of series holding it. **Both ignore `by`/`without`** and always aggregate across all input series.
+
+```
+quantile(0.99, http_request_duration_ms)
+count_values("value", up)
 ```
 
 ---
 
 ## Range Functions
 
-Operate on the raw counter/gauge samples within the window.
+Operate on the raw samples inside the `[range]` window that ends at each evaluation step.
+
+**Range syntax.** A duration is one or more `number+unit` parts using `ms`, `s`, `m`, `h`, `d` or `w`, for example `5m`, `1h30m`, `250ms`, `2d`. A bare number of seconds (`[300]`) works only on the legacy path for a plain `rate`/`irate`/`increase`/`delta` over one selector; use a unit everywhere else.
+
+**Subqueries.** `expr[range:step]` evaluates `expr` at every `step` inside `range`, for example `max_over_time(rate(http_requests_total[1m])[10m:1m])`. The step defaults to 1 minute. A subquery is only valid as the argument of a range function.
 
 ### rate
 
-Per-second average rate of increase of a counter. Requires ≥2 samples.
+Per-second average rate of increase of a counter over the window. Needs at least 2 samples. Counter resets inside the window are corrected per segment. There is no Prometheus-style extrapolation to the window edges: the rate is the increase between the first and last sample divided by the time between them.
 
 ```
 rate(metric_name[range])
@@ -121,39 +112,58 @@ curl "http://localhost:9090/api/v1/query_range?query=rate(http_requests_total%5B
 Instantaneous rate using only the **last two samples** in the window. More responsive to spikes than `rate`; handles counter resets.
 
 ```
-irate(metric_name[range])
 irate(http_requests_total{service="api"}[1m])
-```
-
-```bash
-curl "http://localhost:9090/api/v1/query_range?query=irate(http_requests_total%5B1m%5D)&start=1700000000&end=1700003600&step=15s"
 ```
 
 ### increase
 
-Total increase of a counter over the window (`last - first`, reset-safe).
+Total increase of a counter over the window (reset-safe): the per-second rate multiplied by the time between the first and last sample.
 
 ```
-increase(metric_name[range])
 increase(http_requests_total{status="200"}[5m])
 ```
 
-```bash
-curl "http://localhost:9090/api/v1/query_range?query=increase(http_requests_total%5B5m%5D)&start=1700000000&end=1700003600&step=60s"
-```
+### delta / idelta
 
-### delta
-
-Difference between the last and first sample (for **gauges**, not counters; can be negative).
+`delta` is the last sample minus the first (for **gauges**; can be negative). `idelta` is the last sample minus the one before it; a drop is treated as a reset and returns the last value.
 
 ```
-delta(metric_name[range])
 delta(temperature_celsius{sensor="room1"}[10m])
+idelta(temperature_celsius[5m])
 ```
 
-```bash
-curl "http://localhost:9090/api/v1/query_range?query=delta(temperature_celsius%5B10m%5D)&start=1700000000&end=1700003600&step=60s"
+### `_over_time` family
+
+Aggregate the samples of each series inside the window.
+
+| Function | Result |
+|----------|--------|
+| `avg_over_time`, `min_over_time`, `max_over_time`, `sum_over_time` | Mean, minimum, maximum, sum of the samples |
+| `count_over_time` | Number of samples |
+| `last_over_time` | Newest sample |
+| `present_over_time` | `1` for every series that has samples |
+| `stddev_over_time`, `stdvar_over_time` | Population standard deviation and variance |
+| `quantile_over_time(φ, x[r])` | φ-quantile, `0 <= φ <= 1`; φ must be a number literal |
+| `mad_over_time` | Median absolute deviation |
+| `absent_over_time` | `1` (with the selector's equality labels) when no series has samples |
+
 ```
+avg_over_time(cpu_usage[10m])
+quantile_over_time(0.9, latency_ms[5m])
+absent_over_time(job_missing{team="core"}[10m])
+```
+
+### changes / resets / deriv / predict_linear / double_exponential_smoothing
+
+```
+changes(config_reloads[1h])             # number of value changes
+resets(counter_with_crashes[1d])        # number of decreases
+deriv(trend_gauge[6h])                  # per-second slope between first and last sample
+predict_linear(disk_free[1h], 14400)    # value 4h (14400 s) from the evaluation time
+double_exponential_smoothing(trendy[1h], 0.1, 0.3)   # alias: holt_winters
+```
+
+`predict_linear` takes its horizon, and `double_exponential_smoothing` its smoothing and trend factors, **as number literals**. An expression such as `4*3600` is not folded and is read as `0`. The factors default to `0.1` and `0.3` and are clamped to `[0, 1]`.
 
 ---
 
@@ -161,13 +171,15 @@ curl "http://localhost:9090/api/v1/query_range?query=delta(temperature_celsius%5
 
 ### histogram_quantile
 
-Estimates the φ-quantile from OTel cumulative histogram buckets. φ must be in the open interval `(0, 1)`.
+Estimates the φ-quantile from classic `le`-labelled bucket series, or from a native OTLP histogram when the selector names one. For bucket series, wrap them in `sum by (le, ...) (rate(...))` as in Prometheus. The `le` label and the metric name are removed from the result. Use `0 < φ < 1`; the legacy single-selector path rejects values outside that range.
 
 ```
 histogram_quantile(φ, metric_name{labels})
 histogram_quantile(0.95, http_request_duration_ms{service="api"})
-histogram_quantile(0.5, latency_ms)
+histogram_quantile(0.9, sum by (le, service.name) (rate(http_request_duration_bucket[5m])))
 ```
+
+Other native-histogram functions take a plain histogram selector: `histogram_count`, `histogram_sum`, `histogram_avg`, `histogram_stddev`, `histogram_stdvar`, and `histogram_fraction(lower, upper, selector)`.
 
 ```bash
 # p95 latency
@@ -178,72 +190,29 @@ curl "http://localhost:9090/api/v1/query?query=histogram_quantile(0.95,%20http_r
 
 ## Instant Transforms
 
-Applied to the last value in the window. No `step` required.
+Applied per series to the value at each step. No `[range]` is needed. A `NaN` result (for example `ln(-1)` or `asin(2)`) drops the series instead of returning a `NaN` sample.
 
-### abs
-
-Absolute value.
+| Group | Functions |
+|-------|-----------|
+| Rounding and sign | `abs`, `ceil`, `floor`, `round(v, to_nearest)`, `sgn` |
+| Clamping | `clamp(v, min, max)`, `clamp_min(v, min)`, `clamp_max(v, max)` |
+| Exponent and log | `sqrt`, `exp`, `ln`, `log2`, `log10` |
+| Trigonometry (radians) | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `atan2(v, x)`, `deg`, `rad`, `pi()` |
+| Scalar and time | `scalar(v)`, `vector(x)`, `time()`, `timestamp(v)` |
+| Date (UTC) | `minute`, `hour`, `day_of_week`, `day_of_month`, `day_of_year`, `days_in_month`, `month`, `year`. With no argument they use the evaluation time; with an argument they read each value as epoch seconds. |
+| Presence | `absent(v)` |
+| Sorting | `sort`, `sort_desc`, `sort_by_label(v, label)`, `sort_by_label_desc(v, label)` |
 
 ```
-abs(metric_name{labels})
+round(latency_ms, 5)       # nearest 5ms
+round(cpu_fraction, 0.01)  # two decimal places
+clamp_min(cpu_usage, 0)
+clamp_max(cpu_usage, 100)
 abs(net_bytes_delta{interface="eth0"})
 ```
 
 ```bash
-curl "http://localhost:9090/api/v1/query?query=abs(net_bytes_delta)"
-```
-
-### ceil / floor
-
-Round up or down to the nearest integer.
-
-```
-ceil(cpu_fraction{host="web-01"})
-floor(memory_utilization{})
-```
-
-```bash
-curl "http://localhost:9090/api/v1/query?query=ceil(cpu_fraction)"
-```
-
-### round
-
-Round to the nearest integer, or to the nearest `to_nearest` multiple.
-
-```
-round(metric_name)
-round(metric_name, to_nearest)
-round(latency_ms, 5)       # rounds to nearest 5ms
-round(cpu_fraction, 0.01)  # rounds to 2 decimal places
-```
-
-```bash
 curl "http://localhost:9090/api/v1/query?query=round(latency_ms,%200.5)"
-```
-
-### clamp_min
-
-Clamps all values to a minimum floor.
-
-```
-clamp_min(metric_name{labels}, min)
-clamp_min(cpu_usage{}, 0)
-```
-
-```bash
-curl "http://localhost:9090/api/v1/query?query=clamp_min(cpu_usage,%200.0)"
-```
-
-### clamp_max
-
-Clamps all values to a maximum ceiling.
-
-```
-clamp_max(metric_name{labels}, max)
-clamp_max(cpu_usage{}, 100)
-```
-
-```bash
 curl "http://localhost:9090/api/v1/query?query=clamp_max(cpu_usage,%20100.0)"
 ```
 
@@ -251,54 +220,40 @@ curl "http://localhost:9090/api/v1/query?query=clamp_max(cpu_usage,%20100.0)"
 
 ## Ranking Functions
 
-### topk
+### topk / bottomk
 
-Returns the top N series ranked by their **last sample value** (highest first).
+Return the N series with the highest (`topk`) or lowest (`bottomk`) value at the evaluation step.
 
 ```
-topk(N, metric_name{labels})
 topk(5, http_requests_total{status="200"})
+bottomk(3, cpu_usage{env="prod"})
+topk(5, sum by (service.name) (rate(http_requests_total[5m])))
 ```
 
 ```bash
 curl "http://localhost:9090/api/v1/query?query=topk(5,%20http_requests_total)"
 ```
 
-### bottomk
-
-Returns the bottom N series ranked by their **last sample value** (lowest first).
-
-```
-bottomk(N, metric_name{labels})
-bottomk(3, cpu_usage{env="prod"})
-```
-
-```bash
-curl "http://localhost:9090/api/v1/query?query=bottomk(3,%20cpu_usage{env=%22prod%22})"
-```
+**`by`/`without` is ignored.** `topk(1, x) by (service)` returns one series overall, not one per service. Aggregate first, as in the last example, to rank groups.
 
 ---
 
 ## Grouping Clauses
 
-`by` and `without` collapse the label space before aggregating. Compatible with `sum`, `avg`, `min`, `max`, `count`, `stddev`, `stdvar`.
+`by` and `without` collapse the label space before aggregating. They apply to `sum`, `avg`, `min`, `max`, `count`, `group`, `stddev` and `stdvar`. They are accepted but have no effect on `topk`, `bottomk`, `quantile` and `count_values`.
 
 ### by
 
 Keep only the listed labels; all other labels are dropped. Series with the same resulting label set are merged.
 
 ```
-sum(http_requests_total{} by (service, status))
+sum by (service, status) (http_requests_total)
 avg by (host) (cpu_usage{env="prod"})
-```
-
-```bash
-curl "http://localhost:9090/api/v1/query_range?query=sum(http_requests_total%7B%7D%20by%20(service))&start=1700000000&end=1700003600&step=60s"
 ```
 
 ### without
 
-Drop the listed labels; keep all others.
+Drop the listed labels (and `__name__`); keep all others.
 
 ```
 sum without (instance, pod) (http_requests_total)
@@ -335,24 +290,56 @@ label_replace(http_requests_total, "path_prefix", "$1", "path", "(/[^/]+).*")
 curl "http://localhost:9090/api/v1/query?query=label_replace(cpu_usage,%20%22short_host%22,%20%22\$1%22,%20%22host%22,%20%22(%5B%5E.%5D%2B).*%22)"
 ```
 
+### label_join / label_del
+
+```
+label_join(v, "dst_label", "separator", "src_label_1", "src_label_2")
+label_del(v, "label_1", "label_2")      # non-standard: removes the named labels
+```
+
+---
+
+## Binary Operators
+
+Arithmetic `+ - * / % ^`, comparison `== != > < >= <=` (add `bool` to return `0`/`1` instead of filtering) and set operators `and`, `or`, `unless`. Precedence from high to low: `^`; `* / %`; `+ -`; comparisons; `and`, `unless`; `or`.
+
+- **Vector matching.** `on(labels)` and `ignoring(labels)` choose the matching labels. `group_left(extra)` and `group_right(extra)` allow many-to-one matching and must follow `on` or `ignoring`. With no modifier, series match on all labels except `__name__`. A one-to-one match with more than one candidate on the right is dropped. The result keeps the left-hand labels (or only the `on` labels) without `__name__`; `group_left` adds the listed labels from the right-hand side.
+- **Scalar operands must be number literals.** `2 * x` and `x > 5` work. `x * (2+3)` and `x * scalar(sum(x))` return nothing, because the right side is evaluated as a vector with no labels.
+- **Set operators ignore `on`/`ignoring`.** `and`, `or` and `unless` compare the full label sets of both sides.
+
+```
+errors_total * on(service.name) group_left(team) team_info
+sum by (service.name) (rate(http_requests_errors_total[5m]))
+  / sum by (service.name) (rate(http_requests_total[5m]))
+cpu_usage > bool 80
+```
+
 ---
 
 ## Constraints
 
 | Constraint | Value |
 |-----------|-------|
-| Max time range | 30 days |
+| Max time range | 30 days (enforced on the legacy single-selector path) |
 | Max series returned | 1000 — configurable via `query.max_series` |
 | Max samples per series | 10000 — configurable via `query.max_samples_per_series` |
-| Quantile range | Open interval `(0.0, 1.0)` |
+| `histogram_quantile` φ | `0 < φ < 1` on the legacy path; `quantile_over_time` accepts `0 <= φ <= 1` |
 | `rate` / `irate` / `increase` minimum data | ≥ 2 samples in window |
-| Step durations | `s` (seconds), `m` (minutes), `h` (hours), `d` (days) |
+| Step (`step` parameter) | Float seconds (`15`, `0.5`) or a number with `s`, `m`, `h` or `d` |
+| Range durations (`[5m]`) | `ms`, `s`, `m`, `h`, `d`, `w`, combinable (`1h30m`) |
 
 ---
 
 ## Not Yet Supported
 
-- The `@` modifier (`metric @ 100`) — the parser rejects it; use an explicit `time`/`start`/`end` on the query API instead
-- `timestamp()` is implemented but returns the evaluation timestamp for present series rather than each series' last-sample time
+- **`offset`.** The parser accepts `x offset 5m` and `x[5m] offset 1h` but the evaluator never applies the offset. A bare `x offset 5m` returns an error or no data, and `rate(x[5m] offset 1h)` returns the same values as `rate(x[5m])`. Query the earlier time range with `start`/`end` instead.
+- **`@` modifier** (`metric @ 100`): rejected by the parser. Use `time`/`start`/`end` on the query API.
+- **`timestamp()`** returns the evaluation timestamp for each present series, not the time of its last sample.
+- **Non-literal scalars in binary operators** (see [Binary Operators](#binary-operators)) and in `predict_linear`, `quantile_over_time` and `double_exponential_smoothing` arguments.
+- **`by`/`without` on `topk`, `bottomk`, `quantile` and `count_values`** is ignored.
+- **`on()`/`ignoring()` on `and`, `or`, `unless`** is ignored.
+- **`stddev`/`stdvar` of a one-series group** returns no sample instead of `0`.
+- **Binary `atan2`** (`y atan2 x`). The function form `atan2(v, x)` works.
+- **Newer Prometheus functions** such as `limitk`, `limit_ratio`, `first_over_time` and the `ts_of_*_over_time` family return an `unknown function` or `unsupported range function` error.
 
-Everything else from the standard PromQL surface is implemented: binary operators between metrics with `on()`/`ignoring()`/`group_left()`/`group_right()` vector matching, `predict_linear`, `deriv`, `idelta`, `absent`, `changes`, `resets`, the time/date function family, subqueries (`metric[5m:1m]`), the `offset` modifier, and `label_join`.
+Implemented: binary operators with `on()`/`ignoring()`/`group_left()`/`group_right()` matching and `bool`, the `_over_time` family, `predict_linear`, `deriv`, `idelta`, `absent`, `changes`, `resets`, the date function family, subqueries inside range functions, `label_replace`, `label_join` and the native-histogram functions.

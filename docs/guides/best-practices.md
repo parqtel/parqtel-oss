@@ -76,7 +76,7 @@ Don't let your monitoring tool go unmonitored!
     - `parqtel_query_errors_total > 0`
     - `parqtel_storage_blocks` / `parqtel_storage_bytes` (unbounded growth means compaction is lagging)
     - `parqtel_process_rss_bytes` (memory creep)
-    - `parqtel_scan_slots_in_use` against `parqtel_scan_slots_limit` (4) — the
+    - `parqtel_scan_slots_in_use` against `parqtel_scan_slots_limit` (`query.max_concurrent_scans`, default `min(cpus, 8)`) — the
       block-scan budget; sustained saturation means queries are queued
     - `parqtel_scan_low_priority_skips_total` — alert evaluations deferred
       because no scan slot was free

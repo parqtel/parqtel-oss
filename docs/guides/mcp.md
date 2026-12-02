@@ -26,10 +26,13 @@ The MCP server:
   `tools/list` / `tools/call` / `ping`; `GET /mcp` SSE keepalive,
   `DELETE /mcp` session close). Stateless: no session required; one is
   minted on `initialize` for stateful clients.
-- Exposes `/health` for liveness probes
-- Implements rate limiting (token bucket, configurable per-minute)
+- Exposes `/health` for liveness probes; the response reports the registered tool count
+- Echoes the `protocolVersion` the client requests in `initialize`, and answers `2025-06-18` when the client sends none
+- Reports tool failures that originate upstream (Parqtel unreachable, non-JSON or error response) as a result with `isError: true`. Invalid arguments return a JSON-RPC error.
+- Implements rate limiting on `tools/call`: a token bucket per `client_id`, sized to `MCP_RATE_LIMIT` requests per minute, starting full and refilling continuously. A client identifies itself with `client_id` in the `tools/call` params; clients that send none share the `anonymous` bucket. An exhausted bucket returns a tool error `Rate limit exceeded`.
 - Registers tools with typed JSON Schema inputs
-- Sanitizes sensitive parameters before writing them to the audit log
+- Sanitizes sensitive parameters before writing them to the audit log (any key containing `token`, `key`, `password`, `secret`, `credential`, `auth`, `session`, `cookie` or `private`)
+- Sends no credentials to Parqtel and has no authentication of its own. If Parqtel has `[auth]` enabled, the data routes the tools call will reject the MCP server's requests, so run it against an unauthenticated listener and keep port `3007` on a private network
 
 ### Connecting from Cline / Claude Desktop / any agent
 
@@ -52,8 +55,8 @@ The MCP server:
 |----------|-------------|---------|
 | `MCP_HOST` | Bind address | `0.0.0.0` |
 | `MCP_PORT` | Listen port | `3000` |
-| `MCP_RATE_LIMIT` | Requests per minute | `60` |
-| `PARQTEL_API_URL` | Parqtel server URL (e.g., `http://parqtel:9090` in Compose) | `http://localhost:8080` |
+| `MCP_RATE_LIMIT` | Requests per minute per `client_id` (the Compose file sets `600`) | `60` |
+| `PARQTEL_API_URL` | Parqtel server URL (e.g., `http://parqtel:9090` in Compose) | `http://127.0.0.1:8080` |
 
 ## Tools (`parqtel-mcp-parqtel`)
 
@@ -67,11 +70,11 @@ Execute a PromQL expression. Only `query` is required; the mode is chosen by the
 | `query` | string | ✓ | PromQL expression, e.g. `sum(rate(http_requests_total[5m])) by (service.name)` |
 | `start` | number | | Range start, **epoch seconds** (range mode) |
 | `end` | number | | Range end, **epoch seconds** (range mode) |
-| `step_secs` | number | | Range step interval in seconds (default 60, range mode only) |
-| `window_secs` | number | | Convenience trailing-N-seconds range (used when `start`/`end` omitted) |
+| `step_secs` | number | | Range step interval in seconds (default 60, minimum 1, range mode only) |
+| `window_secs` | number | | Convenience trailing-N-seconds range, 1 to 2,592,000 (30 days); used when `start`/`end` are omitted |
 | `start_ns` / `end_ns` | number | | Legacy aliases: same instants in nanoseconds (converted) |
 
-With only `query`, the tool evaluates the expression instantly at the current time.
+With only `query`, the tool evaluates the expression instantly at the current time (5-minute lookback). Giving only one of `start`/`end` (or `start_ns`/`end_ns`) is an error, as is `end < start`. Precedence: `start`/`end`, then `start_ns`/`end_ns`, then `window_secs`.
 
 ### `query_metrics_labels`
 Discover metric/label metadata — call this before `query_metrics` to build selectors.
@@ -85,30 +88,36 @@ Search stored log records. Defaults to the last hour, newest first; returns matc
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `query` | string | | Label selector, e.g. `{}` (all) or `{service_name="api"}` (default `{}`) |
+| `query` | string | | Label selector, e.g. `{}` (all) or `{service_name="api"}` (default `{}`). Free-text [ParqtelQL](pql-guide.md#2-parqtelql--log--trace-search) such as `service=api error` is also accepted. |
 | `start` / `end` | number | | Range bounds, **epoch seconds** (default now-1h … now) |
 | `limit` | number | | Max records returned, capped at 2000 (default 100) |
 | `order` | string | | `asc` or `desc` by timestamp (default `desc` = newest first) |
-| `severity_min` | string | | Minimum severity: `TRACE`…`FATAL`, or a numeric OTLP severity 1–24 |
+| `severity_min` | string | | Minimum severity: `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL` (aliases `WARNING`, `ERR`, `CRITICAL`), or a numeric OTLP severity 1–24. The tool converts it to the number the API expects. |
+
+`query_logs` sends a `{service_name="..."}` selector through the label-matcher path. When `severity_min` is set, the query is evaluated as ParqtelQL, where the service field is `service`; write `service=api` in that case.
 
 ### `query_traces`
-Search spans with a ParqtelQL predicate. Returns spans with `trace_id`; pass
+Search spans with a ParqtelQL predicate (sent to `/v1/traces/search` as `q`). Returns spans with `trace_id`; pass
 `trace_id` to fetch one trace.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `query` | string | | ParqtelQL span predicate |
 | `start` / `end` | number | | Epoch seconds (default now-1h … now) |
-| `limit` | number | | Max spans (default 200) |
+| `limit` | number | | Max spans (default 200, capped at 2000) |
 | `trace_id` | string | | Fetch one trace by id |
 
 ### `get_storage_stats`
 Storage, buffer, and config snapshot. Pass `dataset=<service.name>` for matching
 blocks/rows/bytes, metric count, sidecar bytes, and compaction lag.
 
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `dataset` | string | | `service.name` to summarize |
+
 ### `get_pipelines`
 Recording-rule and pipeline registry status: generation, definitions, load
-errors, ruler enabled flag, and persisted evaluation state.
+errors, ruler enabled flag, and persisted evaluation state. Takes no parameters.
 
 ### `ingest_rates`
 Live per-signal ingestion rates (metrics/logs/traces): current + 60s/5m/15m averages, wire bytes/sec, seconds since the last ingested item (gap), lifetime totals, and per-second event counts. Use to detect ingestion spikes, stalls, or gaps.
@@ -127,11 +136,11 @@ Return alert instances fired within a lookback window, optionally filtered by se
 | `since_hours` | number | | Lookback window in hours (default 24) |
 
 ### `get_topology`
-Snapshot the observed service landscape: indexed service names, storage stats, and alert rule counts.
+Snapshot the observed service landscape: indexed service names (from the `service_name` label, falling back to `service`), storage footprint per signal, and in-memory buffer counts.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `namespace` | string | | Optional namespace filter |
+| `namespace` | string | | Keep only services whose name contains this substring |
 
 ### `get_noise_statistics`
 Return per-rule alert noise statistics: total/firing/resolved alert counts, average and maximum `noise_score`. The score is derived from each instance's transition history: unacknowledged firings that later resolve score high; acknowledged or still-firing alerts score low.

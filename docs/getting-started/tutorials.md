@@ -30,6 +30,7 @@ pipelines:
           (?P<client_ip>\d+\.\d+\.\d+\.\d+) - (?P<user>[^ ]*) \[(?P<timestamp>[^\]]+)\] "(?P<method>[A-Z]+) (?P<path>[^ ]*) HTTP/[\d.]+" (?P<status>\d+) (?P<bytes>\d+) "[^"]*" "[^"]*" (?P<duration_ms>[\d.]+)
         target_fields:
           http.method: method
+          http.target: path
           http.status_code: status
           http.duration_ms: duration_ms
         on_parse_failure: keep_original
@@ -92,7 +93,7 @@ labels:
   team: backend
 annotations:
   summary: "API Latency is > 500ms"
-  description: "Average latency for the last 5 minutes exceeded the threshold."
+  description: "Latency stayed above the threshold for the sustain window."
 enabled: true
 ```
 

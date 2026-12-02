@@ -2,7 +2,8 @@
 
 Copy-paste configurations for common collectors. Replace `parqtel:8080` /
 `parqtel:4317` with your server and add an `Authorization: Bearer ...` header
-when `[auth]` is enabled.
+to HTTP requests when `[auth]` is enabled. OTLP gRPC (`:4317`) has no token
+layer, so a bearer header there does not protect it; keep it private.
 
 | Agent | Transport | Endpoint | Encoding |
 |---|---|---|---|

@@ -78,9 +78,11 @@ metric block format as OTLP metrics.
 
 ## Kafka JSON logs
 
-`[ingest.kafka]` polls a topic and decodes each message with the generic JSON
-parser. The offset commits only after the batch is durable, so a failed batch
-is redelivered.
+`[ingest.kafka]` polls a topic and, with `format = "json"`, decodes each message
+with the generic JSON parser. The offset commits only after the ingest call
+succeeds, so a failed batch is redelivered. Optional `metrics_topic` and
+`traces_topic` consume OTLP protobuf messages, and `logs_topic` overrides
+`topic`.
 
 ```toml
 [ingest.kafka]
@@ -92,7 +94,7 @@ service = "kafka-apps"
 format = "json"
 ```
 
-Validation requires brokers, topic, a non-empty group id and `format = "json"`.
+Validation requires brokers, a topic (`topic` or `logs_topic`), a non-empty group id and `format` of `json` or `otlp_proto` (log topic only).
 
 ## Live log pipelines
 
