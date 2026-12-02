@@ -65,7 +65,7 @@ target/release/examples/e2e_bench --url http://127.0.0.1:18080 \
 | log search, term in one record, p50 | not measured | 29 ms (thin build) | 14.6 ms |
 | peak RSS | 2.3 GB | 0.8 GB | 0.67 GB |
 
-The last column is one run of the final fat-LTO build (`lto = "fat"`), the others
+The repository has no stored output for the last column. `data/e2e_after.txt` holds the middle column's three runs, so the last column cannot be traced to a stored run. It is one run of the final fat-LTO build (`lto = "fat"`); the others
 are the medians of three. The ingest figures differ from the middle column by
 about as much as separate runs of one build differ from each other (the
 thin-LTO builds measured 1.5-1.7 M logs/s both before and after the indexes);
@@ -117,7 +117,7 @@ the **five-minute L1 rollup** (Phase 1), extended by the **two-hour L2
 rollup**. All were driven by the same finding: the cost of a query is dominated
 by how many blocks it touches, not by how many rows it returns.
 
-What was measured, on the UAT cluster:
+What was measured, on the UAT cluster. No raw output or harness for this table is stored in the repository, so treat the figures as indicative. The default `ingest.label_interner_capacity` in code is `1 << 20` (1,048,576). The 2 M row records a tuned deployment value, not the default:
 
 | Change | Measurement |
 |---|---|
