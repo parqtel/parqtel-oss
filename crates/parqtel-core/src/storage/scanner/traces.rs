@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 use crate::models::storage::{BlockMetadata, StorageModel};
 use crate::models::traces::Span;
 use arrow_array::{Array, BinaryArray, FixedSizeBinaryArray, TimestampNanosecondArray};
+use futures::{stream, StreamExt};
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
 };
@@ -53,35 +54,38 @@ impl Scanner {
         let block_count = blocks.len();
         let started = std::time::Instant::now();
         let mut admission_wait = std::time::Duration::ZERO;
-        let mut tasks = Vec::with_capacity(block_count.min(scan_slot_limit()));
-        for block in blocks {
-            let waiting = std::time::Instant::now();
-            let permit = acquire_scan_slot().await?;
-            admission_wait += waiting.elapsed();
-            tasks.push(tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                record_scan_block(&block.path);
-                // catch_unwind guards against panics in parquet deserialization
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    Self::scan_trace_block(block.clone(), start_ns, end_ns, limit, trace_id_filter)
-                }));
-                (result, block)
-            }));
-        }
+        // Keep block priority without starting the rest of a wide search after
+        // the result cap is filled. Only this window can have work in flight.
+        let tasks = stream::iter(blocks)
+            .map(|block| async move {
+                let waiting = std::time::Instant::now();
+                let permit = acquire_scan_slot().await?;
+                let waited = waiting.elapsed();
+                let spans = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    record_scan_block(&block.path);
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Self::scan_trace_block(&block, start_ns, end_ns, limit, trace_id_filter)
+                    }))
+                    .unwrap_or_else(|_| {
+                        tracing::error!("Panic scanning trace block: {:?} — skipping", block.path);
+                        Ok(Vec::new())
+                    })
+                })
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))??;
+                Ok::<_, Error>((spans, waited))
+            })
+            .buffered(scan_slot_limit());
+        tokio::pin!(tasks);
 
         let mut all_spans = Vec::with_capacity(limit.min(10_000));
-        for task in tasks {
-            let (result, block) = task.await.map_err(|e| Error::Internal(e.to_string()))?;
-            match result {
-                Ok(r) => {
-                    all_spans.extend(r?);
-                    if all_spans.len() >= limit {
-                        break;
-                    }
-                }
-                Err(_) => {
-                    tracing::error!("Panic scanning trace block: {:?} — skipping", block.path);
-                }
+        while let Some(result) = tasks.next().await {
+            let (spans, waited) = result?;
+            admission_wait += waited;
+            all_spans.extend(spans);
+            if all_spans.len() >= limit {
+                break;
             }
         }
         all_spans.sort_by_key(|s| s.start_time_ns);
@@ -99,7 +103,7 @@ impl Scanner {
     }
 
     fn scan_trace_block(
-        meta: BlockMetadata,
+        meta: &BlockMetadata,
         start_ns: i64,
         end_ns: i64,
         limit: usize,
