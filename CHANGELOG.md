@@ -20,6 +20,7 @@ build cannot reach a registry or the release page.
 #### Performance
 
 - cut transient series index allocations
+- admit metric points in place
 <!-- changelog:auto-end -->
 
 ## [0.5.0] - 2026-11-28
