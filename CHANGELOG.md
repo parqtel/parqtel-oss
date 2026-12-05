@@ -19,8 +19,9 @@ build cannot reach a registry or the release page.
 
 #### Performance
 
-- cut transient series index allocations
 - admit metric points in place (#97)
+- cut transient series index allocations (#98)
+- stop scheduling trace scans at the result cap
 <!-- changelog:auto-end -->
 
 ## [0.5.0] - 2026-11-28
