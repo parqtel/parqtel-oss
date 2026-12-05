@@ -16,6 +16,10 @@ build cannot reach a registry or the release page.
 
 - route signals per writer, scope compaction and isolate alerts
 - leave bucket deletions to the compactor and withdraw expired merges
+
+#### Performance
+
+- cut transient series index allocations
 <!-- changelog:auto-end -->
 
 ## [0.5.0] - 2026-11-28
