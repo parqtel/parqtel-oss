@@ -4,7 +4,7 @@
 //! limiter remembers the stable fingerprint of each admitted label set and
 //! refuses new ones past the configured cap; existing series keep ingesting.
 
-use parqtel_core::{DataPoint, Metric};
+use parqtel_core::Metric;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -23,36 +23,35 @@ impl SeriesLimiter {
         }
     }
 
-    /// Split a metric's points into admitted and rejected. The metric's
-    /// identity stays intact; callers replace `data_points` with the result.
-    pub fn admit(&self, metric: &Metric) -> (Vec<DataPoint>, u64) {
-        if self.limit == 0 {
-            return (metric.data_points.clone(), 0);
+    /// Retain admitted points in their original order and return the rejected count.
+    pub fn admit(&self, metric: &mut Metric) -> u64 {
+        if self.limit == 0 || metric.data_points.is_empty() {
+            return 0;
         }
         let Ok(mut series) = self.series.lock() else {
-            return (metric.data_points.clone(), 0);
+            return 0;
         };
         let known = series.entry(metric.name.clone()).or_default();
-        let mut admitted = Vec::with_capacity(metric.data_points.len());
         let mut rejected = 0u64;
-        for point in &metric.data_points {
+        metric.data_points.retain(|point| {
             let fingerprint = point.labels.fingerprint();
-            if known.contains(&fingerprint) {
-                admitted.push(point.clone());
-            } else if known.len() < self.limit {
+            if known.len() < self.limit {
                 known.insert(fingerprint);
-                admitted.push(point.clone());
+                true
+            } else if known.contains(&fingerprint) {
+                true
             } else {
                 rejected += 1;
+                false
             }
-        }
+        });
         drop(series);
         if rejected > 0 {
             if let Ok(mut counts) = self.rejected.lock() {
                 *counts.entry(metric.name.clone()).or_default() += rejected;
             }
         }
-        (admitted, rejected)
+        rejected
     }
 
     /// Prometheus text for rejected points, labelled by metric name.
@@ -82,7 +81,7 @@ impl SeriesLimiter {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
-    use parqtel_core::{LabelSet, MetricKind, MetricValue};
+    use parqtel_core::{DataPoint, LabelSet, MetricKind, MetricValue};
 
     fn metric(name: &str, labels: &[&str]) -> Metric {
         Metric {
@@ -105,20 +104,25 @@ mod tests {
     #[test]
     fn admits_existing_series_and_rejects_new_ones() {
         let limiter = SeriesLimiter::new(2);
-        let (admitted, rejected) = limiter.admit(&metric("m", &["a", "b", "a"]));
-        assert_eq!(admitted.len(), 3);
-        assert_eq!(rejected, 0);
-        let (admitted, rejected) = limiter.admit(&metric("m", &["c"]));
-        assert!(admitted.is_empty());
-        assert_eq!(rejected, 1);
+        let mut first = metric("m", &["a", "b", "a"]);
+        assert_eq!(limiter.admit(&mut first), 0);
+        assert_eq!(first.data_points.len(), 3);
+        let mut second = metric("m", &["c", "b", "d", "a"]);
+        assert_eq!(limiter.admit(&mut second), 2);
+        let labels: Vec<_> = second
+            .data_points
+            .iter()
+            .map(|point| point.labels.get("user").unwrap())
+            .collect();
+        assert_eq!(labels, ["b", "a"]);
         assert!(limiter.render_metrics().contains("metric=\"m\""));
     }
 
     #[test]
     fn zero_means_unlimited() {
         let limiter = SeriesLimiter::new(0);
-        let (admitted, rejected) = limiter.admit(&metric("m", &["a", "b"]));
-        assert_eq!(admitted.len(), 2);
-        assert_eq!(rejected, 0);
+        let mut metric = metric("m", &["a", "b"]);
+        assert_eq!(limiter.admit(&mut metric), 0);
+        assert_eq!(metric.data_points.len(), 2);
     }
 }

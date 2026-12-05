@@ -195,11 +195,10 @@ impl IngestionService {
         let mut count = 0;
         let contention = self.contention.clone();
         for mut m in metrics {
-            let (admitted, rejected) = self.series_limiter.admit(&m);
+            let rejected = self.series_limiter.admit(&mut m);
             if rejected > 0 {
                 tracing::warn!(metric = %m.name, rejected, "series cap reached");
             }
-            m.data_points = admitted;
             if m.data_points.is_empty() {
                 continue;
             }
