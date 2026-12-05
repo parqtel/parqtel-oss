@@ -50,8 +50,8 @@ fn pick(idx: &SeriesIndex, metric: &str, sel: &SeriesSelector) -> Vec<String> {
 fn table_round_trips_through_the_footer_text() {
     let mut b = SeriesTableBuilder::new();
     b.begin_metric("m");
-    b.push_series(&ls(&[("a", "1")]), 0, 3, 5, 9);
-    b.push_series(&ls(&[("a", "2")]), 3, 2, 1, 4);
+    b.push_series(&ls(&[("a", "line\n\"quoted\"\\")]), 0, 3, 5, 9);
+    b.push_series(&LabelSet::default(), 3, 2, 1, 4);
     let table = b.finish();
     let text = table.to_footer_value().unwrap();
     assert_eq!(SeriesTable::from_footer_value(&text).unwrap(), table);

@@ -30,9 +30,10 @@ use crate::error::{Error, Result};
 use crate::models::labels::{LabelInterner, LabelSet};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use serde::de::{Error as DeError, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, Error as DeError, SeqAccess, Visitor};
 use serde::ser::{Error as SerError, SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize, Serializer};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
@@ -132,11 +133,14 @@ impl<'de> Deserialize<'de> for StringArena {
             where
                 A: SeqAccess<'de>,
             {
+                #[derive(Deserialize)]
+                struct IndexString<'a>(#[serde(borrow)] Cow<'a, str>);
+
                 let mut arena = StringArena::default();
                 if let Some(size) = seq.size_hint() {
                     arena.offsets.reserve(size);
                 }
-                while let Some(string) = seq.next_element::<String>()? {
+                while let Some(IndexString(string)) = seq.next_element()? {
                     arena.bytes.extend_from_slice(string.as_bytes());
                     arena
                         .offsets
@@ -166,6 +170,37 @@ impl Default for LabelArena {
     }
 }
 
+struct ExtendLabelIds<'a>(&'a mut Vec<u32>);
+
+impl<'de> DeserializeSeed<'de> for ExtendLabelIds<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ExtendLabelIds<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an array of label ids")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<(), A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while let Some(id) = seq.next_element()? {
+            self.0.push(id);
+        }
+        Ok(())
+    }
+}
+
 impl<'de> Deserialize<'de> for LabelArena {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
@@ -188,8 +223,10 @@ impl<'de> Deserialize<'de> for LabelArena {
                 if let Some(size) = seq.size_hint() {
                     arena.offsets.reserve(size);
                 }
-                while let Some(labels) = seq.next_element::<Vec<u32>>()? {
-                    arena.ids.extend(labels);
+                while seq
+                    .next_element_seed(ExtendLabelIds(&mut arena.ids))?
+                    .is_some()
+                {
                     arena
                         .offsets
                         .push(u32::try_from(arena.ids.len()).map_err(A::Error::custom)?);
@@ -341,17 +378,14 @@ impl SeriesTableBuilder {
         min_ts: i64,
         max_ts: i64,
     ) {
-        let mut flat = Vec::with_capacity(labels.len() * 2);
         for (k, v) in labels.iter() {
             let (k, v) = (self.string_id(k), self.string_id(v));
-            flat.push(k);
-            flat.push(v);
+            self.table.label_ids.extend([k, v]);
         }
         self.table.start.push(start);
         self.table.len.push(rows);
         self.table.min_ts.push(min_ts);
         self.table.max_ts.push(max_ts);
-        self.table.label_ids.extend(flat);
         self.table
             .label_offsets
             .push(self.table.label_ids.len() as u32);

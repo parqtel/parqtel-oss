@@ -220,7 +220,7 @@ fn load_block(file: &File) -> Result<LoadedBlock> {
         md.file_metadata()
             .key_value_metadata()
             .and_then(|kv| kv.iter().find(|k| k.key == key))
-            .and_then(|k| k.value.clone())
+            .and_then(|k| k.value.as_deref())
     };
     let (series_text, log_text) = (find(SERIES_INDEX_FOOTER_KEY), find(LOG_INDEX_FOOTER_KEY));
     if series_text.is_none() && log_text.is_none() {
@@ -233,7 +233,7 @@ fn load_block(file: &File) -> Result<LoadedBlock> {
     let rows = md.file_metadata().num_rows().max(0) as u64;
 
     let series = series_text.and_then(|text| {
-        match SeriesTable::from_footer_value(&text).and_then(SeriesIndex::from_owned_table) {
+        match SeriesTable::from_footer_value(text).and_then(SeriesIndex::from_owned_table) {
             // The table must account for every row, or it describes some other file.
             Ok(idx) if idx.total_rows() == rows => Some(Arc::new(idx)),
             Ok(_) => {
@@ -247,7 +247,7 @@ fn load_block(file: &File) -> Result<LoadedBlock> {
         }
     });
     let log_index = log_text.and_then(|text| {
-        match LogIndexTable::from_footer_value(&text).and_then(|t| LogSkipIndex::from_table(&t)) {
+        match LogIndexTable::from_footer_value(text).and_then(|t| LogSkipIndex::from_table(&t)) {
             Ok(idx) if idx.rows() == rows => Some(Arc::new(idx)),
             Ok(_) => {
                 tracing::warn!("log index disagrees with the block's row count; ignoring it");
