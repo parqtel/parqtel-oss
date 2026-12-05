@@ -6,7 +6,7 @@ use super::series::{
 };
 use super::QueryExecutor;
 use crate::models::{QueryResult, Sample, TimeSeries};
-use crate::plan::QueryPlan;
+use crate::plan::{bounded_step, QueryPlan};
 use parqtel_core::{LabelSet, MetricValue, Result, Scanner};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -23,6 +23,17 @@ impl QueryExecutor {
         step_ns: Option<i64>,
     ) -> Result<QueryResult> {
         let start_time = Instant::now();
+        // Whatever the caller asked for, a range never evaluates more than
+        // `max_samples_per_series` timestamps.
+        let step_ns = match step_ns {
+            Some(step) if end_ns > start_ns => Some(bounded_step(
+                start_ns,
+                end_ns,
+                step,
+                self.max_samples_per_series,
+            )?),
+            other => other,
+        };
 
         // Collect referenced metric names + their selectors' matchers.
         let mut refs: Vec<(String, Vec<crate::matcher::LabelMatcher>)> = Vec::new();
@@ -38,6 +49,8 @@ impl QueryExecutor {
         let mut total_series = 0usize;
         let mut scanned_blocks = 0usize;
         let mut truncated_blocks = 0usize;
+        // Raw samples read so far, across every metric the expression names.
+        let mut raw_read = 0usize;
 
         // Volume histogram: 60 buckets over the visible timeline
         // [start_ns, end_ns], counting EVERY matched point — not just the
@@ -83,17 +96,18 @@ impl QueryExecutor {
                     window_ns,
                     buffered,
                     buffered_rows,
+                    self.max_raw_samples.saturating_sub(raw_read),
                 )
                 .await?;
+                raw_read += scan.points.len();
                 points_scanned += scan.rows_considered;
                 scanned_blocks += scan.scanned_blocks;
                 truncated_blocks += scan.truncated_blocks;
 
                 // Grouping and value conversion run on the blocking pool.
-                let (max_samples, total, volume) =
-                    (self.max_samples_per_series, scan.total_series, scan.volume);
+                let (total, volume) = (scan.total_series, scan.volume);
                 let built = tokio::task::spawn_blocking(move || {
-                    build_limited_series_data(scan.points, max_samples, total, volume)
+                    build_limited_series_data(scan.points, total, volume)
                 })
                 .await
                 .map_err(|e| {
@@ -155,8 +169,17 @@ impl QueryExecutor {
         })
     }
 
-    pub async fn execute(&self, plan: QueryPlan) -> Result<QueryResult> {
+    pub async fn execute(&self, mut plan: QueryPlan) -> Result<QueryResult> {
         let start_time = Instant::now();
+        // Same bound as `execute_ast`; a no-op for an already bounded step.
+        if let Some(step) = plan.step_ns {
+            plan.step_ns = Some(bounded_step(
+                plan.start_ns,
+                plan.end_ns,
+                step,
+                plan.max_samples_per_series,
+            )?);
+        }
 
         // Find candidate blocks.
         let blocks = {
@@ -196,6 +219,7 @@ impl QueryExecutor {
             window_ns,
             buffered,
             buffered_rows,
+            self.max_raw_samples,
         )
         .await?;
         let points_scanned = scan.rows_considered;
@@ -216,7 +240,6 @@ impl QueryExecutor {
         let mut results = Vec::new();
         for (_, (mut labels, mut points)) in series_map {
             points.sort_by_key(|(timestamp, _)| *timestamp);
-            points.truncate(plan.max_samples_per_series);
             labels = labels.merge(&LabelSet::try_from_iter(vec![(
                 "__name__",
                 plan.metric_name.clone(),

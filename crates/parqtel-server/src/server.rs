@@ -304,7 +304,8 @@ pub(crate) async fn run_server(
         trace_data_dir.clone(),
     )
     .with_query_lookback(config.query.lookback_delta_ns)
-    .with_result_limits(config.query.max_series, config.query.max_samples_per_series);
+    .with_result_limits(config.query.max_series, config.query.max_samples_per_series)
+    .with_max_raw_samples(config.query.max_raw_samples);
     if !role.runs_ingest() {
         if config.query.writer_endpoints.is_empty() {
             tracing::warn!(

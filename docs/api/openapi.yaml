@@ -1135,6 +1135,8 @@ paths:
                                 type: integer
                               max_samples_per_series:
                                 type: integer
+                              max_raw_samples:
+                                type: integer
                               timeout_secs:
                                 type: integer
 
@@ -1592,7 +1594,10 @@ paths:
           required: true
           schema:
             type: string
-          description: "Query resolution step (e.g. 60s, 5m)"
+          description: >
+            Query resolution step (e.g. 60s, 5m). Widened when it would yield more
+            than `query.max_samples_per_series` points per series; the response
+            then carries a `step widened` warning.
       responses:
         "200":
           description: Range query result
@@ -1601,7 +1606,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/PrometheusQueryResult"
         "400":
-          description: Invalid parameters
+          description: >
+            Invalid parameters, non-finite or reversed time range, or a query that
+            reads more than `query.max_raw_samples` raw samples.
           content:
             application/json:
               schema:

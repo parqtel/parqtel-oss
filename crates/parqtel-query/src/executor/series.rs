@@ -24,34 +24,18 @@ pub(super) fn build_series_data(
     start_ns: i64,
     window_ns: i64,
     max_series: usize,
-    max_samples_per_series: usize,
 ) -> BuiltSeries {
-    build_series_data_with_summary(
-        raw,
-        start_ns,
-        window_ns,
-        max_series,
-        max_samples_per_series,
-        None,
-    )
+    build_series_data_with_summary(raw, start_ns, window_ns, max_series, None)
 }
 
 /// Builds the already-selected series without recounting dropped fingerprints
 /// or volume rows from the scan.
 pub(super) fn build_limited_series_data(
     raw: Vec<parqtel_core::DataPoint>,
-    max_samples_per_series: usize,
     total_series: usize,
     volume: [u64; 60],
 ) -> BuiltSeries {
-    build_series_data_with_summary(
-        raw,
-        0,
-        0,
-        usize::MAX,
-        max_samples_per_series,
-        Some((total_series, volume)),
-    )
+    build_series_data_with_summary(raw, 0, 0, usize::MAX, Some((total_series, volume)))
 }
 
 fn build_series_data_with_summary(
@@ -59,7 +43,6 @@ fn build_series_data_with_summary(
     start_ns: i64,
     window_ns: i64,
     max_series: usize,
-    max_samples_per_series: usize,
     summary: Option<(usize, [u64; 60])>,
 ) -> BuiltSeries {
     use ahash::AHashMap;
@@ -135,12 +118,8 @@ fn build_series_data_with_summary(
         }
         kept += 1;
         let mut pts = group.points;
-        // Samples were appended in scan order (blocks, then buffer appends), so
-        // keep only the oldest `max_samples_per_series` after sorting.
+        // Samples were appended in scan order (blocks, then buffer appends).
         pts.sort_by_key(|(t, _)| *t);
-        if pts.len() > max_samples_per_series {
-            pts.truncate(max_samples_per_series);
-        }
         retained_points += pts.len();
         // Split histogram-valued samples into the structured channel; numeric
         // series keep the plain path.

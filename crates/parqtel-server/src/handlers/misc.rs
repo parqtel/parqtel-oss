@@ -152,6 +152,7 @@ pub async fn stats(State(state): State<AppState>, Query(params): Query<StatsPara
                 "query": {
                     "max_series": cfg.query.max_series,
                     "max_samples_per_series": cfg.query.max_samples_per_series,
+                    "max_raw_samples": cfg.query.max_raw_samples,
                     "timeout_secs": cfg.query.timeout_secs,
                     "footer_cache_bytes": cfg.query.footer_cache_bytes,
                 },

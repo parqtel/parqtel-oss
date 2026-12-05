@@ -64,6 +64,36 @@ pub enum AggregationOp {
     LabelReplace,
 }
 
+/// The step a range query over `[start_ns, end_ns)` is evaluated at: the
+/// requested step, widened so the query yields at most `max_points` points per
+/// series. A step longer than the range is clamped to it (one evaluation at
+/// `start` either way), which also keeps `ts += step` from overflowing.
+pub fn bounded_step(
+    start_ns: i64,
+    end_ns: i64,
+    requested_ns: i64,
+    max_points: usize,
+) -> Result<i64> {
+    if requested_ns <= 0 {
+        return Err(Error::Validation(
+            "Step size must be greater than zero".into(),
+        ));
+    }
+    if max_points == 0 {
+        return Err(Error::Validation(
+            "Point limit must be greater than zero".into(),
+        ));
+    }
+    let span = end_ns
+        .checked_sub(start_ns)
+        .filter(|span| *span > 0)
+        .ok_or_else(|| Error::Validation("Start time must be before end time".into()))?;
+    let max_points = i64::try_from(max_points).unwrap_or(i64::MAX);
+    // ceil(span / max_points) without overflowing near i64::MAX.
+    let floor = span / max_points + i64::from(span % max_points != 0);
+    Ok(requested_ns.max(floor).min(span))
+}
+
 impl QueryPlan {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -212,6 +242,40 @@ mod tests {
             Some(1.5)
         )
         .is_err());
+    }
+
+    #[test]
+    fn bounded_step_widens_to_the_point_cap() {
+        let day = 86_400_000_000_000;
+        // 90 days at 15s asks for 518_400 points; a cap of 1500 widens it.
+        let step = bounded_step(0, 90 * day, 15_000_000_000, 1500).unwrap();
+        assert_eq!(step, 90 * day / 1500);
+        assert!((90 * day + step - 1) / step <= 1500);
+        // A coarse enough request is untouched.
+        assert_eq!(bounded_step(0, 100, 10, 10).unwrap(), 10);
+        // Exact cap: 10 points over [0, 100) at step 10.
+        assert_eq!(bounded_step(0, 100, 1, 10).unwrap(), 10);
+        // Non-divisible span rounds the step up so the cap still holds.
+        let step = bounded_step(0, 101, 1, 10).unwrap();
+        assert_eq!(step, 11);
+        assert!((101 + step - 1) / step <= 10);
+        // One point: a single evaluation at `start`.
+        assert_eq!(bounded_step(0, 100, 1, 1).unwrap(), 100);
+        // A step longer than the range is clamped to it.
+        assert_eq!(bounded_step(0, 100, 1_000, 10).unwrap(), 100);
+    }
+
+    #[test]
+    fn bounded_step_rejects_invalid_input() {
+        assert!(bounded_step(0, 100, 0, 10).is_err());
+        assert!(bounded_step(0, 100, -5, 10).is_err());
+        assert!(bounded_step(0, 100, 5, 0).is_err());
+        assert!(bounded_step(100, 100, 5, 10).is_err());
+        assert!(bounded_step(100, 0, 5, 10).is_err());
+        // end - start overflows i64.
+        assert!(bounded_step(i64::MIN, i64::MAX, 5, 10).is_err());
+        // Near-maximal spans do not overflow.
+        assert_eq!(bounded_step(0, i64::MAX, 1, 7).unwrap(), i64::MAX / 7);
     }
 
     #[test]

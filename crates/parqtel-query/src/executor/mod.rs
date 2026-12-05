@@ -27,8 +27,10 @@ pub struct QueryExecutor {
     lookback_ns: i64,
     /// Maximum distinct series a single query may materialise.
     max_series: usize,
-    /// Maximum samples retained per series.
+    /// Maximum points per series in a range response; a finer step is widened.
     max_samples_per_series: usize,
+    /// Maximum raw samples one query may read from storage.
+    max_raw_samples: usize,
     /// Writers to ask for unflushed rows. `None` on a writer or a single node.
     remote: Option<Arc<dyn crate::remote::RemoteBuffer>>,
 }
@@ -48,8 +50,10 @@ impl QueryExecutor {
     const DEFAULT_LOOKBACK_NS: i64 = 5 * 60 * 1_000_000_000;
     /// Default per-query series cap, matching `query.max_series`.
     const DEFAULT_MAX_SERIES: usize = 1000;
-    /// Default per-series sample cap, matching `query.max_samples_per_series`.
+    /// Default per-series point cap, matching `query.max_samples_per_series`.
     const DEFAULT_MAX_SAMPLES_PER_SERIES: usize = 10_000;
+    /// Default raw-sample budget, matching `query.max_raw_samples`.
+    const DEFAULT_MAX_RAW_SAMPLES: usize = 5_000_000;
 
     /// Sets the instant-selector lookback window (builder).
     pub fn with_query_lookback(mut self, lookback_ns: i64) -> Self {
@@ -61,11 +65,21 @@ impl QueryExecutor {
     ///
     /// The AST path applies the same caps as the plan path, so a query
     /// cannot escape its configured memory bound by using PromQL features
-    /// rather than the legacy shape. Both values are clamped to at least 1:
-    /// a zero cap would silently return nothing.
+    /// rather than the legacy shape. A range query asking for more than
+    /// `max_samples_per_series` points per series is evaluated at a coarser
+    /// step. Both values are clamped to at least 1: a zero cap would silently
+    /// return nothing.
     pub fn with_result_limits(mut self, max_series: usize, max_samples_per_series: usize) -> Self {
         self.max_series = max_series.max(1);
         self.max_samples_per_series = max_samples_per_series.max(1);
+        self
+    }
+
+    /// Sets the raw-sample budget of one query (builder). A query that would
+    /// read more fails with a validation error instead of returning partial
+    /// data. Clamped to at least 1.
+    pub fn with_max_raw_samples(mut self, max_raw_samples: usize) -> Self {
+        self.max_raw_samples = max_raw_samples.max(1);
         self
     }
 
@@ -97,6 +111,7 @@ impl QueryExecutor {
             lookback_ns: Self::DEFAULT_LOOKBACK_NS,
             max_series: Self::DEFAULT_MAX_SERIES,
             max_samples_per_series: Self::DEFAULT_MAX_SAMPLES_PER_SERIES,
+            max_raw_samples: Self::DEFAULT_MAX_RAW_SAMPLES,
             remote: None,
         }
     }

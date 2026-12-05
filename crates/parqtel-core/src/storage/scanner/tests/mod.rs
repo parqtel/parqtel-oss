@@ -88,6 +88,7 @@ async fn over_limit_scan_reports_truncated_blocks() {
         10,
         SeriesSelector::all(),
         2,
+        None,
     )
     .await
     .expect("missing block files are skipped, not fatal");

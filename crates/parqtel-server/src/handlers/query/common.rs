@@ -31,6 +31,25 @@ pub(crate) fn truncation_warnings(scanned_blocks: usize, truncated_blocks: usize
     )]
 }
 
+/// The step a range query runs at, plus a warning when it was widened to keep
+/// the response within `query.max_samples_per_series` points per series.
+pub(super) fn effective_step(
+    start_ns: i64,
+    end_ns: i64,
+    requested_ns: i64,
+    max_points: usize,
+) -> parqtel_core::Result<(i64, Option<String>)> {
+    let step = parqtel_query::bounded_step(start_ns, end_ns, requested_ns, max_points)?;
+    let warning = (step != requested_ns).then(|| {
+        format!(
+            "step widened from {}s to {}s to stay within {max_points} points per series",
+            requested_ns as f64 / 1e9,
+            step as f64 / 1e9,
+        )
+    });
+    Ok((step, warning))
+}
+
 /// Marks a response whose scan dropped blocks. Absent when nothing was
 /// truncated, so untruncated responses are byte-identical to before.
 pub(crate) fn with_truncation_header(response: Response, truncated_blocks: usize) -> Response {

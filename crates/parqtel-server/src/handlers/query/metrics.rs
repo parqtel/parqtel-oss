@@ -1,8 +1,8 @@
 //! Prometheus-compatible instant and range query endpoints.
 
 use super::common::{
-    map_error, parse_step_duration, truncation_warnings, with_truncation_header, PrometheusData,
-    PrometheusResponse, PrometheusResult,
+    effective_step, map_error, parse_step_duration, truncation_warnings, with_truncation_header,
+    PrometheusData, PrometheusResponse, PrometheusResult,
 };
 use crate::state::AppState;
 use axum::{
@@ -72,8 +72,12 @@ fn render_vector_result(result: parqtel_query::QueryResult) -> Response {
 }
 
 /// Renders a QueryResult as a Prometheus matrix (range) response.
-fn render_range_result(result: parqtel_query::QueryResult) -> Response {
-    let warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
+fn render_range_result(
+    result: parqtel_query::QueryResult,
+    step_warning: Option<String>,
+) -> Response {
+    let mut warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
+    warnings.extend(step_warning);
     let truncated = result.truncated_blocks;
     let mut res = Vec::new();
     for ts in result.series {
@@ -300,10 +304,15 @@ pub async fn query_range(
         "query_range received"
     );
 
+    if !params.start.is_finite() || !params.end.is_finite() {
+        return map_error(parqtel_core::Error::Validation(
+            "start and end must be finite timestamps".into(),
+        ));
+    }
     let start_ns = (params.start * 1_000_000_000.0) as i64;
     let end_ns = (params.end * 1_000_000_000.0) as i64;
 
-    let step_ns = match parse_step_duration(&params.step) {
+    let requested_step_ns = match parse_step_duration(&params.step) {
         Ok(d) => d,
         Err(_) => {
             return (
@@ -312,6 +321,16 @@ pub async fn query_range(
             )
                 .into_response()
         }
+    };
+    // One bound for both engines, applied before either starts work.
+    let (step_ns, step_warning) = match effective_step(
+        start_ns,
+        end_ns,
+        requested_step_ns,
+        state.inner.config.query.max_samples_per_series,
+    ) {
+        Ok(v) => v,
+        Err(e) => return map_error(e),
     };
 
     // Composed queries via the AST evaluator — attempted FIRST,
@@ -338,7 +357,7 @@ pub async fn query_range(
             hist.record(query_start.elapsed().as_millis() as f64);
         }
         match result {
-            Ok(result) => return render_range_result(result),
+            Ok(result) => return render_range_result(result, step_warning),
             Err(e) => {
                 state
                     .inner
@@ -400,40 +419,7 @@ pub async fn query_range(
         hist.record(query_start.elapsed().as_millis() as f64);
     }
     match result {
-        Ok(result) => {
-            let warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
-            let truncated = result.truncated_blocks;
-            let mut res = Vec::new();
-            for ts in result.series {
-                let values = ts
-                    .samples
-                    .into_iter()
-                    .map(|s| (s.timestamp_ns as f64 / 1_000_000_000.0, s.value.to_string()))
-                    .collect();
-
-                res.push(PrometheusResult {
-                    metric: serde_json::to_value(&ts.labels).unwrap_or_default(),
-                    value: None,
-                    values,
-                });
-            }
-
-            let response = (
-                StatusCode::OK,
-                Json(PrometheusResponse {
-                    status: "success".into(),
-                    data: PrometheusData {
-                        result_type: "matrix".into(),
-                        result: res,
-                        total_series_count: Some(result.total_series_count),
-                        volume_summary: result.volume_summary,
-                    },
-                    warnings,
-                }),
-            )
-                .into_response();
-            with_truncation_header(response, truncated)
-        }
+        Ok(result) => render_range_result(result, step_warning),
         Err(e) => {
             state
                 .inner

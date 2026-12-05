@@ -18,6 +18,7 @@ use arrow_array::{Array, TimestampNanosecondArray};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ProjectionMask;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Columns the metrics scan decodes, in schema order.
@@ -137,6 +138,38 @@ impl SeriesResolver {
             Some(f) if !f(&l) => None,
             _ => Some(l),
         })
+    }
+}
+
+/// Raw samples one query may still materialise, shared by the block reads of
+/// one scan. Exceeding it fails the query instead of returning a partial answer.
+pub(super) struct RowBudget {
+    limit: u64,
+    used: AtomicU64,
+}
+
+impl RowBudget {
+    pub(super) fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            used: AtomicU64::new(0),
+        }
+    }
+
+    /// Charges `rows` just-materialised samples against the budget.
+    pub(super) fn take(&self, rows: usize) -> Result<()> {
+        let used = self
+            .used
+            .fetch_add(rows as u64, Ordering::Relaxed)
+            .saturating_add(rows as u64);
+        if used > self.limit {
+            return Err(Error::Validation(format!(
+                "query reads more than {} raw samples (query.max_raw_samples); \
+                 narrow the time range or the series selector",
+                self.limit
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -330,6 +363,7 @@ impl Scanner {
             end_ns,
             selector,
             max_scan_blocks(),
+            None,
         )
         .await
     }
@@ -343,6 +377,7 @@ impl Scanner {
         end_ns: i64,
         selector: SeriesSelector,
         limit: usize,
+        budget: Option<Arc<RowBudget>>,
     ) -> Result<MetricScan> {
         let selector = Arc::new(selector);
         let start_time = std::time::Instant::now();
@@ -364,13 +399,21 @@ impl Scanner {
         for block in blocks {
             let m_name = metric_name.clone();
             let selector = Arc::clone(&selector);
+            let budget = budget.clone();
             let waiting = std::time::Instant::now();
             let permit = acquire_scan_slot().await?;
             admission_wait += waiting.elapsed();
             tasks.push(tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 record_scan_block(&block.path);
-                Self::scan_block_filtered(block, &m_name, start_ns, end_ns, &selector)
+                Self::scan_block_budgeted(
+                    block,
+                    &m_name,
+                    start_ns,
+                    end_ns,
+                    &selector,
+                    budget.as_deref(),
+                )
             }));
         }
 
@@ -415,8 +458,20 @@ impl Scanner {
         volume_window_ns: i64,
         buffered_points: Vec<DataPoint>,
         buffered_rows: u64,
+        max_raw_samples: usize,
     ) -> Result<LimitedMetricScan> {
         let scan_started = std::time::Instant::now();
+        // Buffered and remote points are already in memory; they use the budget
+        // first, and an over-budget query fails here rather than half-answers.
+        let disk_budget = (max_raw_samples as u64)
+            .checked_sub(buffered_points.len() as u64)
+            .ok_or_else(|| {
+                Error::Validation(format!(
+                    "query reads more than {max_raw_samples} raw samples \
+                     (query.max_raw_samples); narrow the time range or the series selector"
+                ))
+            })?;
+        let budget = Arc::new(RowBudget::new(disk_budget));
         let requested_blocks = blocks.len();
         let limit = max_scan_blocks();
         let blocks: Vec<_> = blocks.into_iter().take(limit).collect();
@@ -434,6 +489,7 @@ impl Scanner {
         for block in blocks {
             let metric = metric_name.clone();
             let selector = Arc::clone(&selector);
+            let budget = Arc::clone(&budget);
             let waiting = std::time::Instant::now();
             let permit = acquire_scan_slot().await?;
             admission_wait += waiting.elapsed();
@@ -448,6 +504,7 @@ impl Scanner {
                     &selector,
                     volume_start_ns,
                     volume_window_ns,
+                    &budget,
                 )
             }));
         }
@@ -535,6 +592,7 @@ impl Scanner {
             let waiting = std::time::Instant::now();
             let permit = acquire_scan_slot().await?;
             admission_wait += waiting.elapsed();
+            let budget = Arc::clone(&budget);
             read_tasks.push((
                 block_index,
                 tokio::task::spawn_blocking(move || {
@@ -552,6 +610,7 @@ impl Scanner {
                             &kept_ids,
                             start_ns,
                             end_ns,
+                            Some(&budget),
                         )
                     }
                 }),
@@ -563,18 +622,22 @@ impl Scanner {
         for (block_index, task) in read_tasks {
             match task.await {
                 Ok(Ok(scan)) => indexed_scans.push((block_index, scan)),
+                Ok(Err(error @ Error::Validation(_))) => return Err(error),
                 Ok(Err(error)) => read_error = Some(error),
                 Err(error) => read_error = Some(Error::Internal(error.to_string())),
             }
         }
         if let Some(error) = read_error {
             tracing::warn!("limited indexed scan failed; retrying with the full scan: {error}");
-            let scan = Self::scan_filtered(
+            drop(block_points);
+            let scan = Self::scan_filtered_with_limit(
                 fallback_blocks,
                 metric_name,
                 start_ns,
                 end_ns,
                 (*selector).clone(),
+                max_scan_blocks(),
+                Some(Arc::new(RowBudget::new(disk_budget))),
             )
             .await?;
             return Ok(limit_full_scan(
@@ -645,16 +708,30 @@ impl Scanner {
         end_ns: i64,
         selector: &SeriesSelector,
     ) -> Result<MetricScan> {
+        Self::scan_block_budgeted(meta, metric_name, start_ns, end_ns, selector, None)
+    }
+
+    /// [`Self::scan_block_filtered`] charging every materialised sample to
+    /// `budget`, so an oversized read fails before it holds the whole block.
+    fn scan_block_budgeted(
+        meta: BlockMetadata,
+        metric_name: &str,
+        start_ns: i64,
+        end_ns: i64,
+        selector: &SeriesSelector,
+        budget: Option<&RowBudget>,
+    ) -> Result<MetricScan> {
         let Some(opened) = open_block(&meta.path)? else {
             return Ok(MetricScan::default());
         };
         let has_labels_column = opened.meta.schema().index_of("labels").is_ok();
         if let Some(index) = &opened.series {
             let ids = index.select(metric_name, selector, start_ns, end_ns);
-            match Self::scan_block_indexed(&opened, index, &ids, start_ns, end_ns) {
+            match Self::scan_block_indexed(&opened, index, &ids, start_ns, end_ns, budget) {
                 Ok(scan) => return Ok(scan),
                 // A table that disagrees with its file costs speed, not
                 // correctness: the rows are still there to be scanned.
+                Err(e @ Error::Validation(_)) => return Err(e),
                 Err(e) if has_labels_column => tracing::warn!(
                     path = ?meta.path,
                     "indexed block scan failed, scanning without the series table: {e}"
@@ -722,6 +799,7 @@ impl Scanner {
 
         for record_batch in reader {
             let record_batch = record_batch.map_err(|e| Error::Parquet(e.to_string()))?;
+            let points_before = out.points.len();
 
             // Resolved by name because the projection renumbers positions.
             let [c_ts, c_name, c_svc, c_labels, c_vf, c_vi, c_vc] =
@@ -855,6 +933,9 @@ impl Scanner {
                     labels: labels.clone(),
                 });
             }
+            if let Some(budget) = budget {
+                budget.take(out.points.len() - points_before)?;
+            }
         }
         Ok(out)
     }
@@ -868,19 +949,34 @@ impl Scanner {
         selector: &SeriesSelector,
         volume_start_ns: i64,
         volume_window_ns: i64,
+        budget: &RowBudget,
     ) -> Result<Option<LimitedBlockPlan>> {
         let opened = match open_block(&meta.path) {
             Ok(Some(opened)) => opened,
             Ok(None) => return Ok(None),
             Err(error) => {
                 tracing::warn!(path = ?meta.path, "limited scan planning failed; retrying block normally: {error}");
-                return Self::scan_block_filtered(meta, metric_name, start_ns, end_ns, selector)
-                    .map(|scan| Some(LimitedBlockPlan::Fallback(scan)));
+                return Self::scan_block_budgeted(
+                    meta,
+                    metric_name,
+                    start_ns,
+                    end_ns,
+                    selector,
+                    Some(budget),
+                )
+                .map(|scan| Some(LimitedBlockPlan::Fallback(scan)));
             }
         };
         let Some(index) = &opened.series else {
-            return Self::scan_block_filtered(meta, metric_name, start_ns, end_ns, selector)
-                .map(|scan| Some(LimitedBlockPlan::Fallback(scan)));
+            return Self::scan_block_budgeted(
+                meta,
+                metric_name,
+                start_ns,
+                end_ns,
+                selector,
+                Some(budget),
+            )
+            .map(|scan| Some(LimitedBlockPlan::Fallback(scan)));
         };
 
         let planned = (|| {
@@ -917,8 +1013,15 @@ impl Scanner {
             ))),
             Err(error) => {
                 tracing::warn!(path = ?meta.path, "limited scan planning failed; retrying block normally: {error}");
-                Self::scan_block_filtered(meta, metric_name, start_ns, end_ns, selector)
-                    .map(|scan| Some(LimitedBlockPlan::Fallback(scan)))
+                Self::scan_block_budgeted(
+                    meta,
+                    metric_name,
+                    start_ns,
+                    end_ns,
+                    selector,
+                    Some(budget),
+                )
+                .map(|scan| Some(LimitedBlockPlan::Fallback(scan)))
             }
         }
     }
@@ -1026,6 +1129,7 @@ impl Scanner {
         ids: &[u32],
         start_ns: i64,
         end_ns: i64,
+        budget: Option<&RowBudget>,
     ) -> Result<MetricScan> {
         if ids.is_empty() {
             return Ok(MetricScan::default());
@@ -1057,6 +1161,7 @@ impl Scanner {
         let mut left = current.as_ref().map_or(0, |(rows, _, _, _)| *rows);
         for batch in reader {
             let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
+            let points_before = out.points.len();
             let schema = batch.schema();
             let col = |name: &str| {
                 schema
@@ -1114,6 +1219,9 @@ impl Scanner {
                     current = series.next().transpose()?;
                     left = current.as_ref().map_or(0, |(rows, _, _, _)| *rows);
                 }
+            }
+            if let Some(budget) = budget {
+                budget.take(out.points.len() - points_before)?;
             }
         }
         if current.is_some() {

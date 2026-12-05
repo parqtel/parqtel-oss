@@ -168,37 +168,72 @@ async fn test_execute_ast_applies_max_series_limit() {
     assert_eq!(res.series.len(), 1, "only one series survives the cap");
 }
 
-/// Likewise `max_samples_per_series` must bound a single wide series.
-///
-/// Asserted through `count_over_time`, which observes the number of
-/// *input* samples the evaluator sees. The instant-vector result of a
-/// plain selector is not a direct probe: every step re-reports the last
-/// sample within lookback, so a series with one retained sample still
-/// yields one output sample per step.
+/// `max_samples_per_series` bounds the points a range returns, by widening the
+/// step, and never drops input samples: the newest sample stays visible.
 #[tokio::test]
-async fn test_execute_ast_applies_max_samples_per_series_limit() {
+async fn test_execute_ast_widens_step_to_the_point_cap() {
     let (exec, _dir) = setup_with_data().await;
-
-    // host=h1 has points at ts 1000 and 2000. Uncapped, count_over_time
-    // reaches 2; capping at 1 sample per series must hold it at 1.
-    let expr = crate::parser::parse_expr("count_over_time(cpu{host=\"h1\"}[5m])").unwrap();
-
-    let uncapped = exec.execute_ast(&expr, 0, 4000, Some(1000)).await.unwrap();
-    assert_eq!(
-        uncapped.series[0].samples.last().unwrap().value,
-        2.0,
-        "without the cap both samples are visible"
+    let exec = exec.with_result_limits(10, 2);
+    // Tiny step over [0, 4000): uncapped this would be 4000 evaluations.
+    let expr = crate::parser::parse_expr("cpu{host=\"h1\"}").unwrap();
+    let res = exec.execute_ast(&expr, 0, 4000, Some(1)).await.unwrap();
+    assert!(
+        res.series[0].samples.len() <= 2,
+        "{:?}",
+        res.series[0].samples
     );
+    // The input is untouched: both h1 samples feed count_over_time.
+    let expr = crate::parser::parse_expr("count_over_time(cpu{host=\"h1\"}[5m])").unwrap();
+    let res = exec.execute_ast(&expr, 0, 4000, Some(1000)).await.unwrap();
+    assert_eq!(res.series[0].samples.last().unwrap().value, 2.0);
+}
 
-    let capped = exec
-        .with_result_limits(10, 1)
+/// A query over the raw-sample budget fails; it does not return the oldest part.
+#[tokio::test]
+async fn test_execute_ast_fails_over_the_raw_sample_budget() {
+    let (exec, _dir) = setup_with_data().await;
+    let expr = crate::parser::parse_expr("cpu").unwrap();
+    let err = exec
+        .with_max_raw_samples(1)
         .execute_ast(&expr, 0, 4000, Some(1000))
         .await
+        .unwrap_err();
+    assert!(matches!(err, parqtel_core::Error::Validation(_)), "{err}");
+}
+
+/// A 2-day, 15s-scrape series is 11_520 samples, over the 10_000 per-series
+/// cap. The cap used to keep the oldest 10_000 and silently lose the last
+/// 7 hours; now the newest data is still evaluated.
+#[tokio::test]
+async fn test_long_series_keeps_recent_samples() {
+    let dir = tempdir().unwrap();
+    let exec = QueryExecutor::new(
+        Arc::new(RwLock::new(BlockIndex::new(dir.path()))),
+        Arc::new(RwLock::new(BlockIndex::new(&dir.path().join("logs")))),
+        dir.path().join("traces"),
+    );
+    const SCRAPE: i64 = 15_000_000_000;
+    const N: i64 = 2 * 24 * 3600 / 15;
+    let labels = LabelSet::try_from_iter(vec![("host", "h")]).unwrap();
+    let points: Vec<parqtel_core::DataPoint> = (1..=N)
+        .map(|i| {
+            parqtel_core::DataPoint::new(i * SCRAPE, MetricValue::Double(i as f64), labels.clone())
+                .unwrap()
+        })
+        .collect();
+    exec.memory_buffer().push_metrics("long", &points).await;
+
+    let expr = crate::parser::parse_expr("long").unwrap();
+    let end = N * SCRAPE;
+    let hour = 3600 * 1_000_000_000;
+    let res = exec
+        .execute_ast(&expr, SCRAPE, end, Some(hour))
+        .await
         .unwrap();
-    assert_eq!(
-        capped.series[0].samples.last().unwrap().value,
-        1.0,
-        "the per-series sample cap must bound what the evaluator sees"
+    let last = res.series[0].samples.last().unwrap();
+    assert!(
+        last.timestamp_ns >= end - hour && last.value > (N - 3 * 240) as f64,
+        "newest samples must be visible, got {last:?}"
     );
 }
 
@@ -211,9 +246,11 @@ fn result_limits_are_clamped_above_zero() {
         Arc::new(RwLock::new(BlockIndex::new(Path::new("/tmp/nl")))),
         PathBuf::from("/tmp/nl/traces"),
     )
-    .with_result_limits(0, 0);
+    .with_result_limits(0, 0)
+    .with_max_raw_samples(0);
     assert_eq!(exec.max_series, 1);
     assert_eq!(exec.max_samples_per_series, 1);
+    assert_eq!(exec.max_raw_samples, 1);
 }
 
 /// Every public constructor must produce an executor with the same
@@ -245,6 +282,7 @@ fn all_constructors_share_defaults() {
         assert_eq!(exec.lookback_ns, 5 * 60 * 1_000_000_000);
         assert_eq!(exec.max_series, 1000);
         assert_eq!(exec.max_samples_per_series, 10_000);
+        assert_eq!(exec.max_raw_samples, 5_000_000);
         assert_eq!(exec.trace_data_dir, dir, "trace dir must be honoured");
     }
 }
@@ -430,13 +468,24 @@ async fn test_execute_volume_summary() {
 }
 
 #[tokio::test]
-async fn test_execute_max_samples_per_series() {
+async fn test_execute_widens_plan_step_to_the_point_cap() {
     let (exec, _dir) = setup_with_data().await;
-    let plan = QueryPlan::new("cpu".into(), vec![], 0, 5000, None, 10, 1, None, None).unwrap();
+    let plan = QueryPlan::new(
+        "cpu".into(),
+        vec![],
+        0,
+        5000,
+        Some(1),
+        10,
+        2,
+        Some(crate::plan::AggregationOp::Avg),
+        None,
+    )
+    .unwrap();
     let res = exec.execute(plan).await.unwrap();
-    // Each series should have at most 1 sample
+    assert!(!res.series.is_empty());
     for s in &res.series {
-        assert!(s.samples.len() <= 1);
+        assert!(s.samples.len() <= 2, "{:?}", s.samples);
     }
 }
 
@@ -510,7 +559,6 @@ async fn q4_executor(
     blocks: Vec<(bool, Vec<parqtel_core::DataPoint>)>,
     buffered: Vec<parqtel_core::DataPoint>,
     max_series: usize,
-    max_samples: usize,
 ) -> (QueryExecutor, tempfile::TempDir) {
     let dir = tempdir().unwrap();
     let mut index = BlockIndex::new(dir.path());
@@ -527,7 +575,7 @@ async fn q4_executor(
         Arc::new(RwLock::new(BlockIndex::new(&dir.path().join("logs")))),
         dir.path().join("traces"),
     )
-    .with_result_limits(max_series, max_samples);
+    .with_result_limits(max_series, 10_000);
     if !buffered.is_empty() {
         exec.memory_buffer()
             .push_metrics("q4_metric", &buffered)
@@ -565,13 +613,7 @@ async fn reference_ast(
         .await;
     let mut raw = scan.points;
     raw.extend(buffered);
-    let built = build_series_data(
-        raw,
-        start_ns,
-        (end_ns - start_ns) / 60,
-        exec.max_series,
-        exec.max_samples_per_series,
-    );
+    let built = build_series_data(raw, start_ns, (end_ns - start_ns) / 60, exec.max_series);
     let mut data = crate::ast::SeriesData::default();
     data.insert(metric.into(), built.numeric);
     let mut hist_data = crate::ast::HistData::default();
@@ -601,7 +643,6 @@ async fn reference_plan(
     start_ns: i64,
     end_ns: i64,
     max_series: usize,
-    max_samples: usize,
 ) -> QueryResult {
     let metric = "q4_metric";
     let blocks = exec
@@ -640,7 +681,6 @@ async fn reference_plan(
     let mut series = Vec::new();
     for (_, (labels, mut points)) in grouped.into_iter().take(max_series) {
         points.sort_by_key(|(timestamp, _)| *timestamp);
-        points.truncate(max_samples);
         let labels =
             labels.merge(&LabelSet::try_from_iter(vec![("__name__", metric.to_string())]).unwrap());
         series.push(TimeSeries {
@@ -727,7 +767,6 @@ async fn series_limited_scans_match_full_scan_across_blocks_and_buffer() {
             at(400_000_000_000, "e", 11.0),
         ],
         2,
-        2,
     )
     .await;
     let expr = crate::parser::parse_expr("q4_metric").unwrap();
@@ -738,7 +777,7 @@ async fn series_limited_scans_match_full_scan_across_blocks_and_buffer() {
         .unwrap();
     assert_eq!(canonical_result(&got_ast), canonical_result(&expected_ast));
 
-    let expected_plan = reference_plan(&exec, 0, 500_000_000_000, 2, 2).await;
+    let expected_plan = reference_plan(&exec, 0, 500_000_000_000, 2).await;
     let plan = QueryPlan::new(
         "q4_metric".into(),
         vec![],
@@ -746,7 +785,7 @@ async fn series_limited_scans_match_full_scan_across_blocks_and_buffer() {
         500_000_000_000,
         None,
         2,
-        2,
+        10_000,
         None,
         None,
     )
@@ -769,7 +808,6 @@ async fn series_limited_scan_matches_full_scan_below_the_limit() {
             ],
         )],
         Vec::new(),
-        10,
         10,
     )
     .await;
@@ -801,7 +839,7 @@ async fn histogram_series_survive_series_limited_scan() {
         Arc::new(RwLock::new(BlockIndex::new(&dir.path().join("logs")))),
         dir.path().join("traces"),
     )
-    .with_result_limits(1, 10);
+    .with_result_limits(1, 10_000);
     let expr = crate::parser::parse_expr("histogram_count(q4_metric)").unwrap();
     let expected = reference_ast(&exec, &expr, 0, 200_000_000_000, 10_000_000_000).await;
     let got = exec
@@ -833,7 +871,6 @@ async fn series_limited_scan_matches_full_scan_with_legacy_block() {
         ],
         Vec::new(),
         2,
-        10,
     )
     .await;
     let expr = crate::parser::parse_expr("q4_metric").unwrap();

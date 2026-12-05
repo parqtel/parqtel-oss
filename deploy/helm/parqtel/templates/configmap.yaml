@@ -93,6 +93,7 @@ data:
     [query]
     max_series = {{ .Values.parqtel.query.maxSeries | int }}
     max_samples_per_series = {{ .Values.parqtel.query.maxSamplesPerSeries | int }}
+    max_raw_samples = {{ .Values.parqtel.query.maxRawSamples | default 5000000 | int }}
     timeout_secs = {{ .Values.parqtel.query.timeoutSecs | int }}
     lookback_delta_ns = {{ .Values.parqtel.query.lookbackDeltaNs | int }}
     {{- if eq .Values.mode "sharded" }}
