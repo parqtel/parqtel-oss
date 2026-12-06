@@ -178,7 +178,7 @@ fn validate_panels(panels: Vec<DashboardPanelInput>) -> Result<Vec<DashboardPane
             "a dashboard is limited to {MAX_PANELS} panels"
         )));
     }
-    let mut out = Vec::with_capacity(panels.len());
+    let mut out = Vec::new();
     for panel in panels {
         if panel.title.trim().is_empty() {
             return Err(parqtel_core::Error::Validation(
