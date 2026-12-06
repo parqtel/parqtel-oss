@@ -375,25 +375,23 @@ fn json_scalar_string(value: &serde_json::Value) -> String {
     }
 }
 
-fn parse_json_timestamp(value: &serde_json::Value) -> i64 {
-    if let Some(value) = value.as_i64() {
-        // Accept seconds, milliseconds, microseconds and nanoseconds.
-        return match value {
-            value if value > 10_000_000_000_000_000 => value,
-            value if value > 10_000_000_000_000 => value * 1_000,
-            value if value > 10_000_000_000 => value * 1_000_000,
-            value => value * 1_000_000_000,
+fn parse_json_timestamp(value: &serde_json::Value) -> Result<i64, String> {
+    let out_of_range = || "timestamp does not fit in signed nanoseconds".to_string();
+    let text = value.as_str();
+    if let Some(value) = value.as_i64().or_else(|| text?.parse::<i64>().ok()) {
+        // Preserve the existing seconds, milliseconds, microseconds and nanoseconds heuristic.
+        let multiplier = match value {
+            value if value > 10_000_000_000_000_000 => 1,
+            value if value > 10_000_000_000_000 => 1_000,
+            value if value > 10_000_000_000 => 1_000_000,
+            _ => 1_000_000_000,
         };
+        return value.checked_mul(multiplier).ok_or_else(out_of_range);
     }
-    if let Some(text) = value.as_str() {
-        if let Ok(value) = text.parse::<i64>() {
-            return parse_json_timestamp(&serde_json::Value::Number(value.into()));
-        }
-        if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(text) {
-            return parsed.timestamp_nanos_opt().unwrap_or(0);
-        }
+    if let Some(parsed) = text.and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok()) {
+        return parsed.timestamp_nanos_opt().ok_or_else(out_of_range);
     }
-    chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    Ok(chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0))
 }
 
 fn json_severity(level: &str) -> (i32, String) {
@@ -435,10 +433,10 @@ pub(crate) fn parse_generic_json(
         let Some(fields) = object.as_object() else {
             return Err("array entries must be objects".into());
         };
-        let timestamp_ns = fields
-            .get(&config.json_timestamp_field)
-            .map(parse_json_timestamp)
-            .unwrap_or_else(|| chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
+        let timestamp_ns = match fields.get(&config.json_timestamp_field) {
+            Some(value) => parse_json_timestamp(value)?,
+            None => chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+        };
         let body_text = fields
             .get(&config.json_body_field)
             .map(json_scalar_string)
@@ -488,12 +486,22 @@ mod tests {
 
     #[test]
     fn timestamp_units_are_detected() {
-        let seconds = parse_json_timestamp(&serde_json::json!(1_700_000_000));
+        let seconds = parse_json_timestamp(&serde_json::json!(1_700_000_000)).unwrap();
         assert_eq!(seconds, 1_700_000_000 * 1_000_000_000);
-        let millis = parse_json_timestamp(&serde_json::json!(1_700_000_000_000i64));
+        let millis = parse_json_timestamp(&serde_json::json!(1_700_000_000_000i64)).unwrap();
         assert_eq!(millis, 1_700_000_000_000_000_000);
-        let rfc = parse_json_timestamp(&serde_json::json!("2024-01-01T00:00:00Z"));
+        let rfc = parse_json_timestamp(&serde_json::json!("2024-01-01T00:00:00Z")).unwrap();
         assert!(rfc > 1_700_000_000_000_000_000);
+    }
+
+    #[test]
+    fn timestamp_conversion_rejects_dates_outside_nanosecond_range() {
+        assert_eq!(
+            parse_json_timestamp(&serde_json::json!("-1")).unwrap(),
+            -1_000_000_000
+        );
+        assert!(parse_json_timestamp(&serde_json::json!("1600-01-01T00:00:00Z")).is_err());
+        assert!(parse_json_timestamp(&serde_json::json!(9_223_372_037i64)).is_err());
     }
 
     #[test]
