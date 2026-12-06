@@ -1025,7 +1025,7 @@ impl RollupService {
             .map(|b| b.start_timestamp_ns);
         let mut stalled = false;
         if let Some(origin) = raw_origin {
-            let first = origin.div_euclid(HOUR_NS) * HOUR_NS;
+            let first = self.first_retained_hour(origin, now_ns);
             let built = self.built_hours().await;
             let mut w = first;
             while w < horizon && stats.built_5m < MAX_HOUR_WINDOWS_PER_PASS && !stalled {
@@ -1055,7 +1055,7 @@ impl RollupService {
             .map(|b| b.start_timestamp_ns);
         if let Some(origin) = five_origin {
             let origin_hour = origin.div_euclid(HOUR_NS) * HOUR_NS;
-            let mut d = origin.div_euclid(DAY_NS) * DAY_NS;
+            let mut d = self.first_hour_day(origin, now_ns);
             while d + DAY_NS <= horizon && stats.built_1h < MAX_DAY_WINDOWS_PER_PASS && !stalled {
                 let done = self
                     .hour
@@ -1084,23 +1084,25 @@ impl RollupService {
 
         self.refresh_holds_and_gauges(now_ns, horizon).await;
         let everything = OwnershipRegistry::everything();
-        if let Err(e) = RetentionPolicy::enforce_scoped(
+        if let Err(e) = RetentionPolicy::enforce_scoped_at(
             &self.five,
             &self.five_store,
             self.cfg.retention_5m_days,
             &everything,
             Some(&self.five_hold),
+            now_ns,
         )
         .await
         {
             tracing::error!("5m rollup retention failed: {e}");
         }
-        if let Err(e) = RetentionPolicy::enforce_scoped(
+        if let Err(e) = RetentionPolicy::enforce_scoped_at(
             &self.hour,
             &self.hour_store,
             self.cfg.retention_1h_days,
             &everything,
             None,
+            now_ns,
         )
         .await
         {
@@ -1152,6 +1154,26 @@ impl RollupService {
         self.five.write().await.add(meta);
         self.five_store.mark_dirty();
         Ok(true)
+    }
+
+    /// The first hour the 5m tier builds, for a raw tier starting at `origin`. A 1h day
+    /// needs all 24 of its 5m hours, so 5m must reach back to the first day the 1h tier
+    /// keeps; a shorter 5m start would leave those days unbuildable. Hours wholly before
+    /// that day are not built, so the builder and the raw hold start at the same hour.
+    fn first_retained_hour(&self, origin: i64, now_ns: i64) -> i64 {
+        let origin_hour = origin.div_euclid(HOUR_NS) * HOUR_NS;
+        origin_hour.max(self.first_hour_day(origin, now_ns))
+    }
+
+    /// The first day the 1h tier builds, for a 5m tier starting at `origin`. Retention
+    /// keeps a block whose end is at or after `now - retention_1h_days`, so the day
+    /// holding that instant is the first worth building. Days wholly before it would be
+    /// deleted on the pass that built them, then rebuilt forever. The builder and the 5m
+    /// hold must agree on this day, or the 5m tier keeps its oldest blocks.
+    fn first_hour_day(&self, origin: i64, now_ns: i64) -> i64 {
+        let kept_from = now_ns - self.cfg.retention_1h_days as i64 * DAY_NS;
+        let origin_day = origin.div_euclid(DAY_NS) * DAY_NS;
+        origin_day.max(kept_from.div_euclid(DAY_NS) * DAY_NS)
     }
 
     /// `Ok(None)`: the day is not complete yet.
@@ -1206,8 +1228,8 @@ impl RollupService {
         let built = self.built_hours().await;
         let hour_starts = &built.days;
 
-        let raw_gap =
-            raw_origin.and_then(|o| first_gap(o.div_euclid(HOUR_NS) * HOUR_NS, horizon, &built));
+        let raw_gap = raw_origin
+            .and_then(|o| first_gap(self.first_retained_hour(o, now_ns), horizon, &built));
         self.raw_hold.set(raw_gap.unwrap_or(horizon));
 
         let five_origin = self
@@ -1219,7 +1241,7 @@ impl RollupService {
             .map(|b| b.start_timestamp_ns);
         let mut day_gap = None;
         if let Some(o) = five_origin {
-            let mut d = o.div_euclid(DAY_NS) * DAY_NS;
+            let mut d = self.first_hour_day(o, now_ns);
             while hour_starts.contains(&d) {
                 d += DAY_NS;
             }

@@ -522,3 +522,200 @@ async fn retention_waits_for_the_successor_tier() {
     let want: Vec<Bucket> = want.into_iter().filter(|b| b.ts + HOUR <= end).collect();
     assert_buckets(&got, &want);
 }
+
+/// 1h retention shorter than the raw history must settle: days wholly before the
+/// cutoff are not built (they would be deleted on the pass that built them), the
+/// day holding the cutoff survives, and no pass rebuilds a deleted day.
+#[tokio::test]
+async fn one_hour_retention_below_history_settles_and_keeps_the_cutoff_day() {
+    let dir = tempdir().unwrap();
+    // Retention deletes a 1h block once its end is before `now - retention_1h_days`,
+    // so that instant is the cutoff (retention.rs).
+    // Midday UTC, so the cutoff falls inside its day and the day's early hours are at risk.
+    let now = 20_000 * DAY + 12 * HOUR;
+    let cutoff = now - 2 * DAY;
+    let day0 = cutoff.div_euclid(DAY) * DAY - 2 * DAY;
+    let mut idx = BlockIndex::new(dir.path());
+    for d in 0..5 {
+        let from = day0 + d * DAY;
+        let samples: Vec<(i64, f64)> = counter(3, from, 24);
+        raw_block(
+            dir.path(),
+            &mut idx,
+            &format!("m_l{d}.parquet"),
+            "ctr",
+            MetricKind::Sum,
+            samples.iter().map(|(t, v)| point(*t, *v, "a")).collect(),
+        );
+    }
+    let raw = Arc::new(RwLock::new(idx));
+    let cfg = RollupConfig {
+        retention_5m_days: 2,
+        retention_1h_days: 2,
+        ..RollupConfig::default()
+    };
+    let (svc, _hold) = open(dir.path(), &raw, cfg);
+    drain(&svc, now).await;
+
+    let (_five, hour) = svc.tiers();
+    let kept: Vec<i64> = hour
+        .read()
+        .await
+        .blocks
+        .iter()
+        .map(|b| b.start_timestamp_ns)
+        .collect();
+    let cutoff_day = cutoff.div_euclid(DAY) * DAY;
+    assert!(
+        kept.contains(&cutoff_day),
+        "the day holding the cutoff must be built and kept: kept={kept:?} cutoff_day={cutoff_day}"
+    );
+    assert!(
+        kept.iter().all(|s| *s >= cutoff_day - DAY),
+        "days wholly before the cutoff must not survive: {kept:?}"
+    );
+    assert!(kept.iter().all(|s| *s >= cutoff_day || *s + DAY > cutoff));
+    let day: Vec<BlockMetadata> = hour
+        .read()
+        .await
+        .blocks
+        .iter()
+        .filter(|b| b.start_timestamp_ns == cutoff_day)
+        .cloned()
+        .collect();
+    let (_, buckets) = read_all(&day, "ctr", "a").remove(0);
+    assert_eq!(
+        buckets.len(),
+        24,
+        "cutoff day is missing the hours before the cutoff"
+    );
+}
+
+/// When 1h retention starts after the oldest 5m block, the 5m hold must still advance
+/// past the days the 1h tier never builds, so 5m retention can retire them. A hold stuck
+/// at the origin keeps every 5m block forever.
+#[tokio::test]
+async fn five_minute_hold_advances_past_days_the_one_hour_tier_never_builds() {
+    let dir = tempdir().unwrap();
+    // Fixed midday clock: the day boundaries below must not move with the time of day.
+    let now = 20_000 * DAY + 12 * HOUR;
+    let day0 = now.div_euclid(DAY) * DAY - 6 * DAY;
+    let mut idx = BlockIndex::new(dir.path());
+    for d in 0..6 {
+        let from = day0 + d * DAY;
+        let samples: Vec<(i64, f64)> = counter(3, from, 24);
+        raw_block(
+            dir.path(),
+            &mut idx,
+            &format!("m_h{d}.parquet"),
+            "ctr",
+            MetricKind::Sum,
+            samples.iter().map(|(t, v)| point(*t, *v, "a")).collect(),
+        );
+    }
+    let raw = Arc::new(RwLock::new(idx));
+    // 5m keeps 1 day; 1h keeps 2 days, so the oldest 1h day the builder keeps is
+    // later than the oldest 5m block, and the 5m hold must walk past the gap.
+    let cfg = RollupConfig {
+        retention_5m_days: 1,
+        retention_1h_days: 2,
+        ..RollupConfig::default()
+    };
+    let (svc, _hold) = open(dir.path(), &raw, cfg);
+    drain(&svc, now).await;
+
+    let (five, hour) = svc.tiers();
+    let kept_from = now - 2 * DAY;
+    let first_kept_day = kept_from.div_euclid(DAY) * DAY;
+    let five_starts: Vec<i64> = tier_blocks(&five)
+        .await
+        .iter()
+        .map(|b| b.start_timestamp_ns)
+        .collect();
+    let hour_starts: Vec<i64> = tier_blocks(&hour)
+        .await
+        .iter()
+        .map(|b| b.start_timestamp_ns)
+        .collect();
+    assert!(
+        five_starts.iter().all(|s| *s >= first_kept_day),
+        "5m builds no hour before the first day the 1h tier keeps: {five_starts:?}"
+    );
+    assert!(
+        hour_starts.iter().all(|s| *s >= first_kept_day),
+        "1h builds no day before its retention cutoff: {hour_starts:?}"
+    );
+    assert_eq!(
+        hour_starts.len(),
+        2,
+        "two retained days were built: {hour_starts:?}"
+    );
+}
+
+/// Raw older than the 1h tier's retention is never built and is not held: the raw hold
+/// starts at the first day the 1h tier keeps, so raw retention removes that old history.
+/// A raw day the 1h tier still keeps, but has not built, stays held until built.
+#[tokio::test]
+async fn raw_below_the_one_hour_retention_is_abandoned_not_held() {
+    let dir = tempdir().unwrap();
+    let now = 20_000 * DAY + 12 * HOUR;
+    let old = now - 5 * DAY;
+    let mut idx = BlockIndex::new(dir.path());
+    let samples: Vec<(i64, f64)> = counter(3, old, 24);
+    raw_block(
+        dir.path(),
+        &mut idx,
+        "m_old.parquet",
+        "ctr",
+        MetricKind::Sum,
+        samples.iter().map(|(t, v)| point(*t, *v, "a")).collect(),
+    );
+    let raw = Arc::new(RwLock::new(idx));
+    let cfg = RollupConfig {
+        retention_5m_days: 2,
+        retention_1h_days: 2,
+        ..RollupConfig::default()
+    };
+    let (svc, hold) = open(dir.path(), &raw, cfg);
+    drain(&svc, now).await;
+    let (_five, hour) = svc.tiers();
+    let raw_day = old.div_euclid(DAY) * DAY;
+    assert!(
+        !hour
+            .read()
+            .await
+            .blocks
+            .iter()
+            .any(|b| b.start_timestamp_ns == raw_day),
+        "the 1h tier builds no day below its retention"
+    );
+    let store = BlockIndexStore::at_path(dir.path().join("index.json"));
+    let everything = crate::storage::OwnershipRegistry::everything();
+    RetentionPolicy::enforce_scoped_at(&raw, &store, 7, &everything, Some(&hold), now)
+        .await
+        .unwrap();
+    assert_eq!(
+        raw.read().await.blocks.len(),
+        1,
+        "raw inside its own retention survives"
+    );
+    // Past raw retention the abandoned day is deleted, and a converged pass builds nothing.
+    let later = now + 3 * DAY;
+    drain(&svc, later).await;
+    RetentionPolicy::enforce_scoped_at(&raw, &store, 7, &everything, Some(&hold), later)
+        .await
+        .unwrap();
+    assert!(
+        raw.read().await.blocks.is_empty(),
+        "expired raw below the 1h retention is removed"
+    );
+    assert!(
+        !hour
+            .read()
+            .await
+            .blocks
+            .iter()
+            .any(|b| b.start_timestamp_ns == raw_day),
+        "a converged pass builds nothing from the removed raw"
+    );
+}
