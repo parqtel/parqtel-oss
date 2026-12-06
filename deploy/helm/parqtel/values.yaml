@@ -319,8 +319,10 @@ parqtel:
   query:
     # -- Max series returned per query.
     maxSeries: 1000
-    # -- Max samples per series.
+    # -- Max points per series in a range response; a finer step is widened.
     maxSamplesPerSeries: 10000
+    # -- Max raw samples one query may read; a larger query fails.
+    maxRawSamples: 5000000
     # -- Query timeout in seconds.
     timeoutSecs: 30
     # -- Instant-query lookback window in nanoseconds (default 5m = 300000000000).

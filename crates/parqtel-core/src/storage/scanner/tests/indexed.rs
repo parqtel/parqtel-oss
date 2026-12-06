@@ -209,6 +209,7 @@ async fn limited_scan_prefetches_cold_footers() {
         window_ns,
         Vec::new(),
         0,
+        usize::MAX,
     )
     .await
     .unwrap();
@@ -386,6 +387,7 @@ async fn limited_indexed_scan_keeps_smallest_fingerprint_and_exact_summary() {
         window_ns,
         Vec::new(),
         0,
+        usize::MAX,
     )
     .await
     .unwrap();
@@ -561,4 +563,41 @@ fn row_selection_maps_file_rows_onto_the_groups_it_touches() {
     // 3 groups x 1000 rows, addressed relative to those groups.
     let total: usize = selection.iter().map(|s| s.row_count).sum();
     assert_eq!(total, 3 * RG);
+}
+
+/// Over-budget reads fail with a validation error on both the series-table and
+/// the full-scan paths, and buffered points count against the same budget.
+#[tokio::test]
+async fn limited_scan_fails_over_the_raw_sample_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, indexed) = pair(dir.path());
+    let scan = |blocks: Vec<BlockMetadata>, buffered: Vec<DataPoint>, budget: usize| {
+        Scanner::scan_filtered_limited(
+            blocks,
+            "scan.cpu".into(),
+            0,
+            ROWS as i64,
+            SeriesSelector::all(),
+            usize::MAX,
+            0,
+            ROWS as i64 / 60,
+            buffered,
+            0,
+            budget,
+        )
+    };
+    // One block holds ROWS samples of scan.cpu.
+    for block in [plain, indexed] {
+        let err = scan(vec![block.clone()], Vec::new(), ROWS - 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Validation(_)), "{err}");
+        let ok = scan(vec![block.clone()], Vec::new(), ROWS).await.unwrap();
+        assert_eq!(ok.points.len(), ROWS);
+
+        let buffered =
+            vec![DataPoint::new(1, MetricValue::Double(1.0), LabelSet::default()).unwrap()];
+        let err = scan(vec![block], buffered, ROWS).await.unwrap_err();
+        assert!(matches!(err, Error::Validation(_)), "{err}");
+    }
 }

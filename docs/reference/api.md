@@ -56,6 +56,12 @@ Instant queries use a 5-minute lookback (`query.lookback_delta_ns`, default
 `300000000000`). Range steps are evaluated from `start` while `ts < end`, so the
 final partial step is not evaluated — the same as Prometheus.
 
+A range query returns at most `query.max_samples_per_series` points per series.
+A finer `step` is widened to fit, and the response says so in `warnings`
+(`step widened from 1s to 777.6s ...`). A query that would read more than
+`query.max_raw_samples` raw samples fails with HTTP 400 rather than returning
+only part of the data. `start` and `end` must be finite and `start < end`.
+
 ## Logs and traces
 
 | Method | Endpoint | Description |

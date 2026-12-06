@@ -953,6 +953,78 @@ async fn test_prometheus_query_range() {
     assert_eq!(res.status(), StatusCode::OK);
 }
 
+async fn range_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
+    let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test]
+async fn test_query_range_widens_a_tiny_step_on_both_engines() {
+    let app = setup_test_app().await;
+    // Default cap is 10_000 points. The legacy engine still rejects ranges over
+    // 30 days, so it gets 20 days; the AST engine gets 90.
+    let range = "start=0&end=7776000";
+    for (query, range) in [("vector(1)", range), ("cpu", "start=0&end=1728000")] {
+        let (status, body) = range_json(
+            &app,
+            &format!("/api/v1/query_range?query={query}&{range}&step=1s"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        let warnings = body["warnings"].to_string();
+        assert!(warnings.contains("step widened"), "{query}: {warnings}");
+        for series in body["data"]["result"].as_array().unwrap() {
+            let n = series["values"].as_array().unwrap().len();
+            assert!(n <= 10_000, "{query}: {n} points");
+        }
+    }
+    // The AST path always has a series for vector(1): the points spread over
+    // the whole interval instead of bunching at the start.
+    let (_, body) = range_json(
+        &app,
+        &format!("/api/v1/query_range?query=vector(1)&{range}&step=1s"),
+    )
+    .await;
+    let values = body["data"]["result"][0]["values"].as_array().unwrap();
+    assert!(values.len() > 1);
+    let last = values.last().unwrap()[0].as_f64().unwrap();
+    assert!(last > 7_776_000.0 * 0.99, "last point at {last}");
+}
+
+#[tokio::test]
+async fn test_query_range_rejects_invalid_ranges() {
+    let app = setup_test_app().await;
+    for uri in [
+        "/api/v1/query_range?query=vector(1)&start=100&end=0&step=10s",
+        "/api/v1/query_range?query=vector(1)&start=5&end=5&step=10s",
+        "/api/v1/query_range?query=vector(1)&start=0&end=NaN&step=10s",
+        "/api/v1/query_range?query=vector(1)&start=0&end=inf&step=10s",
+        "/api/v1/query_range?query=cpu&start=100&end=0&step=10s",
+        "/api/v1/query_range?query=vector(1)&start=0&end=100&step=0",
+    ] {
+        let (status, _) = range_json(&app, uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+    }
+    // One-point cap case is covered by `bounded_step`; a step beyond the range
+    // yields exactly one evaluation at `start`.
+    let (status, body) = range_json(
+        &app,
+        "/api/v1/query_range?query=vector(1)&start=0&end=100&step=1h",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["data"]["result"][0]["values"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn test_prometheus_invalid_step() {
     let app = setup_test_app().await;

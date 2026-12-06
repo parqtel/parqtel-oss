@@ -92,7 +92,8 @@ replicas for queries; the headless Service provides per-pod DNS for direct inges
 | `ingest.walEnabled` | bool | `false` | Enable WAL for metrics |
 | `ingest.logWalEnabled` | bool | `true` | Enable WAL for logs |
 | `query.maxSeries` | int | `1000` | Max series per query |
-| `query.maxSamplesPerSeries` | int | `10000` | Max samples per series |
+| `query.maxSamplesPerSeries` | int | `10000` | Max points per series in a range response; a finer step is widened |
+| `query.maxRawSamples` | int | `5000000` | Max raw samples one query may read; a larger query fails |
 | `query.timeoutSecs` | int | `30` | Query timeout |
 | `query.lookbackDeltaNs` | int | `300000000000` | Instant query lookback (5m) |
 | `ui.enabled` | bool | `true` | Enable built-in UI |

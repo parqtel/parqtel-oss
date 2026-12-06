@@ -467,6 +467,10 @@
               "type": "integer",
               "minimum": 1
             },
+            "maxRawSamples": {
+              "type": "integer",
+              "minimum": 1
+            },
             "timeoutSecs": {
               "type": "integer",
               "minimum": 1

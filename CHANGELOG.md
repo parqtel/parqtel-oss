@@ -21,7 +21,8 @@ build cannot reach a registry or the release page.
 
 - admit metric points in place (#97)
 - cut transient series index allocations (#98)
-- stop scheduling trace scans at the result cap
+- stop scheduling trace scans at the result cap (#99)
+- bound range steps and fail over-budget scans instead of truncating
 <!-- changelog:auto-end -->
 
 ## [0.5.0] - 2026-11-28

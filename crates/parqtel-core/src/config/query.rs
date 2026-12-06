@@ -11,8 +11,17 @@ pub struct QueryConfig {
     pub footer_cache_bytes: usize,
     /// Maximum number of series returned by one query.
     pub max_series: usize,
-    /// Maximum number of samples per series.
+    /// Maximum number of points per series in a range-query response. A
+    /// finer `step` is widened so the response stays within it.
     pub max_samples_per_series: usize,
+    /// Maximum raw samples one query may read from storage, summed over every
+    /// metric it references. A query that needs more fails instead of
+    /// returning partial data.
+    #[serde(
+        default = "default_max_raw_samples",
+        deserialize_with = "deserialize_nonzero_max_raw_samples"
+    )]
+    pub max_raw_samples: usize,
     /// Default query timeout in seconds.
     pub timeout_secs: u64,
     /// Instant-query lookback window in nanoseconds: the newest sample
@@ -58,6 +67,9 @@ impl QueryConfig {
     pub const DEFAULT_FOOTER_CACHE_BYTES: usize = 192 * 1024 * 1024;
     /// Blocks one query may scan before truncating.
     pub const DEFAULT_MAX_SCAN_BLOCKS: usize = 1024;
+    /// Raw samples one query may materialise: about 100 bytes each while a
+    /// query is grouping them, so roughly 0.5 GiB.
+    pub const DEFAULT_MAX_RAW_SAMPLES: usize = 5_000_000;
     /// Compaction's own scan budget.
     pub const DEFAULT_COMPACTION_SCAN_SLOTS: usize = 2;
 
@@ -69,6 +81,23 @@ impl QueryConfig {
             .unwrap_or(4)
             .clamp(1, 8)
     }
+}
+
+fn default_max_raw_samples() -> usize {
+    QueryConfig::DEFAULT_MAX_RAW_SAMPLES
+}
+
+fn deserialize_nonzero_max_raw_samples<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let samples = usize::deserialize(deserializer)?;
+    if samples == 0 {
+        return Err(serde::de::Error::custom(
+            "max_raw_samples must be greater than 0",
+        ));
+    }
+    Ok(samples)
 }
 
 fn default_max_scan_blocks() -> usize {
@@ -151,6 +180,7 @@ impl Default for QueryConfig {
             footer_cache_bytes: default_footer_cache_bytes(),
             max_series: 1000,
             max_samples_per_series: 10000,
+            max_raw_samples: default_max_raw_samples(),
             timeout_secs: 30,
             lookback_delta_ns: default_lookback_delta_ns(),
             writer_endpoints: Vec::new(),
@@ -211,6 +241,7 @@ mod tests {
     #[test]
     fn scan_limits_reject_zero() {
         for body in [
+            r#"{"max_raw_samples":0}"#,
             r#"{"max_scan_blocks":0}"#,
             r#"{"max_concurrent_scans":0}"#,
             r#"{"compaction_scan_slots":0}"#,
