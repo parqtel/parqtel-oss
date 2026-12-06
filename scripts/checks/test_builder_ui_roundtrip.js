@@ -42,7 +42,20 @@ async function main() {
     await sleep(400);
   };
   const qIn = () => `document.querySelector('#search-wrap input')`;
-  const setQ = async (q) => { await evalJS(`(function(){const i=${qIn()}; i.value=${JSON.stringify(q)}; i.dispatchEvent(new Event('input',{bubbles:true}));})()`); await sleep(100); };
+  const setQ = async (q) => {
+    const { result } = await send('Runtime.evaluate', {
+      expression: `(function(){return ${qIn()};})()`,
+      returnByValue: false,
+    });
+    const r = await send('Runtime.callFunctionOn', {
+      objectId: result.objectId,
+      functionDeclaration: `function(q){this.value=q; this.dispatchEvent(new Event('input',{bubbles:true}));}`,
+      arguments: [{ value: q }],
+      returnByValue: true,
+    });
+    if (r.result.subtype === 'error') throw new Error(r.result.description);
+    await sleep(100);
+  };
   const preview = () => evalJS(`document.getElementById('bld-preview').textContent`);
   const bldState = () => evalJS(`(function(){
     return JSON.stringify({
