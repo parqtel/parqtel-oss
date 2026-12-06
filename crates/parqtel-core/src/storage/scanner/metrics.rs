@@ -143,13 +143,13 @@ impl SeriesResolver {
 
 /// Raw samples one query may still materialise, shared by the block reads of
 /// one scan. Exceeding it fails the query instead of returning a partial answer.
-pub(super) struct RowBudget {
+pub struct RowBudget {
     limit: u64,
     used: AtomicU64,
 }
 
 impl RowBudget {
-    pub(super) fn new(limit: u64) -> Self {
+    pub fn new(limit: u64) -> Self {
         Self {
             limit,
             used: AtomicU64::new(0),
@@ -157,7 +157,7 @@ impl RowBudget {
     }
 
     /// Charges `rows` just-materialised samples against the budget.
-    pub(super) fn take(&self, rows: usize) -> Result<()> {
+    pub fn take(&self, rows: usize) -> Result<()> {
         let used = self
             .used
             .fetch_add(rows as u64, Ordering::Relaxed)
@@ -698,6 +698,75 @@ impl Scanner {
     ) -> Result<Vec<DataPoint>> {
         let selector = SeriesSelector::all().with_service(service_name.map(|s| s.to_string()));
         Ok(Self::scan_block_filtered(meta, &metric_name, start_ns, end_ns, &selector)?.points)
+    }
+
+    /// Kind (`Gauge`, `Sum`, ...) of every metric in a raw block, read from its
+    /// `metric_kind` column.
+    pub fn metric_kinds(path: &std::path::Path) -> Result<HashMap<String, String>> {
+        let file = crate::storage::block_store::open(path)?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| Error::Parquet(e.to_string()))?;
+        let mask = ProjectionMask::leaves(
+            builder.parquet_schema(),
+            project_present(builder.parquet_schema(), &["metric_name", "metric_kind"]),
+        );
+        let reader = builder
+            .with_projection(mask)
+            .with_batch_size(SCAN_BATCH_ROWS)
+            .build()
+            .map_err(|e| Error::Parquet(e.to_string()))?;
+        let mut out = HashMap::new();
+        for batch in reader {
+            let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
+            let schema = batch.schema();
+            let (Ok(n), Ok(k)) = (
+                schema.index_of("metric_name"),
+                schema.index_of("metric_kind"),
+            ) else {
+                return Ok(out);
+            };
+            let utf8 = arrow_schema::DataType::Utf8;
+            let names = arrow::compute::cast(batch.column(n), &utf8)
+                .map_err(|e| Error::Arrow(e.to_string()))?;
+            let kinds = arrow::compute::cast(batch.column(k), &utf8)
+                .map_err(|e| Error::Arrow(e.to_string()))?;
+            let (Some(names), Some(kinds)) = (
+                names.as_any().downcast_ref::<arrow_array::StringArray>(),
+                kinds.as_any().downcast_ref::<arrow_array::StringArray>(),
+            ) else {
+                return Err(Error::Arrow(
+                    "metric name/kind columns are not strings".into(),
+                ));
+            };
+            for row in 0..names.len() {
+                if !out.contains_key(names.value(row)) {
+                    out.insert(names.value(row).to_string(), kinds.value(row).to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Metric names a block holds, from its series table; `None` for a block
+    /// without one (its names are then only in its rows).
+    pub fn indexed_metric_names(path: &std::path::Path) -> Result<Option<Vec<String>>> {
+        Ok(open_block(path)?
+            .and_then(|opened| opened.series)
+            .map(|index| index.metric_names().map(str::to_string).collect()))
+    }
+
+    /// [`Self::scan_block_filtered`] charging every materialised sample to
+    /// `budget`, which fails the scan once exceeded. Takes no scan slot: the
+    /// caller (background rollup work) holds its own admission.
+    pub fn scan_block_within(
+        meta: BlockMetadata,
+        metric_name: &str,
+        start_ns: i64,
+        end_ns: i64,
+        selector: &SeriesSelector,
+        budget: &RowBudget,
+    ) -> Result<MetricScan> {
+        Self::scan_block_budgeted(meta, metric_name, start_ns, end_ns, selector, Some(budget))
     }
 
     /// Scans one block. See [`Self::scan_filtered`].

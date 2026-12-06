@@ -185,7 +185,7 @@ async fn test_scoped_retention_keeps_foreign_blocks() {
 
     let index = Arc::new(RwLock::new(index));
     let store = Arc::new(BlockIndexStore::at_path(dir.path().join("index.json")));
-    RetentionPolicy::enforce_scoped(&index, &store, 7, &ownership)
+    RetentionPolicy::enforce_scoped(&index, &store, 7, &ownership, None)
         .await
         .unwrap();
 

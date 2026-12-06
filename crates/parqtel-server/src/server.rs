@@ -329,6 +329,20 @@ pub(crate) async fn run_server(
 
     let retention_interval_secs = config.server.retention_interval_secs;
     let persist_interval_secs = config.server.index_persist_interval_secs;
+    // Rollups need every raw block of the node and a local disk to hold the
+    // tiers. Sharded roles and object storage key blocks by filename in a shared
+    // catalog that knows nothing of tiers, so they run without rollups.
+    let rollups_supported =
+        role == parqtel_core::config::NodeRole::All && !config.object_store.enabled;
+    if config.rollup.enabled && !rollups_supported {
+        tracing::warn!(
+            role = %role,
+            object_store = config.object_store.enabled,
+            "rollup.enabled is ignored: rollups run only with role \"all\" and local storage"
+        );
+    }
+    let raw_hold =
+        (config.rollup.enabled && rollups_supported).then(parqtel_core::RetentionHold::new);
     let metrics_maintenance = if role.runs_compaction() {
         Some(start_maintenance_owned(
             index.clone(),
@@ -337,9 +351,29 @@ pub(crate) async fn run_server(
             retention_interval_secs,
             persist_interval_secs,
             ownership.clone(),
+            raw_hold.clone(),
         ))
     } else {
         None
+    };
+    let rollups = match raw_hold {
+        Some(hold) => match parqtel_core::start_rollups(
+            &config.storage.data_dir,
+            index.clone(),
+            hold,
+            config.storage.clone(),
+            config.rollup.clone(),
+            persist_interval_secs,
+        ) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                // The hold stays at its initial floor, so raw retention keeps
+                // everything rather than deleting what no rollup covers.
+                tracing::error!("rollups disabled, could not open the tiers: {e}");
+                None
+            }
+        },
+        None => None,
     };
     let logs_maintenance = if role.runs_compaction() {
         Some(start_maintenance_owned(
@@ -349,6 +383,7 @@ pub(crate) async fn run_server(
             retention_interval_secs,
             persist_interval_secs,
             ownership.clone(),
+            None,
         ))
     } else {
         None
@@ -415,6 +450,7 @@ pub(crate) async fn run_server(
             retention_interval_secs,
             trace_shutdown_rx,
             ownership.clone(),
+            None,
         )))
     } else {
         None
@@ -752,6 +788,9 @@ pub(crate) async fn run_server(
     // returning, so the sidecars are complete without anyone writing the
     // index from under a lock here. Roles without a compactor own a bare
     // persistence loop instead.
+    if let Some(rollups) = rollups {
+        rollups.shutdown(stop_timeout).await;
+    }
     if let Some(maintenance) = metrics_maintenance {
         maintenance.shutdown(stop_timeout).await;
     } else if let Some((shutdown_tx, task)) = metrics_persist {

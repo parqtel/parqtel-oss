@@ -6,6 +6,34 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 
+/// A floor under retention: blocks whose data ends at or after it are kept
+/// even when expired. Rollups use it so a source tier is never deleted before
+/// its successor tier durably covers it.
+#[derive(Debug, Clone)]
+pub struct RetentionHold(Arc<std::sync::atomic::AtomicI64>);
+
+impl RetentionHold {
+    /// A hold that keeps everything until the first [`Self::set`].
+    pub fn new() -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicI64::new(i64::MIN)))
+    }
+
+    /// Allows deleting blocks that end before `ns`.
+    pub fn set(&self, ns: i64) {
+        self.0.store(ns, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn floor(&self) -> i64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Default for RetentionHold {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Background task that deletes expired blocks.
 pub struct RetentionPolicy;
 
@@ -28,6 +56,7 @@ impl RetentionPolicy {
             interval_secs,
             shutdown,
             Arc::new(OwnershipRegistry::everything()),
+            None,
         )
         .await;
     }
@@ -40,6 +69,7 @@ impl RetentionPolicy {
         interval_secs: u64,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
         ownership: Arc<OwnershipRegistry>,
+        hold: Option<RetentionHold>,
     ) {
         let interval = Duration::from_secs(interval_secs.max(1));
         tracing::debug!(
@@ -58,8 +88,14 @@ impl RetentionPolicy {
                     }
                 }
             }
-            if let Err(e) =
-                Self::enforce_scoped(&index, &store, config.retention_days, &ownership).await
+            if let Err(e) = Self::enforce_scoped(
+                &index,
+                &store,
+                config.retention_days,
+                &ownership,
+                hold.as_ref(),
+            )
+            .await
             {
                 tracing::error!("Retention failed: {}", e);
             }
@@ -77,6 +113,7 @@ impl RetentionPolicy {
             store,
             retention_days,
             &OwnershipRegistry::everything(),
+            None,
         )
         .await
     }
@@ -86,6 +123,7 @@ impl RetentionPolicy {
         store: &BlockIndexStore,
         retention_days: u64,
         ownership: &OwnershipRegistry,
+        hold: Option<&RetentionHold>,
     ) -> Result<()> {
         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         let cutoff = now_ns - (retention_days as i64 * 24 * 3600 * 1_000_000_000);
@@ -96,7 +134,11 @@ impl RetentionPolicy {
             let idx = index.read().await;
             idx.blocks
                 .iter()
-                .filter(|b| b.end_timestamp_ns < cutoff && ownership.may_retire(&b.path))
+                .filter(|b| {
+                    b.end_timestamp_ns < cutoff
+                        && hold.is_none_or(|h| b.end_timestamp_ns < h.floor())
+                        && ownership.may_retire(&b.path)
+                })
                 .map(|b| b.path.clone())
                 .collect()
         };
