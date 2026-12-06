@@ -43,17 +43,18 @@ async function main() {
   };
   const qIn = () => `document.querySelector('#search-wrap input')`;
   const setQ = async (q) => {
-    const { result } = await send('Runtime.evaluate', {
-      expression: `(function(){return ${qIn()};})()`,
+    const found = await send('Runtime.evaluate', {
+      expression: qIn(),
       returnByValue: false,
     });
-    const r = await send('Runtime.callFunctionOn', {
-      objectId: result.objectId,
+    if (found.exceptionDetails || !found.result.objectId) throw new Error('search input not found');
+    const set = await send('Runtime.callFunctionOn', {
+      objectId: found.result.objectId,
       functionDeclaration: `function(q){this.value=q; this.dispatchEvent(new Event('input',{bubbles:true}));}`,
       arguments: [{ value: q }],
       returnByValue: true,
     });
-    if (r.result.subtype === 'error') throw new Error(r.result.description);
+    if (set.exceptionDetails) throw new Error(set.exceptionDetails.exception?.description || 'setQ failed');
     await sleep(100);
   };
   const preview = () => evalJS(`document.getElementById('bld-preview').textContent`);
