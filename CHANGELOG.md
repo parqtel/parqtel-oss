@@ -16,8 +16,8 @@ build cannot reach a registry or the release page.
 
 - route signals per writer, scope compaction and isolate alerts
 - leave bucket deletions to the compactor and withdraw expired merges
-- pass the builder test query to CDP as an argument, not spliced JS
-- fail the builder test when the query cannot be set
+- pass builder test query to CDP as data (CodeQL alert 4) (#103)
+- stop sizing label and panel buffers from request input
 
 #### Performance
 
