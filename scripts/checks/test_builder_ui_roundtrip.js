@@ -42,7 +42,21 @@ async function main() {
     await sleep(400);
   };
   const qIn = () => `document.querySelector('#search-wrap input')`;
-  const setQ = async (q) => { await evalJS(`(function(){const i=${qIn()}; i.value=${JSON.stringify(q)}; i.dispatchEvent(new Event('input',{bubbles:true}));})()`); await sleep(100); };
+  const setQ = async (q) => {
+    const found = await send('Runtime.evaluate', {
+      expression: qIn(),
+      returnByValue: false,
+    });
+    if (found.exceptionDetails || !found.result.objectId) throw new Error('search input not found');
+    const set = await send('Runtime.callFunctionOn', {
+      objectId: found.result.objectId,
+      functionDeclaration: `function(q){this.value=q; this.dispatchEvent(new Event('input',{bubbles:true}));}`,
+      arguments: [{ value: q }],
+      returnByValue: true,
+    });
+    if (set.exceptionDetails) throw new Error(set.exceptionDetails.exception?.description || 'setQ failed');
+    await sleep(100);
+  };
   const preview = () => evalJS(`document.getElementById('bld-preview').textContent`);
   const bldState = () => evalJS(`(function(){
     return JSON.stringify({
