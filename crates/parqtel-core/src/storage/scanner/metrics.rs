@@ -187,6 +187,10 @@ pub struct LimitedMetricScan {
     pub rows_considered: u64,
     /// Distinct matching fingerprints before the series limit.
     pub total_series: usize,
+    /// Every matching fingerprint, ascending: the series limit keeps a prefix.
+    /// Lets a caller that adds series from another source apply the limit to
+    /// the union.
+    pub matched_fingerprints: Vec<u64>,
     /// Counts every matched point in the visible timeline.
     pub volume: [u64; 60],
     /// Blocks this scan dispatched (at most the configured limit).
@@ -202,6 +206,7 @@ impl Default for LimitedMetricScan {
             points: Vec::new(),
             rows_considered: 0,
             total_series: 0,
+            matched_fingerprints: Vec::new(),
             volume: [0; 60],
             scanned_blocks: 0,
             truncated_blocks: 0,
@@ -269,8 +274,7 @@ fn limit_full_scan(
     let total_series = fingerprints.len();
     let mut ordered: Vec<_> = fingerprints.drain().collect();
     ordered.sort_unstable();
-    ordered.truncate(summary.max_series);
-    let kept: HashSet<_> = ordered.into_iter().collect();
+    let kept: HashSet<_> = ordered.iter().take(summary.max_series).copied().collect();
     let mut volume = [0; 60];
     let points = scan
         .points
@@ -290,6 +294,7 @@ fn limit_full_scan(
         points,
         rows_considered: scan.rows_considered + buffered_rows,
         total_series,
+        matched_fingerprints: ordered,
         volume,
         scanned_blocks: summary.scanned_blocks,
         truncated_blocks: summary.truncated_blocks,
@@ -532,10 +537,13 @@ impl Scanner {
                 .map(|point| point.labels.fingerprint()),
         );
         let total_series = fingerprints.len();
-        let mut kept: Vec<_> = fingerprints.into_iter().collect();
-        kept.sort_unstable();
-        kept.truncate(max_series);
-        let kept: HashSet<_> = kept.into_iter().collect();
+        let mut matched_fingerprints: Vec<_> = fingerprints.into_iter().collect();
+        matched_fingerprints.sort_unstable();
+        let kept: HashSet<_> = matched_fingerprints
+            .iter()
+            .take(max_series)
+            .copied()
+            .collect();
 
         let mut block_points: Vec<Vec<DataPoint>> = (0..plans.len()).map(|_| Vec::new()).collect();
         let mut rows_considered = buffered_rows;
@@ -683,6 +691,7 @@ impl Scanner {
             points,
             rows_considered,
             total_series,
+            matched_fingerprints,
             volume,
             scanned_blocks,
             truncated_blocks,

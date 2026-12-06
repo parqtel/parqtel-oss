@@ -161,12 +161,6 @@ impl QueryPlan {
                 ));
             }
         }
-        let thirty_days_ns = 30 * 24 * 3600 * 1_000_000_000i64;
-        if end_ns - start_ns > thirty_days_ns {
-            return Err(Error::Validation(
-                "Time range cannot span more than 30 days".into(),
-            ));
-        }
         if let Some(q) = quantile {
             if q <= 0.0 || q >= 1.0 {
                 return Err(Error::Validation(
@@ -212,18 +206,6 @@ mod tests {
             100,
             200,
             Some(0),
-            100,
-            100,
-            None,
-            None
-        )
-        .is_err());
-        assert!(QueryPlan::new(
-            "test".into(),
-            vec![],
-            0,
-            40 * 24 * 3600 * 1_000_000_000,
-            None,
             100,
             100,
             None,

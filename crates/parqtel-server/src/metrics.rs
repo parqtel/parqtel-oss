@@ -578,16 +578,26 @@ impl ServerMetrics {
         out.push_str("# TYPE parqtel_rollup_backlog_age_seconds gauge\n");
         out.push_str("# HELP parqtel_rollup_bytes Bytes of rollup blocks on disk, by tier\n");
         out.push_str("# TYPE parqtel_rollup_bytes gauge\n");
+        out.push_str("# HELP parqtel_rollup_queries_total Queries that read a rollup tier\n");
+        out.push_str("# TYPE parqtel_rollup_queries_total counter\n");
+        out.push_str(
+            "# HELP parqtel_rollup_rows_read_total Bucket rows read by queries, by tier\n",
+        );
+        out.push_str("# TYPE parqtel_rollup_rows_read_total counter\n");
         for (i, tier) in parqtel_core::storage::Tier::NAMES.iter().enumerate() {
             out.push_str(&format!(
                 "parqtel_rollup_windows_built_total{{tier=\"{tier}\"}} {}\n\
                  parqtel_rollup_deferred_total{{tier=\"{tier}\"}} {}\n\
                  parqtel_rollup_backlog_age_seconds{{tier=\"{tier}\"}} {}\n\
-                 parqtel_rollup_bytes{{tier=\"{tier}\"}} {}\n",
+                 parqtel_rollup_bytes{{tier=\"{tier}\"}} {}\n\
+                 parqtel_rollup_queries_total{{tier=\"{tier}\"}} {}\n\
+                 parqtel_rollup_rows_read_total{{tier=\"{tier}\"}} {}\n",
                 rollups.windows_built[i],
                 rollups.windows_deferred[i],
                 rollups.backlog_age_secs[i],
-                rollups.bytes[i]
+                rollups.bytes[i],
+                rollups.queries[i],
+                rollups.rows_read[i]
             ));
         }
         out.push_str("# HELP parqtel_scan_rows_considered_total Metric rows read from blocks\n");

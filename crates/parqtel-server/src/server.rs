@@ -296,6 +296,40 @@ pub(crate) async fn run_server(
         contention.clone(),
     );
 
+    let persist_interval_secs = config.server.index_persist_interval_secs;
+    // Rollups need every raw block of the node and a local disk to hold the
+    // tiers. Sharded roles and object storage key blocks by filename in a shared
+    // catalog that knows nothing of tiers, so they run without rollups.
+    let rollups_supported =
+        role == parqtel_core::config::NodeRole::All && !config.object_store.enabled;
+    if config.rollup.enabled && !rollups_supported {
+        tracing::warn!(
+            role = %role,
+            object_store = config.object_store.enabled,
+            "rollup.enabled is ignored: rollups run only with role \"all\" and local storage"
+        );
+    }
+    let raw_hold =
+        (config.rollup.enabled && rollups_supported).then(parqtel_core::RetentionHold::new);
+    let rollups = match raw_hold.clone() {
+        Some(hold) => match parqtel_core::start_rollups(
+            &config.storage.data_dir,
+            index.clone(),
+            hold,
+            config.storage.clone(),
+            config.rollup.clone(),
+            persist_interval_secs,
+        ) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                // The hold stays at its initial floor, so raw retention keeps
+                // everything rather than deleting what no rollup covers.
+                tracing::error!("rollups disabled, could not open the tiers: {e}");
+                None
+            }
+        },
+        None => None,
+    };
     let mut query_executor = QueryExecutor::with_trace_index(
         index.clone(),
         log_index.clone(),
@@ -306,6 +340,10 @@ pub(crate) async fn run_server(
     .with_query_lookback(config.query.lookback_delta_ns)
     .with_result_limits(config.query.max_series, config.query.max_samples_per_series)
     .with_max_raw_samples(config.query.max_raw_samples);
+    if let Some(rollups) = &rollups {
+        let (five_minute, one_hour) = rollups.service().tiers();
+        query_executor = query_executor.with_rollups(five_minute, one_hour);
+    }
     if !role.runs_ingest() {
         if config.query.writer_endpoints.is_empty() {
             tracing::warn!(
@@ -328,21 +366,6 @@ pub(crate) async fn run_server(
     }
 
     let retention_interval_secs = config.server.retention_interval_secs;
-    let persist_interval_secs = config.server.index_persist_interval_secs;
-    // Rollups need every raw block of the node and a local disk to hold the
-    // tiers. Sharded roles and object storage key blocks by filename in a shared
-    // catalog that knows nothing of tiers, so they run without rollups.
-    let rollups_supported =
-        role == parqtel_core::config::NodeRole::All && !config.object_store.enabled;
-    if config.rollup.enabled && !rollups_supported {
-        tracing::warn!(
-            role = %role,
-            object_store = config.object_store.enabled,
-            "rollup.enabled is ignored: rollups run only with role \"all\" and local storage"
-        );
-    }
-    let raw_hold =
-        (config.rollup.enabled && rollups_supported).then(parqtel_core::RetentionHold::new);
     let metrics_maintenance = if role.runs_compaction() {
         Some(start_maintenance_owned(
             index.clone(),
@@ -355,25 +378,6 @@ pub(crate) async fn run_server(
         ))
     } else {
         None
-    };
-    let rollups = match raw_hold {
-        Some(hold) => match parqtel_core::start_rollups(
-            &config.storage.data_dir,
-            index.clone(),
-            hold,
-            config.storage.clone(),
-            config.rollup.clone(),
-            persist_interval_secs,
-        ) {
-            Ok(handle) => Some(handle),
-            Err(e) => {
-                // The hold stays at its initial floor, so raw retention keeps
-                // everything rather than deleting what no rollup covers.
-                tracing::error!("rollups disabled, could not open the tiers: {e}");
-                None
-            }
-        },
-        None => None,
     };
     let logs_maintenance = if role.runs_compaction() {
         Some(start_maintenance_owned(

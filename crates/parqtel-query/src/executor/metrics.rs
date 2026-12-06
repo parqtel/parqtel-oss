@@ -2,7 +2,7 @@
 
 use super::series::{
     apply_post_processing, build_limited_series_data, collect_metric_refs,
-    evaluate_steps_to_series, max_range_ns, series_filter, series_selector, v_to_f64,
+    evaluate_steps_to_series, max_range_ns, metric_usage, series_filter, series_selector, v_to_f64,
 };
 use super::QueryExecutor;
 use crate::models::{QueryResult, Sample, TimeSeries};
@@ -45,6 +45,12 @@ impl QueryExecutor {
         // Native-histogram channel: OTLP explicit-bucket samples kept in
         // structured form for the histogram_* function family.
         let mut hist_data: crate::ast::HistData = Default::default();
+        // History older than the raw blocks, served from rollup tiers.
+        let mut rolled: crate::ast::RollupData = Default::default();
+        let mut warnings: Vec<String> = Vec::new();
+        let usages = metric_usage(expr);
+        // Widest rollup bucket any metric needed; a finer step is widened to it.
+        let mut min_step = 0i64;
         let mut points_scanned: u64 = 0;
         let mut total_series = 0usize;
         let mut scanned_blocks = 0usize;
@@ -74,6 +80,27 @@ impl QueryExecutor {
                 // the scan, so rows of series that cannot match never become
                 // points. The service matcher additionally prunes row groups.
                 let filter = series_filter(matchers, name);
+                // Time before the oldest raw block comes from rollups, if any.
+                let plan = self
+                    .plan_rollup(
+                        name,
+                        usages.get(name).copied().unwrap_or_default(),
+                        filter.clone(),
+                        scan_start,
+                        end_ns,
+                        self.max_raw_samples.saturating_sub(raw_read),
+                    )
+                    .await?;
+                if let Some(plan) = &plan {
+                    min_step = min_step.max(plan.max_width_ns);
+                    raw_read += plan.rows;
+                    warnings.push(format!(
+                        "{name}: history before {} is served from {} rollups; range-function \
+                         windows are approximate to half a bucket at their edges",
+                        plan.frontier / 1_000_000_000,
+                        plan.tiers.join("+")
+                    ));
+                }
                 // Buffer
                 let (mut buffered, mut buffered_rows) = self
                     .buffer
@@ -106,6 +133,7 @@ impl QueryExecutor {
 
                 // Grouping and value conversion run on the blocking pool.
                 let (total, volume) = (scan.total_series, scan.volume);
+                let matched = scan.matched_fingerprints;
                 let built = tokio::task::spawn_blocking(move || {
                     build_limited_series_data(scan.points, total, volume)
                 })
@@ -113,11 +141,55 @@ impl QueryExecutor {
                 .map_err(|e| {
                     parqtel_core::Error::Internal(format!("series grouping task panicked: {e}"))
                 })?;
-                total_series += built.total_series;
+                let mut numeric = built.numeric;
+                let mut metric_total = built.total_series;
+                let mut buckets: Option<(i64, Vec<Vec<crate::ast::RolledBucket>>)> = None;
+                if let Some(plan) = plan {
+                    // Raw samples before the seam are inside the buckets already.
+                    for (_, points) in numeric.iter_mut() {
+                        points.retain(|(t, _)| *t >= plan.seam);
+                    }
+                    // One series limit over raw and rolled series together, by
+                    // the same ascending-fingerprint rule the scan applies.
+                    let mut fps = matched;
+                    fps.extend(plan.series.iter().map(|(l, _)| l.fingerprint()));
+                    fps.sort_unstable();
+                    fps.dedup();
+                    metric_total = fps.len();
+                    let keep: std::collections::HashSet<u64> =
+                        fps.into_iter().take(self.max_series).collect();
+                    numeric.retain(|(l, _)| keep.contains(&l.fingerprint()));
+                    let mut by_fp: std::collections::HashMap<u64, Vec<crate::ast::RolledBucket>> =
+                        Default::default();
+                    for (labels, series_buckets) in plan.series {
+                        let fp = labels.fingerprint();
+                        if !keep.contains(&fp) {
+                            continue;
+                        }
+                        if !numeric.iter().any(|(l, _)| l.fingerprint() == fp) {
+                            numeric.push((crate::ast::shared_labels(labels), Vec::new()));
+                        }
+                        by_fp.insert(fp, series_buckets);
+                    }
+                    numeric.sort_by_key(|(l, _)| l.fingerprint());
+                    let aligned = numeric
+                        .iter()
+                        .map(|(l, _)| by_fp.remove(&l.fingerprint()).unwrap_or_default())
+                        .collect();
+                    buckets = Some((plan.seam, aligned));
+                }
+                total_series += metric_total;
                 for (acc, b) in volume_summary.iter_mut().zip(built.volume) {
                     *acc += b;
                 }
-                data.entry(name.clone()).or_default().extend(built.numeric);
+                let slot = data.entry(name.clone()).or_default();
+                if let Some((seam, aligned)) = buckets {
+                    let r = rolled.entry(name.clone()).or_default();
+                    r.seam_ns = seam;
+                    r.buckets.resize(slot.len(), Vec::new());
+                    r.buckets.extend(aligned);
+                }
+                slot.extend(numeric);
                 hist_data
                     .entry(name.clone())
                     .or_default()
@@ -125,12 +197,30 @@ impl QueryExecutor {
             }
         } // refs non-empty
 
+        // Keep every rolled metric's buckets parallel to its series.
+        for (name, r) in rolled.iter_mut() {
+            r.buckets
+                .resize(data.get(name).map_or(0, Vec::len), Vec::new());
+        }
+
         // Evaluate per step, on the blocking pool. Everything above this line
         // is I/O (block scan, buffer scan); everything in
         // `evaluate_steps_to_series` is pure CPU with no await point, so
         // running it inline parks a tokio worker for its whole duration and
         // stalls every other request multiplexed onto it.
-        let step = step_ns.unwrap_or((end_ns - start_ns).max(1));
+        let step = match step_ns {
+            Some(requested) if requested < min_step => {
+                warnings.push(format!(
+                    "step widened from {}s to {}s: history before the raw data is only available \
+                     at that resolution",
+                    requested / 1_000_000_000,
+                    min_step / 1_000_000_000
+                ));
+                min_step
+            }
+            Some(requested) => requested,
+            None => (end_ns - start_ns).max(1),
+        };
         // The AST is cloned so the closure can be 'static. An expression is a
         // few dozen nodes, against a CPU cost orders of magnitude larger.
         let eval_expr = expr.clone();
@@ -140,10 +230,9 @@ impl QueryExecutor {
                 &eval_expr,
                 &data,
                 &hist_data,
+                &rolled,
                 lookback_ns,
-                start_ns,
-                end_ns,
-                step,
+                (start_ns, end_ns, step),
             )
         })
         .await
@@ -166,6 +255,7 @@ impl QueryExecutor {
             volume_summary,
             scanned_blocks,
             truncated_blocks,
+            warnings,
         })
     }
 
@@ -297,6 +387,7 @@ impl QueryExecutor {
             volume_summary,
             scanned_blocks,
             truncated_blocks,
+            warnings: Vec::new(),
         })
     }
 }

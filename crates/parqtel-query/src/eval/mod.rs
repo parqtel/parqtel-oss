@@ -14,6 +14,7 @@
 
 use crate::ast::*;
 use parqtel_core::{Error, LabelSet, Result};
+pub(crate) use range_fn::ROLLUP_FNS;
 
 mod aggregation;
 mod binary;
@@ -30,6 +31,8 @@ pub struct Evaluator<'a> {
     hist_data: Option<&'a crate::ast::HistData>,
     /// Instant-selector lookback (Prometheus lookback-delta; 5m default).
     lookback_ns: i64,
+    /// Rollup buckets parallel to `data`, for metrics read from rollup tiers.
+    rolled: Option<&'a crate::ast::RollupData>,
     /// Group label sets for aggregations, keyed by the grouping fingerprint.
     ///
     /// The *values* of an aggregation group change every step but its *labels*
@@ -48,6 +51,7 @@ impl<'a> Evaluator<'a> {
         Self {
             data,
             hist_data: None,
+            rolled: None,
             group_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             lookback_ns: 5 * 60 * 1_000_000_000,
         }
@@ -58,9 +62,17 @@ impl<'a> Evaluator<'a> {
         Self {
             data,
             hist_data: None,
+            rolled: None,
             group_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             lookback_ns: lookback_ns.max(1),
         }
+    }
+
+    /// Attach rollup buckets for metrics whose older history comes from rollup
+    /// tiers. See [`crate::ast::RollupData`].
+    pub fn with_rolled(mut self, rolled: &'a crate::ast::RollupData) -> Self {
+        self.rolled = Some(rolled);
+        self
     }
 
     /// Attach native-histogram samples (explicit-bucket form) for the

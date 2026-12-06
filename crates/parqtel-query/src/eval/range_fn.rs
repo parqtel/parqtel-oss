@@ -269,7 +269,116 @@ fn linear_regression(vals: &[(i64, f64)]) -> (f64, f64) {
     )
 }
 
+/// Range functions a rollup bucket can answer exactly: they only need the
+/// count, sum, extremes, first/last sample and counter increase of a window.
+pub const ROLLUP_FNS: [&str; 10] = [
+    "sum_over_time",
+    "count_over_time",
+    "avg_over_time",
+    "min_over_time",
+    "max_over_time",
+    "last_over_time",
+    "present_over_time",
+    "rate",
+    "increase",
+    "delta",
+];
+
+/// The window function applied to the merged aggregate of a window, mirroring
+/// [`apply_range_fn`] sample for sample.
+fn apply_bucket_fn(name: &str, m: &parqtel_core::storage::rollup::Bucket) -> Option<f64> {
+    let span_secs = (m.last_ts - m.first_ts) as f64 / 1e9;
+    let v = match name {
+        "sum_over_time" => m.sum,
+        "count_over_time" => m.count as f64,
+        "avg_over_time" => m.sum / m.count as f64,
+        "min_over_time" => m.min,
+        "max_over_time" => m.max,
+        "last_over_time" => m.last,
+        "present_over_time" => 1.0,
+        "rate" | "increase" => {
+            if m.count < 2 || span_secs <= 0.0 {
+                return None;
+            }
+            if name == "rate" {
+                m.increase / span_secs
+            } else {
+                m.increase
+            }
+        }
+        "delta" => {
+            if m.count < 2 {
+                return None;
+            }
+            m.last - m.first
+        }
+        _ => return None,
+    };
+    (!v.is_nan()).then_some(v)
+}
+
 impl<'a> Evaluator<'a> {
+    /// Range function over a series whose older history is rollup buckets.
+    ///
+    /// A window `(end - range, end]` takes every bucket whose **midpoint** lies
+    /// inside it, plus the raw samples inside it, and merges them exactly. A
+    /// window aligned to bucket boundaries therefore gives the raw answer; an
+    /// unaligned one moves each edge by at most half a bucket, so extensive
+    /// results (sum, count, increase) are off by less than one bucket's worth
+    /// of data.
+    fn eval_rolled_range_fn(
+        &self,
+        name: &str,
+        metric: &str,
+        sel: &SelectorExpr,
+        range_expr: &RangeExpr,
+        ctx: EvalContext,
+        rolled: &crate::ast::RollupData,
+    ) -> Result<InstantVector> {
+        use parqtel_core::storage::rollup::{merge_buckets, Bucket};
+        if !ROLLUP_FNS.contains(&name) {
+            return Err(Error::Validation(format!(
+                "{name}() cannot be computed from rollups"
+            )));
+        }
+        let (Some(series), Some(all_buckets)) = (
+            self.data.get(metric),
+            rolled.get(metric).map(|r| &r.buckets),
+        ) else {
+            return Ok(InstantVector::default());
+        };
+        if series.len() != all_buckets.len() {
+            return Err(Error::Internal(
+                "rollup buckets are not parallel to the series data".into(),
+            ));
+        }
+        let window_end = ctx.ts_ns - ctx.offset_ns;
+        let window_start = window_end - range_expr.range_ns;
+        let mut out = Vec::new();
+        for ((labels, points), buckets) in series.iter().zip(all_buckets) {
+            if !crate::matcher::evaluate_matchers(&sel.matchers, labels, metric) {
+                continue;
+            }
+            let lo = points.partition_point(|(t, _)| *t < window_start);
+            let hi = points.partition_point(|(t, _)| *t <= window_end);
+            let mid = |b: &RolledBucket| b.bucket.ts + b.width_ns / 2;
+            let first = buckets.partition_point(|b| mid(b) <= window_start);
+            let last = buckets.partition_point(|b| mid(b) <= window_end);
+            let mut parts: Vec<Bucket> = buckets[first..last].iter().map(|b| b.bucket).collect();
+            if hi > lo {
+                parts.extend(Bucket::from_samples(0, &points[lo..hi]));
+            }
+            parts.sort_by_key(|b| b.first_ts);
+            let Some(merged) = merge_buckets(0, &parts) else {
+                continue;
+            };
+            if let Some(v) = apply_bucket_fn(name, &merged) {
+                out.push((labels.clone(), v));
+            }
+        }
+        Ok(InstantVector { series: out })
+    }
+
     pub(super) fn eval_range_fn(
         &self,
         name: &str,
@@ -277,6 +386,15 @@ impl<'a> Evaluator<'a> {
         call: &CallExpr,
         ctx: EvalContext,
     ) -> Result<InstantVector> {
+        if let (Some(rolled), Expr::Selector(sel)) = (self.rolled, &*range_expr.expr) {
+            if let Some(metric) = sel
+                .metric_name
+                .as_deref()
+                .filter(|m| rolled.contains_key(*m))
+            {
+                return self.eval_rolled_range_fn(name, metric, sel, range_expr, ctx, rolled);
+            }
+        }
         let windows = self.eval_range_windows(range_expr, ctx)?;
 
         // absent_over_time: emits 1 (with the selector's equality labels)

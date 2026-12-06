@@ -31,7 +31,7 @@ use crate::storage::block_file::{sync_parent_dir, BlockFileWriter};
 use crate::storage::index::{BlockIndex, BlockIndexStore};
 use crate::storage::persist::run_index_persist_loop;
 use crate::storage::retention::{RetentionHold, RetentionPolicy};
-use crate::storage::scanner::RowBudget;
+use crate::storage::scanner::{RowBudget, SeriesFilter};
 use crate::storage::series_index::{
     SeriesSelector, SeriesTable, SeriesTableBuilder, SERIES_INDEX_FOOTER_KEY,
 };
@@ -297,11 +297,12 @@ pub fn read_rollup_info(path: &Path) -> Result<RollupInfo> {
     serde_json::from_str(text).map_err(Error::Serde)
 }
 
-/// Reads every series of `metric` from a rollup block, charging the buckets to
-/// `budget`.
+/// Reads the series of `metric` that `keep` accepts from a rollup block,
+/// charging only the buckets it returns to `budget`.
 pub fn read_rollup_metric(
     path: &Path,
     metric: &str,
+    keep: Option<&SeriesFilter>,
     budget: &RowBudget,
 ) -> Result<Vec<RollupSeries>> {
     let file = crate::storage::block_store::open(path)?;
@@ -321,36 +322,44 @@ pub fn read_rollup_metric(
         let Some(run) = table.metric_run(i) else {
             continue;
         };
-        if run.metric_name == metric {
-            for s in run.first_series..run.first_series + run.series_count {
-                entries.push(table.series_entry(s)?);
+        if run.metric_name != metric {
+            continue;
+        }
+        for s in run.first_series..run.first_series + run.series_count {
+            let entry = table.series_entry(s)?;
+            if keep.is_none_or(|f| f(&entry.labels)) {
+                entries.push(entry);
             }
         }
     }
-    let Some(first) = entries.first() else {
+    if entries.is_empty() {
         return Ok(Vec::new());
-    };
-    let from = first.start;
-    let total: u64 = entries.iter().map(|e| u64::from(e.rows)).sum();
-    if entries
-        .windows(2)
-        .any(|w| w[0].start + u64::from(w[0].rows) != w[1].start)
-        || from + total > file_rows
-    {
-        return Err(Error::Internal(
-            "rollup series table is not contiguous".into(),
-        ));
+    }
+    // Row runs of the kept series, ascending, merged where adjacent.
+    let mut selectors: Vec<RowSelector> = Vec::new();
+    let mut pos = 0u64;
+    let mut total = 0u64;
+    for e in &entries {
+        let rows = u64::from(e.rows);
+        if e.start < pos || e.start + rows > file_rows {
+            return Err(Error::Internal(
+                "rollup series table rows are out of order or out of range".into(),
+            ));
+        }
+        if e.start > pos {
+            selectors.push(RowSelector::skip((e.start - pos) as usize));
+        }
+        match selectors.last_mut() {
+            Some(last) if !last.skip && e.start == pos => last.row_count += rows as usize,
+            _ => selectors.push(RowSelector::select(rows as usize)),
+        }
+        pos = e.start + rows;
+        total += rows;
+    }
+    if file_rows > pos {
+        selectors.push(RowSelector::skip((file_rows - pos) as usize));
     }
     budget.take(total as usize)?;
-
-    let mut selectors = Vec::new();
-    if from > 0 {
-        selectors.push(RowSelector::skip(from as usize));
-    }
-    selectors.push(RowSelector::select(total as usize));
-    if file_rows > from + total {
-        selectors.push(RowSelector::skip((file_rows - from - total) as usize));
-    }
     let reader = builder
         .with_row_selection(RowSelection::from(selectors))
         .with_batch_size(8192)
@@ -412,6 +421,81 @@ pub fn read_rollup_metric(
             }
         })
         .collect())
+}
+
+/// What reading one tier for some time segments found.
+#[derive(Debug, Default)]
+pub struct TierRead {
+    /// Series of the metric, one per fingerprint, buckets in time order.
+    pub series: Vec<RollupSeries>,
+    /// Windows `[start, end)` whose block summarises the metric. A window with
+    /// no rows is covered too: the metric had no data there.
+    pub covered: Vec<(i64, i64)>,
+    /// Windows whose block holds data of the metric that it did not summarise
+    /// (complex values, or over the build budget). Raw data is the only source.
+    pub skipped: Vec<(i64, i64)>,
+    /// Bucket rows read.
+    pub rows_read: u64,
+}
+
+fn overlaps(window: (i64, i64), segments: &[(i64, i64)]) -> bool {
+    segments.iter().any(|s| window.0 < s.1 && s.0 < window.1)
+}
+
+/// Reads `metric` from the blocks of one tier that overlap `segments`
+/// (half-open `[start, end)` ranges). Only buckets that start inside a segment
+/// are kept, so segments aligned to the tier's bucket width never split one.
+/// `blocks` must come from the tier's own index.
+pub fn read_tier(
+    blocks: &[BlockMetadata],
+    metric: &str,
+    segments: &[(i64, i64)],
+    keep: Option<&SeriesFilter>,
+    budget: &RowBudget,
+) -> Result<TierRead> {
+    let mut out = TierRead::default();
+    let mut by_series: BTreeMap<u64, RollupSeries> = BTreeMap::new();
+    for block in blocks {
+        let window = (block.start_timestamp_ns, block.end_timestamp_ns + 1);
+        if !overlaps(window, segments) {
+            continue;
+        }
+        if !block.metric_names.contains(metric) {
+            // Either the window had no data of the metric, or it was skipped.
+            if read_rollup_info(&block.path)?
+                .skipped
+                .iter()
+                .any(|m| m == metric)
+            {
+                out.skipped.push(window);
+            } else {
+                out.covered.push(window);
+            }
+            continue;
+        }
+        out.covered.push(window);
+        for mut s in read_rollup_metric(&block.path, metric, keep, budget)? {
+            out.rows_read += s.buckets.len() as u64;
+            s.buckets
+                .retain(|b| segments.iter().any(|seg| b.ts >= seg.0 && b.ts < seg.1));
+            match by_series.entry(s.labels.fingerprint()) {
+                std::collections::btree_map::Entry::Occupied(mut e) => {
+                    e.get_mut().buckets.extend(s.buckets)
+                }
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(s);
+                }
+            }
+        }
+    }
+    out.series = by_series
+        .into_values()
+        .map(|mut s| {
+            s.buckets.sort_by_key(|b| b.first_ts);
+            s
+        })
+        .collect();
+    Ok(out)
 }
 
 struct SeriesOut {
@@ -615,7 +699,7 @@ fn merge_rollup_metric(
     let mut by_series: BTreeMap<u64, (LabelSet, Vec<Bucket>)> = BTreeMap::new();
     let mut kind = String::new();
     for block in blocks {
-        let series = match read_rollup_metric(&block.path, metric, &budget) {
+        let series = match read_rollup_metric(&block.path, metric, None, &budget) {
             Ok(s) => s,
             Err(Error::Validation(_)) => return Ok(None),
             Err(e) => return Err(e),
@@ -749,6 +833,8 @@ struct Counters {
     deferred: [AtomicU64; 2],
     backlog_age_secs: [AtomicU64; 2],
     bytes: [AtomicU64; 2],
+    queries: [AtomicU64; 2],
+    rows_read: [AtomicU64; 2],
 }
 
 static COUNTERS: Counters = Counters {
@@ -756,7 +842,15 @@ static COUNTERS: Counters = Counters {
     deferred: [AtomicU64::new(0), AtomicU64::new(0)],
     backlog_age_secs: [AtomicU64::new(0), AtomicU64::new(0)],
     bytes: [AtomicU64::new(0), AtomicU64::new(0)],
+    queries: [AtomicU64::new(0), AtomicU64::new(0)],
+    rows_read: [AtomicU64::new(0), AtomicU64::new(0)],
 };
+
+/// Records that a query read `rows` buckets from `tier`.
+pub fn record_rollup_read(tier: Tier, rows: u64) {
+    COUNTERS.queries[tier.index()].fetch_add(1, Ordering::Relaxed);
+    COUNTERS.rows_read[tier.index()].fetch_add(rows, Ordering::Relaxed);
+}
 
 /// Rollup counters by tier (`Tier::NAMES` order).
 #[derive(Debug, Clone, Copy, Default)]
@@ -766,6 +860,10 @@ pub struct RollupMetricsSnapshot {
     /// Age of the oldest settled window that is not built yet.
     pub backlog_age_secs: [u64; 2],
     pub bytes: [u64; 2],
+    /// Queries that read the tier.
+    pub queries: [u64; 2],
+    /// Bucket rows those queries read.
+    pub rows_read: [u64; 2],
 }
 
 pub fn rollup_metrics_snapshot() -> RollupMetricsSnapshot {
@@ -775,6 +873,8 @@ pub fn rollup_metrics_snapshot() -> RollupMetricsSnapshot {
         windows_deferred: load(&COUNTERS.deferred),
         backlog_age_secs: load(&COUNTERS.backlog_age_secs),
         bytes: load(&COUNTERS.bytes),
+        queries: load(&COUNTERS.queries),
+        rows_read: load(&COUNTERS.rows_read),
     }
 }
 

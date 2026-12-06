@@ -320,7 +320,7 @@ cpu_usage > bool 80
 
 | Constraint | Value |
 |-----------|-------|
-| Max time range | 30 days (enforced on the legacy single-selector path) |
+| Time range | Raw samples cover `storage.retention_days`; with `[rollup]` enabled, queries reach back to `rollup.retention_1h_days` (see [Querying past raw retention](#querying-past-raw-retention)) |
 | Max series returned | 1000 — configurable via `query.max_series` |
 | Max samples per series | 10000 — configurable via `query.max_samples_per_series` |
 | `histogram_quantile` φ | `0 < φ < 1` on the legacy path; `quantile_over_time` accepts `0 <= φ <= 1` |
@@ -343,3 +343,22 @@ cpu_usage > bool 80
 - **Newer Prometheus functions** such as `limitk`, `limit_ratio`, `first_over_time` and the `ts_of_*_over_time` family return an `unknown function` or `unsupported range function` error.
 
 Implemented: binary operators with `on()`/`ignoring()`/`group_left()`/`group_right()` matching and `bool`, the `_over_time` family, `predict_linear`, `deriv`, `idelta`, `absent`, `changes`, `resets`, the date function family, subqueries inside range functions, `label_replace`, `label_join` and the native-histogram functions.
+
+## Querying past raw retention
+
+With `[rollup]` enabled, range queries that start before the oldest raw block read
+5-minute buckets (up to `rollup.retention_5m_days` old) and 1-hour buckets
+(older, up to `rollup.retention_1h_days`), then continue on raw samples.
+
+- Functions answered from buckets: `sum_over_time`, `count_over_time`,
+  `avg_over_time`, `min_over_time`, `max_over_time`, `last_over_time`,
+  `present_over_time`, `rate`, `increase`, `delta`, and plain instant selectors.
+  Any other function over expired history fails with a message naming the
+  function. Subqueries and histograms are not rolled up.
+- The step is widened to the bucket width (300 s or 3600 s) when finer, and the
+  response `warnings` says so.
+- A window whose edges fall on bucket boundaries gives the raw answer exactly.
+  Otherwise each edge moves by at most half a bucket, and `warnings` notes the
+  approximation.
+- Instant selectors show the last sample a bucket keeps (its first or last), so
+  a series with a gap inside one bucket may look stale there.

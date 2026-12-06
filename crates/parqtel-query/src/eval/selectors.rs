@@ -5,6 +5,24 @@ use crate::ast::*;
 use crate::matcher::evaluate_matchers;
 use parqtel_core::{Error, Result};
 
+/// The newest sample a series' rollup buckets can show at or before `at`, with
+/// the width of its bucket: a bucket keeps only its first and last sample.
+fn rolled_sample_at(buckets: &[RolledBucket], at: i64) -> Option<(i64, f64, i64)> {
+    let mut idx = buckets.partition_point(|b| b.bucket.ts <= at);
+    while idx > 0 {
+        let b = &buckets[idx - 1];
+        if b.bucket.first_ts <= at {
+            return Some(if b.bucket.last_ts <= at {
+                (b.bucket.last_ts, b.bucket.last, b.width_ns)
+            } else {
+                (b.bucket.first_ts, b.bucket.first, b.width_ns)
+            });
+        }
+        idx -= 1;
+    }
+    None
+}
+
 impl<'a> Evaluator<'a> {
     pub(super) fn eval_selector(
         &self,
@@ -19,21 +37,32 @@ impl<'a> Evaluator<'a> {
             return Ok(InstantVector::default());
         };
         let lookback = ctx.range_ns.max(self.lookback_ns);
-        for (labels, points) in series {
+        let rolled = self.rolled.and_then(|r| r.get(name));
+        for (i, (labels, points)) in series.iter().enumerate() {
             if !evaluate_matchers(&sel.matchers, labels, name) {
                 continue;
             }
             // Instant selector: last sample within lookback ending at ts.
             let shifted = ctx.ts_ns - ctx.offset_ns;
             let idx = points.partition_point(|(t, _)| *t <= shifted);
-            if idx == 0 {
-                continue;
+            let mut best =
+                (idx > 0 && points[idx - 1].0 >= shifted - lookback).then(|| points[idx - 1]);
+            // Rolled history, consulted only before the seam: from there on raw
+            // samples are the truth and a stale series stays stale. A bucket
+            // keeps only its first and last sample, so before the seam the
+            // staleness limit is widened to the bucket width.
+            if let Some(r) = rolled.filter(|r| shifted < r.seam_ns) {
+                if let Some((t, v, width)) =
+                    r.buckets.get(i).and_then(|b| rolled_sample_at(b, shifted))
+                {
+                    if t >= shifted - lookback.max(width) && best.is_none_or(|b| t > b.0) {
+                        best = Some((t, v));
+                    }
+                }
             }
-            let (t, v) = points[idx - 1];
-            if t < shifted - lookback {
-                continue;
+            if let Some((_, v)) = best {
+                out.push((labels.clone(), v));
             }
-            out.push((labels.clone(), v));
         }
         Ok(InstantVector { series: out })
     }
