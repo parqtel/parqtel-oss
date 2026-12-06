@@ -878,6 +878,29 @@ async fn test_prometheus_list_handlers() {
 }
 
 #[tokio::test]
+async fn test_correlate_rejects_oversized_anchor_labels() {
+    let app = setup_test_app().await;
+    let labels = format!("{{\"k\":\"{}\"}}", "x".repeat(8192));
+    let uri = format!("/v1/correlate?anchor_signal=metric&anchor_timestamp_ns=1000&anchor_labels={}&target_signal=log",
+                      urlencoding::encode(&labels));
+    let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn test_saved_search_rejects_malformed_body() {
+    let app = setup_test_app().await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/saved_searches")
+        .header("content-type", "application/json")
+        .body(Body::from("{not json"))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
+#[tokio::test]
 async fn test_correlate_handler() {
     let app = setup_test_app().await;
     let labels = serde_json::json!({"service_name": "test"}).to_string();

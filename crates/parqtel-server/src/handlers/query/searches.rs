@@ -21,11 +21,13 @@ pub async fn list_saved_searches(State(state): State<AppState>) -> Response {
 
 pub async fn create_saved_search(
     State(state): State<AppState>,
-    axum::Json(search): axum::Json<serde_json::Value>,
+    body: Result<
+        axum::Json<crate::saved_searches::SavedSearch>,
+        axum::extract::rejection::JsonRejection,
+    >,
 ) -> Response {
-    let parsed: Result<crate::saved_searches::SavedSearch, _> = serde_json::from_value(search);
-    match parsed {
-        Ok(s) => match state.inner.saved_searches.create(s).await {
+    match body {
+        Ok(axum::Json(s)) => match state.inner.saved_searches.create(s).await {
             Ok(created) => (
                 StatusCode::OK,
                 Json(json!({ "status": "success", "data": created })),
