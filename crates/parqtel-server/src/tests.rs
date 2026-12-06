@@ -987,8 +987,7 @@ async fn range_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
 #[tokio::test]
 async fn test_query_range_widens_a_tiny_step_on_both_engines() {
     let app = setup_test_app().await;
-    // Default cap is 10_000 points. The legacy engine still rejects ranges over
-    // 30 days, so it gets 20 days; the AST engine gets 90.
+    // Default cap is 10_000 points: a 20-day range for the legacy engine, 90 days for the AST engine.
     let range = "start=0&end=7776000";
     for (query, range) in [("vector(1)", range), ("cpu", "start=0&end=1728000")] {
         let (status, body) = range_json(

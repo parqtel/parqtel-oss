@@ -22,8 +22,8 @@ pub use ownership::OwnershipRegistry;
 pub use persist::{persist_blocking, persist_once, run_index_persist_loop};
 pub use retention::{RetentionHold, RetentionPolicy};
 pub use rollup::{
-    rollup_metrics_snapshot, start_rollups, RollupHandle, RollupMetricsSnapshot, RollupService,
-    Tier,
+    read_tier, record_rollup_read, rollup_metrics_snapshot, start_rollups, Bucket, RollupHandle,
+    RollupMetricsSnapshot, RollupService, Tier, TierRead,
 };
 pub use scanner::{LogColumnPrefilter, LogRowFilter, LogScanStats, ScanMetricsSnapshot, Scanner};
 pub use series_index::{

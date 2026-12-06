@@ -12,8 +12,12 @@ mod labels;
 mod logs;
 mod metrics;
 mod pipeline;
+mod rollup_plan;
 mod series;
 mod traces;
+
+/// The 5-minute and 1-hour rollup tier indexes.
+type RollupIndexes = (Arc<RwLock<BlockIndex>>, Arc<RwLock<BlockIndex>>);
 
 /// Executes queries against the storage engine.
 pub struct QueryExecutor {
@@ -33,6 +37,8 @@ pub struct QueryExecutor {
     max_raw_samples: usize,
     /// Writers to ask for unflushed rows. `None` on a writer or a single node.
     remote: Option<Arc<dyn crate::remote::RemoteBuffer>>,
+    /// Indexes of the 5-minute and 1-hour rollup tiers, when rollups run.
+    rollups: Option<RollupIndexes>,
 }
 
 /// Snapshot of per-signal storage stats for ops surfaces (UI overview,
@@ -113,6 +119,7 @@ impl QueryExecutor {
             max_samples_per_series: Self::DEFAULT_MAX_SAMPLES_PER_SERIES,
             max_raw_samples: Self::DEFAULT_MAX_RAW_SAMPLES,
             remote: None,
+            rollups: None,
         }
     }
 
@@ -155,6 +162,16 @@ impl QueryExecutor {
     /// Returns a clone of the memory buffer for use by ingestion services.
     pub fn memory_buffer(&self) -> MemoryBuffer {
         self.buffer.clone()
+    }
+
+    /// Reads history older than the raw blocks from the rollup tiers (builder).
+    pub fn with_rollups(
+        mut self,
+        five_minute: Arc<RwLock<BlockIndex>>,
+        one_hour: Arc<RwLock<BlockIndex>>,
+    ) -> Self {
+        self.rollups = Some((five_minute, one_hour));
+        self
     }
 
     /// Installs the writer fan-out used by a reader node (builder).

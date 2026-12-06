@@ -469,8 +469,8 @@ adopts them. A block covers one whole UTC window (an hour for `5m`, a day for
 
 Rollups run only with `server.role = "all"` and local storage. With any other
 role, or with `object_store.enabled`, `rollup.enabled` is ignored and a startup
-warning says so. This release builds and retains the tiers; queries still read
-raw blocks.
+warning says so. Supported historical range queries can read the tiers after
+raw retention expires; see [Querying past raw retention](../guides/query-functions.md#querying-past-raw-retention).
 
 ```toml
 [rollup]

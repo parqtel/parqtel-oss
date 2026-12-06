@@ -210,6 +210,25 @@ pub struct EvalContext {
 /// whole label sets. See [`SharedLabels`].
 pub type SeriesData = HashMap<String, Vec<(SharedLabels, Vec<(i64, f64)>)>>;
 
+/// One rollup bucket of a series, with the width of the tier it came from.
+#[derive(Debug, Clone, Copy)]
+pub struct RolledBucket {
+    pub width_ns: i64,
+    pub bucket: parqtel_core::storage::rollup::Bucket,
+}
+
+/// Rollup history of one metric, **parallel to [`SeriesData`]**: `buckets[i]`
+/// belongs to the series at index `i` of `SeriesData[metric]`, in time order.
+#[derive(Debug, Clone, Default)]
+pub struct Rolled {
+    /// Exclusive end of the rollup region. Raw points in gaps may precede it.
+    pub seam_ns: i64,
+    pub buckets: Vec<Vec<RolledBucket>>,
+}
+
+/// Rollup history per metric that has any.
+pub type RollupData = HashMap<String, Rolled>;
+
 /// One native/OTLP histogram sample (explicit-bucket form).
 #[derive(Debug, Clone)]
 pub struct HistSample {

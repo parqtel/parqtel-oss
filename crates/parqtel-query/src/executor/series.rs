@@ -335,12 +335,13 @@ pub(super) fn evaluate_steps_to_series(
     expr: &crate::ast::Expr,
     data: &crate::ast::SeriesData,
     hist_data: &crate::ast::HistData,
+    rolled: &crate::ast::RollupData,
     lookback_ns: i64,
-    start_ns: i64,
-    end_ns: i64,
-    step: i64,
+    (start_ns, end_ns, step): (i64, i64, i64),
 ) -> Result<Vec<TimeSeries>> {
-    let eval = crate::eval::Evaluator::with_lookback(data, lookback_ns).with_hist_data(hist_data);
+    let eval = crate::eval::Evaluator::with_lookback(data, lookback_ns)
+        .with_hist_data(hist_data)
+        .with_rolled(rolled);
 
     // Fold each step into the result as it is produced. Collecting every step
     // first kept one instant vector per step live until the last step
@@ -442,6 +443,82 @@ pub(super) fn max_range_ns(expr: &crate::ast::Expr) -> i64 {
         }
         Expr::Binary(b) => max_range_ns(&b.lhs).max(max_range_ns(&b.rhs)),
         Expr::Number(_) | Expr::Str(_) | Expr::Selector(_) => 0,
+    }
+}
+
+/// How an expression reads one metric, which decides whether rollup buckets can
+/// stand in for raw samples that have expired.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Usage {
+    /// Read some way a bucket cannot answer exactly: a subquery, a function over
+    /// the samples themselves (quantile, stddev, changes, ...) or a native histogram.
+    pub raw_only: bool,
+    /// Narrowest range window applied directly to the metric (0 = none).
+    pub min_range_ns: i64,
+}
+
+/// Per-metric [`Usage`] of an expression.
+pub(super) fn metric_usage(expr: &crate::ast::Expr) -> std::collections::HashMap<String, Usage> {
+    let mut out = std::collections::HashMap::new();
+    collect_usage(expr, false, &mut out);
+    out
+}
+
+fn collect_usage(
+    expr: &crate::ast::Expr,
+    inside_subquery: bool,
+    out: &mut std::collections::HashMap<String, Usage>,
+) {
+    use crate::ast::Expr;
+    match expr {
+        Expr::Selector(s) => {
+            if let Some(name) = &s.metric_name {
+                let u = out.entry(name.clone()).or_default();
+                u.raw_only |= inside_subquery;
+            }
+        }
+        Expr::Paren(e) => collect_usage(e, inside_subquery, out),
+        Expr::Call(c) => {
+            for a in &c.args {
+                match a {
+                    // A range selector straight under a function a bucket can answer.
+                    Expr::Range(r) if r.step_ns.is_none() => {
+                        if let Expr::Selector(s) = &*r.expr {
+                            if let Some(name) = &s.metric_name {
+                                let u = out.entry(name.clone()).or_default();
+                                if crate::eval::ROLLUP_FNS.contains(&c.name.as_str())
+                                    && !inside_subquery
+                                {
+                                    u.min_range_ns = if u.min_range_ns == 0 {
+                                        r.range_ns
+                                    } else {
+                                        u.min_range_ns.min(r.range_ns)
+                                    };
+                                } else {
+                                    u.raw_only = true;
+                                }
+                                continue;
+                            }
+                        }
+                        collect_usage(a, inside_subquery, out);
+                    }
+                    _ => collect_usage(a, inside_subquery, out),
+                }
+            }
+        }
+        Expr::Aggregation(a) => {
+            if let Some(p) = &a.param {
+                collect_usage(p, inside_subquery, out);
+            }
+            collect_usage(&a.expr, inside_subquery, out);
+        }
+        Expr::Binary(b) => {
+            collect_usage(&b.lhs, inside_subquery, out);
+            collect_usage(&b.rhs, inside_subquery, out);
+        }
+        // A bare range or a subquery reads the samples themselves.
+        Expr::Range(r) => collect_usage(&r.expr, true, out),
+        Expr::Number(_) | Expr::Str(_) => {}
     }
 }
 

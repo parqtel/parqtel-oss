@@ -53,6 +53,9 @@ pub struct QueryResult {
     /// Blocks dropped by the scan limit. Nonzero means the result is incomplete.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub truncated_blocks: usize,
+    /// Notes on how the answer was produced, e.g. history served from rollups.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// The result of a log query execution.
@@ -155,6 +158,7 @@ mod tests {
             volume_summary: vec![1, 2, 3],
             scanned_blocks: 0,
             truncated_blocks: 0,
+            warnings: vec!["note".into()],
         };
         let json = serde_json::to_string(&qr).unwrap();
         let decoded: QueryResult = serde_json::from_str(&json).unwrap();

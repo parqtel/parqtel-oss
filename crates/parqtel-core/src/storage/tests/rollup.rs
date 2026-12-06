@@ -156,7 +156,7 @@ fn read_all(blocks: &[BlockMetadata], metric: &str, host: &str) -> Vec<(String, 
     let mut buckets = Vec::new();
     let mut kind = String::new();
     for b in blocks {
-        for s in read_rollup_metric(&b.path, metric, &budget).unwrap() {
+        for s in read_rollup_metric(&b.path, metric, None, &budget).unwrap() {
             if s.labels.get("host") == Some(host) {
                 kind = s.kind.clone();
                 buckets.extend(s.buckets);
