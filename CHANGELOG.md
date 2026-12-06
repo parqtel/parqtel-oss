@@ -16,6 +16,7 @@ build cannot reach a registry or the release page.
 
 - route signals per writer, scope compaction and isolate alerts
 - leave bucket deletions to the compactor and withdraw expired merges
+- pass the builder test query to CDP as an argument, not spliced JS
 
 #### Performance
 
@@ -23,7 +24,7 @@ build cannot reach a registry or the release page.
 - cut transient series index allocations (#98)
 - stop scheduling trace scans at the result cap (#99)
 - bound range steps and fail over-budget scans instead of truncating (#100)
-- build durable 5m and 1h numeric rollup tiers
+- build durable 5m and 1h numeric rollup tiers (#101)
 <!-- changelog:auto-end -->
 
 ## [0.5.0] - 2026-11-28
