@@ -376,6 +376,11 @@ async fn test_trace_ingestion_service_error_paths() {
     let res = service.ingest_json(Bytes::from("{invalid json}")).await;
     assert!(res.is_err());
 
+    // A body over the JSON size limit is refused before any parsing.
+    let oversized = Bytes::from(vec![b' '; crate::service::common::MAX_JSON_BODY_BYTES + 1]);
+    let res = service.ingest_json(oversized).await;
+    assert!(res.is_err());
+
     // Test buffer full (3 spans > capacity of 2)
     let payload = json!({
         "resource_spans": [{

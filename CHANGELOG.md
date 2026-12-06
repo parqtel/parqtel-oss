@@ -18,7 +18,8 @@ build cannot reach a registry or the release page.
 - leave bucket deletions to the compactor and withdraw expired merges
 - pass builder test query to CDP as data (CodeQL alert 4) (#103)
 - stop sizing label and panel buffers from request input (CodeQL alerts 5, 6, 7) (#104)
-- bound correlate labels and parse saved-search bodies as typed input
+- bound correlate labels and parse saved-search bodies as typed input (CodeQL alerts 12, 13) (#105)
+- refuse oversized JSON bodies before parsing
 
 #### Performance
 
