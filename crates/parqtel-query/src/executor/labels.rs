@@ -110,7 +110,7 @@ impl QueryExecutor {
         _max_blocks: usize,
     ) -> Vec<String> {
         let limit = limit.clamp(1, 100);
-        let mut out: Vec<String> = Vec::with_capacity(limit);
+        let mut out: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
         // In-memory buffer is always the freshest source.

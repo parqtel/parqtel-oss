@@ -893,7 +893,7 @@ impl MemoryBuffer {
         prefix: Option<&str>,
         limit: usize,
     ) -> Vec<String> {
-        let mut out: Vec<String> = Vec::with_capacity(limit.min(16));
+        let mut out: Vec<String> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         // A label set repeats on every point of its series; look at each once.
         let mut visited: std::collections::HashSet<usize, ahash::RandomState> = Default::default();
