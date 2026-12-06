@@ -284,6 +284,19 @@ pub const ROLLUP_FNS: [&str; 10] = [
     "delta",
 ];
 
+/// The one-sample part holding the sample at `end`, from the bucket that starts there.
+/// The midpoint rule never selects that bucket, so the endpoint is added here, once.
+fn rolled_end_sample(
+    buckets: &[RolledBucket],
+    end: i64,
+) -> Option<parqtel_core::storage::rollup::Bucket> {
+    let i = buckets.partition_point(|b| b.bucket.ts < end);
+    let b = buckets
+        .get(i)
+        .filter(|b| b.bucket.ts == end && b.bucket.first_ts == end)?;
+    parqtel_core::storage::rollup::Bucket::from_samples(0, &[(end, b.bucket.first)])
+}
+
 /// The window function applied to the merged aggregate of a window, mirroring
 /// [`apply_range_fn`] sample for sample.
 fn apply_bucket_fn(name: &str, m: &parqtel_core::storage::rollup::Bucket) -> Option<f64> {
@@ -321,8 +334,8 @@ impl<'a> Evaluator<'a> {
     /// Range function over a series whose older history is rollup buckets.
     ///
     /// Raw samples use the inclusive window `[start, end]`. Rollups include
-    /// whole buckets with midpoints in `(start, end]`. Even aligned windows
-    /// may differ from raw evaluation at the endpoints.
+    /// whole buckets with midpoints in `(start, end]`; the sample at `end` comes
+    /// from the bucket that starts there when raw does not hold it.
     fn eval_rolled_range_fn(
         &self,
         name: &str,
@@ -361,7 +374,8 @@ impl<'a> Evaluator<'a> {
             let mid = |b: &RolledBucket| b.bucket.ts + b.width_ns / 2;
             let first = buckets.partition_point(|b| mid(b) <= window_start);
             let last = buckets.partition_point(|b| mid(b) <= window_end);
-            let mut raw = &points[lo..hi];
+            let held = &points[lo..hi];
+            let mut raw = held;
             let mut merged: Option<Bucket> = None;
             let mut append = |part: Bucket| {
                 merged = Some(merged.map_or(part, |prev| prev.then(&part, 0)));
@@ -375,6 +389,14 @@ impl<'a> Evaluator<'a> {
                 append(b.bucket);
             }
             if let Some(part) = Bucket::from_samples(0, raw) {
+                append(part);
+            }
+            // The sample at the window end sits in the bucket that starts there, which the
+            // midpoint rule leaves out. Count only that one sample, and only when raw does not.
+            let at_end = (held.last().map(|(t, _)| *t) != Some(window_end))
+                .then(|| rolled_end_sample(buckets, window_end))
+                .flatten();
+            if let Some(part) = at_end {
                 append(part);
             }
             let Some(merged) = merged else {

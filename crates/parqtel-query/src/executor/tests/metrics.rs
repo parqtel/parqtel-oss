@@ -1033,7 +1033,7 @@ async fn range_functions_over_expired_history_match_the_raw_answer() {
 }
 
 #[tokio::test]
-async fn rollup_window_end_counts_raw_endpoint_but_not_next_bucket() {
+async fn rollup_window_end_counts_the_sample_at_an_aligned_end() {
     let (rolled, truth, base, _dir) = rollup_pair().await;
     let at = base + 4 * HOUR_NS;
     let expr = crate::parser::parse_expr("count_over_time(q4_metric{host=\"a\"}[1h])").unwrap();
@@ -1045,8 +1045,10 @@ async fn rollup_window_end_counts_raw_endpoint_but_not_next_bucket() {
         .execute_ast(&expr, at, at + 1, Some(HOUR_NS))
         .await
         .unwrap();
-    assert_eq!(got.series[0].samples[0].value, 60.0);
-    assert_eq!(raw.series[0].samples[0].value, 61.0);
+    assert_eq!(
+        got.series[0].samples[0].value,
+        raw.series[0].samples[0].value
+    );
     assert!(got.warnings.iter().any(|w| w.contains("window edges")));
 }
 
