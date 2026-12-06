@@ -20,7 +20,8 @@ build cannot reach a registry or the release page.
 - stop sizing label and panel buffers from request input (CodeQL alerts 5, 6, 7) (#104)
 - bound correlate labels and parse saved-search bodies as typed input (CodeQL alerts 12, 13) (#105)
 - refuse oversized JSON bodies before parsing (CodeQL alerts 8-11) (#106)
-- reject generic JSON timestamp overflow
+- reject generic JSON timestamp overflow (#107)
+- reject ambiguous rollup overlap and document window edges
 
 #### Performance
 
@@ -29,6 +30,7 @@ build cannot reach a registry or the release page.
 - stop scheduling trace scans at the result cap (#99)
 - bound range steps and fail over-budget scans instead of truncating (#100)
 - build durable 5m and 1h numeric rollup tiers (#101)
+- answer range queries older than raw retention from rollups (#102)
 <!-- changelog:auto-end -->
 
 ## [0.5.0] - 2026-11-28
