@@ -8,6 +8,21 @@ use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 use tokio::sync::Mutex;
 
+/// Largest JSON body an ingest decode will parse. Matches the default of
+/// `ingest.max_body_size`, so the HTTP router and the decoder enforce one bound.
+pub(crate) const MAX_JSON_BODY_BYTES: usize = 10 * 1024 * 1024;
+
+/// Rejects a JSON body above [`MAX_JSON_BODY_BYTES`] before it is parsed.
+pub(super) fn check_json_body_size(body: &[u8]) -> Result<()> {
+    if body.len() > MAX_JSON_BODY_BYTES {
+        return Err(Error::Validation(format!(
+            "JSON body is {} bytes; the limit is {MAX_JSON_BODY_BYTES}",
+            body.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Publishes one freshly written block: records its flush duration and rows,
 /// then hands the metadata to the index channel.
 ///

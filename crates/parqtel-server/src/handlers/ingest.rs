@@ -416,6 +416,13 @@ pub(crate) fn parse_generic_json(
     service: &str,
     config: &parqtel_core::config::IngestConfig,
 ) -> Result<Vec<parqtel_core::LogRecord>, String> {
+    if body.len() > config.max_body_size {
+        return Err(format!(
+            "JSON body is {} bytes; the limit is {}",
+            body.len(),
+            config.max_body_size
+        ));
+    }
     let value: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
     let objects = match value {

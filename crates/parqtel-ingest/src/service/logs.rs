@@ -1,7 +1,7 @@
 //! Log ingest: decode an OTLP log request, buffer it, WAL it and rotate it into
 //! blocks through the shared serial rotator.
 
-use super::common::{decode_offloading, lock_rotator, IngestionStats};
+use super::common::{check_json_body_size, decode_offloading, lock_rotator, IngestionStats};
 use super::serial::LogRotator;
 use crate::decode::OtlpDecoder;
 use crate::otel::collector::logs::v1::ExportLogsServiceRequest;
@@ -132,6 +132,7 @@ impl LogIngestionService {
     pub async fn ingest_json(&self, body: Bytes) -> Result<u64> {
         self.stats.total_batches.fetch_add(1, Ordering::Relaxed);
         let logs = decode_offloading(move || {
+            check_json_body_size(&body)?;
             let json: serde_json::Value = serde_json::from_slice(&body)
                 .map_err(|e| Error::Validation(format!("JSON parse error: {e}")))?;
             OtlpDecoder::decode_logs_json(json)

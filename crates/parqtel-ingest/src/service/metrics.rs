@@ -1,7 +1,7 @@
 //! Metric ingest: decode an OTLP metric request, buffer its points and hand
 //! them to the sharded rotator; also derives the RED series for server spans.
 
-use super::common::{decode_offloading, IngestionStats};
+use super::common::{check_json_body_size, decode_offloading, IngestionStats};
 use super::rotator::BlockRotator;
 use crate::decode::OtlpDecoder;
 use crate::otel::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -180,6 +180,7 @@ impl IngestionService {
     pub async fn ingest_json(&self, body: Bytes) -> Result<u64> {
         self.stats.total_batches.fetch_add(1, Ordering::Relaxed);
         let metrics = decode_offloading(move || {
+            check_json_body_size(&body)?;
             let json: serde_json::Value = serde_json::from_slice(&body)
                 .map_err(|e| Error::Validation(format!("JSON parse error: {e}")))?;
             OtlpDecoder::decode_metrics_json(json)
