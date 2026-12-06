@@ -17,7 +17,8 @@ build cannot reach a registry or the release page.
 - route signals per writer, scope compaction and isolate alerts
 - leave bucket deletions to the compactor and withdraw expired merges
 - pass builder test query to CDP as data (CodeQL alert 4) (#103)
-- stop sizing label and panel buffers from request input
+- stop sizing label and panel buffers from request input (CodeQL alerts 5, 6, 7) (#104)
+- bound correlate labels and parse saved-search bodies as typed input
 
 #### Performance
 
