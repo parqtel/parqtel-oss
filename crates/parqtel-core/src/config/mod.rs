@@ -4,6 +4,7 @@ mod auth;
 mod ingest;
 mod object_storage;
 mod query;
+mod rollup;
 mod routing;
 mod server;
 mod storage;
@@ -18,6 +19,7 @@ pub use auth::{AuthConfig, AuthScope, AuthTokenConfig, OidcConfig};
 pub use ingest::{BufferOverflowPolicy, IngestConfig, TailSamplingConfig};
 pub use object_storage::ObjectStoreConfig;
 pub use query::{QueryConfig, UIConfig};
+pub use rollup::RollupConfig;
 pub use routing::{
     parse_duration, parse_matcher_str, resolve_secret, resolve_secret_with, AlertRouteConfig,
     AlertingConfig, AlertmanagerReceiverConfig, AlertmanagerRoutingConfig, InhibitRuleConfig,
@@ -46,6 +48,8 @@ pub struct Config {
     #[serde(default)]
     pub audit: AuditConfig,
     pub query: QueryConfig,
+    #[serde(default)]
+    pub rollup: RollupConfig,
     pub ui: UIConfig,
     pub telemetry: TelemetryConfig,
     pub k8s_provider: K8sProviderConfig,
@@ -85,6 +89,7 @@ impl Config {
         self.storage.validate_into("storage", &mut errors);
         self.logs.validate_into("logs", &mut errors);
         self.object_store.validate_into(&mut errors);
+        self.rollup.validate_into(&mut errors);
         self.ingest.kafka.validate_into(&mut errors);
 
         let valid_formats = ["text", "json"];

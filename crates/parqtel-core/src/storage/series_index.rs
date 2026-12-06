@@ -817,6 +817,11 @@ impl SeriesIndex {
             .count()
     }
 
+    /// Names of the metrics the block holds series of.
+    pub fn metric_names(&self) -> impl Iterator<Item = &str> {
+        self.metric_ranges.keys().map(String::as_str)
+    }
+
     /// Whether the block holds any series of `metric`.
     pub fn has_metric(&self, metric: &str) -> bool {
         self.metric_ranges.contains_key(metric)

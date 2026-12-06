@@ -15,14 +15,15 @@ pub mod wal;
 
 pub use buffer::MemoryBuffer;
 pub use config::{
-    compression_from_name, BlockConfig, Config, LogBlockConfig, RetentionConfig, ServerConfig,
-    TailSamplingConfig,
+    compression_from_name, BlockConfig, Config, LogBlockConfig, RetentionConfig, RollupConfig,
+    ServerConfig, TailSamplingConfig,
 };
 pub use engine::StorageEngine;
 pub use error::{Error, Result};
 pub use models::*;
 pub use storage::{
-    start_maintenance, start_maintenance_owned, BlockIndex, BlockIndexStore, MaintenanceHandle,
-    OwnershipRegistry, RetentionPolicy, ScanMetricsSnapshot, Scanner,
+    rollup_metrics_snapshot, start_maintenance, start_maintenance_owned, start_rollups, BlockIndex,
+    BlockIndexStore, MaintenanceHandle, OwnershipRegistry, RetentionHold, RetentionPolicy,
+    RollupHandle, RollupMetricsSnapshot, RollupService, ScanMetricsSnapshot, Scanner,
 };
 pub use telemetry::{ContentionMetrics, FlushGuard, Histogram};

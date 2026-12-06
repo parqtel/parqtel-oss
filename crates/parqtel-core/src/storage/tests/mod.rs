@@ -17,6 +17,7 @@ mod logs;
 mod projection;
 mod pruning;
 mod retention;
+mod rollup;
 mod scan;
 mod traces;
 

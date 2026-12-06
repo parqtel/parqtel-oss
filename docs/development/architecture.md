@@ -313,6 +313,18 @@ query can still read them.
 Logs use a separate compaction policy: small adjacent blocks are merged, and
 older blocks are merged within a six-hour tier.
 
+The L1 and L2 blocks are lossless compaction windows of raw samples, not
+rollups. Numeric rollups are separate, lossy blocks built by
+`storage/rollup.rs` (see [`[rollup]`](../operations/configuration.md#rollup)):
+`rollups/5m` holds one block per UTC hour of 5-minute buckets, built from raw
+blocks, and `rollups/1h` holds one block per UTC day of 1-hour buckets, built
+from the 5-minute blocks. A block is written to a temp file, synced, renamed and
+then indexed; startup deletes stale temp files and re-adopts a renamed block
+the sidecar missed. Its footer lists the metrics it summarises and the ones it
+`skipped`, so a reader can tell a gap from "no data". A `RetentionHold` keeps raw
+blocks until every hour window they cover is built, and keeps 5-minute blocks
+until their day is in the 1-hour tier.
+
 ### Object storage and the shared catalog
 
 ![Object storage: Node A writes final Parquet names, uploads them and publishes a CAS catalog; Node B polls, adopts unseen keys and reads through a bounded LRU cache; compaction and retention retire only writer-owned blocks](../assets/diagrams/object-storage.svg)

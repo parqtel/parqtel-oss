@@ -2116,8 +2116,6 @@ mod tests {
         assert_eq!(recovered.total_blocks(), 1);
     }
 
-    static COMPACTION_PASS_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     fn completed_two_hour_window() -> i64 {
         let now = chrono::Utc::now().timestamp_nanos_opt().unwrap();
         (now.div_euclid(LEVEL_TWO_WINDOW_NS) - 1) * LEVEL_TWO_WINDOW_NS
@@ -2150,7 +2148,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn tier_two_compacts_one_completed_window_into_a_single_block() {
-        let _guard = COMPACTION_PASS_TEST.lock().await;
+        let _guard = crate::storage::COMPACTION_BUDGET_TEST.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let config = BlockConfig {
             data_dir: dir.path().to_path_buf(),
@@ -2194,7 +2192,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn tier_two_skips_window_containing_now() {
-        let _guard = COMPACTION_PASS_TEST.lock().await;
+        let _guard = crate::storage::COMPACTION_BUDGET_TEST.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let config = BlockConfig {
             data_dir: dir.path().to_path_buf(),
@@ -2219,7 +2217,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn tier_two_second_pass_is_a_noop() {
-        let _guard = COMPACTION_PASS_TEST.lock().await;
+        let _guard = crate::storage::COMPACTION_BUDGET_TEST.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let config = BlockConfig {
             data_dir: dir.path().to_path_buf(),
@@ -2257,7 +2255,7 @@ mod tests {
     /// sit in the same completed window.
     #[tokio::test(flavor = "multi_thread")]
     async fn scoped_compaction_merges_only_owned_sources() {
-        let _guard = COMPACTION_PASS_TEST.lock().await;
+        let _guard = crate::storage::COMPACTION_BUDGET_TEST.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let config = BlockConfig {
             data_dir: dir.path().to_path_buf(),
@@ -2322,7 +2320,7 @@ mod tests {
     /// manifest, and a subsequent writer catalog tick cannot resurrect them.
     #[tokio::test(flavor = "multi_thread")]
     async fn sharded_compaction_retires_sources_and_writers_never_resurrect_them() {
-        let _guard = COMPACTION_PASS_TEST.lock().await;
+        let _guard = crate::storage::COMPACTION_BUDGET_TEST.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let config = BlockConfig {
             data_dir: dir.path().to_path_buf(),
@@ -2530,7 +2528,7 @@ mod tests {
             idx.add(expired.clone());
             idx.add(fresh.clone());
         }
-        RetentionPolicy::enforce_scoped(&index, &store, 7, &OwnershipRegistry::compactor())
+        RetentionPolicy::enforce_scoped(&index, &store, 7, &OwnershipRegistry::compactor(), None)
             .await
             .unwrap();
         assert!(!expired.path.exists(), "the expired block file is deleted");

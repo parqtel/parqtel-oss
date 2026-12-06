@@ -184,6 +184,15 @@ impl BlockFileWriter {
         Ok(Self { writer, sync_file })
     }
 
+    /// Adds a footer key written when the file closes.
+    pub(crate) fn append_footer(&mut self, key: &str, value: String) {
+        self.writer
+            .append_key_value_metadata(parquet::file::metadata::KeyValue::new(
+                key.to_string(),
+                value,
+            ));
+    }
+
     pub(crate) fn write(&mut self, batch: &arrow::record_batch::RecordBatch) -> Result<()> {
         self.writer
             .write(batch)

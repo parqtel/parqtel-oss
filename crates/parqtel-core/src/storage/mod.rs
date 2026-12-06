@@ -7,6 +7,7 @@ pub mod object_catalog;
 pub mod ownership;
 pub mod persist;
 pub mod retention;
+pub mod rollup;
 pub mod scanner;
 pub mod series_index;
 mod stream_compactor;
@@ -19,7 +20,11 @@ pub use log_index::{LogIndexBuilder, LogIndexTable, LogSkipIndex, LOG_INDEX_FOOT
 pub use object_catalog::{CatalogBlock, CatalogManifest, ObjectCatalog};
 pub use ownership::OwnershipRegistry;
 pub use persist::{persist_blocking, persist_once, run_index_persist_loop};
-pub use retention::RetentionPolicy;
+pub use retention::{RetentionHold, RetentionPolicy};
+pub use rollup::{
+    rollup_metrics_snapshot, start_rollups, RollupHandle, RollupMetricsSnapshot, RollupService,
+    Tier,
+};
 pub use scanner::{LogColumnPrefilter, LogRowFilter, LogScanStats, ScanMetricsSnapshot, Scanner};
 pub use series_index::{
     SeriesIndex, SeriesSelector, SeriesTable, SeriesTableBuilder, SeriesTableRun, ValueTest,
@@ -90,6 +95,7 @@ pub fn start_maintenance(
         retention_interval_secs,
         persist_interval_secs,
         Arc::new(OwnershipRegistry::everything()),
+        None,
     )
 }
 
@@ -104,6 +110,7 @@ pub fn start_maintenance_owned(
     retention_interval_secs: u64,
     persist_interval_secs: u64,
     ownership: Arc<OwnershipRegistry>,
+    hold: Option<RetentionHold>,
 ) -> MaintenanceHandle {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -121,6 +128,7 @@ pub fn start_maintenance_owned(
         retention_interval_secs,
         shutdown_rx.clone(),
         ownership,
+        hold,
     ));
     let persist = tokio::spawn(run_index_persist_loop(
         index,
@@ -136,6 +144,13 @@ pub fn start_maintenance_owned(
         shutdown_tx,
     }
 }
+
+/// Tests that need the process-wide compaction scan budget to themselves (the
+/// compactor reserves all of it, so any concurrent reservation makes a pass
+/// defer) hold this lock.
+#[cfg(test)]
+pub(crate) static COMPACTION_BUDGET_TEST: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests;

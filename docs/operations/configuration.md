@@ -459,6 +459,55 @@ and traces.
 `GET /api/v1/query` accepts `lookback_delta` as a duration or float seconds
 (positive, maximum 30 days), overriding the configured default for that request.
 
+## `[rollup]`
+
+Numeric metrics are also summarised into two durable tiers under
+`<storage.data_dir>/rollups/`: 5-minute buckets (`5m/`) and 1-hour buckets
+(`1h/`). Each has its own block index and sidecar, so raw reconcile never
+adopts them. A block covers one whole UTC window (an hour for `5m`, a day for
+`1h`) and is built once, after the window has settled.
+
+Rollups run only with `server.role = "all"` and local storage. With any other
+role, or with `object_store.enabled`, `rollup.enabled` is ignored and a startup
+warning says so. This release builds and retains the tiers; queries still read
+raw blocks.
+
+```toml
+[rollup]
+enabled = true
+retention_5m_days = 14
+retention_1h_days = 90
+interval_secs = 600
+settle_secs = 900
+max_points_per_build = 20000000
+```
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `rollup.enabled` | Boolean | `true` | Build and keep the tiers. |
+| `rollup.retention_5m_days` | Integer | `14` | Days the 5-minute tier is kept; must be greater than 0. |
+| `rollup.retention_1h_days` | Integer | `90` | Days the 1-hour tier is kept; at least `retention_5m_days`. |
+| `rollup.interval_secs` | Integer | `600` | Seconds between build passes; at least 10. Each pass builds at most 24 hour windows and 2 day windows. |
+| `rollup.settle_secs` | Integer | `900` | Minimum age of a window before it is built. The effective value is never below `storage.block_duration_secs` + 300 so buffered samples are in blocks first. |
+| `rollup.max_points_per_build` | Integer | `20000000` | Raw samples one metric may hold in memory while an hour is built. A larger metric-hour is not summarised: it is listed as `skipped` in the block footer and stays served from raw data. |
+
+Each row holds `count`, `sum`, `min`, `max`, the first and last sample with
+their timestamps, and the reset-corrected counter `increase` inside the bucket.
+These merge exactly, so an hourly bucket equals the bucket computed from the
+raw samples. Histogram and summary values are never summarised.
+
+A window is built once. A sample that reaches storage after its window was
+built stays in the raw blocks but is not added to the rollup.
+
+Raw retention (`storage.retention_days`, default 7) is held back while a window
+is not yet rolled up, so raw data is never deleted before a rollup covers it.
+The same applies from the 5-minute tier to the 1-hour tier. If builds stall,
+disk use grows instead of data being lost; watch `parqtel_rollup_backlog_age_seconds`.
+
+Metrics: `parqtel_rollup_windows_built_total`, `parqtel_rollup_deferred_total`,
+`parqtel_rollup_backlog_age_seconds` and `parqtel_rollup_bytes`, each labelled
+by `tier`.
+
 ## `[object_store]`
 
 Object storage is optional. When enabled, blocks are uploaded to an
@@ -965,6 +1014,7 @@ they are validated and compiled before storage.
 | `storage` / `logs` | `data_dir` non-empty; codec in `zstd`, `snappy`, `lz4`, `none`; zstd level 1–22; `row_group_size` > 0 and ≤ `max_rows_per_block` |
 | `object_store` | Enabled requires bucket, region, prefix, `cache_bytes > 0`, `catalog_interval_secs > 0` |
 | `query` | Zero values for `footer_cache_bytes`, `max_raw_samples`, `max_scan_blocks`, `max_concurrent_scans` and `compaction_scan_slots` are rejected while the file is parsed, before `validate()` runs |
+| `rollup` | `retention_5m_days` > 0; `retention_1h_days` ≥ `retention_5m_days`; `interval_secs` ≥ 10; `max_points_per_build` > 0 |
 | `ingest.kafka` | Enabled requires brokers, a log topic (`topic` or `logs_topic`), a non-empty group, format `json` or `otlp_proto`, and distinct signal topics |
 | `ingest.tail_sampling` | Every ratio in `[0.0, 1.0]` |
 | `telemetry` | `log_format` is `text` or `json` |
