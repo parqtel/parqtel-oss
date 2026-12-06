@@ -11,6 +11,10 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
+/// Largest `anchor_labels` JSON a correlate request may carry. A correlate
+/// anchor has a few labels, so 4 KiB is generous and keeps the parse bounded.
+const MAX_ANCHOR_LABELS_BYTES: usize = 4096;
+
 #[derive(Debug, Deserialize)]
 pub struct CorrelateQuery {
     pub anchor_signal: String,
@@ -37,6 +41,13 @@ pub async fn correlate(
         }
     };
 
+    if params.anchor_labels.len() > MAX_ANCHOR_LABELS_BYTES {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"status": "error", "error": "anchor_labels is too large"})),
+        )
+            .into_response();
+    }
     let labels: parqtel_core::LabelSet = match serde_json::from_str(&params.anchor_labels) {
         Ok(l) => l,
         Err(_) => {
