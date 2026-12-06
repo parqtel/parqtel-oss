@@ -78,6 +78,7 @@ fn render_range_result(
 ) -> Response {
     let mut warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
     warnings.extend(step_warning);
+    warnings.extend(result.warnings);
     let truncated = result.truncated_blocks;
     let mut res = Vec::new();
     for ts in result.series {
@@ -337,7 +338,18 @@ pub async fn query_range(
     // before the legacy parse_query() (which rejects nested braced range
     // selectors like sum(rate(x{a="b"}[5m])) with "Selector missing closing
     // brace" even though the AST parser accepts them).
-    if parqtel_query::needs_ast(&params.query) {
+    //
+    // The legacy engine reads raw blocks only. A simple query that starts past raw
+    // retention (or spans over 30 days) runs on the AST engine, which also reads
+    // the rollup tiers; inside raw retention it keeps legacy semantics.
+    let cfg = &state.inner.config;
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
+    let retention_ns = (cfg.storage.retention_days as i64).saturating_mul(86_400_000_000_000);
+    let beyond_legacy = end_ns - start_ns > 30 * 86_400_000_000_000
+        || (cfg.rollup.enabled && start_ns < now_ns.saturating_sub(retention_ns));
+    if parqtel_query::needs_ast(&params.query)
+        || (beyond_legacy && parqtel_query::parser::parse_expr(&params.query).is_ok())
+    {
         let expr = match parqtel_query::parser::parse_expr(&params.query) {
             Ok(e) => e,
             Err(e) => return map_error(e),

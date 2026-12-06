@@ -623,10 +623,9 @@ async fn reference_ast(
             expr,
             &data,
             &hist_data,
+            &Default::default(),
             exec.lookback_ns,
-            start_ns,
-            end_ns,
-            step_ns,
+            (start_ns, end_ns, step_ns),
         )
         .unwrap(),
         execution_time: std::time::Duration::ZERO,
@@ -635,6 +634,7 @@ async fn reference_ast(
         volume_summary: built.volume.to_vec(),
         scanned_blocks: scan.scanned_blocks,
         truncated_blocks: scan.truncated_blocks,
+        warnings: Vec::new(),
     }
 }
 
@@ -702,6 +702,7 @@ async fn reference_plan(
         volume_summary,
         scanned_blocks: scan.scanned_blocks,
         truncated_blocks: scan.truncated_blocks,
+        warnings: Vec::new(),
     }
 }
 
@@ -877,4 +878,166 @@ async fn series_limited_scan_matches_full_scan_with_legacy_block() {
     let expected = reference_ast(&exec, &expr, 0, 500, 10).await;
     let got = exec.execute_ast(&expr, 0, 500, Some(10)).await.unwrap();
     assert_eq!(canonical_result(&got), canonical_result(&expected));
+}
+
+const NS: i64 = 1_000_000_000;
+const HOUR_NS: i64 = 3600 * NS;
+
+/// Two counters sampled every minute at :30s (so no sample sits on a bucket
+/// edge), with a reset, over `hours` from `from`.
+fn counter_points(from: i64, hours: i64) -> Vec<parqtel_core::DataPoint> {
+    let mut out = Vec::new();
+    for (host, step) in [("a", 3.0), ("b", 5.0)] {
+        let mut v = 0.0;
+        for n in 0..hours * 60 {
+            v = if n == hours * 20 { 1.0 } else { v + step };
+            let labels = LabelSet::try_from_iter(vec![("host", host)]).unwrap();
+            out.push(
+                parqtel_core::DataPoint::new(
+                    from + 30 * NS + n * 60 * NS,
+                    MetricValue::Double(v),
+                    labels,
+                )
+                .unwrap(),
+            );
+        }
+    }
+    out
+}
+
+/// Three days of raw data with rollups built from them, then raw retention
+/// drops the first two days. Returns the executor that sees only the last day
+/// plus rollups, one that still sees everything, and the base time.
+async fn rollup_pair() -> (QueryExecutor, QueryExecutor, i64, tempfile::TempDir) {
+    let dir = tempdir().unwrap();
+    let day = 24 * HOUR_NS;
+    let base = chrono::Utc::now()
+        .timestamp_nanos_opt()
+        .unwrap()
+        .div_euclid(day)
+        * day
+        - 5 * day;
+    let mut all_blocks = Vec::new();
+    for n in 0..12 {
+        let from = base + n * 6 * HOUR_NS;
+        let points: Vec<_> = counter_points(base, 72)
+            .into_iter()
+            .filter(|p| p.timestamp_ns >= from && p.timestamp_ns < from + 6 * HOUR_NS)
+            .collect();
+        all_blocks.push(write_q4_block(
+            dir.path(),
+            &format!("q4-{n}.parquet"),
+            points,
+            true,
+        ));
+    }
+    let mut full = BlockIndex::new(dir.path());
+    let mut recent = BlockIndex::new(dir.path());
+    for block in &all_blocks {
+        full.add(block.clone());
+        if block.start_timestamp_ns >= base + 2 * day {
+            recent.add(block.clone());
+        }
+    }
+    let full = Arc::new(RwLock::new(full));
+    let service = parqtel_core::RollupService::open(
+        dir.path(),
+        full.clone(),
+        parqtel_core::storage::RetentionHold::new(),
+        BlockConfig {
+            data_dir: dir.path().to_path_buf(),
+            compression: "uncompressed".into(),
+            ..Default::default()
+        },
+        parqtel_core::RollupConfig::default(),
+    )
+    .unwrap();
+    for _ in 0..400 {
+        let stats = service.pass(base + 4 * day).await;
+        if stats.built_5m == 0 && stats.built_1h == 0 && stats.deferred == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let logs = || Arc::new(RwLock::new(BlockIndex::new(&dir.path().join("logs"))));
+    let (five, hour) = service.tiers();
+    let rolled = QueryExecutor::new(
+        Arc::new(RwLock::new(recent)),
+        logs(),
+        dir.path().join("traces"),
+    )
+    .with_rollups(five, hour);
+    let truth = QueryExecutor::new(full, logs(), dir.path().join("traces"));
+    (rolled, truth, base, dir)
+}
+
+fn assert_same(got: &QueryResult, want: &QueryResult) {
+    assert_eq!(got.series.len(), want.series.len());
+    assert!(!got.series.is_empty());
+    for (g, w) in got.series.iter().zip(&want.series) {
+        assert_eq!(g.labels, w.labels);
+        assert_eq!(g.samples.len(), w.samples.len(), "{:?}", g.labels);
+        for (a, b) in g.samples.iter().zip(&w.samples) {
+            assert_eq!(a.timestamp_ns, b.timestamp_ns);
+            assert!(
+                (a.value - b.value).abs() <= 1e-9 * a.value.abs().max(b.value.abs()).max(1.0),
+                "{} vs {} at {}",
+                a.value,
+                b.value,
+                a.timestamp_ns
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn range_functions_over_expired_history_match_the_raw_answer() {
+    let (rolled, truth, base, _dir) = rollup_pair().await;
+    // Hour-aligned evaluation times: the first 36 hours are rollup-only, the
+    // last ones cross the seam onto raw data at base + 48h.
+    let (start, end) = (base + 4 * HOUR_NS, base + 60 * HOUR_NS);
+    for query in [
+        "increase(q4_metric[1h])",
+        "rate(q4_metric[1h])",
+        "sum(rate(q4_metric[1h]))",
+        "avg_over_time(q4_metric[1h])",
+        "max_over_time(q4_metric[1h])",
+        "q4_metric",
+    ] {
+        let expr = crate::parser::parse_expr(query).unwrap();
+        let got = rolled
+            .execute_ast(&expr, start, end, Some(HOUR_NS))
+            .await
+            .unwrap();
+        let want = truth
+            .execute_ast(&expr, start, end, Some(HOUR_NS))
+            .await
+            .unwrap();
+        assert!(
+            got.warnings.iter().all(|w| w.contains("rollups")),
+            "{query}: {:?}",
+            got.warnings
+        );
+        assert_same(&got, &want);
+    }
+}
+
+#[tokio::test]
+async fn rollup_reads_widen_a_fine_step_and_refuse_raw_only_functions() {
+    let (rolled, _truth, base, _dir) = rollup_pair().await;
+    let expr = crate::parser::parse_expr("increase(q4_metric[1h])").unwrap();
+    let got = rolled
+        .execute_ast(&expr, base + 4 * HOUR_NS, base + 6 * HOUR_NS, Some(60 * NS))
+        .await
+        .unwrap();
+    assert!(got.warnings.iter().any(|w| w.contains("step widened")));
+    let samples = &got.series[0].samples;
+    assert_eq!(samples[1].timestamp_ns - samples[0].timestamp_ns, 300 * NS);
+
+    let expr = crate::parser::parse_expr("deriv(q4_metric[1h])").unwrap();
+    let err = rolled
+        .execute_ast(&expr, base + 4 * HOUR_NS, base + 6 * HOUR_NS, Some(HOUR_NS))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("expired"), "{err}");
 }
