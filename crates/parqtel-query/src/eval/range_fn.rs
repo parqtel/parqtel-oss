@@ -320,12 +320,9 @@ fn apply_bucket_fn(name: &str, m: &parqtel_core::storage::rollup::Bucket) -> Opt
 impl<'a> Evaluator<'a> {
     /// Range function over a series whose older history is rollup buckets.
     ///
-    /// A window `(end - range, end]` takes every bucket whose **midpoint** lies
-    /// inside it, plus the raw samples inside it, and merges them exactly. A
-    /// window aligned to bucket boundaries therefore gives the raw answer; an
-    /// unaligned one moves each edge by at most half a bucket, so extensive
-    /// results (sum, count, increase) are off by less than one bucket's worth
-    /// of data.
+    /// Raw samples use the inclusive window `[start, end]`. Rollups include
+    /// whole buckets with midpoints in `(start, end]`. Even aligned windows
+    /// may differ from raw evaluation at the endpoints.
     fn eval_rolled_range_fn(
         &self,
         name: &str,
@@ -335,7 +332,7 @@ impl<'a> Evaluator<'a> {
         ctx: EvalContext,
         rolled: &crate::ast::RollupData,
     ) -> Result<InstantVector> {
-        use parqtel_core::storage::rollup::{merge_buckets, Bucket};
+        use parqtel_core::storage::rollup::Bucket;
         if !ROLLUP_FNS.contains(&name) {
             return Err(Error::Validation(format!(
                 "{name}() cannot be computed from rollups"
@@ -364,12 +361,23 @@ impl<'a> Evaluator<'a> {
             let mid = |b: &RolledBucket| b.bucket.ts + b.width_ns / 2;
             let first = buckets.partition_point(|b| mid(b) <= window_start);
             let last = buckets.partition_point(|b| mid(b) <= window_end);
-            let mut parts: Vec<Bucket> = buckets[first..last].iter().map(|b| b.bucket).collect();
-            if hi > lo {
-                parts.extend(Bucket::from_samples(0, &points[lo..hi]));
+            let mut raw = &points[lo..hi];
+            let mut merged: Option<Bucket> = None;
+            let mut append = |part: Bucket| {
+                merged = Some(merged.map_or(part, |prev| prev.then(&part, 0)));
+            };
+            for b in &buckets[first..last] {
+                let split = raw.partition_point(|(ts, _)| *ts < b.bucket.ts);
+                if let Some(part) = Bucket::from_samples(0, &raw[..split]) {
+                    append(part);
+                }
+                raw = &raw[split..];
+                append(b.bucket);
             }
-            parts.sort_by_key(|b| b.first_ts);
-            let Some(merged) = merge_buckets(0, &parts) else {
+            if let Some(part) = Bucket::from_samples(0, raw) {
+                append(part);
+            }
+            let Some(merged) = merged else {
                 continue;
             };
             if let Some(v) = apply_bucket_fn(name, &merged) {

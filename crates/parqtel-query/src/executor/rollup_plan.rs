@@ -1,16 +1,12 @@
 //! Choosing between raw samples and rollup buckets for one metric.
 //!
-//! Raw blocks are exact, so they win wherever they exist. Only time before the
-//! oldest raw block of the metric (its *frontier*) is read from rollups, and the
-//! two never overlap: the rollup region ends at the *seam*, the frontier rounded
-//! up to a bucket boundary, and raw samples before the seam are dropped because
-//! the bucket straddling the frontier already holds them.
+//! The rollup region ends at the oldest raw block's start rounded up to
+//! a bucket boundary, capped by the newest built window. The executor rejects
+//! overlap between raw points and rollup buckets of the same series.
 //!
-//! Below the seam the 5-minute tier serves as far back as it goes and the
-//! 1-hour tier serves what is older. A tier is used only when its buckets are no
-//! wider than the step and every range window over the metric; otherwise the
-//! query fails with an explicit resolution error rather than answering with
-//! data that is coarser than the question.
+//! The 5-minute tier serves recent rollup history and the 1-hour tier serves
+//! older history. The planner rejects range windows narrower than a tier's
+//! buckets; the executor widens the step when needed.
 
 use super::series::Usage;
 use super::QueryExecutor;
@@ -23,7 +19,7 @@ use std::sync::Arc;
 
 /// Rollup history to merge with a metric's raw samples.
 pub(super) struct RolledMetric {
-    /// Raw samples before this time are covered by the buckets and must be dropped.
+    /// Exclusive end of the rollup region.
     pub seam: i64,
     /// Where raw samples start (the oldest raw block of the metric).
     pub frontier: i64,

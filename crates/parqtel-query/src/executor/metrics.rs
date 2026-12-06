@@ -95,8 +95,8 @@ impl QueryExecutor {
                     min_step = min_step.max(plan.max_width_ns);
                     raw_read += plan.rows;
                     warnings.push(format!(
-                        "{name}: history before {} is served from {} rollups; range-function \
-                         windows are approximate to half a bucket at their edges",
+                        "{name}: history before {} is served from {} rollups; range functions \
+                         use whole buckets selected by midpoint and may differ at window edges",
                         plan.frontier / 1_000_000_000,
                         plan.tiers.join("+")
                     ));
@@ -145,10 +145,6 @@ impl QueryExecutor {
                 let mut metric_total = built.total_series;
                 let mut buckets: Option<(i64, Vec<Vec<crate::ast::RolledBucket>>)> = None;
                 if let Some(plan) = plan {
-                    // Raw samples before the seam are inside the buckets already.
-                    for (_, points) in numeric.iter_mut() {
-                        points.retain(|(t, _)| *t >= plan.seam);
-                    }
                     // One series limit over raw and rolled series together, by
                     // the same ascending-fingerprint rule the scan applies.
                     let mut fps = matched;
@@ -172,10 +168,23 @@ impl QueryExecutor {
                         by_fp.insert(fp, series_buckets);
                     }
                     numeric.sort_by_key(|(l, _)| l.fingerprint());
-                    let aligned = numeric
-                        .iter()
-                        .map(|(l, _)| by_fp.remove(&l.fingerprint()).unwrap_or_default())
-                        .collect();
+                    let mut aligned = Vec::with_capacity(numeric.len());
+                    for (labels, points) in &numeric {
+                        let series_buckets =
+                            by_fp.remove(&labels.fingerprint()).unwrap_or_default();
+                        for &(ts, _) in points.iter().take_while(|(ts, _)| *ts < plan.seam) {
+                            let i = series_buckets.partition_point(|b| b.bucket.ts <= ts);
+                            if i > 0 {
+                                let b = &series_buckets[i - 1];
+                                if ts < b.bucket.ts.saturating_add(b.width_ns) {
+                                    return Err(parqtel_core::Error::Validation(format!(
+                                        "{name}: raw samples overlap a rollup bucket; cannot combine them without risking lost or duplicated samples"
+                                    )));
+                                }
+                            }
+                        }
+                        aligned.push(series_buckets);
+                    }
                     buckets = Some((plan.seam, aligned));
                 }
                 total_series += metric_total;

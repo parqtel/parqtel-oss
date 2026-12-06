@@ -883,8 +883,8 @@ async fn series_limited_scan_matches_full_scan_with_legacy_block() {
 const NS: i64 = 1_000_000_000;
 const HOUR_NS: i64 = 3600 * NS;
 
-/// Two counters sampled every minute at :30s (so no sample sits on a bucket
-/// edge), with a reset, over `hours` from `from`.
+/// Two counters sampled every minute at :30s, with a reset. Add exact-edge
+/// samples in rolled history and start the retained raw blocks on a bucket boundary.
 fn counter_points(from: i64, hours: i64) -> Vec<parqtel_core::DataPoint> {
     let mut out = Vec::new();
     for (host, step) in [("a", 3.0), ("b", 5.0)] {
@@ -892,14 +892,13 @@ fn counter_points(from: i64, hours: i64) -> Vec<parqtel_core::DataPoint> {
         for n in 0..hours * 60 {
             v = if n == hours * 20 { 1.0 } else { v + step };
             let labels = LabelSet::try_from_iter(vec![("host", host)]).unwrap();
-            out.push(
-                parqtel_core::DataPoint::new(
-                    from + 30 * NS + n * 60 * NS,
-                    MetricValue::Double(v),
-                    labels,
-                )
-                .unwrap(),
-            );
+            let ts = from + n * 60 * NS;
+            let ts = if matches!(n, 240 | 2880) {
+                ts
+            } else {
+                ts + 30 * NS
+            };
+            out.push(parqtel_core::DataPoint::new(ts, MetricValue::Double(v), labels).unwrap());
         }
     }
     out
@@ -993,9 +992,20 @@ fn assert_same(got: &QueryResult, want: &QueryResult) {
 #[tokio::test]
 async fn range_functions_over_expired_history_match_the_raw_answer() {
     let (rolled, truth, base, _dir) = rollup_pair().await;
-    // Hour-aligned evaluation times: the first 36 hours are rollup-only, the
-    // last ones cross the seam onto raw data at base + 48h.
-    let (start, end) = (base + 4 * HOUR_NS, base + 60 * HOUR_NS);
+    let (five, _) = rolled.rollups.as_ref().unwrap();
+    let mut five = five.write().await;
+    let expired: Vec<_> = five
+        .blocks
+        .iter()
+        .filter(|b| b.start_timestamp_ns < base + 24 * HOUR_NS)
+        .map(|b| b.path.clone())
+        .collect();
+    for path in expired {
+        five.remove(&path);
+    }
+    drop(five);
+    // Avoid the deliberate rollup edge at +4h. The query crosses to raw at +48h.
+    let (start, end) = (base + 6 * HOUR_NS, base + 60 * HOUR_NS);
     for query in [
         "increase(q4_metric[1h])",
         "rate(q4_metric[1h])",
@@ -1014,11 +1024,54 @@ async fn range_functions_over_expired_history_match_the_raw_answer() {
             .await
             .unwrap();
         assert!(
-            got.warnings.iter().all(|w| w.contains("rollups")),
+            got.warnings.iter().any(|w| w.contains("1h+5m rollups")),
             "{query}: {:?}",
             got.warnings
         );
         assert_same(&got, &want);
+    }
+}
+
+#[tokio::test]
+async fn rollup_window_end_counts_raw_endpoint_but_not_next_bucket() {
+    let (rolled, truth, base, _dir) = rollup_pair().await;
+    let at = base + 4 * HOUR_NS;
+    let expr = crate::parser::parse_expr("count_over_time(q4_metric{host=\"a\"}[1h])").unwrap();
+    let got = rolled
+        .execute_ast(&expr, at, at + 1, Some(HOUR_NS))
+        .await
+        .unwrap();
+    let raw = truth
+        .execute_ast(&expr, at, at + 1, Some(HOUR_NS))
+        .await
+        .unwrap();
+    assert_eq!(got.series[0].samples[0].value, 60.0);
+    assert_eq!(raw.series[0].samples[0].value, 61.0);
+    assert!(got.warnings.iter().any(|w| w.contains("window edges")));
+}
+
+#[tokio::test]
+async fn rollup_seam_keeps_disjoint_late_samples_and_rejects_overlaps() {
+    let (rolled, _truth, base, _dir) = rollup_pair().await;
+    let seam = base + 48 * HOUR_NS;
+    let start = seam - 60 * NS;
+    for host in ["late", "a"] {
+        let point = parqtel_core::DataPoint::new(
+            start,
+            MetricValue::Double(7.0),
+            LabelSet::try_from_iter(vec![("host", host)]).unwrap(),
+        )
+        .unwrap();
+        rolled.buffer.push_metrics("q4_metric", &[point]).await;
+        let expr = crate::parser::parse_expr(&format!("q4_metric{{host=\"{host}\"}}")).unwrap();
+        let got = rolled.execute_ast(&expr, start, seam, Some(HOUR_NS)).await;
+        if host == "late" {
+            assert_eq!(got.unwrap().series[0].samples[0].value, 7.0);
+        } else {
+            assert!(
+                matches!(got, Err(parqtel_core::Error::Validation(msg)) if msg.contains("raw samples overlap"))
+            );
+        }
     }
 }
 

@@ -221,8 +221,7 @@ pub struct RolledBucket {
 /// belongs to the series at index `i` of `SeriesData[metric]`, in time order.
 #[derive(Debug, Clone, Default)]
 pub struct Rolled {
-    /// Buckets cover time before this; the series' raw samples start at it. The
-    /// two never overlap.
+    /// Exclusive end of the rollup region. Raw points in gaps may precede it.
     pub seam_ns: i64,
     pub buckets: Vec<Vec<RolledBucket>>,
 }

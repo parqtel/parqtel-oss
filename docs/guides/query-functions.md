@@ -357,8 +357,14 @@ With `[rollup]` enabled, range queries that start before the oldest raw block re
   function. Subqueries and histograms are not rolled up.
 - The step is widened to the bucket width (300 s or 3600 s) when finer, and the
   response `warnings` says so.
-- A window whose edges fall on bucket boundaries gives the raw answer exactly.
-  Otherwise each edge moves by at most half a bucket, and `warnings` notes the
-  approximation.
+- Range functions include raw samples at both endpoints and whole rollup
+  buckets whose midpoint is after the window start and at or before its end.
+  Results can differ even when the window is aligned: a sample exactly at the
+  right edge of a rolled span may be in the next bucket, whose midpoint is
+  outside the window. The response warns when rollups are used.
+- If a retained raw sample overlaps a rollup bucket for the same series,
+  the query returns a coverage error rather than guessing whether the bucket
+  already includes that sample. Raw samples in buckets with no rollup row for
+  their series remain queryable.
 - Instant selectors show the last sample a bucket keeps (its first or last), so
   a series with a gap inside one bucket may look stale there.
