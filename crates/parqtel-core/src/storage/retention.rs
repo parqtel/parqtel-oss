@@ -126,6 +126,18 @@ impl RetentionPolicy {
         hold: Option<&RetentionHold>,
     ) -> Result<()> {
         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        Self::enforce_scoped_at(index, store, retention_days, ownership, hold, now_ns).await
+    }
+
+    /// `enforce_scoped` judged at `now_ns`. Rollups pass the clock their builders used.
+    pub(crate) async fn enforce_scoped_at(
+        index: &Arc<RwLock<BlockIndex>>,
+        store: &BlockIndexStore,
+        retention_days: u64,
+        ownership: &OwnershipRegistry,
+        hold: Option<&RetentionHold>,
+        now_ns: i64,
+    ) -> Result<()> {
         let cutoff = now_ns - (retention_days as i64 * 24 * 3600 * 1_000_000_000);
 
         // Select under a read lock. Taking the write lock here would block

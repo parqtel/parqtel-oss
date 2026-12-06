@@ -324,6 +324,8 @@ the sidecar missed. Its footer lists the metrics it summarises and the ones it
 `skipped`, so a reader can tell a gap from "no data". A `RetentionHold` keeps raw
 blocks until every hour window they cover is built, and keeps 5-minute blocks
 until their day is in the 1-hour tier.
+Both tiers start building at the first day the 1-hour retention keeps, so the builders never
+build a day that retention would delete on the pass that built it.
 
 ### Object storage and the shared catalog
 

@@ -503,6 +503,9 @@ Raw retention (`storage.retention_days`, default 7) is held back while a window
 is not yet rolled up, so raw data is never deleted before a rollup covers it.
 The same applies from the 5-minute tier to the 1-hour tier. If builds stall,
 disk use grows instead of data being lost; watch `parqtel_rollup_backlog_age_seconds`.
+Raw and 5-minute data older than the first day `rollup.retention_1h_days` keeps is never
+built into a higher tier. Raw retention removes that raw data at `storage.retention_days`
+without waiting for a rollup, so the 1-hour tier starts at the first kept day.
 
 Metrics: `parqtel_rollup_windows_built_total`, `parqtel_rollup_deferred_total`,
 `parqtel_rollup_backlog_age_seconds` and `parqtel_rollup_bytes`, each labelled
