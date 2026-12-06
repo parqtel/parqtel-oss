@@ -12,6 +12,10 @@ build cannot reach a registry or the release page.
 ## [Unreleased]
 
 <!-- changelog:auto-start -->
+#### Features
+
+- read retained metric rollups (#108)
+
 #### Bug Fixes
 
 - route signals per writer, scope compaction and isolate alerts
@@ -22,6 +26,8 @@ build cannot reach a registry or the release page.
 - refuse oversized JSON bodies before parsing (CodeQL alerts 8-11) (#106)
 - reject generic JSON timestamp overflow (#107)
 - reject ambiguous rollup overlap and document window edges
+- build rollup tiers from the first day 1h retention keeps
+- count the sample at a rollup window end once
 
 #### Performance
 
@@ -31,6 +37,10 @@ build cannot reach a registry or the release page.
 - bound range steps and fail over-budget scans instead of truncating (#100)
 - build durable 5m and 1h numeric rollup tiers (#101)
 - answer range queries older than raw retention from rollups (#102)
+
+#### Refactoring
+
+- let rollup retention share the builder clock
 <!-- changelog:auto-end -->
 
 ## [0.5.0] - 2026-11-28

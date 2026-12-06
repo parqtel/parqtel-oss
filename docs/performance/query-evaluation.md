@@ -278,3 +278,61 @@ to 16 MB — a 10× under-report caused entirely by the warm-up.
 ```bash
 cargo run --release -p parqtel-query --example bench_query_memory
 ```
+
+## Range queries over rollups
+
+Benchmark harness: `parqtel-query/examples/bench_rollup_range.rs`. The `fixture` mode writes
+91 days of raw blocks (20 series at 30 s), then runs the rollup builder until it settles. The
+`measure` mode times the same `rate` (summed by host) and instant-selector queries over each
+window, once over all raw blocks (`raw`) and once over the last 7 days of raw plus the rollup
+tiers (`rollup`). Each run is a separate process, so caches start cold.
+
+The harness sets `retention_1h_days` to the history length plus two days, so the 1-hour tier
+keeps every day the fixture writes. With the product default of 90 days, the 1-hour tier holds
+one day less, and the builder still settles. The harness also raises the scan-block limit to
+4096 and the raw-sample limit to 100 million, against product defaults of 1024 and 5 million.
+
+These numbers come from one arm64 macOS laptop. Each cell is three processes, each with one
+cold run and five warm runs. The table gives the median across the three processes of each
+process's warm median. The spread between those three medians is up to 50% in one cell (rollup
+`rate_by_host` at 1 hour), so the timings are indicative only. They are not the 2-CPU, 4-GiB
+gate for query latency. The points column and the digest check are exact.
+
+| Window | Query | Raw warm median | Rollup warm median | Raw points | Rollup points | Digests equal |
+|---|---|---|---|---|---|---|
+| 1 h | `instant_selector` | 0.2 ms | 0.2 ms | 2,440 | 2,440 | yes |
+| 1 h | `rate_by_host` | 0.3 ms | 0.2 ms | 4,800 | 4,800 | yes |
+| 1 d | `instant_selector` | 1.8 ms | 1.8 ms | 57,640 | 57,640 | yes |
+| 1 d | `rate_by_host` | 2.0 ms | 2.1 ms | 60,000 | 60,000 | yes |
+| 7 d | `instant_selector` | 12.4 ms | 12.3 ms | 403,240 | 403,200 | yes |
+| 7 d | `rate_by_host` | 14.1 ms | 13.7 ms | 405,600 | 403,200 | yes |
+| 14 d | `instant_selector` | 24.9 ms | 34.9 ms | 806,440 | 403,200 | yes |
+| 14 d | `rate_by_host` | 27.4 ms | 37.0 ms | 808,800 | 403,200 | yes |
+| 30 d | `instant_selector` | 53.6 ms | 38.0 ms | 1,728,040 | 403,200 | yes |
+| 30 d | `rate_by_host` | 60.9 ms | 42.0 ms | 1,730,400 | 403,200 | yes |
+| 90 d | `instant_selector` | 215.7 ms | 49.3 ms | 5,184,040 | 403,200 | yes |
+| 90 d | `rate_by_host` | 224.2 ms | 60.3 ms | 5,186,400 | 403,200 | yes |
+
+The points column counts raw rows the scanner read, not rollup buckets. For windows up to 1
+day the rollup variant read only raw blocks, and the response had no rollup warning. From 7
+days on, the response warns that rollups were used. The rollup variant then reads the same 7
+days of raw rows at every window: 20 series x 2,880 samples a day x 7 days = 403,200. The
+scanned-block count drops from 1,081 to 84 at 90 days.
+
+At 14 days, the rollup path measured slower than raw in all three processes for both queries.
+The cause is not established, so these numbers do not show that rollups are faster at every
+window.
+
+The rollup path's digests equal the raw digests at every window, including 90 days, where the
+raw path reads 5,186,400 points. Without the endpoint fix in `range_fn.rs`, the 90-day
+`rate_by_host` result differed from raw in 560 of 43,200 samples. All 560 fall on steps where
+the counter resets.
+
+### Reproducing
+
+```bash
+BENCH_HISTORY_DAYS=91 target/release/examples/bench_rollup_range fixture <dir>
+BENCH_WINDOW_DAYS=90 target/release/examples/bench_rollup_range measure raw <dir>
+BENCH_WINDOW_DAYS=90 target/release/examples/bench_rollup_range measure rollup <dir>
+```
+
