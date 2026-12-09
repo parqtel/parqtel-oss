@@ -272,19 +272,32 @@ async fn test_barrier_checkpoint_write_failure_keeps_the_wal_tail() {
         )
         .unwrap()
     };
+    let blocks_on_disk = || {
+        std::fs::read_dir(&data_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "parquet"))
+            .count()
+    };
 
     // Phase 1: the checkpoint write is blocked. `write_commit` cannot create
-    // `commit.tmp` while a directory sits there, so the flush reaches the
-    // commit and fails there. `shutdown` drains that flush before it returns.
+    // `commit.tmp` while a directory sits there, so the flush fails at the
+    // commit. `shutdown` drains the flush worker before it returns.
     let (tx, rx) = mpsc::unbounded_channel::<PendingIndex>();
     let index = spawn_index_task(rx);
     let svc = IngestionService::with_shards(config(), tx, 1, Some(open_wal()));
+    svc.start_flush_worker(1);
     std::fs::create_dir_all(wal_dir.join("commit.tmp")).unwrap();
     svc.ingest_metrics(vec![metric_named("first", 1)])
         .await
         .unwrap();
+    svc.schedule_flush_for_test().await.unwrap();
     svc.shutdown().await.unwrap();
     index.abort();
+    assert!(
+        blocks_on_disk() > 0,
+        "the flush must have written its block; otherwise the commit was never reached"
+    );
     assert_eq!(
         parqtel_core::wal::read_commit(&data_dir, "metrics"),
         WalPosition::START,
@@ -301,20 +314,103 @@ async fn test_barrier_checkpoint_write_failure_keeps_the_wal_tail() {
     );
 
     // Phase 2: a restarted service over the same WAL, with the blocker cleared.
-    // Its flush must commit past the first row, so the failed commit lost nothing.
+    // Its flush must commit the replayed row and the new row, so the failed
+    // commit lost no position.
     std::fs::remove_dir(wal_dir.join("commit.tmp")).unwrap();
     let (tx, rx) = mpsc::unbounded_channel::<PendingIndex>();
     let index = spawn_index_task(rx);
     let svc = IngestionService::with_shards(config(), tx, 1, Some(open_wal()));
+    svc.start_flush_worker(1);
     svc.ingest_metrics(vec![metric_named("second", 2)])
         .await
         .unwrap();
+    svc.schedule_flush_for_test().await.unwrap();
     svc.shutdown().await.unwrap();
     index.abort();
     assert_ne!(
         parqtel_core::wal::read_commit(&data_dir, "metrics"),
         WalPosition::START,
         "a later successful commit must advance past the failed one"
+    );
+}
+
+/// The timer and an explicit flush each produce a block and a receipt. Both
+/// receipts must land, each block covers its own WAL span, and the spans do not
+/// overlap, so no row is indexed twice or lost. This is the timer-versus-explicit
+/// receipt gate from the plan.
+#[tokio::test]
+async fn test_barrier_timer_and_explicit_receipts_cover_each_row_once() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let (tx, mut rx) = mpsc::unbounded_channel::<PendingIndex>();
+    // Records each block's WAL span, acking Durable as the real index does.
+    let spans = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&spans);
+    let index = tokio::spawn(async move {
+        while let Some(pending) = rx.recv().await {
+            recorded.lock().unwrap().push(pending.meta.wal_range);
+            if let Some(ack) = pending.durable {
+                let _ = ack.send(IndexReceipt::Durable {
+                    generation: 1,
+                    path: pending.meta.path.clone(),
+                    wal_range: pending.meta.wal_range,
+                });
+            }
+        }
+    });
+    // A zero block duration makes `check_and_flush` fire on every call: a real
+    // timer path, with no sleep.
+    let svc = IngestionService::with_shards(
+        BlockConfig {
+            data_dir: data_dir.clone(),
+            max_rows_per_block: 10_000,
+            block_duration_secs: 0,
+            ..Default::default()
+        },
+        tx,
+        1,
+        Some(
+            WalWriter::open_with_segment_limit(
+                &data_dir,
+                "metrics",
+                WalSyncMode::Always,
+                Duration::from_millis(0),
+                64 * 1024 * 1024,
+            )
+            .unwrap(),
+        ),
+    );
+    svc.start_flush_worker(2);
+    svc.ingest_metrics(vec![metric_named("timer", 1)])
+        .await
+        .unwrap();
+    assert!(
+        svc.check_and_flush().await.unwrap(),
+        "the timer must fire, or the test proves nothing about it"
+    );
+    svc.ingest_metrics(vec![metric_named("explicit", 2)])
+        .await
+        .unwrap();
+    svc.schedule_flush_for_test().await.unwrap();
+    svc.shutdown().await.unwrap();
+    index.abort();
+
+    let spans: Vec<(u64, u64)> = spans
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.expect("every WAL-backed block carries its span"))
+        .collect();
+    assert_eq!(spans.len(), 2, "one block per flush, got {spans:?}");
+    let (a, b) = (spans[0], spans[1]);
+    assert!(
+        a.1 <= b.0 || b.1 <= a.0,
+        "the two blocks' WAL spans must not overlap: {a:?} {b:?}"
+    );
+    assert_eq!(
+        parqtel_core::wal::read_commit(&data_dir, "metrics").0,
+        a.1.max(b.1),
+        "the commit covers both receipts' spans"
     );
 }
 
