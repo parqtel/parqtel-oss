@@ -584,8 +584,28 @@ fn read_block_metadata(path: &Path, signal: SignalType) -> Result<Option<BlockMe
 #[derive(Debug)]
 pub struct PendingIndex {
     pub meta: BlockMetadata,
-    /// Fired by the index task once the sidecar write has completed.
-    pub durable: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Fired by the index task with the outcome of the sidecar write that
+    /// covers this block. `Ok` only after the sidecar generation holding it is
+    /// durable; `Err` when the save failed or never ran.
+    pub durable: Option<tokio::sync::oneshot::Sender<IndexReceipt>>,
+}
+
+/// The shared durability receipt for one block.
+///
+/// Success names the sidecar generation that holds the block, the block's
+/// path, and the WAL span `(from, to]` the block covers. A consumer that
+/// commits the WAL must check the receipt, not the channel: a closed channel,
+/// a timeout, and a failed save are all different from success.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexReceipt {
+    /// The sidecar generation `generation` is durable and contains `path`.
+    Durable {
+        generation: u64,
+        path: PathBuf,
+        wal_range: Option<(u64, u64)>,
+    },
+    /// The sidecar save for this block failed. The WAL must stay uncommitted.
+    Failed { path: PathBuf, reason: String },
 }
 
 impl PendingIndex {
@@ -599,7 +619,7 @@ impl PendingIndex {
     }
 
     /// A block whose sender must wait for the sidecar to become durable.
-    pub fn tracked(meta: BlockMetadata) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+    pub fn tracked(meta: BlockMetadata) -> (Self, tokio::sync::oneshot::Receiver<IndexReceipt>) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         (
             Self {
@@ -638,6 +658,27 @@ fn decode_sidecar(bytes: &[u8]) -> Result<String> {
     }
 }
 
+/// The WAL span a block's footer records, read from the file as startup does.
+///
+/// Exposed for tests and tooling that must check the on-disk span, not the
+/// in-memory metadata. `None` when the footer carries no span.
+pub fn block_footer_wal_range(path: &Path) -> Result<Option<(u64, u64)>> {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let file = fs::File::open(path)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(|e| Error::Parquet(e.to_string()))?;
+    Ok(builder
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .and_then(|kv| {
+            kv.iter()
+                .find(|e| e.key == crate::wal::WAL_RANGE_FOOTER_KEY)
+                .and_then(|e| e.value.as_deref())
+        })
+        .and_then(crate::wal::decode_wal_range))
+}
+
 /// Owns persistence of a [`BlockIndex`] sidecar.
 ///
 /// Mutations mark the store dirty; a background pass serialises under a
@@ -657,6 +698,13 @@ pub struct BlockIndexStore {
     /// Byte length of the last payload, used to pre-size the next serialisation
     /// so building it does not reallocate up to twice its final size.
     last_len: std::sync::atomic::AtomicUsize,
+    /// Incremented once per successful sidecar write. A receipt names the
+    /// generation whose write covers its mutation, so success is never inferred
+    /// from a pass that did nothing.
+    generation: std::sync::atomic::AtomicU64,
+    /// Serialises persistence passes, so a waiter's view of the generation is
+    /// the result of a pass that covers its mutation.
+    pass: tokio::sync::Mutex<()>,
 }
 
 impl BlockIndexStore {
@@ -675,7 +723,14 @@ impl BlockIndexStore {
             dirty: std::sync::atomic::AtomicBool::new(false),
             persisted: std::sync::atomic::AtomicBool::new(false),
             last_len: std::sync::atomic::AtomicUsize::new(0),
+            generation: std::sync::atomic::AtomicU64::new(0),
+            pass: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// The lock that orders persistence passes.
+    pub fn pass_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.pass
     }
 
     /// Path of the sidecar this store writes.
@@ -728,11 +783,19 @@ impl BlockIndexStore {
 
     /// Records that a payload of `payload_len` bytes was written. Dirtiness set
     /// while it was in flight is left alone, so another pass follows.
-    pub fn complete(&self, payload_len: usize) {
+    pub fn complete(&self, payload_len: usize) -> u64 {
         self.last_len
             .store(payload_len, std::sync::atomic::Ordering::Relaxed);
         self.persisted
             .store(true, std::sync::atomic::Ordering::Release);
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1
+    }
+
+    /// The last sidecar generation written by this store, 0 before any write.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Capacity to reserve for the next payload: the last size plus headroom

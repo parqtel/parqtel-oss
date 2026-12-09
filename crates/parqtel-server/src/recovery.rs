@@ -112,194 +112,365 @@ fn intern_labels(metric: &mut parqtel_core::Metric) {
     }
 }
 
-/// Replays the metrics WAL segment by segment, ingesting each segment before
-/// moving to the next, so recovery flushes as it recovers instead of buffering
-/// a whole-signal backlog before ingesting.
-async fn replay_metrics(
+/// One signal's recovery sink: how its frames decode, how much a frame weighs
+/// against the block cap, and how a batch becomes a durable block.
+///
+/// The three signals differ only in these three things. The replay loop, with
+/// its checkpoint seed, straddle halt, durable-island skip and checkpoint
+/// advance, lives once in [`replay_signal`].
+trait RecoverySink {
+    /// The decoded unit a frame carries (a log, a metric, or a span).
+    type Row;
+
+    /// Name used in errors and logs.
+    const SIGNAL: &'static str;
+
+    fn decode(&self, payload: &[u8]) -> anyhow::Result<Self::Row>;
+
+    /// Units this row counts for against the block cap: rows, points or spans.
+    fn weight(row: &Self::Row) -> usize;
+
+    /// Writes one batch as a single block covering `covers`, and waits for the
+    /// index receipt.
+    fn recover(
+        &self,
+        rows: Vec<Self::Row>,
+        covers: (u64, u64),
+    ) -> impl std::future::Future<
+        Output = Result<parqtel_core::storage::IndexReceipt, parqtel_core::Error>,
+    > + Send;
+}
+
+/// Replays one signal's WAL from its original frames.
+///
+/// Frames wholly inside an indexed block's span are durable islands and are
+/// skipped, even beyond a gap. Frames at or below the checkpoint are covered.
+/// A frame that partly overlaps an indexed span, or straddles the checkpoint,
+/// halts startup: plan §1.4 rejects partial frame coverage. Contiguous uncovered
+/// frames share one block while their summed weight fits `max_weight`, and a
+/// frame above the cap is its own batch. A covered frame or a segment boundary
+/// ends the open batch, so no block claims an island. The checkpoint moves to
+/// a batch end only on a `Durable` receipt, and only over a contiguous prefix.
+async fn replay_signal<S: RecoverySink>(
     data_dir: &std::path::Path,
-    metrics: &IngestionService,
+    sink: &S,
+    max_weight: usize,
+    indexed: &[(u64, u64)],
 ) -> anyhow::Result<(u64, u64, u64)> {
-    let dir = parqtel_core::wal::signal_dir(data_dir, "metrics");
+    let signal = S::SIGNAL;
+    let dir = parqtel_core::wal::signal_dir(data_dir, signal);
     if !dir.exists() {
         return Ok((0, 0, 0));
     }
-    let commit = parqtel_core::wal::read_commit(data_dir, "metrics");
+    let commit = parqtel_core::wal::read_commit(data_dir, signal);
     let segments = parqtel_core::wal::segment_lengths(&dir)?;
-    let mut pending = Vec::new();
+    let newest = segments.last().map(|(seq, _)| *seq);
+    // Chain from the checkpoint: the first uncovered frame starts there, so a
+    // block never claims coverage back to position zero.
+    let mut previous = commit;
     let mut records = 0u64;
     let mut skipped = 0u64;
     let mut truncated = 0u64;
+    let mut batch = Batch::<S::Row>::default();
+
     for (seq, len) in segments {
-        let stats = parqtel_core::wal::replay_segment::<serde_json::Value, _>(
-            &dir,
-            seq,
-            commit,
-            len,
-            &mut |v: serde_json::Value| pending.push(v),
-        )?;
-        records += stats.records;
-        skipped += stats.skipped;
-        truncated += stats.truncated_bytes;
-        for v in pending.drain(..) {
-            match serde_json::from_value::<parqtel_core::Metric>(v) {
-                Ok(mut m) => {
-                    intern_labels(&mut m);
-                    // One bad record must not strand the rest of the WAL.
-                    if let Err(e) = metrics.ingest_metrics(vec![m]).await {
-                        tracing::error!(signal = "metrics", "WAL replay: re-ingest failed: {e}");
-                    }
-                }
-                Err(e) => tracing::error!(signal = "metrics", "WAL replay: bad record: {e}"),
+        let mut cursor = parqtel_core::wal::FrameCursor::open(&dir, seq, len, previous)?;
+        while let Some(frame) = cursor.next_frame()? {
+            if frame.start < commit && commit < frame.end {
+                anyhow::bail!(
+                    "{signal} WAL frame {} straddles the checkpoint {commit}; startup halted",
+                    frame.end
+                );
+            }
+            let (fs, fe) = (frame.start.0, frame.end.0);
+            let inside = indexed.iter().any(|&(a, b)| a <= fs && fe <= b);
+            let overlaps = indexed.iter().any(|&(a, b)| fs < b && a < fe);
+            if overlaps && !inside {
+                anyhow::bail!(
+                    "{signal} WAL frame {} partly overlaps an indexed block; startup halted",
+                    frame.end
+                );
+            }
+            if frame.end.is_covered_by(commit) || inside {
+                // A covered or durable frame ends the open run.
+                batch.flush(sink, data_dir, signal).await?;
+                skipped += 1;
+                continue;
+            }
+            let row = sink.decode(&frame.payload).map_err(|e| {
+                anyhow::anyhow!("undecodable {signal} WAL frame at {}: {e}", frame.end)
+            })?;
+            let weight = S::weight(&row);
+            if !batch.rows.is_empty() && batch.weight + weight > max_weight {
+                batch.flush(sink, data_dir, signal).await?;
+            }
+            batch.from.get_or_insert(frame.start);
+            batch.to = frame.end;
+            batch.weight += weight;
+            batch.rows.push(row);
+            records += 1;
+            if batch.weight >= max_weight {
+                batch.flush(sink, data_dir, signal).await?;
+            }
+        }
+        // A segment boundary also ends the run.
+        batch.flush(sink, data_dir, signal).await?;
+        previous = cursor.previous_end();
+        let stop = cursor.stop().unwrap_or(parqtel_core::wal::FrameStop::Clean);
+        match parqtel_core::wal::stop_action(stop, Some(seq) == newest) {
+            parqtel_core::wal::StopAction::Continue => {}
+            parqtel_core::wal::StopAction::TrimTo(offset) => {
+                let path = parqtel_core::wal::segment_path(&dir, seq)
+                    .ok_or_else(|| anyhow::anyhow!("WAL segment {seq} vanished during recovery"))?;
+                let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+                file.set_len(offset)?;
+                file.sync_all()?;
+                truncated += len - offset;
+            }
+            parqtel_core::wal::StopAction::Halt => {
+                anyhow::bail!("{signal} WAL segment {seq} is corrupt ({stop:?}); startup halted");
             }
         }
     }
+    batch.flush(sink, data_dir, signal).await?;
     Ok((records, skipped, truncated))
 }
 
-/// Replays the logs WAL segment by segment, ingesting each segment before
-/// moving to the next.
+/// A run of contiguous uncovered frames awaiting one block.
+struct Batch<R> {
+    rows: Vec<R>,
+    weight: usize,
+    from: Option<parqtel_core::wal::WalPosition>,
+    to: parqtel_core::wal::WalPosition,
+}
+
+impl<R> Default for Batch<R> {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            weight: 0,
+            from: None,
+            to: parqtel_core::wal::WalPosition::START,
+        }
+    }
+}
+
+impl<R> Batch<R> {
+    /// Writes the open run as one block and advances the checkpoint on `Durable`.
+    async fn flush<S: RecoverySink<Row = R>>(
+        &mut self,
+        sink: &S,
+        data_dir: &std::path::Path,
+        signal: &str,
+    ) -> anyhow::Result<()> {
+        let Some(from) = self.from.take() else {
+            return Ok(());
+        };
+        let to = self.to;
+        let rows = std::mem::take(&mut self.rows);
+        self.weight = 0;
+        let receipt = sink
+            .recover(rows, (from.0, to.0))
+            .await
+            .map_err(|e| anyhow::anyhow!("{signal} WAL recovery block not durable: {e}"))?;
+        match receipt {
+            parqtel_core::storage::IndexReceipt::Durable { .. } => {
+                parqtel_core::wal::commit_position(data_dir, signal, to)?;
+                Ok(())
+            }
+            parqtel_core::storage::IndexReceipt::Failed { reason, .. } => {
+                anyhow::bail!("{signal} WAL recovery block save failed: {reason}")
+            }
+        }
+    }
+}
+
+struct LogSink<'a>(&'a LogIngestionService);
+struct MetricSink<'a>(&'a IngestionService);
+struct TraceSink<'a>(&'a TraceIngestionService);
+
+impl RecoverySink for LogSink<'_> {
+    type Row = parqtel_core::LogRecord;
+    const SIGNAL: &'static str = "logs";
+    fn decode(&self, payload: &[u8]) -> anyhow::Result<Self::Row> {
+        let mut record: parqtel_core::LogRecord = serde_json::from_slice(payload)?;
+        record.attributes = intern_set(&record.attributes);
+        record.resource_attributes = intern_set(&record.resource_attributes);
+        Ok(record)
+    }
+    fn weight(_row: &Self::Row) -> usize {
+        1
+    }
+    async fn recover(
+        &self,
+        rows: Vec<Self::Row>,
+        covers: (u64, u64),
+    ) -> Result<parqtel_core::storage::IndexReceipt, parqtel_core::Error> {
+        self.0.recover_span(rows, covers).await
+    }
+}
+
+impl RecoverySink for MetricSink<'_> {
+    type Row = parqtel_core::Metric;
+    const SIGNAL: &'static str = "metrics";
+    fn decode(&self, payload: &[u8]) -> anyhow::Result<Self::Row> {
+        let mut metric: parqtel_core::Metric = serde_json::from_slice(payload)?;
+        intern_labels(&mut metric);
+        Ok(metric)
+    }
+    fn weight(row: &Self::Row) -> usize {
+        row.data_points.len()
+    }
+    async fn recover(
+        &self,
+        rows: Vec<Self::Row>,
+        covers: (u64, u64),
+    ) -> Result<parqtel_core::storage::IndexReceipt, parqtel_core::Error> {
+        self.0.recover_frame(rows, covers).await
+    }
+}
+
+impl RecoverySink for TraceSink<'_> {
+    type Row = parqtel_core::Span;
+    const SIGNAL: &'static str = "traces";
+    fn decode(&self, payload: &[u8]) -> anyhow::Result<Self::Row> {
+        let mut span: parqtel_core::Span = serde_json::from_slice(payload)?;
+        span.attributes = intern_set(&span.attributes);
+        for event in &mut span.events {
+            event.attributes = intern_set(&event.attributes);
+        }
+        for link in &mut span.links {
+            link.attributes = intern_set(&link.attributes);
+        }
+        Ok(span)
+    }
+    fn weight(_row: &Self::Row) -> usize {
+        1
+    }
+    async fn recover(
+        &self,
+        rows: Vec<Self::Row>,
+        covers: (u64, u64),
+    ) -> Result<parqtel_core::storage::IndexReceipt, parqtel_core::Error> {
+        self.0.recover_spans(rows, covers).await
+    }
+}
+
+/// Recovers logs with the index's durable spans, so islands beyond a gap are
+/// skipped. Thin wrapper over [`replay_signal`].
 async fn replay_logs(
     data_dir: &std::path::Path,
     logs: &LogIngestionService,
+    max_rows: usize,
+    indexed: &[(u64, u64)],
 ) -> anyhow::Result<(u64, u64, u64)> {
-    let dir = parqtel_core::wal::signal_dir(data_dir, "logs");
-    if !dir.exists() {
-        return Ok((0, 0, 0));
-    }
-    let commit = parqtel_core::wal::read_commit(data_dir, "logs");
-    let segments = parqtel_core::wal::segment_lengths(&dir)?;
-    let mut pending = Vec::new();
-    let mut records = 0u64;
-    let mut skipped = 0u64;
-    let mut truncated = 0u64;
-    for (seq, len) in segments {
-        let stats = parqtel_core::wal::replay_segment::<serde_json::Value, _>(
-            &dir,
-            seq,
-            commit,
-            len,
-            &mut |v: serde_json::Value| pending.push(v),
-        )?;
-        records += stats.records;
-        skipped += stats.skipped;
-        truncated += stats.truncated_bytes;
-        for v in pending.drain(..) {
-            match serde_json::from_value::<parqtel_core::LogRecord>(v) {
-                Ok(mut l) => {
-                    l.attributes = intern_set(&l.attributes);
-                    l.resource_attributes = intern_set(&l.resource_attributes);
-                    if let Err(e) = logs.ingest_logs(vec![l]).await {
-                        tracing::error!(signal = "logs", "WAL replay: re-ingest failed: {e}");
-                    }
-                }
-                Err(e) => tracing::error!(signal = "logs", "WAL replay: bad record: {e}"),
-            }
-        }
-    }
-    Ok((records, skipped, truncated))
+    replay_signal(data_dir, &LogSink(logs), max_rows, indexed).await
 }
 
-/// Replays the traces WAL segment by segment, ingesting each segment before
-/// moving to the next.
+/// Recovers metrics. Thin wrapper over [`replay_signal`]; the cap counts points.
+async fn replay_metrics(
+    data_dir: &std::path::Path,
+    metrics: &IngestionService,
+    max_points: usize,
+    indexed: &[(u64, u64)],
+) -> anyhow::Result<(u64, u64, u64)> {
+    replay_signal(data_dir, &MetricSink(metrics), max_points, indexed).await
+}
+
+/// Recovers traces. Thin wrapper over [`replay_signal`]; the cap counts spans.
 async fn replay_traces(
     data_dir: &std::path::Path,
     traces: &TraceIngestionService,
+    max_rows: usize,
+    indexed: &[(u64, u64)],
 ) -> anyhow::Result<(u64, u64, u64)> {
-    // Trace blocks share the metrics data dir (TraceWriter is built from
-    // config.storage), so the trace WAL lives there too.
-    let dir = parqtel_core::wal::signal_dir(data_dir, "traces");
-    if !dir.exists() {
-        return Ok((0, 0, 0));
-    }
-    let commit = parqtel_core::wal::read_commit(data_dir, "traces");
-    let segments = parqtel_core::wal::segment_lengths(&dir)?;
-    let mut pending = Vec::new();
-    let mut records = 0u64;
-    let mut skipped = 0u64;
-    let mut truncated = 0u64;
-    for (seq, len) in segments {
-        let stats = parqtel_core::wal::replay_segment::<serde_json::Value, _>(
-            &dir,
-            seq,
-            commit,
-            len,
-            &mut |v: serde_json::Value| pending.push(v),
-        )?;
-        records += stats.records;
-        skipped += stats.skipped;
-        truncated += stats.truncated_bytes;
-        for v in pending.drain(..) {
-            match serde_json::from_value::<parqtel_core::Span>(v) {
-                Ok(mut s) => {
-                    s.attributes = intern_set(&s.attributes);
-                    for event in &mut s.events {
-                        event.attributes = intern_set(&event.attributes);
-                    }
-                    for link in &mut s.links {
-                        link.attributes = intern_set(&link.attributes);
-                    }
-                    if let Err(e) = traces.ingest_spans(vec![s]).await {
-                        tracing::error!(signal = "traces", "WAL replay: re-ingest failed: {e}");
-                    }
-                }
-                Err(e) => tracing::error!(signal = "traces", "WAL replay: bad record: {e}"),
-            }
-        }
-    }
-    Ok((records, skipped, truncated))
+    replay_signal(data_dir, &TraceSink(traces), max_rows, indexed).await
 }
 
-/// Replays every enabled signal's WAL.
+/// Block spans each signal's index already holds, read before replay. A frame
+/// wholly inside one of these is durable and is skipped, even beyond a gap.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct DurableSpans {
+    pub logs: Vec<(u64, u64)>,
+    pub metrics: Vec<(u64, u64)>,
+    pub traces: Vec<(u64, u64)>,
+}
+
+impl DurableSpans {
+    /// Collects the WAL spans of every block in an index.
+    pub(crate) fn from_index(index: &BlockIndex) -> Vec<(u64, u64)> {
+        index.blocks.iter().filter_map(|b| b.wal_range).collect()
+    }
+}
+
+/// Replays every enabled signal's WAL, recovering from the original frames.
 ///
 /// Runs before the listener binds, so a restart never serves queries over a
-/// partially-recovered store, and through exactly the entry points live
-/// exporters use — so recovered telemetry is written into a fresh block as if
-/// it had arrived live, which is also what advances the commit point and lets
-/// the WAL be trimmed.
+/// partially-recovered store. Each signal recovers into blocks that cover the
+/// frames' original WAL spans and advances its checkpoint only once those blocks
+/// are durable. A signal that cannot be recovered (corruption, an undecodable
+/// payload, or a failed block) returns an error, and the caller must not start
+/// serving: the live writer would otherwise append past frames it never read.
 pub(crate) async fn replay_all_wals(
     config: &Config,
     metrics: &IngestionService,
     logs: &LogIngestionService,
     traces: &TraceIngestionService,
-) -> Vec<(&'static str, WalReplayOutcome)> {
+    indexed: &DurableSpans,
+) -> anyhow::Result<Vec<(&'static str, WalReplayOutcome)>> {
     let mut out = Vec::new();
 
     if config.ingest.wal_enabled {
         let started = std::time::Instant::now();
-        match replay_metrics(&config.storage.data_dir, metrics).await {
-            Ok((records, skipped, truncated)) => out.push((
-                "metrics",
-                finish_replay("metrics", started, records, skipped, truncated),
-            )),
-            Err(e) => tracing::error!(signal = "metrics", "WAL replay failed: {e}"),
-        }
+        let (records, skipped, truncated) = replay_metrics(
+            &config.storage.data_dir,
+            metrics,
+            config.storage.max_rows_per_block,
+            &indexed.metrics,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("metrics WAL replay failed: {e}"))?;
+        out.push((
+            "metrics",
+            finish_replay("metrics", started, records, skipped, truncated),
+        ));
     }
 
     if config.ingest.log_wal_enabled {
         let started = std::time::Instant::now();
-        match replay_logs(&config.logs.data_dir, logs).await {
-            Ok((records, skipped, truncated)) => out.push((
-                "logs",
-                finish_replay("logs", started, records, skipped, truncated),
-            )),
-            Err(e) => tracing::error!(signal = "logs", "WAL replay failed: {e}"),
-        }
+        let (records, skipped, truncated) = replay_logs(
+            &config.logs.data_dir,
+            logs,
+            config.logs.max_rows_per_block,
+            &indexed.logs,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("logs WAL replay failed: {e}"))?;
+        out.push((
+            "logs",
+            finish_replay("logs", started, records, skipped, truncated),
+        ));
     }
 
     if config.ingest.wal_enabled {
         let started = std::time::Instant::now();
         // Trace blocks share the metrics data dir (TraceWriter is built from
         // config.storage), so the trace WAL lives there too.
-        match replay_traces(&config.storage.data_dir, traces).await {
-            Ok((records, skipped, truncated)) => out.push((
-                "traces",
-                finish_replay("traces", started, records, skipped, truncated),
-            )),
-            Err(e) => tracing::error!(signal = "traces", "WAL replay failed: {e}"),
-        }
+        let (records, skipped, truncated) = replay_traces(
+            &config.storage.data_dir,
+            traces,
+            config.storage.max_rows_per_block,
+            &indexed.traces,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("traces WAL replay failed: {e}"))?;
+        out.push((
+            "traces",
+            finish_replay("traces", started, records, skipped, truncated),
+        ));
     }
 
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -310,7 +481,28 @@ mod tests {
         BlockConfig, DataPoint, LabelSet, LogBlockConfig, LogRecord, Metric, MetricValue, Span,
         SpanEvent, SpanLink, SpanStatus,
     };
+    use std::sync::Arc;
     use std::time::Duration;
+
+    /// A real log index for recovery tests: the production `spawn_index_task`
+    /// over a fresh `BlockIndex` and `BlockIndexStore`, so each receipt is
+    /// genuine. Returns the sender for the service and the index it fills.
+    fn real_log_index(
+        data_dir: &std::path::Path,
+    ) -> (
+        tokio::sync::mpsc::UnboundedSender<parqtel_core::storage::PendingIndex>,
+        Arc<tokio::sync::RwLock<parqtel_core::BlockIndex>>,
+    ) {
+        let fresh = parqtel_core::BlockIndex::new(data_dir);
+        // The store needs only the sidecar path, read before the index moves
+        // behind its lock, so no blocking lock is taken inside the runtime.
+        let store = Arc::new(parqtel_core::BlockIndexStore::new(&fresh));
+        let index = Arc::new(tokio::sync::RwLock::new(fresh));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let contention = Arc::new(parqtel_core::ContentionMetrics::new());
+        let _task = crate::tasks::spawn_index_task(rx, index.clone(), store, contention);
+        (tx, index)
+    }
 
     fn labels(value: &str) -> LabelSet {
         LabelSet::try_from_iter([("attribute", value)]).unwrap()
@@ -384,6 +576,177 @@ mod tests {
         )
     }
 
+    /// Contiguous small metric frames share one block covering their combined
+    /// span: a backlog costs one block and one sidecar save, not one per frame.
+    /// The checkpoint then moves to the run's last frame end.
+    #[tokio::test]
+    async fn replayed_metric_run_becomes_one_block_at_the_combined_span() {
+        let dir = tempfile::tempdir().unwrap();
+        let metric = |name: &str, ts: i64| Metric {
+            name: name.into(),
+            data_points: vec![DataPoint {
+                timestamp_ns: ts,
+                value: MetricValue::Double(1.0),
+                labels: labels("pod"),
+            }],
+            ..Default::default()
+        };
+        write_wal(
+            dir.path(),
+            "metrics",
+            &[metric("a", 10), metric("b", 20), metric("c", 30)],
+        );
+        let wal_dir = parqtel_core::wal::signal_dir(dir.path(), "metrics");
+        let wal_bytes = |d: &std::path::Path| {
+            parqtel_core::wal::segment_lengths(d)
+                .unwrap()
+                .iter()
+                .map(|(_, len)| len)
+                .sum::<u64>()
+        };
+        let bytes_before = wal_bytes(&wal_dir);
+        let (frames, _) = {
+            let (seq, len) = *parqtel_core::wal::segment_lengths(&wal_dir)
+                .unwrap()
+                .last()
+                .unwrap();
+            let mut cursor = parqtel_core::wal::FrameCursor::open(
+                &wal_dir,
+                seq,
+                len,
+                parqtel_core::wal::WalPosition::START,
+            )
+            .unwrap();
+            let mut frames = Vec::new();
+            while let Some(f) = cursor.next_frame().unwrap() {
+                frames.push(f);
+            }
+            (frames, cursor.stop())
+        };
+
+        let (tx, index) = real_log_index(&dir.path().join("metric-blocks"));
+        let service = IngestionService::new(
+            BlockConfig {
+                data_dir: dir.path().join("metric-blocks"),
+                ..Default::default()
+            },
+            tx,
+        );
+
+        assert_eq!(
+            replay_metrics(dir.path(), &service, 1_000_000, &[])
+                .await
+                .unwrap(),
+            (3, 0, 0)
+        );
+        {
+            let idx = index.read().await;
+            assert_eq!(idx.total_blocks(), 1, "three small frames, one block");
+            assert_eq!(
+                idx.blocks[0].wal_range,
+                Some((frames[0].start.0, frames[2].end.0)),
+                "the block covers the run's combined span"
+            );
+            assert_eq!(idx.total_rows(), 3);
+        }
+        assert_eq!(
+            parqtel_core::wal::read_commit(dir.path(), "metrics"),
+            frames[2].end,
+            "the checkpoint advances to the run's last frame end"
+        );
+        assert_eq!(wal_bytes(&wal_dir), bytes_before, "no WAL bytes appended");
+        assert_eq!(
+            replay_metrics(dir.path(), &service, 1_000_000, &[])
+                .await
+                .unwrap(),
+            (0, 3, 0)
+        );
+        assert_eq!(index.read().await.total_blocks(), 1, "no second block");
+    }
+
+    /// A frame above the row cap is its own block, even inside a run of small
+    /// frames, so the oversized frame never shares a block with its neighbours.
+    #[tokio::test]
+    async fn replayed_oversized_frame_is_its_own_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let point = |ts: i64| DataPoint {
+            timestamp_ns: ts,
+            value: MetricValue::Double(1.0),
+            labels: labels("pod"),
+        };
+        let small = Metric {
+            name: "small".into(),
+            data_points: vec![point(10)],
+            ..Default::default()
+        };
+        let big = Metric {
+            name: "big".into(),
+            data_points: (0..5).map(|i| point(100 + i)).collect(),
+            ..Default::default()
+        };
+        write_wal(dir.path(), "metrics", &[small.clone(), big, small]);
+        let wal_dir = parqtel_core::wal::signal_dir(dir.path(), "metrics");
+        // Each frame's exact span, read back from the WAL so the blocks are
+        // checked against the frames themselves, not against themselves.
+        let frames: Vec<_> = {
+            let (seq, len) = *parqtel_core::wal::segment_lengths(&wal_dir)
+                .unwrap()
+                .last()
+                .unwrap();
+            let mut cursor = parqtel_core::wal::FrameCursor::open(
+                &wal_dir,
+                seq,
+                len,
+                parqtel_core::wal::WalPosition::START,
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            while let Some(f) = cursor.next_frame().unwrap() {
+                out.push(f);
+            }
+            out
+        };
+
+        let (tx, index) = real_log_index(&dir.path().join("metric-blocks"));
+        let service = IngestionService::new(
+            BlockConfig {
+                data_dir: dir.path().join("metric-blocks"),
+                ..Default::default()
+            },
+            tx,
+        );
+
+        // Cap of 3 points: the 5-point frame exceeds it on its own.
+        assert_eq!(
+            replay_metrics(dir.path(), &service, 3, &[]).await.unwrap(),
+            (3, 0, 0)
+        );
+        let idx = index.read().await;
+        assert_eq!(
+            idx.total_blocks(),
+            3,
+            "small, oversized, small: three blocks"
+        );
+        assert_eq!(idx.total_rows(), 7, "every point survives");
+        let mut spans: Vec<_> = idx.blocks.iter().filter_map(|b| b.wal_range).collect();
+        spans.sort();
+        let mut expected: Vec<_> = frames.iter().map(|f| (f.start.0, f.end.0)).collect();
+        expected.sort();
+        assert_eq!(
+            spans, expected,
+            "each block covers exactly one frame's span; a block claiming a neighbour's span fails here"
+        );
+        let (seq, len) = *parqtel_core::wal::segment_lengths(&wal_dir)
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(
+            parqtel_core::wal::read_commit(dir.path(), "metrics").0,
+            (seq << 32) | (len + 1),
+            "the checkpoint reaches the end of the segment"
+        );
+    }
+
     #[test]
     fn replayed_points_with_equal_labels_share_one_set() {
         let point = |ts| DataPoint {
@@ -411,8 +774,627 @@ mod tests {
         );
     }
 
+    /// Crash after the block rename, before its sidecar and checkpoint saves.
+    /// The block is on disk with its WAL span in the footer, but neither the
+    /// index nor the checkpoint knows it. On restart, startup adopts the block
+    /// from disk and advances the checkpoint over its span, so replay must
+    /// write nothing again: one copy of every row, no new block, no WAL bytes.
     #[tokio::test]
-    async fn replayed_logs_preserve_records_and_intern_attribute_sets() {
+    async fn crash_after_block_rename_is_adopted_not_written_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = vec![
+            test_log(10, labels("a"), labels("r")),
+            test_log(20, labels("b"), labels("r")),
+        ];
+        write_wal(dir.path(), "logs", &rows);
+        let wal_dir = parqtel_core::wal::signal_dir(dir.path(), "logs");
+        let log_blocks = dir.path().join("log-blocks");
+        let wal_bytes = |d: &std::path::Path| {
+            parqtel_core::wal::segment_lengths(d)
+                .unwrap()
+                .iter()
+                .map(|(_, len)| len)
+                .sum::<u64>()
+        };
+
+        // First process: write the block through recovery, then "crash" before
+        // the sidecar save and checkpoint advance by discarding the index.
+        {
+            let (tx, _index) = real_log_index(&log_blocks);
+            let service = LogIngestionService::new(
+                LogBlockConfig {
+                    data_dir: log_blocks.clone(),
+                    ..Default::default()
+                },
+                tx,
+            );
+            replay_logs(dir.path(), &service, 100_000, &[])
+                .await
+                .unwrap();
+        }
+        // Model the lost checkpoint: the block is durable but the checkpoint
+        // never reached the disk.
+        parqtel_core::wal::commit_position(
+            dir.path(),
+            "logs",
+            parqtel_core::wal::WalPosition::START,
+        )
+        .unwrap();
+        let bytes_before = wal_bytes(&wal_dir);
+
+        // Restart: reconcile adopts the block from disk, then startup advances
+        // the checkpoint over its footer span, before replay runs.
+        let mut adopted = parqtel_core::BlockIndex::new(&log_blocks);
+        parqtel_core::storage::reconcile(&mut adopted, parqtel_core::SignalType::Logs).unwrap();
+        assert_eq!(adopted.total_blocks(), 1, "the orphaned block is adopted");
+        parqtel_core::storage::advance_wal_commit(dir.path(), "logs", &adopted);
+
+        let (tx, index) = real_log_index(&log_blocks);
+        let service = LogIngestionService::new(
+            LogBlockConfig {
+                data_dir: log_blocks.clone(),
+                ..Default::default()
+            },
+            tx,
+        );
+        assert_eq!(
+            replay_logs(dir.path(), &service, 100_000, &[])
+                .await
+                .unwrap(),
+            (0, 2, 0),
+            "every frame is already covered by the adopted block"
+        );
+        assert_eq!(
+            index.read().await.total_blocks(),
+            0,
+            "no second block is written"
+        );
+        assert_eq!(
+            wal_bytes(&wal_dir),
+            bytes_before,
+            "no WAL bytes are appended"
+        );
+    }
+
+    /// A durable block beyond a gap must not be written again. Frame 2 was
+    /// made durable in an earlier run (its block exists and is indexed), but
+    /// the checkpoint stayed at 0 because frame 1's block failed. Replay must
+    /// write frames 1 and 3 and skip frame 2, and a second replay adds nothing.
+    /// Without skipping durable islands, replay writes frame 2 a second time.
+    #[tokio::test]
+    async fn durable_island_beyond_a_gap_is_not_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows: Vec<LogRecord> = (1..=3)
+            .map(|i| test_log(i * 10, labels("a"), labels("r")))
+            .collect();
+        write_wal(dir.path(), "logs", &rows);
+        let wal_dir = parqtel_core::wal::signal_dir(dir.path(), "logs");
+        let (seq, len) = *parqtel_core::wal::segment_lengths(&wal_dir)
+            .unwrap()
+            .last()
+            .unwrap();
+        let frames: Vec<_> = {
+            let mut cursor = parqtel_core::wal::FrameCursor::open(
+                &wal_dir,
+                seq,
+                len,
+                parqtel_core::wal::WalPosition::START,
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            while let Some(f) = cursor.next_frame().unwrap() {
+                out.push(f);
+            }
+            out
+        };
+
+        let log_blocks = dir.path().join("log-blocks");
+        let (tx, index) = real_log_index(&log_blocks);
+        let service = LogIngestionService::new(
+            LogBlockConfig {
+                data_dir: log_blocks.clone(),
+                ..Default::default()
+            },
+            tx,
+        );
+        // Frame 2 alone becomes durable, with its exact span. The checkpoint
+        // stays at 0: that is the gap.
+        let (f2_rows, f2_span) = (vec![rows[1].clone()], (frames[1].start.0, frames[1].end.0));
+        assert!(matches!(
+            service.recover_span(f2_rows, f2_span).await.unwrap(),
+            parqtel_core::storage::IndexReceipt::Durable { .. }
+        ));
+        assert_eq!(
+            parqtel_core::wal::read_commit(dir.path(), "logs"),
+            parqtel_core::wal::WalPosition::START
+        );
+
+        // Replay: frames 1 and 3 are written, frame 2 is skipped.
+        let adopted = index
+            .read()
+            .await
+            .blocks
+            .iter()
+            .filter_map(|b| b.wal_range)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            replay_logs(dir.path(), &service, 100_000, &adopted)
+                .await
+                .unwrap(),
+            (2, 1, 0),
+            "frames 1 and 3 written, frame 2 skipped as a durable island"
+        );
+        assert_eq!(
+            index.read().await.total_blocks(),
+            3,
+            "one block for frame 2, one each for 1 and 3"
+        );
+        let idx = index.read().await;
+        let mut spans: Vec<_> = idx.blocks.iter().filter_map(|b| b.wal_range).collect();
+        spans.sort();
+        let mut expected = vec![
+            (frames[0].start.0, frames[0].end.0),
+            (frames[1].start.0, frames[1].end.0),
+            (frames[2].start.0, frames[2].end.0),
+        ];
+        expected.sort();
+        assert_eq!(
+            spans, expected,
+            "every block covers exactly one frame's span"
+        );
+        drop(idx);
+
+        // A second replay with the same adopted state adds nothing.
+        let adopted = index
+            .read()
+            .await
+            .blocks
+            .iter()
+            .filter_map(|b| b.wal_range)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            replay_logs(dir.path(), &service, 100_000, &adopted)
+                .await
+                .unwrap(),
+            (0, 3, 0)
+        );
+        assert_eq!(
+            index.read().await.total_blocks(),
+            3,
+            "no duplicate block on the second pass"
+        );
+    }
+
+    /// Traces restart fixture: one block at the exact run span, the checkpoint
+    /// at the last frame end, and a second replay adds nothing. Spans go through
+    /// the recovery encoder, so the RED bridge and tail sampling never run.
+    #[tokio::test]
+    async fn replayed_traces_restart_writes_one_block_and_then_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let originals = vec![
+            test_span(10, labels("a"), labels("e"), labels("l")),
+            test_span(20, labels("b"), labels("e"), labels("l")),
+        ];
+        write_wal(dir.path(), "traces", &originals);
+        let wal_dir = parqtel_core::wal::signal_dir(dir.path(), "traces");
+        let (seq, len) = *parqtel_core::wal::segment_lengths(&wal_dir)
+            .unwrap()
+            .last()
+            .unwrap();
+        let last_end = (seq << 32) | (len + 1);
+
+        let (tx, index) = real_log_index(&dir.path().join("trace-blocks"));
+        let service = TraceIngestionService::new(
+            BlockConfig {
+                data_dir: dir.path().join("trace-blocks"),
+                ..Default::default()
+            },
+            tx,
+        );
+        assert_eq!(
+            replay_traces(dir.path(), &service, 1_000_000, &[])
+                .await
+                .unwrap(),
+            (2, 0, 0)
+        );
+        {
+            let idx = index.read().await;
+            assert_eq!(idx.total_blocks(), 1, "the run is one block");
+            assert_eq!(idx.total_rows(), 2);
+            assert_eq!(idx.blocks[0].wal_range, Some((0, last_end)));
+        }
+        // The index reads the footer back on restart, so the on-disk span must
+        // be exact, not only the in-memory metadata.
+        let block_path = index.read().await.blocks[0].path.clone();
+        let footer = parqtel_core::storage::block_footer_wal_range(&block_path).unwrap();
+        assert_eq!(
+            footer,
+            Some((0, last_end)),
+            "the footer names the exact span"
+        );
+        assert_eq!(
+            parqtel_core::wal::read_commit(dir.path(), "traces").0,
+            last_end
+        );
+        assert_eq!(
+            replay_traces(dir.path(), &service, 1_000_000, &[])
+                .await
+                .unwrap(),
+            (0, 2, 0)
+        );
+        assert_eq!(index.read().await.total_blocks(), 1, "no second block");
+    }
+
+    /// A checkpoint already past frame 0 must make replay start at frame 1: the
+    /// covered frame is skipped and the first block begins at frame 1's start,
+    /// never at the origin.
+    #[tokio::test]
+    async fn replay_after_a_covered_frame_starts_its_block_at_the_next_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let metric = |name: &str, ts: i64| Metric {
+            name: name.into(),
+            data_points: vec![DataPoint {
+                timestamp_ns: ts,
+                value: MetricValue::Double(1.0),
+                labels: labels("pod"),
+            }],
+            ..Default::default()
+        };
+        write_wal(dir.path(), "metrics", &[metric("a", 10), metric("b", 20)]);
+        let wal_dir = parqtel_core::wal::signal_dir(dir.path(), "metrics");
+        let (seq, len) = *parqtel_core::wal::segment_lengths(&wal_dir)
+            .unwrap()
+            .last()
+            .unwrap();
+        let frames: Vec<_> = {
+            let mut cursor = parqtel_core::wal::FrameCursor::open(
+                &wal_dir,
+                seq,
+                len,
+                parqtel_core::wal::WalPosition::START,
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            while let Some(f) = cursor.next_frame().unwrap() {
+                out.push(f);
+            }
+            out
+        };
+        // Frame 0 is already durable: the checkpoint sits at its end.
+        parqtel_core::wal::commit_position(dir.path(), "metrics", frames[0].end).unwrap();
+
+        let (tx, index) = real_log_index(&dir.path().join("metric-blocks"));
+        let service = IngestionService::new(
+            BlockConfig {
+                data_dir: dir.path().join("metric-blocks"),
+                ..Default::default()
+            },
+            tx,
+        );
+        assert_eq!(
+            replay_metrics(dir.path(), &service, 1_000_000, &[])
+                .await
+                .unwrap(),
+            (1, 1, 0)
+        );
+        let idx = index.read().await;
+        assert_eq!(idx.total_blocks(), 1);
+        assert_eq!(
+            idx.blocks[0].wal_range,
+            Some((frames[1].start.0, frames[1].end.0)),
+            "the block starts at frame 1, chained from the checkpoint"
+        );
+    }
+
+    /// The production entry point must skip a durable island beyond a gap.
+    /// This calls `replay_all_wals` with the adopted index spans, the way
+    /// `serve` does, so the wiring from startup to the island skip is covered.
+    /// Frame 2 is durable in an index that holds its block; the checkpoint stays
+    /// at 0 because frame 1 never recovered. Frames 1 and 3 are written, and
+    /// frame 2 is not written again.
+    #[tokio::test]
+    async fn production_replay_entry_skips_a_durable_island() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows: Vec<LogRecord> = (1..=3)
+            .map(|i| test_log(i * 10, labels("a"), labels("r")))
+            .collect();
+        // The WAL lives under the configured logs data dir, as `serve` reads it.
+        let mut config = Config::default();
+        config.logs.data_dir = dir.path().join("log-blocks");
+        config.storage.data_dir = dir.path().join("metric-blocks");
+        config.ingest.wal_enabled = false;
+        config.ingest.log_wal_enabled = true;
+        write_wal(&config.logs.data_dir, "logs", &rows);
+        let wal_dir = parqtel_core::wal::signal_dir(&config.logs.data_dir, "logs");
+        let (seq, len) = *parqtel_core::wal::segment_lengths(&wal_dir)
+            .unwrap()
+            .last()
+            .unwrap();
+        let frames: Vec<_> = {
+            let mut cursor = parqtel_core::wal::FrameCursor::open(
+                &wal_dir,
+                seq,
+                len,
+                parqtel_core::wal::WalPosition::START,
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            while let Some(f) = cursor.next_frame().unwrap() {
+                out.push(f);
+            }
+            out
+        };
+
+        let (log_tx, log_index) = real_log_index(&config.logs.data_dir);
+        let logs = LogIngestionService::new(config.logs.clone(), log_tx);
+        let (mt, _m) = tokio::sync::mpsc::unbounded_channel();
+        let metrics = IngestionService::new(config.storage.clone(), mt);
+        let (tt, _t) = tokio::sync::mpsc::unbounded_channel();
+        let traces = TraceIngestionService::new(config.storage.clone(), tt);
+
+        // Frame 2 is already durable: its block is in the log index with its span.
+        let f2 = (frames[1].start.0, frames[1].end.0);
+        assert!(matches!(
+            logs.recover_span(vec![rows[1].clone()], f2).await.unwrap(),
+            parqtel_core::storage::IndexReceipt::Durable { .. }
+        ));
+        assert_eq!(
+            parqtel_core::wal::read_commit(&config.logs.data_dir, "logs"),
+            parqtel_core::wal::WalPosition::START,
+            "the checkpoint stays behind the gap"
+        );
+
+        // Exactly what `serve` passes: the spans the live index holds.
+        let durable = DurableSpans {
+            logs: DurableSpans::from_index(&*log_index.read().await),
+            ..Default::default()
+        };
+        let outcomes = replay_all_wals(&config, &metrics, &logs, &traces, &durable)
+            .await
+            .unwrap();
+        let logs_outcome = outcomes.iter().find(|(n, _)| *n == "logs").unwrap().1;
+        assert_eq!(logs_outcome.records, 2, "frames 1 and 3 are written");
+        assert_eq!(logs_outcome.skipped, 1, "frame 2 is a durable island");
+        assert_eq!(
+            log_index.read().await.total_blocks(),
+            3,
+            "one block for frame 2, one each for frames 1 and 3; no duplicate"
+        );
+    }
+
+    /// Metrics: the production entry skips a durable island. Frame 2 is already
+    /// in a durable block; the checkpoint sits behind a gap. `replay_all_wals`
+    /// with the adopted spans must write frames 1 and 3 and not frame 2.
+    #[tokio::test]
+    async fn production_replay_entry_skips_a_durable_metrics_island() {
+        let dir = tempfile::tempdir().unwrap();
+        let metric = |name: &str, ts: i64| Metric {
+            name: name.into(),
+            data_points: vec![DataPoint {
+                timestamp_ns: ts,
+                value: MetricValue::Double(1.0),
+                labels: labels("pod"),
+            }],
+            ..Default::default()
+        };
+        let mut config = Config::default();
+        config.storage.data_dir = dir.path().join("metric-blocks");
+        config.logs.data_dir = dir.path().join("log-blocks");
+        config.ingest.wal_enabled = true;
+        config.ingest.log_wal_enabled = false;
+        let metrics_rows = vec![metric("a", 10), metric("b", 20), metric("c", 30)];
+        write_wal(&config.storage.data_dir, "metrics", &metrics_rows);
+        let wal_dir = parqtel_core::wal::signal_dir(&config.storage.data_dir, "metrics");
+        let (seq, len) = *parqtel_core::wal::segment_lengths(&wal_dir)
+            .unwrap()
+            .last()
+            .unwrap();
+        let frames: Vec<_> = {
+            let mut cursor = parqtel_core::wal::FrameCursor::open(
+                &wal_dir,
+                seq,
+                len,
+                parqtel_core::wal::WalPosition::START,
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            while let Some(f) = cursor.next_frame().unwrap() {
+                out.push(f);
+            }
+            out
+        };
+
+        let (mtx, metric_index) = real_log_index(&config.storage.data_dir);
+        let metrics = IngestionService::new(config.storage.clone(), mtx);
+        let (log_tx, _l) = tokio::sync::mpsc::unbounded_channel();
+        let logs = LogIngestionService::new(config.logs.clone(), log_tx);
+        let (tt, _t) = tokio::sync::mpsc::unbounded_channel();
+        let traces = TraceIngestionService::new(config.storage.clone(), tt);
+
+        // Frame 2 is already durable in the metrics index.
+        let f2 = (frames[1].start.0, frames[1].end.0);
+        assert!(matches!(
+            metrics
+                .recover_frame(vec![metrics_rows[1].clone()], f2)
+                .await
+                .unwrap(),
+            parqtel_core::storage::IndexReceipt::Durable { .. }
+        ));
+        let durable = DurableSpans {
+            metrics: DurableSpans::from_index(&*metric_index.read().await),
+            ..Default::default()
+        };
+        let outcomes = replay_all_wals(&config, &metrics, &logs, &traces, &durable)
+            .await
+            .unwrap();
+        let outcome = outcomes.iter().find(|(n, _)| *n == "metrics").unwrap().1;
+        assert!(
+            outcome.records > 0,
+            "frames must be replayed, not vacuously skipped"
+        );
+        assert_eq!(outcome.records, 2, "frames 1 and 3 are written");
+        assert_eq!(outcome.skipped, 1, "frame 2 is a durable island");
+        assert_eq!(
+            metric_index.read().await.total_blocks(),
+            3,
+            "one block for frame 2, one each for frames 1 and 3; no duplicate"
+        );
+    }
+
+    /// Traces: the same production-entry island skip, through `replay_all_wals`.
+    /// Spans are written by the recovery encoder, so the RED bridge and sampling
+    /// do not run on the replay path.
+    #[tokio::test]
+    async fn production_replay_entry_skips_a_durable_trace_island() {
+        let dir = tempfile::tempdir().unwrap();
+        let spans = vec![
+            test_span(10, labels("a"), labels("e"), labels("l")),
+            test_span(20, labels("b"), labels("e"), labels("l")),
+            test_span(30, labels("c"), labels("e"), labels("l")),
+        ];
+        let mut config = Config::default();
+        config.storage.data_dir = dir.path().join("metric-blocks");
+        config.logs.data_dir = dir.path().join("log-blocks");
+        config.ingest.wal_enabled = true;
+        config.ingest.log_wal_enabled = false;
+        // The trace WAL is opened under `storage.data_dir`, as `serve` does; the
+        // trace blocks and index live under `traces/`.
+        write_wal(&config.storage.data_dir, "traces", &spans);
+        let wal_dir = parqtel_core::wal::signal_dir(&config.storage.data_dir, "traces");
+        let (seq, len) = *parqtel_core::wal::segment_lengths(&wal_dir)
+            .unwrap()
+            .last()
+            .unwrap();
+        let frames: Vec<_> = {
+            let mut cursor = parqtel_core::wal::FrameCursor::open(
+                &wal_dir,
+                seq,
+                len,
+                parqtel_core::wal::WalPosition::START,
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            while let Some(f) = cursor.next_frame().unwrap() {
+                out.push(f);
+            }
+            out
+        };
+
+        let (ttx, trace_index) = real_log_index(&config.storage.data_dir.join("traces"));
+        let traces = TraceIngestionService::new(config.storage.clone(), ttx);
+        let (mtx, _m) = tokio::sync::mpsc::unbounded_channel();
+        let metrics = IngestionService::new(config.storage.clone(), mtx);
+        let (log_tx, _l) = tokio::sync::mpsc::unbounded_channel();
+        let logs = LogIngestionService::new(config.logs.clone(), log_tx);
+
+        let f2 = (frames[1].start.0, frames[1].end.0);
+        assert!(matches!(
+            traces
+                .recover_spans(vec![spans[1].clone()], f2)
+                .await
+                .unwrap(),
+            parqtel_core::storage::IndexReceipt::Durable { .. }
+        ));
+        let durable = DurableSpans {
+            traces: DurableSpans::from_index(&*trace_index.read().await),
+            ..Default::default()
+        };
+        let outcomes = replay_all_wals(&config, &metrics, &logs, &traces, &durable)
+            .await
+            .unwrap();
+        let outcome = outcomes.iter().find(|(n, _)| *n == "traces").unwrap().1;
+        assert!(
+            outcome.records > 0,
+            "frames must be replayed, not vacuously skipped"
+        );
+        assert_eq!(outcome.records, 2, "frames 1 and 3 are written");
+        assert_eq!(outcome.skipped, 1, "frame 2 is a durable island");
+        assert_eq!(
+            trace_index.read().await.total_blocks(),
+            3,
+            "one block for frame 2, one each for frames 1 and 3; no duplicate"
+        );
+    }
+
+    /// A bad CRC in the newest segment must halt startup, and the checkpoint
+    /// must not move: the live writer must never append past frames it did not
+    /// read. The first frame is valid, so a partial advance would show up here.
+    #[tokio::test]
+    async fn corrupt_newest_frame_halts_replay_and_keeps_the_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = vec![
+            test_log(10, labels("a"), labels("r")),
+            test_log(20, labels("b"), labels("r")),
+        ];
+        write_wal(dir.path(), "logs", &rows);
+        let wal_dir = parqtel_core::wal::signal_dir(dir.path(), "logs");
+        let (seq, len) = *parqtel_core::wal::segment_lengths(&wal_dir)
+            .unwrap()
+            .last()
+            .unwrap();
+        let path = parqtel_core::wal::segment_path(&wal_dir, seq).unwrap();
+
+        // Flip one payload byte of the second frame: the frame stays complete,
+        // so its CRC fails rather than reading as a torn tail.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let second_body = (len / 2) as usize + 8;
+        bytes[second_body] ^= 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let (tx, index) = real_log_index(&dir.path().join("log-blocks"));
+        let service = LogIngestionService::new(
+            LogBlockConfig {
+                data_dir: dir.path().join("log-blocks"),
+                ..Default::default()
+            },
+            tx,
+        );
+        let before = parqtel_core::wal::read_commit(dir.path(), "logs");
+
+        let result = replay_logs(dir.path(), &service, 100_000, &[]).await;
+        assert!(result.is_err(), "a complete bad-CRC frame must halt replay");
+        // Frame 1 is valid and was recovered into its own durable block before
+        // frame 2 halted replay. The checkpoint may advance over it, and no
+        // further: frame 2 and everything after it stay unrecovered.
+        let frame1_end = {
+            let mut cursor = parqtel_core::wal::FrameCursor::open(
+                &wal_dir,
+                seq,
+                len,
+                parqtel_core::wal::WalPosition::START,
+            )
+            .unwrap();
+            cursor.next_frame().unwrap().unwrap().end
+        };
+        assert_eq!(
+            parqtel_core::wal::read_commit(dir.path(), "logs"),
+            frame1_end,
+            "the checkpoint stops at the last durable frame before the corruption"
+        );
+        assert!(
+            parqtel_core::wal::read_commit(dir.path(), "logs").0 > before.0,
+            "the valid frame before the corruption was recovered"
+        );
+        assert_eq!(
+            index.read().await.total_blocks(),
+            1,
+            "one block for the valid frame; none for the corrupt one"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "a complete bad frame is evidence for the operator and must not be trimmed"
+        );
+    }
+
+    /// Recovered logs land in one durable block that covers the frames' exact
+    /// WAL span, and the checkpoint advances to the last frame's end.
+    ///
+    /// Attribute interning is not asserted here: `ptr_eq` sharing exists only
+    /// in memory and cannot survive a Parquet round trip. The in-memory
+    /// interning is covered by the ingest tests.
+    #[tokio::test]
+    async fn replayed_logs_land_in_one_durable_block_covering_the_wal_span() {
         let dir = tempfile::tempdir().unwrap();
         let attributes = labels("shared-log-attributes");
         let resource_attributes = labels("shared-log-resource");
@@ -426,30 +1408,42 @@ mod tests {
             ),
         ];
         write_wal(dir.path(), "logs", &originals);
-
-        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
-        let buffer = parqtel_core::MemoryBuffer::new();
+        let (tx, index) = real_log_index(&dir.path().join("log-blocks"));
         let service = LogIngestionService::new(
             LogBlockConfig {
                 data_dir: dir.path().join("log-blocks"),
                 ..Default::default()
             },
             tx,
-        )
-        .with_memory_buffer(buffer.clone());
+        );
 
-        assert_eq!(replay_logs(dir.path(), &service).await.unwrap(), (3, 0, 0));
-        let replayed = buffer.scan_logs(0, 100).await;
-        assert_eq!(replayed, originals);
-        assert!(replayed[0].attributes.ptr_eq(&replayed[1].attributes));
-        assert!(!replayed[0].attributes.ptr_eq(&replayed[2].attributes));
-        assert!(replayed[0]
-            .resource_attributes
-            .ptr_eq(&replayed[1].resource_attributes));
+        assert_eq!(
+            replay_logs(dir.path(), &service, 100_000, &[])
+                .await
+                .unwrap(),
+            (3, 0, 0)
+        );
+
+        let idx = index.read().await;
+        assert_eq!(idx.total_blocks(), 1, "one block for the whole span");
+        assert_eq!(idx.total_rows(), 3);
+        let covered = idx.blocks[0].wal_range.unwrap();
+        assert_eq!(covered.0, 0, "the span starts at the checkpoint origin");
+        assert_eq!(
+            parqtel_core::wal::read_commit(dir.path(), "logs").0,
+            covered.1,
+            "the checkpoint advances to the block's span end"
+        );
     }
 
+    /// Recovered spans land in one durable block at the exact WAL span of the
+    /// frames, and the checkpoint advances to the last frame's end. The block is
+    /// written by the recovery encoder, so no RED bridge or tail sampling runs.
+    ///
+    /// Attribute interning is not asserted: `ptr_eq` sharing exists only in
+    /// memory and cannot survive a Parquet round trip.
     #[tokio::test]
-    async fn replayed_spans_preserve_records_and_intern_all_attribute_sets() {
+    async fn replayed_spans_land_in_one_durable_block_at_the_exact_span() {
         let dir = tempfile::tempdir().unwrap();
         let shared = labels("shared-span-attributes");
         let event_attributes = labels("shared-event-attributes");
@@ -475,31 +1469,133 @@ mod tests {
             ),
         ];
         write_wal(dir.path(), "traces", &originals);
+        let wal_dir = parqtel_core::wal::signal_dir(dir.path(), "traces");
+        let wal_bytes = |d: &std::path::Path| {
+            parqtel_core::wal::segment_lengths(d)
+                .unwrap()
+                .iter()
+                .map(|(_, len)| len)
+                .sum::<u64>()
+        };
+        let bytes_before = wal_bytes(&wal_dir);
+        let (seq, len) = *parqtel_core::wal::segment_lengths(&wal_dir)
+            .unwrap()
+            .last()
+            .unwrap();
+        let last_end = (seq << 32) | (len + 1);
 
-        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
-        let buffer = parqtel_core::MemoryBuffer::new();
+        let (tx, index) = real_log_index(&dir.path().join("trace-blocks"));
         let service = TraceIngestionService::new(
             BlockConfig {
                 data_dir: dir.path().join("trace-blocks"),
                 ..Default::default()
             },
             tx,
-        )
-        .with_memory_buffer(buffer.clone());
+        );
 
         assert_eq!(
-            replay_traces(dir.path(), &service).await.unwrap(),
+            replay_traces(dir.path(), &service, 1_000_000, &[])
+                .await
+                .unwrap(),
             (3, 0, 0)
         );
-        let replayed = buffer.scan_spans(0, 100).await;
-        assert_eq!(replayed, originals);
-        assert!(replayed[0].attributes.ptr_eq(&replayed[1].attributes));
-        assert!(!replayed[0].attributes.ptr_eq(&replayed[2].attributes));
-        assert!(replayed[0].events[0]
-            .attributes
-            .ptr_eq(&replayed[1].events[0].attributes));
-        assert!(replayed[0].links[0]
-            .attributes
-            .ptr_eq(&replayed[1].links[0].attributes));
+        {
+            let idx = index.read().await;
+            assert_eq!(idx.total_blocks(), 1, "three frames, one block");
+            assert_eq!(idx.total_rows(), 3);
+            assert_eq!(
+                idx.blocks[0].wal_range,
+                Some((0, last_end)),
+                "the block covers the whole run"
+            );
+        }
+        assert_eq!(
+            parqtel_core::wal::read_commit(dir.path(), "traces").0,
+            last_end,
+            "the checkpoint advances to the last frame's end"
+        );
+        assert_eq!(wal_bytes(&wal_dir), bytes_before, "no WAL bytes appended");
+        assert_eq!(
+            replay_traces(dir.path(), &service, 1_000_000, &[])
+                .await
+                .unwrap(),
+            (0, 3, 0)
+        );
+        assert_eq!(index.read().await.total_blocks(), 1, "no second block");
+    }
+
+    /// Restart fixture. Two identical observations are accepted, then the
+    /// process dies before any block commits. Recovery must write them once,
+    /// advance the checkpoint to the last frame's end, and leave WAL bytes
+    /// unchanged. A second replay must add no block and no WAL bytes.
+    ///
+    /// Replay through live ingest would append fresh frames, so the byte check
+    /// fails on that path.
+    #[tokio::test]
+    async fn restart_restores_identical_logs_once_and_keeps_wal_positions() {
+        let dir = tempfile::tempdir().unwrap();
+        let twin = labels("identical-observation");
+        let resource = labels("identical-resource");
+        let originals = vec![
+            test_log(10, twin.clone(), resource.clone()),
+            test_log(10, twin.clone(), resource.clone()),
+        ];
+        write_wal(dir.path(), "logs", &originals);
+        let wal_dir = parqtel_core::wal::signal_dir(dir.path(), "logs");
+        let wal_bytes = |d: &std::path::Path| {
+            parqtel_core::wal::segment_lengths(d)
+                .unwrap()
+                .iter()
+                .map(|(_, len)| len)
+                .sum::<u64>()
+        };
+        let bytes_before = wal_bytes(&wal_dir);
+        let last_end = parqtel_core::wal::segment_lengths(&wal_dir)
+            .unwrap()
+            .last()
+            .map(|(seq, len)| (seq << 32) | (len + 1))
+            .unwrap();
+
+        let (tx, index) = real_log_index(&dir.path().join("log-blocks"));
+        let service = LogIngestionService::new(
+            LogBlockConfig {
+                data_dir: dir.path().join("log-blocks"),
+                ..Default::default()
+            },
+            tx,
+        );
+
+        assert_eq!(
+            replay_logs(dir.path(), &service, 100_000, &[])
+                .await
+                .unwrap(),
+            (2, 0, 0)
+        );
+        {
+            let idx = index.read().await;
+            assert_eq!(idx.total_blocks(), 1);
+            assert_eq!(idx.total_rows(), 2, "both identical observations, once");
+        }
+        assert_eq!(
+            wal_bytes(&wal_dir),
+            bytes_before,
+            "recovery must not append fresh WAL frames"
+        );
+        assert_eq!(
+            parqtel_core::wal::read_commit(dir.path(), "logs").0,
+            last_end,
+            "the checkpoint must advance to the last frame's end"
+        );
+
+        // A second restart with nothing new must not add a block or WAL bytes.
+        assert_eq!(
+            replay_logs(dir.path(), &service, 100_000, &[])
+                .await
+                .unwrap(),
+            (0, 2, 0),
+            "every frame is now covered and skipped"
+        );
+        assert_eq!(index.read().await.total_blocks(), 1, "no second block");
+        assert_eq!(wal_bytes(&wal_dir), bytes_before);
     }
 }

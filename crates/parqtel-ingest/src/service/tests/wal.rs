@@ -51,7 +51,11 @@ async fn test_wal_commit_waits_for_the_sidecar_to_be_durable() {
                     std::sync::atomic::Ordering::SeqCst,
                 );
                 if let Some(ack) = pending.durable {
-                    let _ = ack.send(());
+                    let _ = ack.send(IndexReceipt::Durable {
+                        generation: 1,
+                        path: pending.meta.path.clone(),
+                        wal_range: pending.meta.wal_range,
+                    });
                 }
             }
         }

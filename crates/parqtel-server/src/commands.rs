@@ -26,7 +26,7 @@ pub(crate) async fn run_compact(
         }
         compacted += count;
     }
-    parqtel_core::storage::persist_once(&idx, &store).await;
+    parqtel_core::storage::persist_once(&idx, &store).await?;
     println!("Compacted {compacted} metrics blocks");
     Ok(())
 }

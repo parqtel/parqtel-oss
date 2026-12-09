@@ -15,11 +15,14 @@ mod stream_compactor;
 pub use block_file::{footer_metadata, write_block_file, FooterIndex};
 pub use block_store::{BlockObject, BlockStore, LocalBlockStore};
 pub use compactor::Compactor;
-pub use index::{advance_wal_commit, reconcile, BlockIndex, BlockIndexStore, PendingIndex};
+pub use index::{
+    advance_wal_commit, block_footer_wal_range, reconcile, BlockIndex, BlockIndexStore,
+    IndexReceipt, PendingIndex,
+};
 pub use log_index::{LogIndexBuilder, LogIndexTable, LogSkipIndex, LOG_INDEX_FOOTER_KEY};
 pub use object_catalog::{CatalogBlock, CatalogManifest, ObjectCatalog};
 pub use ownership::OwnershipRegistry;
-pub use persist::{persist_blocking, persist_once, run_index_persist_loop};
+pub use persist::{persist_blocking, persist_once, run_index_persist_loop, PersistOutcome};
 pub use retention::{RetentionHold, RetentionPolicy};
 pub use rollup::{
     read_tier, record_rollup_read, rollup_metrics_snapshot, start_rollups, Bucket, RollupHandle,

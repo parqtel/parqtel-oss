@@ -1,12 +1,14 @@
 //! Log ingest: decode an OTLP log request, buffer it, WAL it and rotate it into
 //! blocks through the shared serial rotator.
 
-use super::common::{check_json_body_size, decode_offloading, lock_rotator, IngestionStats};
+use super::common::{
+    check_json_body_size, decode_offloading, lock_rotator, IngestionStats, INDEX_DURABILITY_TIMEOUT,
+};
 use super::serial::LogRotator;
 use crate::decode::OtlpDecoder;
 use crate::otel::collector::logs::v1::ExportLogsServiceRequest;
 use bytes::Bytes;
-use parqtel_core::storage::PendingIndex;
+use parqtel_core::storage::{IndexReceipt, PendingIndex};
 use parqtel_core::wal::WalWriter;
 use parqtel_core::{
     ContentionMetrics, Error, LogBlockConfig, LogRecord, MemoryBuffer, Metric, Result, SignalType,
@@ -35,6 +37,11 @@ pub struct LogIngestionService {
     /// Extracted metrics are forwarded through the metrics ingestion service,
     /// which owns the WAL and buffer for that signal.
     metric_tx: Option<mpsc::Sender<Vec<Metric>>>,
+    /// Block layout and index channel for startup recovery, the same values the
+    /// rotator was built with. Kept here so recovery never reaches into the
+    /// rotator's private state.
+    recovery_config: LogBlockConfig,
+    recovery_index_tx: mpsc::UnboundedSender<PendingIndex>,
 }
 
 impl LogIngestionService {
@@ -53,6 +60,8 @@ impl LogIngestionService {
         metadata_tx: mpsc::UnboundedSender<PendingIndex>,
         wal: Option<WalWriter>,
     ) -> Self {
+        let recovery_config = config.clone();
+        let recovery_index_tx = metadata_tx.clone();
         let mut rotator = LogRotator::new(config, metadata_tx);
         let wal_enabled = wal.is_some();
         if let Some(w) = wal {
@@ -67,6 +76,8 @@ impl LogIngestionService {
             pipeline_registry: None,
             pipeline_cache: Arc::new(RwLock::new(None)),
             metric_tx: None,
+            recovery_config,
+            recovery_index_tx,
         }
     }
 
@@ -197,6 +208,36 @@ impl LogIngestionService {
         tokio::task::spawn_blocking(move || set.execute(logs))
             .await
             .map_err(|e| Error::Internal(format!("pipeline task failed: {e}")))
+    }
+
+    /// Writes one recovered span as a single block and waits for its index
+    /// receipt.
+    ///
+    /// Startup recovery only. The block covers exactly `covers`, the original
+    /// WAL span of its rows, and nothing is appended to the WAL. The caller may
+    /// advance the WAL checkpoint to `covers.1` only when this returns
+    /// [`IndexReceipt::Durable`]. Any other outcome, including a timeout or a
+    /// dropped index task, leaves the checkpoint where it was, so the span is
+    /// recovered again on the next start.
+    pub async fn recover_span(
+        &self,
+        rows: Vec<parqtel_core::LogRecord>,
+        covers: (u64, u64),
+    ) -> Result<IndexReceipt> {
+        let meta = crate::writer::write_recovered_logs(self.recovery_config.clone(), rows, covers)?;
+        let (pending, receipt) = PendingIndex::tracked(meta);
+        self.recovery_index_tx
+            .send(pending)
+            .map_err(|_| Error::Internal("log index task is not running".into()))?;
+        match tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, receipt).await {
+            Ok(Ok(receipt)) => Ok(receipt),
+            Ok(Err(_)) => Err(Error::Internal(
+                "log index task dropped the recovered block before it was persisted".into(),
+            )),
+            Err(_) => Err(Error::Internal(
+                "timed out waiting for the recovered block to become durable".into(),
+            )),
+        }
     }
 
     /// Ingests already-decoded log records.

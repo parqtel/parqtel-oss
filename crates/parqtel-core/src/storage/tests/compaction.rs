@@ -432,6 +432,6 @@ async fn test_compaction_defers_sidecar_write_to_the_store() {
     );
 
     // The store then publishes it, without holding the write lock.
-    persist_once(&index, &store).await;
+    persist_once(&index, &store).await.unwrap();
     assert!(dir.path().join("index.json").exists());
 }

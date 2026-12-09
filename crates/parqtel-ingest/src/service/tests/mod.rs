@@ -4,7 +4,7 @@ use super::common::shard_for;
 use super::flush::FlushOrder;
 use super::*;
 use bytes::Bytes;
-use parqtel_core::storage::PendingIndex;
+use parqtel_core::storage::{IndexReceipt, PendingIndex};
 use parqtel_core::wal::WalSyncMode;
 use parqtel_core::wal::{WalPosition, WalWriter};
 use parqtel_core::{BlockConfig, ContentionMetrics, LogBlockConfig, Metric, SignalType, Span};
@@ -40,7 +40,11 @@ fn spawn_index_task(mut rx: mpsc::UnboundedReceiver<PendingIndex>) -> tokio::tas
     tokio::spawn(async move {
         while let Some(pending) = rx.recv().await {
             if let Some(ack) = pending.durable {
-                let _ = ack.send(());
+                let _ = ack.send(IndexReceipt::Durable {
+                    generation: 1,
+                    path: pending.meta.path.clone(),
+                    wal_range: pending.meta.wal_range,
+                });
             }
         }
     })

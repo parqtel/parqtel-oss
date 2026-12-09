@@ -36,13 +36,17 @@ pub async fn run_index_persist_loop(
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                persist_once(&index, &store).await;
+                if let Err(e) = persist_once(&index, &store).await {
+                    tracing::warn!(error = %e, "index persist pass failed; retrying next tick");
+                }
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     // Final pass: a graceful shutdown must leave the sidecar
                     // reflecting every block that was written.
-                    persist_once(&index, &store).await;
+                    if let Err(e) = persist_once(&index, &store).await {
+                        tracing::error!(error = %e, "final index persist failed on shutdown");
+                    }
                     return;
                 }
             }
@@ -60,9 +64,20 @@ pub async fn run_index_persist_loop(
 /// The payload is serialised under a **read** lock so concurrent queries
 /// proceed unimpeded; only the file write runs without a lock, on the blocking
 /// pool so no tokio worker is parked on disk I/O.
-pub async fn persist_once(index: &Arc<RwLock<BlockIndex>>, store: &Arc<BlockIndexStore>) {
+pub async fn persist_once(
+    index: &Arc<RwLock<BlockIndex>>,
+    store: &Arc<BlockIndexStore>,
+) -> Result<PersistOutcome> {
+    // One pass at a time. A caller that waits here gets the generation the
+    // pass ahead of it produced, and a caller that finds nothing dirty under
+    // the lock knows every earlier mutation is already in a completed
+    // generation. Without the lock, `begin()` returning false could report
+    // success while another pass still held the dirty bit unwritten.
+    let _pass = store.pass_lock().lock().await;
     if !store.begin() {
-        return;
+        return Ok(PersistOutcome::Clean {
+            generation: store.generation(),
+        });
     }
     let (payload, label_payload) = {
         // A read guard is enough: serialisation is pure CPU over `self`, and
@@ -74,7 +89,7 @@ pub async fn persist_once(index: &Arc<RwLock<BlockIndex>>, store: &Arc<BlockInde
             Err(e) => {
                 tracing::error!(error = %e, "failed to serialise block index");
                 store.mark_dirty();
-                return;
+                return Err(e);
             }
         };
         let labels = match idx.serialize_label_values() {
@@ -82,7 +97,7 @@ pub async fn persist_once(index: &Arc<RwLock<BlockIndex>>, store: &Arc<BlockInde
             Err(e) => {
                 tracing::error!(error = %e, "failed to serialise label values");
                 store.mark_dirty();
-                return;
+                return Err(e);
             }
         };
         (payload, labels)
@@ -98,17 +113,42 @@ pub async fn persist_once(index: &Arc<RwLock<BlockIndex>>, store: &Arc<BlockInde
     })
     .await;
     match write {
-        Ok(Ok(len)) => store.complete(len),
+        Ok(Ok(len)) => Ok(PersistOutcome::Persisted {
+            generation: store.complete(len),
+        }),
         Ok(Err(e)) => {
             tracing::error!(error = %e, "failed to persist block index");
             // Retry on the next tick rather than silently dropping the update.
             store.mark_dirty();
+            Err(e)
         }
         Err(e) => {
             tracing::error!(error = %e, "block index persist task panicked");
             store.mark_dirty();
+            Err(crate::Error::Internal(format!(
+                "index persist task panicked: {e}"
+            )))
         }
     }
+}
+
+impl PersistOutcome {
+    /// The sidecar generation this pass result refers to.
+    pub fn generation(self) -> u64 {
+        match self {
+            Self::Persisted { generation } | Self::Clean { generation } => generation,
+        }
+    }
+}
+
+/// What one persistence pass did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersistOutcome {
+    /// A payload was written; `generation` is the sidecar generation it made durable.
+    Persisted { generation: u64 },
+    /// Nothing was dirty, or another pass already holds the flag. `generation`
+    /// is the last written generation, which covers every earlier mutation.
+    Clean { generation: u64 },
 }
 
 /// Persists synchronously. For startup and shutdown paths only.
@@ -149,7 +189,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let index = Arc::new(RwLock::new(BlockIndex::new(dir.path())));
         let store = Arc::new(BlockIndexStore::at_path(dir.path().join("index.json")));
-        persist_once(&index, &store).await;
+        persist_once(&index, &store).await.unwrap();
         assert!(!dir.path().join("index.json").exists());
     }
 
@@ -164,7 +204,7 @@ mod tests {
         let store = Arc::new(BlockIndexStore::at_path(dir.path().join("index.json")));
         store.mark_dirty();
 
-        persist_once(&index, &store).await;
+        persist_once(&index, &store).await.unwrap();
         assert!(dir.path().join("index.json").exists());
         assert!(
             !store.is_dirty(),
@@ -175,6 +215,31 @@ mod tests {
         let mut reloaded = BlockIndex::new(dir.path());
         reloaded.load().unwrap();
         assert_eq!(reloaded.total_blocks(), 1);
+    }
+
+    /// A failed save must surface as an error, keep the index dirty for retry,
+    /// and not advance the generation. The sidecar path is made a directory so
+    /// the final rename fails deterministically, with no fault injection hook.
+    #[tokio::test]
+    async fn failed_save_is_an_error_and_stays_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Arc::new(RwLock::new(BlockIndex::new(dir.path())));
+        {
+            let mut idx = index.write().await;
+            idx.add(meta(dir.path().join("1.parquet"), 100));
+        }
+        let sidecar = dir.path().join("index.json");
+        std::fs::create_dir(&sidecar).unwrap();
+        let store = Arc::new(BlockIndexStore::at_path(sidecar));
+        store.mark_dirty();
+
+        let result = persist_once(&index, &store).await;
+        assert!(result.is_err(), "a failed rename must not report success");
+        assert!(
+            store.is_dirty(),
+            "a failed pass must re-mark dirty for retry"
+        );
+        assert_eq!(store.generation(), 0, "no generation may be claimed");
     }
 
     /// A second pass with nothing new must not rewrite the file — otherwise
@@ -189,12 +254,12 @@ mod tests {
         }
         let store = Arc::new(BlockIndexStore::at_path(dir.path().join("index.json")));
         store.mark_dirty();
-        persist_once(&index, &store).await;
+        persist_once(&index, &store).await.unwrap();
         let first = std::fs::metadata(dir.path().join("index.json"))
             .unwrap()
             .len();
 
-        persist_once(&index, &store).await;
+        persist_once(&index, &store).await.unwrap();
         assert_eq!(
             std::fs::metadata(dir.path().join("index.json"))
                 .unwrap()
@@ -242,13 +307,13 @@ mod tests {
             .await
             .add(meta(dir.path().join("2.parquet"), 200));
         store.mark_dirty();
-        persist.await.unwrap();
+        persist.await.unwrap().unwrap();
 
         assert!(
             store.is_dirty(),
             "a change made after the pass took the flag must schedule another"
         );
-        persist_once(&index, &store).await;
+        persist_once(&index, &store).await.unwrap();
         assert!(!store.is_dirty());
 
         let mut reloaded = BlockIndex::new(dir.path());
@@ -270,7 +335,7 @@ mod tests {
             }
             store.mark_dirty();
         }
-        persist_once(&index, &store).await;
+        persist_once(&index, &store).await.unwrap();
 
         let mut reloaded = BlockIndex::new(dir.path());
         reloaded.load().unwrap();
@@ -306,7 +371,7 @@ mod tests {
         idx.add(meta(dir.path().join("2.parquet"), 200));
         drop(idx);
 
-        persist.await.unwrap();
+        persist.await.unwrap().unwrap();
         let mut reloaded = BlockIndex::new(dir.path());
         reloaded.load().unwrap();
         assert!(reloaded.total_blocks() >= 1);

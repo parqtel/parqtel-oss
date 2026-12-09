@@ -41,7 +41,7 @@
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Bumped if the on-disk framing ever changes.
@@ -97,6 +97,12 @@ impl WalPosition {
     /// True when a record at this position is already covered by a block.
     pub fn is_covered_by(self, commit: WalPosition) -> bool {
         self <= commit
+    }
+
+    /// Byte offset this position names within its segment: the position minus
+    /// the `+ 1` that keeps the first record distinct from `START`.
+    pub fn byte_offset(self) -> u64 {
+        self.offset().saturating_sub(1)
     }
 }
 
@@ -353,11 +359,16 @@ pub fn segment_lengths(dir: &Path) -> Result<Vec<(u64, u64)>> {
         .collect()
 }
 
-/// Reads a signal's WAL and hands each record to a callback.
+/// Replays every segment of one signal's WAL, handing each uncovered record to
+/// a callback.
 ///
-/// Stops at the first record that is truncated or fails its CRC — that is what
-/// a crash mid-append leaves behind — and truncates the segment there so the
-/// next append starts from a clean boundary.
+/// Built on [`FrameCursor`], so it applies the same one policy as startup
+/// recovery: a torn tail is reported in [`ReplayStats::truncated_bytes`], and a
+/// complete frame that fails its CRC, carries a bad length, or holds an
+/// undecodable payload is an error rather than a silently skipped record.
+///
+/// Used by tests and by callers that only inspect a WAL; startup recovery uses
+/// [`FrameCursor`] directly so it can write blocks as it recovers.
 pub fn replay<T, F>(
     data_dir: &Path,
     signal: &str,
@@ -373,105 +384,228 @@ where
         return Ok(ReplayStats::default());
     }
     let mut stats = ReplayStats::default();
-    for seq in segments(&dir)? {
-        let segment_stats = replay_segment(&dir, seq, commit, u64::MAX, &mut on_record)?;
-        stats.records += segment_stats.records;
-        stats.skipped += segment_stats.skipped;
-        stats.truncated_bytes += segment_stats.truncated_bytes;
+    let mut previous = WalPosition::START;
+    for (seq, len) in segment_lengths(&dir)? {
+        let mut cursor = FrameCursor::open(&dir, seq, len, previous)?;
+        while let Some(frame) = cursor.next_frame()? {
+            if frame.end.is_covered_by(commit) {
+                stats.skipped += 1;
+                continue;
+            }
+            let value = serde_json::from_slice::<T>(&frame.payload).map_err(|e| {
+                Error::Internal(format!("undecodable WAL record at {}: {e}", frame.end))
+            })?;
+            on_record(value);
+            stats.records += 1;
+        }
+        previous = cursor.previous_end();
+        match cursor.stop().unwrap_or(FrameStop::Clean) {
+            FrameStop::Clean => {}
+            FrameStop::TornTail { offset } => {
+                stats.truncated_bytes += len.saturating_sub(offset);
+            }
+            stop => {
+                return Err(Error::Internal(format!(
+                    "WAL segment {seq} is corrupt ({stop:?})"
+                )))
+            }
+        }
     }
     Ok(stats)
 }
 
-/// Replays a single segment of one signal's WAL, handing each record to a
-/// callback.
+/// Why a segment scan stopped before its end.
 ///
-/// Split out of [`replay`] so callers such as startup recovery can ingest
-/// recovered records segment by segment instead of buffering a whole-signal
-/// backlog before ingesting.
+/// Only [`Self::TornTail`] is a crash artifact that may be trimmed, and only in
+/// the newest segment. Every other stop is corruption: startup must report the
+/// signal, segment and offset and must not prune or advance past it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameStop {
+    /// The segment ended on a frame boundary.
+    Clean,
+    /// A header or payload was cut short at EOF, the expected crash shape.
+    TornTail { offset: u64 },
+    /// A complete frame whose payload fails its CRC.
+    BadCrc { offset: u64 },
+    /// A length that overflows `usize` when added to the header. No append can
+    /// write this, so it is corruption, never a torn tail.
+    BadLength { offset: u64 },
+}
+
+/// One CRC-verified frame with its original WAL coverage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalFrame {
+    /// Segment sequence the frame came from.
+    pub segment: u64,
+    /// Position at the frame's first byte, exclusive of the previous frame.
+    pub start: WalPosition,
+    /// Position at the frame's end. This is the `to` of its `(from, to]` range.
+    pub end: WalPosition,
+    /// The JSON payload, not yet decoded.
+    pub payload: Vec<u8>,
+}
+
+/// Streams one segment's CRC-verified frames, with bounded staging.
 ///
-/// Only the first `limit` bytes are read. Recovery re-appends replayed records
-/// to the live writer's segment, so it passes the length taken by
-/// [`segment_lengths`] before replay began; without it the newest segment would
-/// replay the records it was just given.
-pub fn replay_segment<T, F>(
-    dir: &Path,
+/// Holds one frame's header and payload at a time, never the whole segment.
+/// Each frame keeps its original `(start, end]` position. `start` chains from
+/// `previous_end`, the end of the last complete frame before this segment, so
+/// a rollover keeps exact coverage: the first frame of a new segment must not
+/// be numbered from the segment origin when earlier records exist.
+///
+/// A missing segment is an error, never an empty `Clean`: the inventory named
+/// it, so its absence is a fact the caller must report.
+///
+/// `limit` bounds the bytes read. Reading never trims or truncates the file.
+pub struct FrameCursor {
+    reader: std::io::BufReader<File>,
     segment: u64,
-    commit: WalPosition,
-    limit: u64,
-    mut on_record: F,
-) -> Result<ReplayStats>
-where
-    T: for<'de> Deserialize<'de>,
-    F: FnMut(T),
-{
-    let Some(path) = segment_path(dir, segment) else {
-        return Ok(ReplayStats::default());
-    };
-    let mut stats = ReplayStats::default();
-    let mut bytes = Vec::new();
-    File::open(&path)?.take(limit).read_to_end(&mut bytes)?;
+    /// Bytes of the segment still readable (the caller's `limit`).
+    remaining: u64,
+    /// Byte offset of the next frame header within the segment.
+    offset: u64,
+    /// Set once a non-clean stop is observed; the cursor yields nothing after.
+    stopped: Option<FrameStop>,
+    /// Exact coverage start for the next frame, chained across segments.
+    previous_end: WalPosition,
+}
 
-    let mut offset = 0usize;
-    let mut bad_at: Option<usize> = None;
-    while offset + RECORD_HEADER_LEN as usize <= bytes.len() {
-        let len = u32::from_le_bytes(
-            bytes[offset..offset + 4]
-                .try_into()
-                .map_err(|_| Error::Internal("bad WAL header".into()))?,
-        ) as usize;
-        let want_crc = u32::from_le_bytes(
-            bytes[offset + 4..offset + 8]
-                .try_into()
-                .map_err(|_| Error::Internal("bad WAL header".into()))?,
-        );
-        let body_start = offset + RECORD_HEADER_LEN as usize;
-        let Some(body_end) = body_start.checked_add(len) else {
-            bad_at = Some(offset);
-            break;
-        };
-        if body_end > bytes.len() {
-            // Torn tail from a crash mid-append.
-            bad_at = Some(offset);
-            break;
+impl FrameCursor {
+    /// Opens a segment for streaming. Fails when the file is missing.
+    pub fn open(dir: &Path, segment: u64, limit: u64, previous_end: WalPosition) -> Result<Self> {
+        let path = segment_path(dir, segment).ok_or_else(|| {
+            Error::Internal(format!(
+                "WAL segment {segment} is missing in {}",
+                dir.display()
+            ))
+        })?;
+        let file = File::open(&path)?;
+        Ok(Self {
+            reader: std::io::BufReader::with_capacity(64 * 1024, file),
+            segment,
+            remaining: limit,
+            offset: 0,
+            stopped: None,
+            previous_end,
+        })
+    }
+
+    /// The stop reason once iteration has ended, or `None` while frames remain.
+    pub fn stop(&self) -> Option<FrameStop> {
+        self.stopped
+    }
+
+    /// The end of the last frame returned, or the coverage `from` it started
+    /// from. The next segment's first frame chains from this value.
+    pub fn previous_end(&self) -> WalPosition {
+        self.previous_end
+    }
+
+    /// Returns the next frame, or `None` at a clean end or a stop. The stop is
+    /// recorded in [`Self::stop`] so the caller can classify it.
+    pub fn next_frame(&mut self) -> Result<Option<WalFrame>> {
+        if self.stopped.is_some() {
+            return Ok(None);
         }
-        let payload = &bytes[body_start..body_end];
-        if crc32(payload) != want_crc {
-            bad_at = Some(offset);
-            break;
+        let header_at = self.offset;
+        if self.remaining == 0 {
+            self.stopped = Some(FrameStop::Clean);
+            return Ok(None);
         }
-        // The position `WalWriter::append` returned for this record: the
-        // END of the record, 1-based. Labelling by the start would give the
-        // record after a committed one the same number as the commit point,
-        // and it would be skipped.
-        let pos = WalPosition((segment << 32) | (body_end as u64 + 1));
-        if pos.is_covered_by(commit) {
-            stats.skipped += 1;
-        } else {
-            match serde_json::from_slice::<T>(payload) {
-                Ok(v) => {
-                    on_record(v);
-                    stats.records += 1;
-                }
-                Err(e) => {
-                    // A record we cannot decode is not recoverable, but
-                    // stopping here would silently drop every later record,
-                    // so log and continue.
-                    tracing::warn!(position = %pos, error = %e, "skipping undecodable WAL record");
-                    stats.skipped += 1;
-                }
+        let mut header = [0u8; RECORD_HEADER_LEN as usize];
+        let got = read_upto(&mut self.reader, &mut header, self.remaining)?;
+        if got == 0 {
+            self.stopped = Some(FrameStop::Clean);
+            return Ok(None);
+        }
+        if got < header.len() {
+            self.stopped = Some(FrameStop::TornTail { offset: header_at });
+            return Ok(None);
+        }
+        self.remaining -= got as u64;
+        let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as u64;
+        let want_crc = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        let body_end = match header_at
+            .checked_add(RECORD_HEADER_LEN)
+            .and_then(|s| s.checked_add(len))
+        {
+            Some(end) => end,
+            None => {
+                self.stopped = Some(FrameStop::BadLength { offset: header_at });
+                return Ok(None);
             }
+        };
+        if len > self.remaining {
+            self.stopped = Some(FrameStop::TornTail { offset: header_at });
+            return Ok(None);
         }
-        offset = body_end;
+        let mut payload = vec![0u8; len as usize];
+        let got = read_upto(&mut self.reader, &mut payload, self.remaining)?;
+        if got < payload.len() {
+            self.stopped = Some(FrameStop::TornTail { offset: header_at });
+            return Ok(None);
+        }
+        self.remaining -= got as u64;
+        if crc32(&payload) != want_crc {
+            self.stopped = Some(FrameStop::BadCrc { offset: header_at });
+            return Ok(None);
+        }
+        let start = self.previous_end;
+        let end = WalPosition((self.segment << 32) | (body_end + 1));
+        self.previous_end = end;
+        self.offset = body_end;
+        Ok(Some(WalFrame {
+            segment: self.segment,
+            start,
+            end,
+            payload,
+        }))
     }
+}
 
-    if let Some(at) = bad_at {
-        // Drop the unusable tail so the next append has a clean boundary.
-        let file = OpenOptions::new().write(true).open(&path)?;
-        file.set_len(at as u64)?;
-        file.sync_all()?;
-        stats.truncated_bytes += (bytes.len() - at) as u64;
+/// Reads up to `buf.len()` bytes, but never more than `limit`, returning how
+/// many arrived. Short reads at EOF are reported, not retried as an error.
+fn read_upto<R: Read>(reader: &mut R, buf: &mut [u8], limit: u64) -> Result<usize> {
+    // A limit above `usize::MAX` cannot bind on this host, so clamp rather than
+    // truncate: a plain `as` cast would wrap and read too little or too much.
+    let cap = usize::try_from(limit).unwrap_or(usize::MAX);
+    let want = buf.len().min(cap);
+    let mut filled = 0;
+    while filled < want {
+        match reader.read(&mut buf[filled..want])? {
+            0 => break,
+            n => filled += n,
+        }
     }
-    Ok(stats)
+    Ok(filled)
+}
+
+/// What startup does with a segment scan that stopped before its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopAction {
+    /// Nothing to repair; continue with the next segment.
+    Continue,
+    /// Trim the file at this byte offset: an incomplete final frame from a
+    /// crash mid-append. Allowed only in the newest segment.
+    TrimTo(u64),
+    /// Refuse to start. Any frame after this point is unreadable or
+    /// untrustworthy, and skipping it would lose acknowledged records.
+    Halt,
+}
+
+/// Decides the startup action for a finished scan.
+///
+/// `newest` is true only for the highest-numbered segment. A torn tail in an
+/// older segment means the file was damaged after rollover, which a crash
+/// mid-append cannot produce, so it halts like any other corruption.
+pub fn stop_action(stop: FrameStop, newest: bool) -> StopAction {
+    match stop {
+        FrameStop::Clean => StopAction::Continue,
+        FrameStop::TornTail { offset } if newest => StopAction::TrimTo(offset),
+        FrameStop::TornTail { .. } | FrameStop::BadCrc { .. } | FrameStop::BadLength { .. } => {
+            StopAction::Halt
+        }
+    }
 }
 
 /// Advances the commit point without holding a writer open.
@@ -555,44 +689,52 @@ pub fn segment_path(dir: &Path, seq: u64) -> Option<PathBuf> {
 fn open_or_create_segment(dir: &Path, segment: u64) -> Result<(File, u64)> {
     let path = dir.join(format!("{segment:020}.wal"));
     let existed = path.exists();
-    let mut file = OpenOptions::new()
+    // Validate before opening for writing: a corrupt segment must be refused
+    // and left exactly as it is on disk.
+    let offset = if existed {
+        last_complete_offset(dir, segment)?
+    } else {
+        0
+    };
+    let file = OpenOptions::new()
         .create(true)
         .append(true)
         .read(true)
         .open(&path)?;
     // An existing segment may end mid-record after a crash; rewind to the last
     // intact record boundary so appends stay parseable.
-    let offset = if existed {
-        last_complete_offset(&mut file)?
-    } else {
-        0
-    };
     file.set_len(offset)?;
     Ok((file, offset))
 }
 
-/// Offset just past the last intact record, truncating any torn tail.
-fn last_complete_offset(file: &mut File) -> Result<u64> {
-    let mut bytes = Vec::new();
-    file.seek(SeekFrom::Start(0))?;
-    file.read_to_end(&mut bytes)?;
-    let mut offset = 0usize;
-    while offset + RECORD_HEADER_LEN as usize <= bytes.len() {
-        let len = u32::from_le_bytes(
-            bytes[offset..offset + 4]
-                .try_into()
-                .map_err(|_| Error::Internal("bad WAL header".into()))?,
-        ) as usize;
-        let body = offset + RECORD_HEADER_LEN as usize;
-        let Some(end) = body.checked_add(len) else {
-            break;
-        };
-        if end > bytes.len() {
-            break;
-        }
-        offset = end;
+/// Offset just past the last intact record of an existing segment.
+///
+/// Uses the same bounded scan as replay, so the writer and the reader agree on
+/// where valid frames end. A torn tail (an incomplete final frame) is trimmed:
+/// that is the shape a crash mid-append leaves. A complete frame that fails its
+/// CRC or carries an impossible length is corruption. Appending after it would
+/// bury later records behind a frame replay cannot pass, so the open fails and
+/// startup halts with the segment and offset.
+fn last_complete_offset(dir: &Path, segment: u64) -> Result<u64> {
+    let len = segment_path(dir, segment)
+        .map(|p| fs::metadata(p).map(|m| m.len()))
+        .transpose()?
+        .unwrap_or(0);
+    let mut cursor = FrameCursor::open(dir, segment, len, WalPosition::START)?;
+    // The end of the last frame read, taken from the frame itself: the cursor's
+    // `previous_end` is also the chain seed, and must not define this result.
+    let mut end = 0u64;
+    while let Some(frame) = cursor.next_frame()? {
+        end = frame.end.byte_offset();
     }
-    Ok(offset as u64)
+    match cursor.stop().unwrap_or(FrameStop::Clean) {
+        FrameStop::Clean => Ok(end),
+        // A torn tail begins where the last complete frame ends.
+        FrameStop::TornTail { offset } => Ok(offset),
+        stop @ (FrameStop::BadCrc { .. } | FrameStop::BadLength { .. }) => Err(Error::Internal(
+            format!("WAL segment {segment} is corrupt ({stop:?}); refusing to append after it"),
+        )),
+    }
 }
 
 // --- commit point ----------------------------------------------------------

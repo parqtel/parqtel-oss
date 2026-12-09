@@ -483,13 +483,21 @@ pub(crate) async fn run_server(
                 &*log_index.read().await,
             );
         }
+        // The spans each index already holds: blocks the sidecar knows about are
+        // durable, so replay must not write their frames again.
+        let durable = crate::recovery::DurableSpans {
+            logs: crate::recovery::DurableSpans::from_index(&*log_index.read().await),
+            metrics: crate::recovery::DurableSpans::from_index(&*index.read().await),
+            traces: crate::recovery::DurableSpans::from_index(&*trace_index.read().await),
+        };
         replay_all_wals(
             &config,
             &ingestion_service,
             &log_ingestion_service,
             &trace_ingestion_service,
+            &durable,
         )
-        .await
+        .await?
     } else {
         Vec::new()
     };

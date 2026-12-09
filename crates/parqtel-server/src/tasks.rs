@@ -395,18 +395,33 @@ pub(crate) fn spawn_index_task(
     tokio::spawn(async move {
         while let Some(pending) = rx.recv().await {
             let started = Instant::now();
+            // Captured before `add` takes the metadata: the receipt names the
+            // block's path and WAL span whatever the save outcome.
+            let path = pending.meta.path.clone();
+            let wal_range = pending.meta.wal_range;
             {
                 let mut idx = index.write().await;
                 contention.record_index_lock_wait(started.elapsed());
                 idx.add(pending.meta);
             }
             store.mark_dirty();
-            if pending.durable.is_some() {
-                let _ = parqtel_core::storage::persist_once(&index, &store).await;
-            }
-            if let Some(ack) = pending.durable {
-                let _ = ack.send(());
-            }
+            let Some(ack) = pending.durable else {
+                continue;
+            };
+            // Only a pass whose write succeeded may acknowledge the block. The
+            // save is awaited here, so every waiter shares this pass's result.
+            let receipt = match parqtel_core::storage::persist_once(&index, &store).await {
+                Ok(outcome) => parqtel_core::storage::IndexReceipt::Durable {
+                    generation: outcome.generation(),
+                    path: path.clone(),
+                    wal_range,
+                },
+                Err(e) => parqtel_core::storage::IndexReceipt::Failed {
+                    path: path.clone(),
+                    reason: e.to_string(),
+                },
+            };
+            let _ = ack.send(receipt);
         }
     })
 }

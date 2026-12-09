@@ -231,10 +231,16 @@ impl AppState {
             let store = index_stores[0].clone();
             tokio::spawn(async move {
                 while let Some(pending) = metadata_rx.recv().await {
+                    let path = pending.meta.path.clone();
+                    let wal_range = pending.meta.wal_range;
                     idx.write().await.add(pending.meta);
                     store.mark_dirty();
                     if let Some(ack) = pending.durable {
-                        let _ = ack.send(());
+                        let _ = ack.send(parqtel_core::storage::IndexReceipt::Durable {
+                            generation: store.generation(),
+                            path,
+                            wal_range,
+                        });
                     }
                 }
             });

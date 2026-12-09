@@ -3,7 +3,7 @@
 
 use super::common::{record_block_written, INDEX_DURABILITY_TIMEOUT};
 use crate::writer::{BlockMetadata, LogWriter, TraceWriter};
-use parqtel_core::storage::PendingIndex;
+use parqtel_core::storage::{IndexReceipt, PendingIndex};
 use parqtel_core::wal::{WalPosition, WalWriter};
 use parqtel_core::MemoryBuffer;
 use parqtel_core::{
@@ -387,7 +387,7 @@ async fn serial_flush<W: RowWriter>(
         // Bounded, and on timeout the WAL stays uncommitted so replay recovers
         // the rows.
         match tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, durable).await {
-            Ok(Ok(())) => {
+            Ok(Ok(IndexReceipt::Durable { .. })) => {
                 if let Some(wal) = &wal {
                     if let Err(e) = wal.lock().await.commit(covered) {
                         tracing::error!(
@@ -397,6 +397,10 @@ async fn serial_flush<W: RowWriter>(
                     }
                 }
             }
+            Ok(Ok(IndexReceipt::Failed { reason, .. })) => tracing::error!(
+                "{} index save failed; leaving the WAL uncommitted so the rows are replayed: {reason}",
+                W::NAME
+            ),
             Ok(Err(_)) => tracing::warn!(
                 "{} index task dropped before the sidecar was persisted; leaving the WAL uncommitted",
                 W::NAME

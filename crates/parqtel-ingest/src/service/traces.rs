@@ -1,7 +1,9 @@
 //! Trace ingest: decode an OTLP span request, derive RED metrics, apply tail
 //! sampling and rotate the kept spans into blocks.
 
-use super::common::{check_json_body_size, decode_offloading, lock_rotator, IngestionStats};
+use super::common::{
+    check_json_body_size, decode_offloading, lock_rotator, IngestionStats, INDEX_DURABILITY_TIMEOUT,
+};
 use super::serial::TraceRotator;
 use crate::decode::OtlpDecoder;
 use crate::otel::collector::trace::v1::ExportTraceServiceRequest;
@@ -29,6 +31,10 @@ pub struct TraceIngestionService {
     /// Tail-sampling policy; default (keep-all) short-circuits to zero cost.
     tail_sampling: TailSamplingConfig,
     contention: Option<Arc<ContentionMetrics>>,
+    /// Block layout and index channel for startup recovery; the same values the
+    /// rotator was built with, kept here so recovery never reaches into it.
+    recovery_config: BlockConfig,
+    recovery_index_tx: mpsc::UnboundedSender<PendingIndex>,
 }
 
 impl TraceIngestionService {
@@ -42,6 +48,8 @@ impl TraceIngestionService {
         metadata_tx: mpsc::UnboundedSender<PendingIndex>,
         wal: Option<WalWriter>,
     ) -> Self {
+        let recovery_config = config.clone();
+        let recovery_index_tx = metadata_tx.clone();
         let mut rotator = TraceRotator::new(config, metadata_tx);
         let wal_enabled = wal.is_some();
         if let Some(w) = wal {
@@ -55,6 +63,8 @@ impl TraceIngestionService {
             span_metrics_tx: None,
             tail_sampling: TailSamplingConfig::default(),
             contention: None,
+            recovery_config,
+            recovery_index_tx,
         }
     }
 
@@ -135,6 +145,32 @@ impl TraceIngestionService {
     ///
     /// Public because WAL replay feeds recovered records back through exactly
     /// this path, so recovered telemetry is treated identically to live data.
+    /// Writes one recovered span batch as one block and waits for its index
+    /// receipt. Startup recovery only: no RED derivation, no tail sampling, and
+    /// nothing is appended to the WAL. The caller may advance the checkpoint
+    /// only on [`parqtel_core::storage::IndexReceipt::Durable`].
+    pub async fn recover_spans(
+        &self,
+        spans: Vec<Span>,
+        covers: (u64, u64),
+    ) -> Result<parqtel_core::storage::IndexReceipt> {
+        let meta =
+            crate::writer::write_recovered_spans(self.recovery_config.clone(), spans, covers)?;
+        let (pending, receipt) = PendingIndex::tracked(meta);
+        self.recovery_index_tx
+            .send(pending)
+            .map_err(|_| Error::Internal("trace index task is not running".into()))?;
+        match tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, receipt).await {
+            Ok(Ok(receipt)) => Ok(receipt),
+            Ok(Err(_)) => Err(Error::Internal(
+                "trace index task dropped the recovered block before it was persisted".into(),
+            )),
+            Err(_) => Err(Error::Internal(
+                "timed out waiting for the recovered span block to become durable".into(),
+            )),
+        }
+    }
+
     pub async fn ingest_spans(&self, spans: Vec<Span>) -> Result<u64> {
         let count = spans.len() as u64;
         // Span-metrics RED bridge: derive metrics from the FULL span set
