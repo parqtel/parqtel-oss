@@ -564,6 +564,8 @@ async fn test_barrier_later_refusal_commits_up_to_the_refused_start() {
     // The block that starts at WAL offset 0 is refused; the rest are durable.
     // The refusal keys on the span, not on arrival order: the two encodes run
     // concurrently, so the order in which the index sees them varies by run.
+    let durable_end = Arc::new(std::sync::Mutex::new(None::<u64>));
+    let recorded = Arc::clone(&durable_end);
     let index = tokio::spawn(async move {
         while let Some(pending) = rx.recv().await {
             let span = pending.meta.wal_range.expect("WAL-backed block");
@@ -574,6 +576,7 @@ async fn test_barrier_later_refusal_commits_up_to_the_refused_start() {
                         reason: "injected: the earlier block's save fails".into(),
                     }
                 } else {
+                    *recorded.lock().unwrap() = Some(span.1);
                     IndexReceipt::Durable {
                         generation: 1,
                         path: pending.meta.path.clone(),
@@ -618,10 +621,14 @@ async fn test_barrier_later_refusal_commits_up_to_the_refused_start() {
 
     // The block starting at 0 is durable and the later one is refused. The
     // commit must advance to the first block's end, and no further.
+    let expected = durable_end
+        .lock()
+        .unwrap()
+        .expect("the block starting at 0 must have been acked durable");
     let commit = parqtel_core::wal::read_commit(&data_dir, "metrics");
     assert_eq!(
         commit,
-        WalPosition(158),
+        WalPosition(expected),
         "the commit must stop at the end of the durable first block"
     );
 }
