@@ -86,10 +86,10 @@ impl AppState {
                 )
                 .map_err(|e| anyhow::anyhow!("object store build failed: {e}"))?;
                 use parqtel_core::storage::BlockStore as _;
-                // Required read check before serving: list under the prefix proves
-                // the bucket is reachable with these credentials.
+                // Required read check before serving. `list` prepends the
+                // configured prefix itself, so an empty path checks exactly it.
                 store
-                    .list(std::path::Path::new(&config.object_store.prefix))
+                    .list(std::path::Path::new(""))
                     .map_err(|e| anyhow::anyhow!("object store read check failed: {e}"))?;
                 object_catalog = Some(Arc::new(store.catalog(&config.object_store.prefix)));
                 std::sync::Arc::new(store)
@@ -98,15 +98,14 @@ impl AppState {
                     data_dir.clone(),
                 ))
             };
-        // A remote store must be the one installed: a failed install is fatal.
-        // A local store only ever resolves the same local paths, so a store
-        // already in place in this process (tests build many states) is fine.
-        if config.object_store.enabled {
-            parqtel_core::storage::block_store::install(object_store)
-                .map_err(|e| anyhow::anyhow!("block store install failed: {e}"))?;
-        } else if !parqtel_core::storage::block_store::is_installed() {
-            parqtel_core::storage::block_store::install(object_store)
-                .map_err(|e| anyhow::anyhow!("block store install failed: {e}"))?;
+        // One atomic install. A remote store must be the installed one, so any
+        // failure is fatal. A local store only resolves local paths, so when a
+        // store is already installed in this process (tests build many states)
+        // the existing one is kept.
+        match parqtel_core::storage::block_store::install(object_store) {
+            Ok(()) => {}
+            Err(_) if !config.object_store.enabled => {}
+            Err(e) => return Err(anyhow::anyhow!("block store install failed: {e}")),
         }
         let saved_search_dir = config.storage.data_dir.clone();
         let dashboard_dir = config.storage.data_dir.clone();

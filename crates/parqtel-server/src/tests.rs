@@ -232,8 +232,8 @@ async fn unreachable_object_store_refuses_startup_without_local_fallback() {
     };
     let msg = err.to_string();
     assert!(
-        msg.contains("object store read check failed") || msg.contains("object store build failed"),
-        "the refusal must name the object store, got: {msg}"
+        msg.contains("object store read check failed"),
+        "the read probe must refuse startup, got: {msg}"
     );
 }
 
