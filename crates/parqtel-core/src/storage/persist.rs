@@ -271,6 +271,42 @@ mod tests {
         assert_eq!(store.generation(), 0, "no generation may be claimed");
     }
 
+    /// Waiters queued behind a failed save must not report success. Each pass
+    /// re-marks dirty on failure, so a waiter that runs later sees the dirty bit
+    /// and fails too. A waiter that returned `Clean` here would ack a block that
+    /// was never written.
+    #[tokio::test]
+    async fn waiters_behind_a_failed_save_never_report_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Arc::new(RwLock::new(BlockIndex::new(dir.path())));
+        index
+            .write()
+            .await
+            .add(meta(dir.path().join("1.parquet"), 100));
+        let sidecar = dir.path().join("index.json");
+        std::fs::create_dir(&sidecar).unwrap();
+        let store = Arc::new(BlockIndexStore::at_path(sidecar));
+        store.mark_dirty();
+
+        let (a, b, c, d) = tokio::join!(
+            persist_once(&index, &store),
+            persist_once(&index, &store),
+            persist_once(&index, &store),
+            persist_once(&index, &store),
+        );
+        for (i, outcome) in [a, b, c, d].into_iter().enumerate() {
+            assert!(
+                outcome.is_err(),
+                "waiter {i} returned success after a failed save: {outcome:?}"
+            );
+        }
+        assert!(
+            store.is_dirty(),
+            "the failed passes must leave the store dirty"
+        );
+        assert_eq!(store.generation(), 0, "no generation may be claimed");
+    }
+
     /// A second pass with nothing new must not rewrite the file — otherwise
     /// the debounce is not a debounce.
     #[tokio::test]

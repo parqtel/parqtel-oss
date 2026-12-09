@@ -1086,6 +1086,79 @@ mod tests {
         );
     }
 
+    /// The replayed frame ends up in exactly one block, and the checkpoint then
+    /// reaches the end of the last frame. Two frames are written, frame 0 is
+    /// committed as durable, and replay recovers frame 1. The block span must
+    /// cover frame 1 once and must not cover frame 0.
+    #[tokio::test]
+    async fn replayed_frame_is_indexed_once_and_the_checkpoint_reaches_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let metric = |name: &str, ts: i64| Metric {
+            name: name.into(),
+            data_points: vec![DataPoint {
+                timestamp_ns: ts,
+                value: MetricValue::Double(1.0),
+                labels: labels("pod"),
+            }],
+            ..Default::default()
+        };
+        write_wal(dir.path(), "metrics", &[metric("a", 10), metric("b", 20)]);
+        let wal_dir = parqtel_core::wal::signal_dir(dir.path(), "metrics");
+        let (seq, len) = *parqtel_core::wal::segment_lengths(&wal_dir)
+            .unwrap()
+            .last()
+            .unwrap();
+        let frames: Vec<_> = {
+            let mut cursor = parqtel_core::wal::FrameCursor::open(
+                &wal_dir,
+                seq,
+                len,
+                parqtel_core::wal::WalPosition::START,
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            while let Some(f) = cursor.next_frame().unwrap() {
+                out.push(f);
+            }
+            out
+        };
+        parqtel_core::wal::commit_position(dir.path(), "metrics", frames[0].end).unwrap();
+
+        let (tx, index) = real_log_index(&dir.path().join("metric-blocks"));
+        let service = IngestionService::new(
+            BlockConfig {
+                data_dir: dir.path().join("metric-blocks"),
+                ..Default::default()
+            },
+            tx,
+        );
+        assert_eq!(
+            replay_metrics(dir.path(), &service, 1_000_000, &[])
+                .await
+                .unwrap(),
+            (1, 1, 0)
+        );
+        let idx = index.read().await;
+        let covering: Vec<_> = idx
+            .blocks
+            .iter()
+            .filter_map(|b| b.wal_range)
+            .filter(|&(a, z)| a <= frames[1].start.0 && frames[1].end.0 <= z)
+            .collect();
+        assert_eq!(
+            covering.len(),
+            1,
+            "frame 1 must be covered by exactly one block, got {covering:?}"
+        );
+        assert!(
+            idx.blocks
+                .iter()
+                .filter_map(|b| b.wal_range)
+                .all(|(a, _)| a >= frames[0].end.0),
+            "no block may claim the committed frame 0"
+        );
+    }
+
     /// The production entry point must skip a durable island beyond a gap.
     /// This calls `replay_all_wals` with the adopted index spans, the way
     /// `serve` does, so the wiring from startup to the island skip is covered.
