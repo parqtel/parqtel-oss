@@ -256,6 +256,75 @@ async fn test_barrier_checkpoint_write_failure_keeps_the_wal_tail() {
     let dir = tempdir().unwrap();
     let data_dir = dir.path().to_path_buf();
     let wal_dir = parqtel_core::wal::signal_dir(&data_dir, "metrics");
+    let config = || BlockConfig {
+        data_dir: data_dir.clone(),
+        max_rows_per_block: 10_000,
+        block_duration_secs: 3600,
+        ..Default::default()
+    };
+    let open_wal = || {
+        WalWriter::open_with_segment_limit(
+            &data_dir,
+            "metrics",
+            WalSyncMode::Always,
+            Duration::from_millis(0),
+            64 * 1024 * 1024,
+        )
+        .unwrap()
+    };
+
+    // Phase 1: the checkpoint write is blocked. `write_commit` cannot create
+    // `commit.tmp` while a directory sits there, so the flush reaches the
+    // commit and fails there. `shutdown` drains that flush before it returns.
+    let (tx, rx) = mpsc::unbounded_channel::<PendingIndex>();
+    let index = spawn_index_task(rx);
+    let svc = IngestionService::with_shards(config(), tx, 1, Some(open_wal()));
+    std::fs::create_dir_all(wal_dir.join("commit.tmp")).unwrap();
+    svc.ingest_metrics(vec![metric_named("first", 1)])
+        .await
+        .unwrap();
+    svc.shutdown().await.unwrap();
+    index.abort();
+    assert_eq!(
+        parqtel_core::wal::read_commit(&data_dir, "metrics"),
+        WalPosition::START,
+        "the blocked checkpoint write must leave the commit point unmoved"
+    );
+    let mut replayed = 0;
+    parqtel_core::wal::replay::<Metric, _>(&data_dir, "metrics", WalPosition::START, |_| {
+        replayed += 1
+    })
+    .unwrap();
+    assert_eq!(
+        replayed, 1,
+        "the failed commit leaves the first row in the WAL"
+    );
+
+    // Phase 2: a restarted service over the same WAL, with the blocker cleared.
+    // Its flush must commit past the first row, so the failed commit lost nothing.
+    std::fs::remove_dir(wal_dir.join("commit.tmp")).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel::<PendingIndex>();
+    let index = spawn_index_task(rx);
+    let svc = IngestionService::with_shards(config(), tx, 1, Some(open_wal()));
+    svc.ingest_metrics(vec![metric_named("second", 2)])
+        .await
+        .unwrap();
+    svc.shutdown().await.unwrap();
+    index.abort();
+    assert_ne!(
+        parqtel_core::wal::read_commit(&data_dir, "metrics"),
+        WalPosition::START,
+        "a later successful commit must advance past the failed one"
+    );
+}
+
+/// Positive control for the negative barrier tests: the same fixture with a
+/// durable receipt must commit the WAL. Without this, a harness that never
+/// finishes a flush would pass every "must not commit" test.
+#[tokio::test]
+async fn test_barrier_durable_receipt_commits_the_wal() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
     let (tx, rx) = mpsc::unbounded_channel::<PendingIndex>();
     let index = spawn_index_task(rx);
     let svc = IngestionService::with_shards(
@@ -278,27 +347,17 @@ async fn test_barrier_checkpoint_write_failure_keeps_the_wal_tail() {
             .unwrap(),
         ),
     );
-    svc.ingest_metrics(vec![metric_named("kept", 1)])
+    svc.ingest_metrics(vec![metric_named("durable", 1)])
         .await
         .unwrap();
-
-    // Make the checkpoint write fail: a directory where the commit temp file
-    // must go. `write_commit` cannot create the file, so the commit never lands.
-    std::fs::create_dir_all(wal_dir.join("commit.tmp")).unwrap();
     svc.shutdown().await.unwrap();
     index.abort();
 
-    assert_eq!(
+    assert_ne!(
         parqtel_core::wal::read_commit(&data_dir, "metrics"),
         WalPosition::START,
-        "a failed checkpoint write must leave the commit point unmoved"
+        "a durable receipt must commit the WAL; the harness must complete the flush"
     );
-    let mut replayed = 0;
-    parqtel_core::wal::replay::<Metric, _>(&data_dir, "metrics", WalPosition::START, |_| {
-        replayed += 1
-    })
-    .unwrap();
-    assert_eq!(replayed, 1, "the WAL tail still holds the row");
 }
 
 /// A closed receipt (the index task dropped the sender) must not commit either.
