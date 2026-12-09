@@ -63,43 +63,51 @@ impl AppState {
         // The server owns block I/O for the process. Absolute block paths are
         // unchanged; the store is the seam an object-store backend replaces.
         let mut object_catalog = None;
-        let object_store: std::sync::Arc<dyn parqtel_core::storage::BlockStore> = if config
-            .object_store
-            .enabled
-        {
-            let cache_dir = config
-                .object_store
-                .cache_dir
-                .clone()
-                .unwrap_or_else(|| data_dir.join("cache"));
-            match parqtel_core::storage::block_store::ObjectBlockStore::s3(
-                &config.object_store.bucket,
-                &config.object_store.region,
-                config.object_store.endpoint.as_deref(),
-                config.object_store.access_key.as_deref(),
-                config.object_store.secret_key.as_deref(),
-                &config.object_store.prefix,
-                cache_dir,
-                config.object_store.cache_bytes,
-                tokio::runtime::Handle::current(),
-            ) {
-                Ok(store) => {
-                    object_catalog = Some(Arc::new(store.catalog(&config.object_store.prefix)));
-                    std::sync::Arc::new(store)
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to build object store; using local disk");
-                    std::sync::Arc::new(parqtel_core::storage::LocalBlockStore::new(
-                        data_dir.clone(),
-                    ))
-                }
-            }
-        } else {
-            std::sync::Arc::new(parqtel_core::storage::LocalBlockStore::new(
-                data_dir.clone(),
-            ))
-        };
-        let _ = parqtel_core::storage::block_store::install(object_store);
+        let object_store: std::sync::Arc<dyn parqtel_core::storage::BlockStore> =
+            if config.object_store.enabled {
+                let cache_dir = config
+                    .object_store
+                    .cache_dir
+                    .clone()
+                    .unwrap_or_else(|| data_dir.join("cache"));
+                // An enabled remote backend must work or startup fails. A silent
+                // fall back to local disk would run scoped ownership against the
+                // wrong store.
+                let store = parqtel_core::storage::block_store::ObjectBlockStore::s3(
+                    &config.object_store.bucket,
+                    &config.object_store.region,
+                    config.object_store.endpoint.as_deref(),
+                    config.object_store.access_key.as_deref(),
+                    config.object_store.secret_key.as_deref(),
+                    &config.object_store.prefix,
+                    cache_dir,
+                    config.object_store.cache_bytes,
+                    tokio::runtime::Handle::current(),
+                )
+                .map_err(|e| anyhow::anyhow!("object store build failed: {e}"))?;
+                use parqtel_core::storage::BlockStore as _;
+                // Required read check before serving: list under the prefix proves
+                // the bucket is reachable with these credentials.
+                store
+                    .list(std::path::Path::new(&config.object_store.prefix))
+                    .map_err(|e| anyhow::anyhow!("object store read check failed: {e}"))?;
+                object_catalog = Some(Arc::new(store.catalog(&config.object_store.prefix)));
+                std::sync::Arc::new(store)
+            } else {
+                std::sync::Arc::new(parqtel_core::storage::LocalBlockStore::new(
+                    data_dir.clone(),
+                ))
+            };
+        // A remote store must be the one installed: a failed install is fatal.
+        // A local store only ever resolves the same local paths, so a store
+        // already in place in this process (tests build many states) is fine.
+        if config.object_store.enabled {
+            parqtel_core::storage::block_store::install(object_store)
+                .map_err(|e| anyhow::anyhow!("block store install failed: {e}"))?;
+        } else if !parqtel_core::storage::block_store::is_installed() {
+            parqtel_core::storage::block_store::install(object_store)
+                .map_err(|e| anyhow::anyhow!("block store install failed: {e}"))?;
+        }
         let saved_search_dir = config.storage.data_dir.clone();
         let dashboard_dir = config.storage.data_dir.clone();
         let auth = Arc::new(

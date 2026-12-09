@@ -161,6 +161,11 @@ pub fn install(store: Arc<dyn BlockStore>) -> Result<()> {
         .map_err(|_| Error::Validation("block store is already installed".into()))
 }
 
+/// True once a store has been installed in this process.
+pub fn is_installed() -> bool {
+    BLOCK_STORE.get().is_some()
+}
+
 /// The process-wide store.
 pub fn store() -> &'static Arc<dyn BlockStore> {
     BLOCK_STORE.get_or_init(|| Arc::new(LocalBlockStore::new(Path::new("/"))))

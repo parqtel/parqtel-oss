@@ -178,6 +178,65 @@ async fn setup_test_state_with_role(role: parqtel_core::config::NodeRole) -> App
 
 /// Builds the state for an explicit configuration, so a test can configure
 /// internals (the buffer token) before the router is built.
+/// Like `setup_test_state_from`, but returns the startup error instead of
+/// panicking, so a test can assert that a configuration is refused.
+#[cfg(test)]
+async fn try_setup_test_state_from(config: Config) -> anyhow::Result<AppState> {
+    let dir = config.storage.data_dir.clone();
+    let (tx, _) = mpsc::unbounded_channel();
+    let (ltx, _) = mpsc::unbounded_channel();
+    let (ttx, _) = mpsc::unbounded_channel();
+    let index = Arc::new(tokio::sync::RwLock::new(BlockIndex::new(&dir)));
+    let log_index = Arc::new(tokio::sync::RwLock::new(BlockIndex::new(&dir.join("logs"))));
+    let ui_content = Vec::new();
+    AppState::new(
+        IngestionService::new(config.storage.clone(), tx),
+        LogIngestionService::new(config.logs.clone(), ltx),
+        TraceIngestionService::new(config.storage.clone(), ttx),
+        parqtel_pipeline::rule::registry::RuleRegistry::new(),
+        QueryExecutor::new(
+            index.clone(),
+            log_index,
+            config.storage.data_dir.join("traces"),
+        ),
+        index,
+        config,
+        ui_content,
+        String::new(),
+        Arc::new(parqtel_core::ContentionMetrics::new()),
+        std::array::from_fn(|_| {
+            Arc::new(parqtel_core::BlockIndexStore::at_path(
+                dir.join("index.json"),
+            ))
+        }),
+    )
+    .await
+}
+
+/// An enabled remote backend that cannot be reached must refuse startup. A
+/// silent fall back to local disk would serve scoped ownership over the wrong
+/// store. The endpoint is a closed local port, so the read probe fails fast.
+#[tokio::test(flavor = "multi_thread")]
+async fn unreachable_object_store_refuses_startup_without_local_fallback() {
+    let mut config = temp_config();
+    config.object_store.enabled = true;
+    config.object_store.bucket = "parqtel-unreachable".into();
+    config.object_store.region = "us-east-1".into();
+    config.object_store.endpoint = Some("http://127.0.0.1:1".into());
+    config.object_store.access_key = Some("unused".into());
+    config.object_store.secret_key = Some("unused".into());
+    let result = try_setup_test_state_from(config).await;
+    let err = match result {
+        Ok(_) => panic!("startup must fail when the enabled object store is unreachable"),
+        Err(e) => e,
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("object store read check failed") || msg.contains("object store build failed"),
+        "the refusal must name the object store, got: {msg}"
+    );
+}
+
 #[cfg(test)]
 async fn setup_test_state_from(config: Config) -> AppState {
     // Kept for the life of the test process: the ingestion services write blocks
