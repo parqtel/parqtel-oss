@@ -317,8 +317,23 @@ async fn test_barrier_checkpoint_write_failure_keeps_the_wal_tail() {
     // Its flush must commit the replayed row and the new row, so the failed
     // commit lost no position.
     std::fs::remove_dir(wal_dir.join("commit.tmp")).unwrap();
-    let (tx, rx) = mpsc::unbounded_channel::<PendingIndex>();
-    let index = spawn_index_task(rx);
+    let (tx, mut rx) = mpsc::unbounded_channel::<PendingIndex>();
+    // Records each block's WAL span, so the test can see whether a row is
+    // indexed once or twice.
+    let spans = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&spans);
+    let index = tokio::spawn(async move {
+        while let Some(pending) = rx.recv().await {
+            recorded.lock().unwrap().push(pending.meta.wal_range);
+            if let Some(ack) = pending.durable {
+                let _ = ack.send(IndexReceipt::Durable {
+                    generation: 1,
+                    path: pending.meta.path.clone(),
+                    wal_range: pending.meta.wal_range,
+                });
+            }
+        }
+    });
     let svc = IngestionService::with_shards(config(), tx, 1, Some(open_wal()));
     svc.start_flush_worker(1);
     svc.ingest_metrics(vec![metric_named("second", 2)])
@@ -327,10 +342,33 @@ async fn test_barrier_checkpoint_write_failure_keeps_the_wal_tail() {
     svc.schedule_flush_for_test().await.unwrap();
     svc.shutdown().await.unwrap();
     index.abort();
-    assert_ne!(
-        parqtel_core::wal::read_commit(&data_dir, "metrics"),
-        WalPosition::START,
-        "a later successful commit must advance past the failed one"
+    let spans: Vec<(u64, u64)> = spans
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.expect("every WAL-backed block carries its span"))
+        .collect();
+    // The replayed first row and the new second row share one flush, so the
+    // WAL span covers both once: one block, no overlapping block.
+    assert_eq!(
+        spans.len(),
+        1,
+        "one flush indexes both rows once, got {spans:?}"
+    );
+    // Blocks are disjoint: an overlapping span would index the same WAL frame
+    // twice.
+    for (i, a) in spans.iter().enumerate() {
+        for b in spans.iter().skip(i + 1) {
+            assert!(
+                a.1 <= b.0 || b.1 <= a.0,
+                "WAL spans must not overlap: {a:?} {b:?}"
+            );
+        }
+    }
+    let after = parqtel_core::wal::read_commit(&data_dir, "metrics");
+    assert!(
+        after > WalPosition::START,
+        "a later successful commit must advance past the failed one, got {after:?}"
     );
 }
 

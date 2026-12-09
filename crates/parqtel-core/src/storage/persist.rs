@@ -217,6 +217,35 @@ mod tests {
         assert_eq!(reloaded.total_blocks(), 1);
     }
 
+    /// Two waiters on one dirty index share one save: exactly one pass writes,
+    /// the other finds the index clean, and both report the same generation.
+    /// Two writes for one dirty bit would double the sidecar I/O under load.
+    #[tokio::test]
+    async fn concurrent_waiters_share_one_save_and_one_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Arc::new(RwLock::new(BlockIndex::new(dir.path())));
+        index
+            .write()
+            .await
+            .add(meta(dir.path().join("1.parquet"), 100));
+        let store = Arc::new(BlockIndexStore::at_path(dir.path().join("index.json")));
+        store.mark_dirty();
+
+        let (a, b) = tokio::join!(persist_once(&index, &store), persist_once(&index, &store),);
+        let outcomes = [a.unwrap(), b.unwrap()];
+        let persisted = outcomes
+            .iter()
+            .filter(|o| matches!(o, PersistOutcome::Persisted { .. }))
+            .count();
+        assert_eq!(persisted, 1, "exactly one waiter writes the payload");
+        let generations: Vec<u64> = outcomes.iter().map(|o| o.generation()).collect();
+        assert_eq!(
+            generations[0], generations[1],
+            "both waiters must report the generation the single save made durable"
+        );
+        assert!(!store.is_dirty());
+    }
+
     /// A failed save must surface as an error, keep the index dirty for retry,
     /// and not advance the generation. The sidecar path is made a directory so
     /// the final rename fails deterministically, with no fault injection hook.
