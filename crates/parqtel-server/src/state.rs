@@ -235,13 +235,22 @@ impl AppState {
                     let wal_range = pending.meta.wal_range;
                     idx.write().await.add(pending.meta);
                     store.mark_dirty();
-                    if let Some(ack) = pending.durable {
-                        let _ = ack.send(parqtel_core::storage::IndexReceipt::Durable {
-                            generation: store.generation(),
+                    let Some(ack) = pending.durable else {
+                        continue;
+                    };
+                    // Ack only after the sidecar write, as the production index task does.
+                    let receipt = match parqtel_core::storage::persist_once(&idx, &store).await {
+                        Ok(outcome) => parqtel_core::storage::IndexReceipt::Durable {
+                            generation: outcome.generation(),
                             path,
                             wal_range,
-                        });
-                    }
+                        },
+                        Err(e) => parqtel_core::storage::IndexReceipt::Failed {
+                            path,
+                            reason: e.to_string(),
+                        },
+                    };
+                    let _ = ack.send(receipt);
                 }
             });
         }
