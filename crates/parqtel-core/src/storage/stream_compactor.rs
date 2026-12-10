@@ -216,7 +216,9 @@ fn read_metric_groups(
     table: &SeriesTable,
     row_count: u64,
 ) -> Result<Vec<SourceGroup>> {
-    let file = File::open(path)?;
+    // A source may live in a bucket: read it through the store, as every other
+    // source read does, never by its logical local path.
+    let file = crate::storage::block_store::open(path)?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)
         .map_err(|e| Error::Parquet(e.to_string()))?;
     let runs: Vec<_> = (0..table.metric_run_count())

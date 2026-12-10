@@ -103,11 +103,19 @@ fn footer_metadata_with_sources(
     Ok(if out.is_empty() { None } else { Some(out) })
 }
 
-/// Reads compacted source filenames from a block footer.
+/// Reads compacted source filenames from a block footer, opening the block
+/// through the configured store. A block that lives in a bucket has no file at
+/// its logical local path, so a plain `File::open` there reads nothing, or the
+/// wrong file.
 pub fn read_compacted_sources(path: &Path) -> Result<Vec<PathBuf>> {
-    let file = File::open(path)?;
+    let file = crate::storage::block_store::open(path)?;
+    read_compacted_sources_from(&file)
+}
+
+/// As [`read_compacted_sources`], for a block that is already open.
+pub fn read_compacted_sources_from(file: &File) -> Result<Vec<PathBuf>> {
     let metadata = parquet::file::metadata::ParquetMetaDataReader::new()
-        .parse_and_finish(&file)
+        .parse_and_finish(file)
         .map_err(|e| Error::Parquet(e.to_string()))?;
     let value = metadata
         .file_metadata()
