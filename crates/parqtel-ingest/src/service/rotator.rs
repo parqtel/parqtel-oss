@@ -1,7 +1,7 @@
 //! Sharded metric writer: concurrent ingest into per-shard writers, merged into
 //! one block per flush.
 
-use super::common::{record_block_written, shard_for, unix_millis};
+use super::common::{record_block_written, shard_for, unix_millis, INDEX_DURABILITY_TIMEOUT};
 use super::flush::{run_flush_job, FlushJob, FlushOrder};
 use crate::writer::{BlockMetadata, BlockWriter};
 use parqtel_core::storage::PendingIndex;
@@ -282,6 +282,19 @@ impl BlockRotator {
         }
     }
 
+    /// As [`Self::publish`], returning the receipt the index task answers after
+    /// it added the block.
+    fn publish_tracked(
+        &self,
+        meta: BlockMetadata,
+        contention: Option<&ContentionMetrics>,
+    ) -> tokio::sync::oneshot::Receiver<parqtel_core::storage::IndexReceipt> {
+        record_block_written(&meta, contention, SignalType::Metrics);
+        let (pending, receipt) = PendingIndex::tracked(meta);
+        let _ = self.metadata_tx.send(pending);
+        receipt
+    }
+
     pub(super) fn publish(&self, meta: BlockMetadata, contention: Option<&ContentionMetrics>) {
         record_block_written(&meta, contention, SignalType::Metrics);
         // No WAL ordering requirement: these blocks were already committed by
@@ -380,27 +393,48 @@ impl BlockRotator {
             if let (Some(wal), Some(record)) = (&self.wal, &wal_record) {
                 wal.lock().await.append_encoded(record)?;
             }
-            let epoch = shard.epoch();
+            // Each chunk of the request is tagged with the epoch the writer
+            // will hold it in, so a block closed below owns exactly its chunks.
+            // The buffer is fed before the writer: a block is published only
+            // after its rows are already visible here.
+            let first_epoch = shard.epoch();
             if let (Some(buffer), Some(points)) = (&buffer, &buffered) {
-                buffer
-                    .push_metrics_tagged(&metric.name, points, idx as u16, epoch)
-                    .await;
+                let mut at = 0;
+                for (len, epoch) in shard.split_plan(points.len()) {
+                    buffer
+                        .push_metrics_tagged(&metric.name, &points[at..at + len], idx as u16, epoch)
+                        .await;
+                    at += len;
+                }
             }
             // A single shard may be near its own capacity; let the writer
             // close a block rather than reject the points.
-            for meta in shard.push(metric)? {
+            let mut retire = Vec::new();
+            for (n, meta) in shard.push(metric)?.into_iter().enumerate() {
                 closed += meta.row_count;
                 flushed = true;
-                self.publish(meta, contention.as_deref());
-            }
-            if closed > 0 {
-                // The writer closed blocks by itself, so everything it held up
-                // to its previous epoch is durable.
-                if let Some(buffer) = &buffer {
-                    let mut sealed = vec![0u64; self.shards.len()];
-                    sealed[idx] = shard.epoch().saturating_sub(1);
-                    buffer.drop_sealed_metrics(&sealed).await;
+                match &buffer {
+                    // The rows leave the buffer once the index holds the block,
+                    // or a query between the two would see neither.
+                    Some(_) => {
+                        let receipt = self.publish_tracked(meta, contention.as_deref());
+                        retire.push((first_epoch + n as u64, receipt));
+                    }
+                    None => self.publish(meta, contention.as_deref()),
                 }
+            }
+            if let (Some(buffer), false) = (buffer.clone(), retire.is_empty()) {
+                let shards = self.shards.len();
+                // In block order: answering a later block first must not retire
+                // an earlier block's rows before the index holds it.
+                tokio::spawn(async move {
+                    for (sealed_epoch, receipt) in retire {
+                        let _ = tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, receipt).await;
+                        let mut sealed = vec![0u64; shards];
+                        sealed[idx] = sealed_epoch;
+                        buffer.drop_sealed_metrics(&sealed).await;
+                    }
+                });
             }
             // Adjust the counter while still holding the shard lock: a flush
             // subtracts a shard's rows and swaps the writer under the same

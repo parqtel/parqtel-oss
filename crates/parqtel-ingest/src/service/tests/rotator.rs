@@ -670,3 +670,94 @@ async fn test_check_and_flush_within_duration() {
     // Should not flush since duration hasn't elapsed
     rotator.check_and_flush(None).await.unwrap();
 }
+
+fn gauge_points(n: i64) -> Vec<parqtel_core::DataPoint> {
+    (0..n)
+        .map(|i| {
+            parqtel_core::DataPoint::new(
+                1000 + i,
+                parqtel_core::MetricValue::Double(i as f64),
+                parqtel_core::LabelSet::default(),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+/// A request larger than a block closes blocks inline. Its rows leave the live
+/// buffer only once the index holds the block that owns them, and the tail the
+/// open writer still holds never leaves: it is in no block yet.
+#[tokio::test]
+async fn test_inline_closed_metric_blocks_retire_exactly_their_rows() {
+    let dir = tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel::<PendingIndex>();
+    let buffer = parqtel_core::MemoryBuffer::new();
+    let rotator = BlockRotator::new(tiny_metrics_config(dir.path()), tx);
+    rotator.set_buffer(Some(buffer.clone()));
+
+    // 25 points into blocks of 10: two blocks close inline, 5 stay in the writer.
+    let points = gauge_points(25);
+    rotator
+        .push_buffered(
+            Metric {
+                name: "big".into(),
+                kind: parqtel_core::MetricKind::Gauge,
+                data_points: points.clone(),
+                ..Default::default()
+            },
+            Some(points),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Two blocks are with the index and neither is answered: nothing may leave.
+    let first = rx.try_recv().unwrap();
+    let second = rx.try_recv().unwrap();
+    assert!(rx.try_recv().is_err(), "exactly two blocks closed inline");
+    tokio::task::yield_now().await;
+    assert_eq!(
+        buffer.scan_metrics("big", 0, i64::MAX).await.len(),
+        25,
+        "rows stay visible until the index holds their block"
+    );
+
+    let answer = |p: PendingIndex| {
+        let receipt = IndexReceipt::Durable {
+            generation: 1,
+            path: p.meta.path.clone(),
+            wal_range: p.meta.wal_range,
+        };
+        p.durable.unwrap().send(receipt).unwrap();
+    };
+    answer(first);
+    let rows_after_first = wait_for_buffer_rows(&buffer, "big", 15).await;
+    assert_eq!(rows_after_first, 15, "the first block retires its 10 rows");
+
+    answer(second);
+    let rows_after_second = wait_for_buffer_rows(&buffer, "big", 5).await;
+    assert_eq!(
+        rows_after_second, 5,
+        "the second block retires 10 more; the 5 the writer still holds stay"
+    );
+    let left = buffer.scan_metrics("big", 0, i64::MAX).await;
+    let ts: Vec<i64> = left.iter().map(|p| p.timestamp_ns).collect();
+    assert_eq!(ts, vec![1020, 1021, 1022, 1023, 1024], "the tail, in order");
+}
+
+/// Polls until the buffer holds `want` rows of `name` or the wait runs out.
+async fn wait_for_buffer_rows(
+    buffer: &parqtel_core::MemoryBuffer,
+    name: &str,
+    want: usize,
+) -> usize {
+    let mut have = buffer.scan_metrics(name, 0, i64::MAX).await.len();
+    for _ in 0..200 {
+        if have == want {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        have = buffer.scan_metrics(name, 0, i64::MAX).await.len();
+    }
+    have
+}

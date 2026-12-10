@@ -131,29 +131,51 @@ impl BlockWriter {
         let kind = metric.kind;
 
         let mut flushed = Vec::new();
-        let mut remaining = metric.data_points;
-        while !remaining.is_empty() {
+        let mut remaining = metric.data_points.into_iter();
+        let mut left = remaining.len();
+        while left > 0 {
             let room = self.capacity.saturating_sub(self.rows);
             if room == 0 {
                 flushed.push(self.flush()?);
                 continue;
             }
-            // The common case moves the whole vector in without copying a point.
-            let rest = if remaining.len() > room {
-                remaining.split_off(room)
-            } else {
-                Vec::new()
-            };
-            self.rows += remaining.len();
+            // One forward pass: each point moves once into the chunk that owns
+            // it. Splitting off the tail instead would copy it once per block.
+            let take = left.min(room);
+            let points: Vec<DataPoint> = remaining.by_ref().take(take).collect();
+            left -= take;
+            self.rows += take;
             self.batches.push(PushedBatch {
                 name: Arc::clone(&name),
                 kind,
                 resource: resource.clone(),
-                points: remaining,
+                points,
             });
-            remaining = rest;
         }
         Ok(flushed)
+    }
+
+    /// How [`Self::push`] will split `points` points: one `(len, epoch)` per
+    /// chunk, where `epoch` is the writer generation the chunk lands in. A
+    /// chunk that meets a full writer closes it first, so it lands one epoch
+    /// later. The caller feeds the live buffer with exactly these tags, which is
+    /// what lets each closed block retire only the rows it owns.
+    pub fn split_plan(&self, points: usize) -> Vec<(usize, u64)> {
+        let mut plan = Vec::new();
+        let (mut rows, mut epoch, mut left) = (self.rows, self.epoch, points);
+        while left > 0 {
+            let room = self.capacity.saturating_sub(rows);
+            if room == 0 {
+                rows = 0;
+                epoch += 1;
+                continue;
+            }
+            let take = left.min(room);
+            plan.push((take, epoch));
+            rows += take;
+            left -= take;
+        }
+        plan
     }
 
     /// Combines several shard writers into one, so a sharded rotator still
