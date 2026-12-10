@@ -785,6 +785,10 @@ pub(crate) fn spawn_alert_eval_task(state: AppState, interval_secs: u64) -> Join
                     }
                 }
             }
+            // One write for the whole tick, however many series changed.
+            if let Err(e) = state.inner.alert_engine.flush().await {
+                tracing::error!(error = %e, "alert state not persisted; retrying next tick");
+            }
         }
     })
 }

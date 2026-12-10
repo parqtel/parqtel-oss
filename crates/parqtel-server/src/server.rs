@@ -758,6 +758,10 @@ pub(crate) async fn run_server(
     }
     if let Some(task) = alert_eval_task {
         task.abort();
+        // An aborted tick may have staged changes it never wrote.
+        if let Err(e) = state.inner.alert_store.flush().await {
+            tracing::error!(error = %e, "alert state not persisted at shutdown");
+        }
     }
     if let Some(task) = grpc_task {
         task.abort();
