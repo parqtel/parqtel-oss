@@ -601,3 +601,139 @@ async fn limited_scan_fails_over_the_raw_sample_budget() {
         assert!(matches!(err, Error::Validation(_)), "{err}");
     }
 }
+
+/// A block written as one file of `hosts`, each host with `rows` samples.
+fn small_block(path: &std::path::Path, hosts: &[&str], rows: i64) -> BlockMetadata {
+    let ms = [Metric {
+        name: "scan.cpu".into(),
+        kind: MetricKind::Gauge,
+        data_points: hosts
+            .iter()
+            .flat_map(|h| {
+                (1..=rows).map(move |i| {
+                    DataPoint::new(
+                        i,
+                        MetricValue::Double(i as f64),
+                        LabelSet::try_from_iter(vec![("host", *h)]).unwrap(),
+                    )
+                    .unwrap()
+                })
+            })
+            .collect(),
+        ..Default::default()
+    }];
+    let runs: Vec<MetricRun<'_>> = ms
+        .iter()
+        .map(|m| {
+            let mut points: Vec<&DataPoint> = m.data_points.iter().collect();
+            points.sort_by(|a, b| {
+                a.labels
+                    .fingerprint()
+                    .cmp(&b.labels.fingerprint())
+                    .then(a.timestamp_ns.cmp(&b.timestamp_ns))
+            });
+            MetricRun {
+                name: &m.name,
+                kind: m.kind,
+                resource: &m.resource_attributes,
+                points,
+            }
+        })
+        .collect();
+    let (batch, table) = StorageModel::metric_runs_to_block(&runs).unwrap();
+    write_block_file(
+        path,
+        batch,
+        "uncompressed",
+        None,
+        4,
+        None,
+        Some(crate::storage::FooterIndex::Series(&table)),
+    )
+    .unwrap();
+    let mut meta = block_meta(path.to_path_buf());
+    meta.end_timestamp_ns = rows;
+    meta.row_count = hosts.len() * rows as usize;
+    meta
+}
+
+async fn limited(blocks: Vec<BlockMetadata>) -> crate::Result<LimitedMetricScan> {
+    Scanner::scan_filtered_limited(
+        blocks,
+        "scan.cpu".into(),
+        0,
+        i64::MAX,
+        SeriesSelector::all(),
+        1000,
+        0,
+        0,
+        Vec::new(),
+        0,
+        usize::MAX,
+    )
+    .await
+}
+
+/// The plan names series by id in the file it planned. If that file is gone or
+/// replaced before the value pass, the scan says so; it must not read the
+/// replacement with the old ids, and must not quietly return nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planned_block_that_changes_before_the_value_pass_is_reported() {
+    let _guard = super::BETWEEN_PASSES_TEST.lock().await;
+    for how in ["retired", "replaced"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.parquet");
+        let a = small_block(&path, &["h1", "h2"], 5);
+
+        let hook_path = path.clone();
+        let hook_dir = dir.path().to_path_buf();
+        super::super::set_between_passes(Some(Box::new(move || {
+            match how {
+                "retired" => std::fs::remove_file(&hook_path).unwrap(),
+                _ => {
+                    // The same path, a different file: other series, other ids.
+                    std::fs::remove_file(&hook_path).unwrap();
+                    small_block(&hook_path, &["z1", "z2", "z3"], 7);
+                    let _ = &hook_dir;
+                }
+            }
+        })));
+        let outcome = limited(vec![a]).await;
+        super::super::set_between_passes(None);
+        assert!(
+            matches!(outcome, Err(crate::Error::SourceChanged(_))),
+            "{how}: {outcome:?}"
+        );
+    }
+}
+
+/// Retiring a planned block between the passes loses nothing: the caller scans
+/// the current list again and gets exactly the rows the merged block holds, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_source_is_rescanned_from_the_merged_block() {
+    let _guard = super::BETWEEN_PASSES_TEST.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let a_path = dir.path().join("a.parquet");
+    let b_path = dir.path().join("b.parquet");
+    let merged_path = dir.path().join("merged.parquet");
+    let a = small_block(&a_path, &["h1"], 5);
+    let b = small_block(&b_path, &["h2"], 5);
+    // What the executor would hold: the merged block that replaces a and b.
+    let merged = small_block(&merged_path, &["h1", "h2"], 5);
+
+    let (ra, rb) = (a_path.clone(), b_path.clone());
+    super::super::set_between_passes(Some(Box::new(move || {
+        let _ = std::fs::remove_file(&ra);
+        let _ = std::fs::remove_file(&rb);
+    })));
+    let first = limited(vec![a.clone(), b.clone()]).await;
+    super::super::set_between_passes(None);
+    assert!(
+        matches!(first, Err(crate::Error::SourceChanged(_))),
+        "the stale list must be reported, not read: {first:?}"
+    );
+
+    let again = limited(vec![merged]).await.unwrap();
+    assert_eq!(again.points.len(), 10, "h1 and h2, five samples each, once");
+    assert_eq!(again.total_series, 2);
+}

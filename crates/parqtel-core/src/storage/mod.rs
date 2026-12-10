@@ -30,6 +30,8 @@ pub use rollup::{
     read_tier, record_rollup_read, rollup_metrics_snapshot, start_rollups, Bucket, RollupHandle,
     RollupMetricsSnapshot, RollupService, Tier, TierRead,
 };
+#[cfg(any(test, feature = "test-hooks"))]
+pub use scanner::set_between_passes;
 pub use scanner::{
     LogColumnPrefilter, LogRowFilter, LogScanStats, ScanMetricsSnapshot, Scanner, TraceSearch,
 };

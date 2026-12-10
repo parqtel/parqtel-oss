@@ -81,11 +81,6 @@ impl QueryExecutor {
             let max_range = max_range_ns(expr);
             let scan_start = start_ns.saturating_sub(max_range.max(60_000_000_000));
             for (name, matchers) in &refs {
-                // Blocks
-                let blocks = {
-                    let idx = self.index.read().await;
-                    idx.query(scan_start, end_ns, Some(name))
-                };
                 // Label matchers are evaluated once per distinct series inside
                 // the scan, so rows of series that cannot match never become
                 // points. The service matcher additionally prunes row groups.
@@ -111,31 +106,49 @@ impl QueryExecutor {
                         plan.tiers.join("+")
                     ));
                 }
-                // Buffer
-                let (mut buffered, mut buffered_rows) = self
-                    .buffer
-                    .scan_metrics_filtered(name, scan_start, end_ns, filter.as_ref())
-                    .await;
-                // Reader tier: the writers still hold the unflushed seconds.
-                let remote = self
-                    .remote_points_for(name, scan_start, end_ns, filter.as_ref())
-                    .await;
-                let added = Self::merge_remote_points(&mut buffered, remote);
-                buffered_rows += added as u64;
-                let scan = Scanner::scan_filtered_limited(
-                    blocks,
-                    name.clone(),
-                    scan_start,
-                    end_ns,
-                    series_selector(matchers, name),
-                    self.max_series,
-                    start_ns,
-                    window_ns,
-                    buffered,
-                    buffered_rows,
-                    self.max_raw_samples.saturating_sub(raw_read),
-                )
-                .await?;
+                // A block planned and then retired or replaced (a compaction landing
+                // mid-query) fails the scan with `SourceChanged`. The block list, the
+                // buffer and the remote rows are read again and the scan repeated
+                // once: the merged block is in the new list, and its rows may have
+                // left the buffer.
+                let mut attempt = 0;
+                let scan = loop {
+                    let blocks = {
+                        let idx = self.index.read().await;
+                        idx.query(scan_start, end_ns, Some(name))
+                    };
+                    let (mut buffered, mut buffered_rows) = self
+                        .buffer
+                        .scan_metrics_filtered(name, scan_start, end_ns, filter.as_ref())
+                        .await;
+                    // Reader tier: the writers still hold the unflushed seconds.
+                    let remote = self
+                        .remote_points_for(name, scan_start, end_ns, filter.as_ref())
+                        .await;
+                    let added = Self::merge_remote_points(&mut buffered, remote);
+                    buffered_rows += added as u64;
+                    match Scanner::scan_filtered_limited(
+                        blocks,
+                        name.clone(),
+                        scan_start,
+                        end_ns,
+                        series_selector(matchers, name),
+                        self.max_series,
+                        start_ns,
+                        window_ns,
+                        buffered,
+                        buffered_rows,
+                        self.max_raw_samples.saturating_sub(raw_read),
+                    )
+                    .await
+                    {
+                        Err(parqtel_core::Error::SourceChanged(why)) if attempt == 0 => {
+                            tracing::debug!("{name}: {why}; scanning the current blocks");
+                            attempt += 1;
+                        }
+                        other => break other?,
+                    }
+                };
                 raw_read += scan.points.len();
                 points_scanned += scan.rows_considered;
                 scanned_blocks += scan.scanned_blocks;
@@ -322,47 +335,60 @@ impl QueryExecutor {
             )?);
         }
 
-        // Find candidate blocks.
-        let blocks = {
-            let idx = self.index.read().await;
-            idx.query(plan.start_ns, plan.end_ns, Some(&plan.metric_name))
-        };
-        let blocks_count = blocks.len();
         let filter = series_filter(&plan.matchers, &plan.metric_name);
-        let (mut buffered, mut buffered_rows) = self
-            .buffer
-            .scan_metrics_filtered(
-                &plan.metric_name,
-                plan.start_ns,
-                plan.end_ns,
-                filter.as_ref(),
-            )
-            .await;
-        let remote = self
-            .remote_points_for(
-                &plan.metric_name,
-                plan.start_ns,
-                plan.end_ns,
-                filter.as_ref(),
-            )
-            .await;
-        let added = Self::merge_remote_points(&mut buffered, remote);
-        buffered_rows += added as u64;
         let window_ns = (plan.end_ns - plan.start_ns) / 60;
-        let scan = Scanner::scan_filtered_limited(
-            blocks,
-            plan.metric_name.clone(),
-            plan.start_ns,
-            plan.end_ns,
-            series_selector(&plan.matchers, &plan.metric_name),
-            plan.max_series,
-            plan.start_ns,
-            window_ns,
-            buffered,
-            buffered_rows,
-            self.max_raw_samples,
-        )
-        .await?;
+        // A block planned and then retired or replaced fails the scan with
+        // `SourceChanged`; the block list and the buffered rows are read again and
+        // the scan repeated once.
+        let mut attempt = 0;
+        let mut blocks_count;
+        let scan = loop {
+            let blocks = {
+                let idx = self.index.read().await;
+                idx.query(plan.start_ns, plan.end_ns, Some(&plan.metric_name))
+            };
+            blocks_count = blocks.len();
+            let (mut buffered, mut buffered_rows) = self
+                .buffer
+                .scan_metrics_filtered(
+                    &plan.metric_name,
+                    plan.start_ns,
+                    plan.end_ns,
+                    filter.as_ref(),
+                )
+                .await;
+            let remote = self
+                .remote_points_for(
+                    &plan.metric_name,
+                    plan.start_ns,
+                    plan.end_ns,
+                    filter.as_ref(),
+                )
+                .await;
+            let added = Self::merge_remote_points(&mut buffered, remote);
+            buffered_rows += added as u64;
+            match Scanner::scan_filtered_limited(
+                blocks,
+                plan.metric_name.clone(),
+                plan.start_ns,
+                plan.end_ns,
+                series_selector(&plan.matchers, &plan.metric_name),
+                plan.max_series,
+                plan.start_ns,
+                window_ns,
+                buffered,
+                buffered_rows,
+                self.max_raw_samples,
+            )
+            .await
+            {
+                Err(parqtel_core::Error::SourceChanged(why)) if attempt == 0 => {
+                    tracing::debug!("{}: {why}; scanning the current blocks", plan.metric_name);
+                    attempt += 1;
+                }
+                other => break other?,
+            }
+        };
         let points_scanned = scan.rows_considered;
         let total_series_count = scan.total_series;
         let volume_summary = scan.volume.to_vec();

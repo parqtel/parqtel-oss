@@ -16,6 +16,9 @@ mod dictionary;
 mod indexed;
 mod prefetch;
 
+/// The between-passes seam is process-global, so tests that install it take turns.
+static BETWEEN_PASSES_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[test]
 fn scan_limits_lazily_default_to_query_config() {
     let limits = ScanLimits::defaults();

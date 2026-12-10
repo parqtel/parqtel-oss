@@ -1,6 +1,6 @@
 //! Metric scans: the series-table path and the full-scan fallback.
 
-use super::block::{open_block, OpenedBlock};
+use super::block::{open_block, BlockStamp, OpenedBlock};
 use super::pruning::{
     page_ranges_in_time, plan_row_selection, project_present, restrict_to_ranges,
     row_groups_in_range, row_groups_matching_value,
@@ -214,14 +214,23 @@ impl Default for LimitedMetricScan {
     }
 }
 
-struct IndexedBlockPlan {
-    opened: OpenedBlock,
+/// What planning learned about one block, without keeping the block open.
+///
+/// A plan used to hold the open file and its footer until the value pass, so
+/// open descriptors grew with queries times planned blocks. It now keeps only the
+/// block's identity and the series it matched; the value pass reopens the file
+/// under a scan slot and reads it only if it is still the file that was planned.
+pub(super) struct IndexedBlockPlan {
+    meta: BlockMetadata,
+    /// The file as planned. A different file at the path invalidates `matched`,
+    /// whose ids index that file's series table.
+    stamp: Option<BlockStamp>,
     matched: Vec<(u32, u64)>,
     rows_considered: u64,
     volume: [u64; 60],
 }
 
-enum LimitedBlockPlan {
+pub(super) enum LimitedBlockPlan {
     Indexed(Box<IndexedBlockPlan>),
     Fallback(MetricScan),
 }
@@ -519,6 +528,10 @@ impl Scanner {
                 plans.push(plan);
             }
         }
+        // Tests change the files here: after every plan is made and before any
+        // value pass reads them.
+        #[cfg(any(test, feature = "test-hooks"))]
+        super::between_passes();
 
         let mut fingerprints = HashSet::new();
         for plan in &plans {
@@ -605,22 +618,7 @@ impl Scanner {
                 block_index,
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    if kept_ids.is_empty() {
-                        Ok(MetricScan::default())
-                    } else {
-                        Self::scan_block_indexed(
-                            &plan.opened,
-                            plan.opened.series.as_deref().ok_or_else(|| {
-                                Error::Internal(
-                                    "planned indexed block lost its series table".into(),
-                                )
-                            })?,
-                            &kept_ids,
-                            start_ns,
-                            end_ns,
-                            Some(&budget),
-                        )
-                    }
+                    Self::read_planned_block(&plan, &kept_ids, start_ns, end_ns, &budget)
                 }),
             ));
         }
@@ -630,7 +628,9 @@ impl Scanner {
         for (block_index, task) in read_tasks {
             match task.await {
                 Ok(Ok(scan)) => indexed_scans.push((block_index, scan)),
-                Ok(Err(error @ Error::Validation(_))) => return Err(error),
+                Ok(Err(error @ (Error::Validation(_) | Error::SourceChanged(_)))) => {
+                    return Err(error)
+                }
                 Ok(Err(error)) => read_error = Some(error),
                 Err(error) => read_error = Some(Error::Internal(error.to_string())),
             }
@@ -1019,7 +1019,45 @@ impl Scanner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn plan_limited_block(
+    /// The value pass for one planned block: reopens it, checks it is still the
+    /// file that was planned, and reads the kept series.
+    ///
+    /// A block that was retired, replaced or rewritten since planning is
+    /// [`Error::SourceChanged`], not a read of whatever is there now: the planned
+    /// series ids index the old file's table. The scan returns it to its caller,
+    /// which holds the block index and scans again from the current list; this
+    /// layer cannot, because its block list is the stale one.
+    pub(super) fn read_planned_block(
+        plan: &IndexedBlockPlan,
+        kept_ids: &[u32],
+        start_ns: i64,
+        end_ns: i64,
+        budget: &RowBudget,
+    ) -> Result<MetricScan> {
+        if kept_ids.is_empty() {
+            return Ok(MetricScan::default());
+        }
+        let Some(opened) = open_block(&plan.meta.path)? else {
+            return Err(Error::SourceChanged(format!(
+                "planned block {:?} disappeared before it was read",
+                plan.meta.path
+            )));
+        };
+        if opened.stamp != plan.stamp {
+            return Err(Error::SourceChanged(format!(
+                "planned block {:?} changed before it was read",
+                plan.meta.path
+            )));
+        }
+        let index = opened
+            .series
+            .as_deref()
+            .ok_or_else(|| Error::Internal("planned indexed block lost its series table".into()))?;
+        Self::scan_block_indexed(&opened, index, kept_ids, start_ns, end_ns, Some(budget))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan_limited_block(
         meta: BlockMetadata,
         metric_name: &str,
         start_ns: i64,
@@ -1081,14 +1119,21 @@ impl Scanner {
         })();
 
         match planned {
-            Ok((matched, rows_considered, volume)) => Ok(Some(LimitedBlockPlan::Indexed(
-                Box::new(IndexedBlockPlan {
-                    opened,
-                    matched,
-                    rows_considered,
-                    volume,
-                }),
-            ))),
+            Ok((matched, rows_considered, volume)) => {
+                let stamp = opened.stamp;
+                // The descriptor and footer are released here, before the plan is
+                // queued behind the scan slots.
+                drop(opened);
+                Ok(Some(LimitedBlockPlan::Indexed(Box::new(
+                    IndexedBlockPlan {
+                        meta,
+                        stamp,
+                        matched,
+                        rows_considered,
+                        volume,
+                    },
+                ))))
+            }
             Err(error) => {
                 tracing::warn!(path = ?meta.path, "limited scan planning failed; retrying block normally: {error}");
                 Self::scan_block_budgeted(

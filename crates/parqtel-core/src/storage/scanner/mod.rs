@@ -541,3 +541,25 @@ impl Scanner {
 
 #[cfg(test)]
 mod tests;
+
+/// Test seam: runs once between a limited scan's planning and value passes.
+#[cfg(any(test, feature = "test-hooks"))]
+static BETWEEN_PASSES: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>> =
+    std::sync::Mutex::new(None);
+
+/// Installs (or clears) the hook. Process-global: callers serialise themselves.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn set_between_passes(hook: Option<Box<dyn FnMut() + Send>>) {
+    *BETWEEN_PASSES.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn between_passes() {
+    if let Some(hook) = BETWEEN_PASSES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        hook();
+    }
+}

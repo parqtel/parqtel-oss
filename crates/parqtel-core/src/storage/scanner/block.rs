@@ -186,8 +186,34 @@ impl FooterCache {
     }
 }
 
+/// What a block file looked like when it was opened: its length and
+/// modification time. A plan that outlives its open file keeps this, and reads
+/// the block again only if the file still matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BlockStamp {
+    len: u64,
+    mtime_ns: i128,
+}
+
+impl BlockStamp {
+    fn of(file: &File) -> Option<Self> {
+        let m = file.metadata().ok()?;
+        let mtime_ns = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as i128);
+        Some(Self {
+            len: m.len(),
+            mtime_ns,
+        })
+    }
+}
+
 /// A block opened for reading.
 pub(super) struct OpenedBlock {
+    /// Identity of the file as opened; `None` when the file could not be stat-ed.
+    pub(super) stamp: Option<BlockStamp>,
     pub(super) file: File,
     pub(super) meta: ArrowReaderMetadata,
     /// The block's series table, when it has a valid one.
@@ -386,6 +412,7 @@ pub(super) fn open_block(path: &std::path::Path) -> Result<Option<OpenedBlock>> 
         None => base,
     };
     Ok(Some(OpenedBlock {
+        stamp: BlockStamp::of(&file),
         file,
         meta,
         series,

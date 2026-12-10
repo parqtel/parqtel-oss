@@ -1205,3 +1205,116 @@ async fn each_selector_keeps_its_own_series_under_the_cap() {
         Some(2.0)
     );
 }
+
+/// Hooks are process-global: tests that install one take turns.
+static COMPACTION_RACE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn cpu_block(path: &Path, hosts: &[&str]) -> BlockMetadata {
+    let points: Vec<parqtel_core::DataPoint> = hosts
+        .iter()
+        .flat_map(|h| (1..=4).map(move |i| point(i * 1000, h, MetricValue::Double(i as f64))))
+        .collect();
+    let resource = LabelSet::default();
+    let mut sorted: Vec<&parqtel_core::DataPoint> = points.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.labels
+            .fingerprint()
+            .cmp(&b.labels.fingerprint())
+            .then(a.timestamp_ns.cmp(&b.timestamp_ns))
+    });
+    let (batch, table) = StorageModel::metric_runs_to_block(&[MetricRun {
+        name: "race_cpu",
+        kind: MetricKind::Gauge,
+        resource: &resource,
+        points: sorted,
+    }])
+    .unwrap();
+    parqtel_core::storage::write_block_file(
+        path,
+        batch,
+        "uncompressed",
+        None,
+        8,
+        None,
+        Some(FooterIndex::Series(&table)),
+    )
+    .unwrap();
+    BlockMetadata {
+        path: path.to_path_buf(),
+        start_timestamp_ns: 1000,
+        end_timestamp_ns: 4000,
+        row_count: points.len(),
+        size_bytes: 0,
+        metric_names: HashSet::from(["race_cpu".into()]),
+        label_names: HashSet::new(),
+        label_values: BTreeMap::new(),
+        signal_type: SignalType::Metrics,
+        wal_range: None,
+    }
+}
+
+/// A compaction lands between a query's planning and value passes: the sources
+/// are gone and a merged block is in the index. The query must return exactly the
+/// merged rows, once, not nothing and not the sources' rows twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compaction_between_the_passes_does_not_change_the_answer() {
+    let _guard = COMPACTION_RACE.lock().await;
+    let dir = tempdir().unwrap();
+    let a_path = dir.path().join("a.parquet");
+    let b_path = dir.path().join("b.parquet");
+    let merged_path = dir.path().join("merged.parquet");
+    let a = cpu_block(&a_path, &["h1"]);
+    let b = cpu_block(&b_path, &["h2"]);
+
+    let mut index = BlockIndex::new(dir.path());
+    index.add(a);
+    index.add(b);
+    let index = Arc::new(RwLock::new(index));
+    let exec = QueryExecutor::new(
+        index.clone(),
+        Arc::new(RwLock::new(BlockIndex::new(&dir.path().join("logs")))),
+        dir.path().join("traces"),
+    );
+
+    // The compaction: written once, retired sources, merged block indexed. It runs
+    // the first time the hook is reached; a rescan must not trigger it again.
+    let merged = cpu_block(&merged_path, &["h1", "h2"]);
+    let (ra, rb, idx) = (a_path.clone(), b_path.clone(), index.clone());
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_in_hook = fired.clone();
+    parqtel_core::storage::set_between_passes(Some(Box::new(move || {
+        if fired_in_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        std::fs::remove_file(&ra).unwrap();
+        std::fs::remove_file(&rb).unwrap();
+        // The hook runs on a runtime worker, which must not block on the async
+        // lock; a plain thread can.
+        let (idx, ra, rb, merged) = (idx.clone(), ra.clone(), rb.clone(), merged.clone());
+        std::thread::spawn(move || {
+            idx.blocking_write().replace(&[ra, rb], Some(merged));
+        })
+        .join()
+        .unwrap();
+    })));
+
+    let expr = crate::parser::parse_expr("count(race_cpu)").unwrap();
+    let res = exec.execute_ast(&expr, 0, 5000, Some(1000)).await;
+    parqtel_core::storage::set_between_passes(None);
+    let res = res.unwrap();
+
+    assert!(
+        fired.load(std::sync::atomic::Ordering::SeqCst),
+        "the race ran"
+    );
+    assert_eq!(
+        res.total_series_count, 2,
+        "h1 and h2, from the merged block"
+    );
+    assert_eq!(res.points_scanned, 8, "4 samples each, read once");
+    assert_eq!(
+        res.series[0].samples.last().map(|s| s.value),
+        Some(2.0),
+        "two series present at the last step"
+    );
+}

@@ -20,6 +20,7 @@ futures = "0.3"
 hex = { workspace = true }
 
 [dev-dependencies]
+parqtel-core = { workspace = true, features = ["test-hooks"] }
 tempfile = "3"
 tracing-subscriber = { workspace = true }
 
