@@ -20,7 +20,9 @@ pub use index::{
     IndexReceipt, PendingIndex,
 };
 pub use log_index::{LogIndexBuilder, LogIndexTable, LogSkipIndex, LOG_INDEX_FOOTER_KEY};
-pub use object_catalog::{CatalogBlock, CatalogManifest, ObjectCatalog};
+pub use object_catalog::{
+    signal_name, unsettled_keys, CatalogBlock, CatalogManifest, ObjectCatalog,
+};
 pub use ownership::OwnershipRegistry;
 pub use persist::{persist_blocking, persist_once, run_index_persist_loop, PersistOutcome};
 pub use retention::{RetentionHold, RetentionPolicy};

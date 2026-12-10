@@ -123,7 +123,20 @@ pub(crate) async fn run_server(
     // because every query handler contends for it.
     let contention = Arc::new(parqtel_core::ContentionMetrics::new());
     let (tx, rx) = mpsc::unbounded_channel::<parqtel_core::storage::PendingIndex>();
-    let index_task = spawn_index_task(rx, index.clone(), index_store.clone(), contention.clone());
+    let receipt_catalog = object_catalog
+        .clone()
+        .filter(|_| role.runs_catalog_publish() && role.runs_ingest())
+        .map(|catalog| crate::tasks::CatalogReceipt {
+            catalog,
+            node_id: node_id.clone(),
+        });
+    let index_task = spawn_index_task(
+        rx,
+        index.clone(),
+        index_store.clone(),
+        contention.clone(),
+        receipt_catalog.clone(),
+    );
 
     // Logs pipeline
     let (log_tx, log_rx) = mpsc::unbounded_channel::<parqtel_core::storage::PendingIndex>();
@@ -132,6 +145,7 @@ pub(crate) async fn run_server(
         log_index.clone(),
         log_index_store.clone(),
         contention.clone(),
+        receipt_catalog.clone(),
     );
 
     // Create shared in-memory buffer for stream-queryable data. The writer and
@@ -300,6 +314,7 @@ pub(crate) async fn run_server(
         trace_index.clone(),
         trace_index_store.clone(),
         contention.clone(),
+        receipt_catalog.clone(),
     );
 
     // Keep retention, compaction, and rollups behind the recovery barrier.
@@ -529,6 +544,13 @@ pub(crate) async fn run_server(
             Some(node_id.clone()),
             role.runs_catalog_publish(),
             ownership.clone(),
+            role.runs_ingest().then(|| {
+                [
+                    config.storage.data_dir.clone(),
+                    config.storage.data_dir.clone(),
+                    config.logs.data_dir.clone(),
+                ]
+            }),
         );
     }
 

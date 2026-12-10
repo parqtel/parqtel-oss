@@ -2392,6 +2392,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jsonwebtoken",
+ "object_store",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",

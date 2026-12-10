@@ -237,21 +237,28 @@ async fn verified_recovery_spans(
             })
             .map(|(block, range)| {
                 let key = block.path.file_name().and_then(|name| name.to_str());
-                // No entry is ambiguous: the block may never have been published,
-                // or it may have been published and then retired. Retirement drops
-                // the entry first and keeps the object until the grace period ends,
-                // so the object being present proves nothing. Only an entry that
-                // names this node, signal, range and size is proof.
-                let expected_size = key
-                    .and_then(|key| published.get(key))
-                    .filter(|entry| {
-                        entry.writer.as_deref() == Some(node_id.as_str())
+                // This block is past the local WAL checkpoint, so it is past the
+                // commit this writer published too, and no node retires a block
+                // beyond that (`unsettled_keys`). The index task lists a block in
+                // the catalog before the WAL may move past it. So the manifest
+                // either lists the block, which must then be ours and match, or
+                // never held it: the stage uploaded and the node died before the
+                // listing, and the catalog task publishes it under its existing
+                // identity next.
+                let expected_size = match key.and_then(|key| published.get(key)) {
+                    None => Some(block.size_bytes),
+                    Some(entry)
+                        if entry.writer.as_deref() == Some(node_id.as_str())
                             && entry.signal_type == signal_type
                             && entry.signal_type == block.signal_type
                             && entry.wal_range == Some(range)
-                            && entry.size_bytes == block.size_bytes
-                    })
-                    .map(|entry| entry.size_bytes);
+                            && entry.size_bytes == block.size_bytes =>
+                    {
+                        Some(entry.size_bytes)
+                    }
+                    // Another writer, signal, range or size: a real conflict.
+                    Some(_) => None,
+                };
                 (block.path.clone(), range, expected_size)
             })
             .collect();
@@ -766,7 +773,7 @@ mod tests {
         let index = Arc::new(tokio::sync::RwLock::new(fresh));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let contention = Arc::new(parqtel_core::ContentionMetrics::new());
-        let _task = crate::tasks::spawn_index_task(rx, index.clone(), store, contention);
+        let _task = crate::tasks::spawn_index_task(rx, index.clone(), store, contention, None);
         (tx, index)
     }
 
@@ -2700,7 +2707,8 @@ mod tests {
         let empty_manifest = parqtel_core::storage::CatalogManifest::default();
         for (manifest, expected) in [
             (&owned, "is missing from the bucket"),
-            (&empty_manifest, "cannot verify catalog ownership"),
+            // No entry and no object: the stage never uploaded.
+            (&empty_manifest, "is missing from the bucket"),
         ] {
             let error = verified_recovery_spans(
                 Some(manifest),
@@ -2761,12 +2769,13 @@ mod tests {
             "an uploaded block must not be uploaded again"
         );
 
-        // A retired key: the compactor dropped the entry and the object stays
-        // until the grace period ends. It must not count as WAL coverage, or the
-        // key is republished beside the merged block and its rows are served twice.
-        let retired = parqtel_core::storage::CatalogManifest::default();
-        let error = verified_recovery_spans(
-            Some(&retired),
+        // Uploaded, died before the catalog listing: no entry, object present.
+        // Past the writer's published commit nothing retires a block, so an
+        // absent entry means it was never published, and the catalog task
+        // publishes it under its existing identity next. No second upload.
+        let before_listing = parqtel_core::storage::CatalogManifest::default();
+        let durable = verified_recovery_spans(
+            Some(&before_listing),
             &config,
             [
                 (&index, "metrics", &data_dir),
@@ -2776,12 +2785,9 @@ mod tests {
             bucket.clone(),
         )
         .await
-        .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("cannot verify catalog ownership"));
+        .unwrap();
+        assert_eq!(durable.metrics, vec![(0, 100)]);
         assert!(bucket.uploads.lock().unwrap().is_empty());
-        assert!(staged.is_file(), "the staged block is kept for an operator");
 
         // An entry that names another writer is a real conflict.
         let mut foreign = owned_manifest(&config, &staged);

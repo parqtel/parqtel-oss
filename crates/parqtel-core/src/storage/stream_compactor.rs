@@ -2315,6 +2315,53 @@ mod tests {
         assert_eq!(merged[0].row_count, 8);
     }
 
+    /// A compactor never merges a source past its writer's published commit:
+    /// retiring it would leave the writer unable to tell "never published" from
+    /// "retired" after a crash. The same two sources merge once they settle.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compaction_leaves_unsettled_sources_alone_until_they_settle() {
+        let _guard = crate::storage::COMPACTION_BUDGET_TEST.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = BlockConfig {
+            data_dir: dir.path().to_path_buf(),
+            compression: "uncompressed".into(),
+            row_group_size: 2,
+            ..Default::default()
+        };
+        let (names, built) = write_tier_two_sources(dir.path(), completed_two_hour_window());
+        let store = BlockIndexStore::new(&built);
+        let index = Arc::new(RwLock::new(built));
+        let total = index.read().await.total_blocks();
+
+        let ownership = OwnershipRegistry::compactor();
+        for name in &names {
+            ownership.adopt(name, Some("writer"), "compactor");
+        }
+        ownership.set_unsettled(names.iter().cloned().collect());
+        for _ in 0..4 {
+            compact_metrics_levels_once_scoped(&index, &store, &config, &ownership)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            index.read().await.total_blocks(),
+            total,
+            "nothing merges while every source is past its writer's commit"
+        );
+        assert!(names.iter().all(|name| dir.path().join(name).exists()));
+
+        ownership.set_unsettled(Default::default());
+        for _ in 0..8 {
+            compact_metrics_levels_once_scoped(&index, &store, &config, &ownership)
+                .await
+                .unwrap();
+        }
+        assert!(
+            index.read().await.total_blocks() < total,
+            "settled sources merge"
+        );
+    }
+
     /// R-2 end-to-end: two writers and one compactor share the object catalog.
     /// The compactor merges a cross-writer L0 pair, retires those sources in the
     /// manifest, and a subsequent writer catalog tick cannot resurrect them.

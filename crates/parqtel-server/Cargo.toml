@@ -59,6 +59,7 @@ reqwest = { workspace = true }
 urlencoding = "2"
 
 [dev-dependencies]
+object_store = { workspace = true }
 tempfile = "3"
 http-body-util = "0.1"
 hyper = { workspace = true }

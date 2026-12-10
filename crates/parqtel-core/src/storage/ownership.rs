@@ -25,6 +25,10 @@ pub struct OwnershipRegistry {
     /// A compactor is the single authority for its bucket/prefix: it owns the
     /// merged output and may retire any source it was asked to merge.
     compactor: bool,
+    /// Keys whose writer has not yet published a WAL commit that covers them.
+    /// Nobody may retire one, a compactor included: see
+    /// [`super::CatalogManifest::writer_commits`].
+    unsettled: Arc<RwLock<HashSet<String>>>,
 }
 
 impl OwnershipRegistry {
@@ -40,6 +44,7 @@ impl OwnershipRegistry {
             foreign: Arc::new(RwLock::new(HashSet::new())),
             scoped: true,
             compactor: false,
+            unsettled: Arc::default(),
         }
     }
 
@@ -54,6 +59,7 @@ impl OwnershipRegistry {
             foreign: Arc::new(RwLock::new(HashSet::new())),
             scoped: true,
             compactor: true,
+            unsettled: Arc::default(),
         }
     }
 
@@ -86,6 +92,18 @@ impl OwnershipRegistry {
         }
     }
 
+    /// Replaces the set of keys the catalog lists as unsettled. Called once per
+    /// catalog tick with the whole manifest, so a key that settled or left the
+    /// manifest stops being protected.
+    pub fn set_unsettled(&self, keys: HashSet<String>) {
+        if !self.scoped {
+            return;
+        }
+        if let Ok(mut unsettled) = self.unsettled.write() {
+            *unsettled = keys;
+        }
+    }
+
     /// Marks `key` as published by this node.
     pub fn own(&self, key: &str) {
         if !self.scoped {
@@ -102,12 +120,27 @@ impl OwnershipRegistry {
     /// another writer, and the block is staged locally rather than being a
     /// read-cache artefact of an adopted remote block.
     pub fn may_retire(&self, path: &Path) -> bool {
-        if !self.scoped || self.compactor {
+        if !self.scoped {
             return true;
         }
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            return false;
+            return self.compactor;
         };
+        // A block its writer may still need for recovery is never retired, by
+        // anyone: a retired key leaves the manifest while its object stays for a
+        // grace period, which a restarting writer cannot tell from a block that
+        // was never published.
+        if self
+            .unsettled
+            .read()
+            .map(|keys| keys.contains(name))
+            .unwrap_or(true)
+        {
+            return false;
+        }
+        if self.compactor {
+            return true;
+        }
         let foreign = self
             .foreign
             .read()
@@ -136,6 +169,21 @@ mod tests {
         let registry = OwnershipRegistry::everything();
         registry.adopt("a.parquet", Some("other"), "me");
         assert!(registry.may_retire(&path));
+    }
+
+    /// A key its writer has not settled is never retired, not even by a
+    /// compactor, and is retirable again once the manifest lists it settled.
+    #[test]
+    fn unsettled_keys_are_not_retirable_by_anyone() {
+        let (_dir, path) = staged("u.parquet");
+        for registry in [OwnershipRegistry::scoped(), OwnershipRegistry::compactor()] {
+            registry.own("u.parquet");
+            registry.set_unsettled(["u.parquet".to_string()].into_iter().collect());
+            assert!(!registry.may_retire(&path));
+            registry.set_unsettled(Default::default());
+        }
+        let compactor = OwnershipRegistry::compactor();
+        assert!(compactor.may_retire(&path), "settled keys retire as before");
     }
 
     #[test]

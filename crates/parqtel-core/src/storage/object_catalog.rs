@@ -39,6 +39,38 @@ fn backoff_delay(attempt: usize) -> Duration {
     half + Duration::from_micros(seed % span)
 }
 
+/// The signal name a WAL and the manifest's `writer_commits` use.
+pub fn signal_name(signal: SignalType) -> &'static str {
+    match signal {
+        SignalType::Metrics => "metrics",
+        SignalType::Logs => "logs",
+        SignalType::Traces => "traces",
+    }
+}
+
+/// Keys of blocks their writer may still need for recovery: the WAL range ends
+/// beyond the writer's published commit, or the writer published none. Blocks
+/// with no range or no writer make no recovery claim and are never listed.
+pub fn unsettled_keys(manifest: &CatalogManifest) -> HashSet<String> {
+    manifest
+        .blocks
+        .iter()
+        .filter(|block| {
+            let (Some((_, to)), Some(writer)) = (block.wal_range, block.writer.as_deref()) else {
+                return false;
+            };
+            let committed = manifest
+                .writer_commits
+                .get(writer)
+                .and_then(|signals| signals.get(signal_name(block.signal_type)))
+                .copied()
+                .unwrap_or(0);
+            to > committed
+        })
+        .map(|block| block.key.clone())
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CatalogBlock {
     pub key: String,
@@ -100,6 +132,17 @@ impl CatalogBlock {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct CatalogManifest {
+    /// The WAL position each writer has committed, per signal.
+    ///
+    /// A writer publishes it after its local checkpoint moves, so it never runs
+    /// ahead of the real checkpoint. A block whose WAL range ends beyond its
+    /// writer's entry here may still be needed to recover that writer, and no
+    /// node retires it. That is what makes "past the checkpoint and not in the
+    /// manifest" mean "never published": a retired key must have been settled
+    /// first. A node that predates this field drops it when it rewrites the
+    /// manifest, which only makes blocks look unsettled and so safer.
+    #[serde(default)]
+    pub writer_commits: BTreeMap<String, BTreeMap<String, u64>>,
     pub generation: u64,
     #[serde(default)]
     pub writer_lease: Option<String>,
@@ -186,6 +229,87 @@ impl ObjectCatalog {
         writer_lease: Option<String>,
         retired: &HashSet<String>,
     ) -> Result<CatalogManifest> {
+        self.update(blocks, writer_lease, retired, true).await
+    }
+
+    /// Adds `blocks` and removes nothing: every other entry, this writer's
+    /// included, stays as it is.
+    ///
+    /// This is the publish a flush makes when its block becomes durable. It must
+    /// not use [`Self::publish`], which treats the list as this writer's whole
+    /// set and would withdraw its other blocks. The caller owns the keys: a
+    /// block that was just written has never been in the manifest, so no
+    /// compactor can have retired it, and adding it cannot resurrect a retired
+    /// key. Do not use this to re-add a key that may have left the manifest.
+    pub async fn add_blocks(
+        &self,
+        blocks: Vec<CatalogBlock>,
+        writer_lease: Option<String>,
+    ) -> Result<CatalogManifest> {
+        self.update(blocks, writer_lease, &HashSet::new(), false)
+            .await
+    }
+
+    /// Records `commits` (signal name to committed WAL position) for `writer`.
+    ///
+    /// Additive and monotonic: a position never moves backwards, and no block
+    /// entry is touched. It lets other nodes retire this writer's blocks whose
+    /// WAL range the position covers.
+    pub async fn record_commits(
+        &self,
+        writer: &str,
+        commits: &BTreeMap<String, u64>,
+    ) -> Result<()> {
+        for attempt in 0..self.retries {
+            let (mut manifest, mode) = match self.read().await? {
+                Some((manifest, version)) => (manifest, PutMode::Update(version)),
+                None => (CatalogManifest::default(), PutMode::Create),
+            };
+            let entry = manifest
+                .writer_commits
+                .entry(writer.to_string())
+                .or_default();
+            let mut changed = false;
+            for (signal, &position) in commits {
+                let slot = entry.entry(signal.clone()).or_insert(0);
+                if position > *slot {
+                    *slot = position;
+                    changed = true;
+                }
+            }
+            if !changed && !matches!(mode, PutMode::Create) {
+                return Ok(());
+            }
+            manifest.generation = manifest.generation.saturating_add(1);
+            let body = serde_json::to_vec(&manifest).map_err(Error::Serde)?;
+            let options = PutOptions {
+                mode,
+                ..Default::default()
+            };
+            match self.store.put_opts(&self.key, body.into(), options).await {
+                Ok(_) => return Ok(()),
+                Err(object_store::Error::Precondition { .. })
+                | Err(object_store::Error::AlreadyExists { .. }) => {
+                    if attempt + 1 < self.retries {
+                        tokio::time::sleep(backoff_delay(attempt)).await;
+                    }
+                }
+                Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
+            }
+        }
+        Err(Error::Validation(format!(
+            "catalog update lost {} CAS races",
+            self.retries
+        )))
+    }
+
+    async fn update(
+        &self,
+        blocks: Vec<CatalogBlock>,
+        writer_lease: Option<String>,
+        retired: &HashSet<String>,
+        withdraw_missing: bool,
+    ) -> Result<CatalogManifest> {
         for attempt in 0..self.retries {
             let current = self.read().await?;
             let (mut manifest, mode) = match current {
@@ -193,6 +317,7 @@ impl ObjectCatalog {
                 None => (CatalogManifest::default(), PutMode::Create),
             };
             let local_keys: HashSet<&str> = blocks.iter().map(|block| block.key.as_str()).collect();
+            let manifest_unsettled = unsettled_keys(&manifest);
             let mut by_key: BTreeMap<String, CatalogBlock> = manifest
                 .blocks
                 .into_iter()
@@ -203,9 +328,15 @@ impl ObjectCatalog {
                         return false;
                     }
                     // A writer retires only its own missing blocks; another
-                    // node's blocks stay until that node says so.
-                    block.writer.as_deref() != writer_lease.as_deref()
+                    // node's blocks stay until that node says so. An additive
+                    // update withdraws nothing.
+                    !withdraw_missing
+                        || block.writer.as_deref() != writer_lease.as_deref()
                         || local_keys.contains(block.key.as_str())
+                        // Past the writer's published checkpoint: a flush
+                        // this tick's snapshot may not have seen, which cannot
+                        // have left legitimately yet.
+                        || manifest_unsettled.contains(block.key.as_str())
                 })
                 .map(|block| (block.key.clone(), block))
                 .collect();
@@ -286,6 +417,130 @@ mod tests {
         assert!(manifest.generation >= 2);
         // Both writers observed a complete manifest after their own publish.
         assert!(ra.blocks.len() <= 2 && rb.blocks.len() <= 2);
+    }
+
+    /// A flush adds its block without disturbing the writer's other entries.
+    /// `publish` would treat the one-block list as the writer's whole set and
+    /// withdraw the rest.
+    #[tokio::test]
+    async fn add_blocks_keeps_the_writers_other_entries() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let catalog = ObjectCatalog::new(store, "p");
+        let mut first = block("a.parquet", 1);
+        first.writer = Some("node-a".into());
+        let mut second = block("b.parquet", 2);
+        second.writer = Some("node-a".into());
+        catalog
+            .publish(vec![first], Some("node-a".into()))
+            .await
+            .unwrap();
+        let manifest = catalog
+            .add_blocks(vec![second], Some("node-a".into()))
+            .await
+            .unwrap();
+        let keys: HashSet<&str> = manifest.blocks.iter().map(|b| b.key.as_str()).collect();
+        assert_eq!(keys, HashSet::from(["a.parquet", "b.parquet"]));
+
+        // The same call through `publish` withdraws the earlier block.
+        let mut third = block("c.parquet", 3);
+        third.writer = Some("node-a".into());
+        let manifest = catalog
+            .publish(vec![third], Some("node-a".into()))
+            .await
+            .unwrap();
+        assert_eq!(manifest.blocks.len(), 1);
+    }
+
+    fn ranged(key: &str, writer: &str, range: (u64, u64)) -> CatalogBlock {
+        let mut block = block(key, range.0 as i64);
+        block.writer = Some(writer.into());
+        block.wal_range = Some(range);
+        block
+    }
+
+    /// A block is unsettled until its writer publishes a commit that covers
+    /// its WAL range. Blocks with no range or no writer claim nothing.
+    #[tokio::test]
+    async fn a_block_is_unsettled_until_its_writer_commit_covers_it() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let catalog = ObjectCatalog::new(store, "p");
+        let mut legacy = block("legacy.parquet", 0);
+        legacy.writer = Some("node-a".into());
+        catalog
+            .add_blocks(
+                vec![
+                    ranged("a.parquet", "node-a", (0, 10)),
+                    ranged("b.parquet", "node-a", (10, 20)),
+                    ranged("other.parquet", "node-b", (0, 5)),
+                    legacy,
+                ],
+                Some("node-a".into()),
+            )
+            .await
+            .unwrap();
+        let (manifest, _) = catalog.read().await.unwrap().unwrap();
+        let unsettled = unsettled_keys(&manifest);
+        assert_eq!(
+            unsettled,
+            HashSet::from([
+                "a.parquet".to_string(),
+                "b.parquet".to_string(),
+                "other.parquet".to_string()
+            ]),
+            "no commit published yet"
+        );
+
+        catalog
+            .record_commits("node-a", &BTreeMap::from([("metrics".to_string(), 10)]))
+            .await
+            .unwrap();
+        let (manifest, _) = catalog.read().await.unwrap().unwrap();
+        assert_eq!(
+            unsettled_keys(&manifest),
+            HashSet::from(["b.parquet".to_string(), "other.parquet".to_string()]),
+            "node-a's commit covers a but not b, and says nothing about node-b"
+        );
+
+        // Never backwards.
+        catalog
+            .record_commits("node-a", &BTreeMap::from([("metrics".to_string(), 3)]))
+            .await
+            .unwrap();
+        let (manifest, _) = catalog.read().await.unwrap().unwrap();
+        assert_eq!(manifest.writer_commits["node-a"]["metrics"], 10);
+    }
+
+    /// A withdrawal by the writer's own `publish` must not remove a block that
+    /// is past its commit: it may be one the snapshot did not see yet.
+    #[tokio::test]
+    async fn publish_does_not_withdraw_an_unsettled_block() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let catalog = ObjectCatalog::new(store, "p");
+        catalog
+            .add_blocks(
+                vec![
+                    ranged("old.parquet", "node-a", (0, 10)),
+                    ranged("new.parquet", "node-a", (10, 20)),
+                ],
+                Some("node-a".into()),
+            )
+            .await
+            .unwrap();
+        catalog
+            .record_commits("node-a", &BTreeMap::from([("metrics".to_string(), 10)]))
+            .await
+            .unwrap();
+        // The tick's snapshot lists neither block (both left the index).
+        let manifest = catalog
+            .publish(Vec::new(), Some("node-a".into()))
+            .await
+            .unwrap();
+        let keys: HashSet<&str> = manifest.blocks.iter().map(|b| b.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            HashSet::from(["new.parquet"]),
+            "the settled block is withdrawn, the unsettled one stays"
+        );
     }
 
     #[tokio::test]
