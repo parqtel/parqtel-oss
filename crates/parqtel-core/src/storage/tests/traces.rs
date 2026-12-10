@@ -27,6 +27,7 @@ async fn trace_id_filter_runs_before_span_limit() {
         label_values: BTreeMap::new(),
         signal_type: SignalType::Traces,
         wal_range: None,
+        services: None,
     };
 
     let unfiltered = Scanner::scan_traces(vec![meta.clone()], 0, i64::MAX, 200)
@@ -65,6 +66,7 @@ async fn narrow_trace_window_matches_full_scan_filter() {
         label_values: BTreeMap::new(),
         signal_type: SignalType::Traces,
         wal_range: None,
+        services: None,
     };
     let window = Scanner::scan_traces(vec![meta], 50, 75, 1000)
         .await
@@ -99,6 +101,7 @@ fn trace_block(
         label_values: BTreeMap::new(),
         signal_type: SignalType::Traces,
         wal_range: None,
+        services: None,
     }
 }
 

@@ -77,6 +77,7 @@ fn remote_only_block(
         label_values: BTreeMap::new(),
         signal_type: SignalType::Metrics,
         wal_range: Some(wal_range),
+        services: None,
     }
 }
 

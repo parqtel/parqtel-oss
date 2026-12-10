@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 use crate::models::storage::{BlockMetadata, SignalType};
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersion};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -89,6 +89,9 @@ pub struct CatalogBlock {
     /// Node that wrote the block; only that node can retire it.
     #[serde(default)]
     pub writer: Option<String>,
+    /// `BlockMetadata::services`; absent in entries published before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<BTreeSet<String>>,
 }
 
 impl CatalogBlock {
@@ -109,6 +112,7 @@ impl CatalogBlock {
             signal_type: meta.signal_type,
             wal_range: meta.wal_range,
             writer: None,
+            services: meta.services.clone(),
         })
     }
 
@@ -126,6 +130,7 @@ impl CatalogBlock {
             label_values: BTreeMap::new(),
             signal_type: self.signal_type,
             wal_range: self.wal_range,
+            services: self.services.clone(),
         }
     }
 }
@@ -459,6 +464,7 @@ mod tests {
             signal_type: SignalType::Metrics,
             wal_range: None,
             writer: None,
+            services: None,
         }
     }
 
@@ -1069,6 +1075,40 @@ mod tests {
         let (gets, puts) = store.counts();
         assert_eq!(puts - puts_before, 0, "no manifest write on an idle tick");
         assert_eq!(gets - gets_before, 20, "two reads per tick");
+    }
+
+    /// A block adopted from the catalog keeps the services it was published with,
+    /// and an entry published before the field existed adopts as unknown.
+    #[tokio::test]
+    async fn service_membership_survives_catalog_adoption() {
+        let store = std::sync::Arc::new(object_store::memory::InMemory::new());
+        let catalog = ObjectCatalog::new(store, "p");
+        let mut known = block("known", 1);
+        known.services = Some(BTreeSet::from(["api".to_string()]));
+        catalog
+            .publish(vec![known, block("legacy", 2)], Some("n".into()))
+            .await
+            .unwrap();
+
+        let manifest = catalog.read().await.unwrap().unwrap().0;
+        let dir = std::path::Path::new("/data");
+        let adopted: Vec<_> = manifest
+            .blocks
+            .iter()
+            .map(|b| (b.key.clone(), b.to_metadata(dir).services))
+            .collect();
+        assert_eq!(
+            adopted,
+            vec![
+                (
+                    "known".to_string(),
+                    Some(BTreeSet::from(["api".to_string()]))
+                ),
+                ("legacy".to_string(), None),
+            ]
+        );
+        let raw = serde_json::to_string(&manifest).unwrap();
+        assert_eq!(raw.matches("services").count(), 1, "unknown is not written");
     }
 
     /// A manifest that does not exist yet is created, even by a publish with no

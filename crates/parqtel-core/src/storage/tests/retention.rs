@@ -27,6 +27,7 @@ async fn test_retention_policy_deletes_expired_blocks() {
             label_values: Default::default(),
             signal_type: SignalType::Metrics,
             wal_range: None,
+            services: None,
         });
     }
 
@@ -66,6 +67,7 @@ async fn test_retention_keeps_entry_when_the_file_cannot_be_deleted() {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     });
 
     let index = Arc::new(RwLock::new(index));
@@ -95,6 +97,7 @@ async fn test_retention_noop_leaves_no_sidecar() {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     });
     let index = Arc::new(RwLock::new(index));
     let store = Arc::new(BlockIndexStore::at_path(dir.path().join("index.json")));
@@ -136,6 +139,7 @@ async fn test_maintenance_handle_shutdown_persists() {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     });
     store.mark_dirty();
 
@@ -176,6 +180,7 @@ async fn test_scoped_retention_keeps_foreign_blocks() {
             label_values: Default::default(),
             signal_type: SignalType::Metrics,
             wal_range: None,
+            services: None,
         });
     }
 
@@ -224,6 +229,7 @@ async fn retention_keeps_a_block_past_its_writers_commit() {
                 label_values: Default::default(),
                 signal_type: SignalType::Metrics,
                 wal_range: Some((0, 10)),
+                services: None,
             });
         }
         ownership.own("settled.parquet");

@@ -374,6 +374,7 @@ async fn internal_buffer_endpoint_requires_the_token_and_respects_the_watermark(
             label_values: Default::default(),
             signal_type: parqtel_core::models::storage::SignalType::Metrics,
             wal_range: None,
+            services: None,
         });
     let app = build_router(state);
 
@@ -478,6 +479,7 @@ fn write_cpu_block(
         label_values: Default::default(),
         signal_type: parqtel_core::SignalType::Metrics,
         wal_range: None,
+        services: None,
     }
 }
 
@@ -765,6 +767,7 @@ async fn trace_index_is_persisted_like_every_other_signal() {
         label_values: Default::default(),
         signal_type: parqtel_core::SignalType::Traces,
         wal_range: None,
+        services: None,
     });
 
     // persist_blocking does filesystem I/O, so it belongs off the runtime thread.
@@ -2755,4 +2758,87 @@ async fn test_ingest_rates_endpoint_reflects_ingest() {
     // Gap for logs is 0 (just ingested); metrics likewise.
     assert_eq!(d["logs"]["gap_secs"], 0);
     assert_eq!(d["metrics"]["gap_secs"], 0);
+}
+
+fn dataset_block(
+    dir: &std::path::Path,
+    name: &str,
+    services: Option<&[&str]>,
+    rows: usize,
+) -> parqtel_core::models::storage::BlockMetadata {
+    parqtel_core::models::storage::BlockMetadata {
+        path: dir.join(name),
+        start_timestamp_ns: 1,
+        end_timestamp_ns: 2,
+        row_count: rows,
+        size_bytes: rows as u64 * 10,
+        metric_names: ["m".to_string()].into(),
+        label_names: Default::default(),
+        label_values: Default::default(),
+        signal_type: parqtel_core::models::storage::SignalType::Metrics,
+        wal_range: None,
+        services: services.map(|s| s.iter().map(|v| v.to_string()).collect()),
+    }
+}
+
+async fn dataset_stats_body(app: &axum::Router, dataset: &str) -> Value {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/stats?dataset={dataset}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    serde_json::from_slice::<Value>(&bytes).unwrap()["data"]["dataset"].clone()
+}
+
+/// `/api/v1/stats?dataset=` counts the blocks that hold the service, not every
+/// block, and says so plainly when a block does not know its services.
+#[tokio::test(flavor = "current_thread")]
+async fn dataset_stats_count_the_service_and_report_unknown_blocks() {
+    let state = setup_test_state().await;
+    let dir = state.inner.config.storage.data_dir.clone();
+    {
+        let mut index = state.inner.index.write().await;
+        index.add(dataset_block(&dir, "a.parquet", Some(&["api"]), 5));
+        index.add(dataset_block(&dir, "b.parquet", Some(&["api", "web"]), 7));
+        index.add(dataset_block(&dir, "c.parquet", Some(&["web"]), 11));
+    }
+    let app = build_router(state.clone());
+
+    let api = dataset_stats_body(&app, "api").await;
+    assert_eq!(api["available"], true);
+    assert_eq!(
+        (api["blocks"].as_u64(), api["rows"].as_u64()),
+        (Some(2), Some(12))
+    );
+    let web = dataset_stats_body(&app, "web").await;
+    assert_eq!(
+        (web["blocks"].as_u64(), web["rows"].as_u64()),
+        (Some(2), Some(18))
+    );
+    let none = dataset_stats_body(&app, "db").await;
+    assert_eq!(
+        (none["available"].clone(), none["blocks"].as_u64()),
+        (true.into(), Some(0))
+    );
+
+    state
+        .inner
+        .index
+        .write()
+        .await
+        .add(dataset_block(&dir, "old.parquet", None, 3));
+    let unknown = dataset_stats_body(&app, "api").await;
+    assert_eq!(unknown["available"], false);
+    assert_eq!(unknown["unknown_blocks"], 1);
+    assert!(
+        unknown.get("rows").is_none(),
+        "no count when it would be low"
+    );
 }

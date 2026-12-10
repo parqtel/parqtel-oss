@@ -24,6 +24,16 @@ struct Sidecar {
     label_values: LabelValueMap,
 }
 
+/// What the index holds for one service; see [`BlockIndex::dataset_stats`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DatasetStats {
+    pub blocks: usize,
+    pub rows: usize,
+    pub bytes: u64,
+    pub newest_timestamp_ns: i64,
+    pub metrics: BTreeSet<String>,
+}
+
 /// In-memory index of all Parquet blocks on disk.
 ///
 /// Deliberately free of filesystem I/O. The index is read by every query
@@ -234,6 +244,32 @@ impl BlockIndex {
             counts[b.signal_type.index()] += 1;
         }
         counts
+    }
+
+    /// Totals for the blocks that hold rows of `service`.
+    ///
+    /// `Err(n)` when `n` blocks have unknown membership (indexed before the
+    /// field existed, adopted from a footer, or past the per-field cap): a count
+    /// that skipped them would look exact and be low, so none is reported. It
+    /// clears as compaction and retention replace those blocks.
+    pub fn dataset_stats(&self, service: &str) -> std::result::Result<DatasetStats, usize> {
+        let unknown = self.blocks.iter().filter(|b| b.services.is_none()).count();
+        if unknown > 0 {
+            return Err(unknown);
+        }
+        let mut stats = DatasetStats::default();
+        for block in self
+            .blocks
+            .iter()
+            .filter(|b| b.services.as_ref().is_some_and(|s| s.contains(service)))
+        {
+            stats.blocks += 1;
+            stats.rows += block.row_count;
+            stats.bytes += block.size_bytes;
+            stats.newest_timestamp_ns = stats.newest_timestamp_ns.max(block.end_timestamp_ns);
+            stats.metrics.extend(block.metric_names.iter().cloned());
+        }
+        Ok(stats)
     }
 
     pub fn total_blocks(&self) -> usize {
@@ -513,6 +549,8 @@ fn read_block_metadata(path: &Path, signal: SignalType) -> Result<Option<BlockMe
         metric_names: HashSet::new(),
         label_names: HashSet::new(),
         label_values: Default::default(),
+        // The footer does not name the services in the block.
+        services: None,
         signal_type: signal,
         // A block adopted without an index entry still says what it covers.
         wal_range: md

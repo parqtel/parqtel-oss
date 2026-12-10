@@ -17,6 +17,7 @@ fn meta(path: PathBuf, start: i64, end: i64, signal: SignalType) -> BlockMetadat
         label_values: Default::default(),
         signal_type: signal,
         wal_range: None,
+        services: None,
     }
 }
 
@@ -404,4 +405,114 @@ fn query_matches_a_linear_oracle_for_nested_and_reversed_ends() {
         .map(|b| b.path)
         .collect();
     assert_eq!(hit, vec![dir.path().join("b0.parquet")]);
+}
+
+fn served(path: PathBuf, start: i64, services: &[&str], rows: usize, bytes: u64) -> BlockMetadata {
+    let mut m = meta(path, start, start + 5, SignalType::Metrics);
+    m.row_count = rows;
+    m.size_bytes = bytes;
+    m.services = Some(services.iter().map(|s| s.to_string()).collect());
+    m
+}
+
+/// Two services share one block and each has one of its own. Counts are per
+/// service, not the global dictionary's, and they survive save and reload.
+#[test]
+fn dataset_stats_count_each_service_across_save_and_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut idx = BlockIndex::new(dir.path());
+    idx.add(served(dir.path().join("a.parquet"), 1, &["api"], 10, 100));
+    idx.add(served(
+        dir.path().join("b.parquet"),
+        10,
+        &["api", "web"],
+        20,
+        200,
+    ));
+    idx.add(served(dir.path().join("c.parquet"), 20, &["web"], 40, 400));
+
+    let check = |idx: &BlockIndex| {
+        let api = idx.dataset_stats("api").unwrap();
+        assert_eq!((api.blocks, api.rows, api.bytes), (2, 30, 300));
+        let web = idx.dataset_stats("web").unwrap();
+        assert_eq!((web.blocks, web.rows, web.bytes), (2, 60, 600));
+        assert_eq!(web.newest_timestamp_ns, 25);
+        let none = idx.dataset_stats("db").unwrap();
+        assert_eq!((none.blocks, none.rows, none.bytes), (0, 0, 0));
+    };
+    check(&idx);
+
+    std::fs::write(idx.sidecar_path(), idx.serialize().unwrap()).unwrap();
+    std::fs::write(
+        idx.label_values_path(),
+        idx.serialize_label_values().unwrap(),
+    )
+    .unwrap();
+    let mut reloaded = BlockIndex::new(dir.path());
+    reloaded.load().unwrap();
+    check(&reloaded);
+}
+
+/// A sidecar written before membership existed has no `services`. It must report
+/// unavailable, never a count of zero, and say how many blocks are unknown.
+#[test]
+fn dataset_stats_are_unavailable_for_legacy_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut idx = BlockIndex::new(dir.path());
+    idx.add(served(dir.path().join("a.parquet"), 1, &["api"], 10, 100));
+    let legacy = serde_json::json!({"blocks": [{
+        "path": dir.path().join("old.parquet"),
+        "start_timestamp_ns": 5, "end_timestamp_ns": 6, "row_count": 7,
+        "size_bytes": 70, "metric_names": ["m"]
+    }]})
+    .to_string();
+    let mut old = BlockIndex::new(dir.path());
+    old.load_serialized(&legacy).unwrap();
+    assert!(old.blocks[0].services.is_none());
+    assert_eq!(old.dataset_stats("api"), Err(1));
+
+    // The unknown block poisons only the answer, not the other blocks' data;
+    // replacing it with a block that knows its services clears the condition.
+    old.replace(
+        &[dir.path().join("old.parquet")],
+        Some(served(dir.path().join("new.parquet"), 5, &["api"], 7, 70)),
+    );
+    assert_eq!(old.dataset_stats("api").unwrap().rows, 7);
+    drop(idx);
+}
+
+/// Membership derives from the flush-time label values: unknown at the cap,
+/// empty when the block has no `service.name`, and a union that is unknown if
+/// any source is.
+#[test]
+fn service_membership_derivation() {
+    let mut values = BTreeMap::new();
+    assert_eq!(
+        BlockMetadata::services_from_label_values(&values),
+        Some(BTreeSet::new())
+    );
+    values.insert(
+        "service.name".to_string(),
+        BTreeSet::from(["api".to_string()]),
+    );
+    assert_eq!(
+        BlockMetadata::services_from_label_values(&values),
+        Some(BTreeSet::from(["api".to_string()]))
+    );
+    values.insert(
+        "service.name".to_string(),
+        (0..crate::models::storage::MAX_BLOCK_LABEL_VALUES)
+            .map(|i| format!("s{i}"))
+            .collect(),
+    );
+    assert_eq!(BlockMetadata::services_from_label_values(&values), None);
+
+    let known = served(PathBuf::from("k"), 1, &["api"], 1, 1);
+    let other = served(PathBuf::from("o"), 2, &["web"], 1, 1);
+    let unknown = meta(PathBuf::from("u"), 3, 4, SignalType::Metrics);
+    assert_eq!(
+        BlockMetadata::union_services(&[known.clone(), other]),
+        Some(BTreeSet::from(["api".to_string(), "web".to_string()]))
+    );
+    assert_eq!(BlockMetadata::union_services(&[known, unknown]), None);
 }

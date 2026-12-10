@@ -46,6 +46,7 @@ fn block(dir: &Path, name: &str, spans: &[Span]) -> BlockMetadata {
         label_values: Default::default(),
         signal_type: SignalType::Traces,
         wal_range: None,
+        services: None,
     }
 }
 

@@ -19,6 +19,7 @@ fn trace_meta(path: &std::path::Path, spans: &[Span]) -> BlockMetadata {
         )]),
         signal_type: SignalType::Traces,
         wal_range: None,
+        services: None,
     }
 }
 
@@ -129,6 +130,7 @@ async fn test_compaction_preserves_label_values() {
             label_values: BTreeMap::from([("host".to_string(), BTreeSet::from([format!("h{b}")]))]),
             signal_type: SignalType::Metrics,
             wal_range: None,
+            services: None,
         };
         meta.size_bytes = fs::metadata(&meta.path).map(|m| m.len()).unwrap_or(0);
         index.add(meta);
@@ -154,6 +156,74 @@ async fn test_compaction_preserves_label_values() {
         after.blocks[0].label_values.is_empty(),
         "values live in the index dictionary, not per block"
     );
+}
+
+/// A merged block holds the union of its sources' services, so a dataset count
+/// is the same before and after compaction. A source that does not know its
+/// services makes the merged block unknown rather than a guess.
+#[tokio::test]
+async fn compaction_unions_service_membership() {
+    for legacy_source in [false, true] {
+        let dir = tempdir().unwrap();
+        let config = BlockConfig {
+            data_dir: dir.path().to_path_buf(),
+            compression: "uncompressed".into(),
+            ..Default::default()
+        };
+        let store = Arc::new(BlockIndexStore::at_path(dir.path().join("index.json")));
+        let mut index = BlockIndex::new(dir.path());
+        for b in 0..2i64 {
+            let service = if b == 0 { "api" } else { "web" };
+            let m = Metric {
+                name: "cpu".into(),
+                kind: MetricKind::Gauge,
+                data_points: vec![DataPoint::new(
+                    b + 1,
+                    MetricValue::Double(1.0),
+                    LabelSet::try_from_iter(vec![("host", format!("h{b}"))]).unwrap(),
+                )
+                .unwrap()],
+                ..Default::default()
+            };
+            let path = dir.path().join(format!("m{b}.parquet"));
+            write_metrics_parquet(&path, std::slice::from_ref(&m));
+            index.add(BlockMetadata {
+                path: path.clone(),
+                start_timestamp_ns: b + 1,
+                end_timestamp_ns: b + 1,
+                row_count: 1,
+                size_bytes: fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                metric_names: HashSet::from(["cpu".to_string()]),
+                label_names: HashSet::from(["host".to_string()]),
+                label_values: BTreeMap::new(),
+                signal_type: SignalType::Metrics,
+                wal_range: None,
+                services: if legacy_source && b == 1 {
+                    None
+                } else {
+                    Some(BTreeSet::from([service.to_string()]))
+                },
+            });
+        }
+        let index = Arc::new(RwLock::new(index));
+        Compactor::compact_once(&index, &store, &config)
+            .await
+            .unwrap();
+
+        let after = index.read().await;
+        assert_eq!(after.total_blocks(), 1, "blocks should have merged");
+        if legacy_source {
+            assert_eq!(after.blocks[0].services, None);
+            assert_eq!(after.dataset_stats("api"), Err(1));
+        } else {
+            assert_eq!(
+                after.blocks[0].services,
+                Some(BTreeSet::from(["api".to_string(), "web".to_string()]))
+            );
+            assert_eq!(after.dataset_stats("api").unwrap().rows, 2);
+            assert_eq!(after.dataset_stats("web").unwrap().rows, 2);
+        }
+    }
 }
 
 #[tokio::test]
@@ -198,6 +268,7 @@ async fn test_compactor_merges_small_blocks() {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     });
     index.add(BlockMetadata {
         path: p2.clone(),
@@ -210,6 +281,7 @@ async fn test_compactor_merges_small_blocks() {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     });
 
     let index = Arc::new(RwLock::new(index));
@@ -269,6 +341,7 @@ async fn test_compaction_writes_a_series_table_for_the_merged_block() {
             label_values: Default::default(),
             signal_type: SignalType::Metrics,
             wal_range: None,
+            services: None,
         });
     }
     let index = Arc::new(RwLock::new(index));
@@ -346,6 +419,7 @@ async fn compaction_reads_non_finite_summaries_from_indexed_blocks_without_label
             label_values: Default::default(),
             signal_type: SignalType::Metrics,
             wal_range: None,
+            services: None,
         });
     }
     let index = Arc::new(RwLock::new(index));
@@ -412,6 +486,7 @@ async fn test_compaction_defers_sidecar_write_to_the_store() {
             label_values: Default::default(),
             signal_type: SignalType::Metrics,
             wal_range: None,
+            services: None,
         });
     }
 

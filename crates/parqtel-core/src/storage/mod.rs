@@ -17,7 +17,7 @@ pub use block_store::{BlockObject, BlockStore, LocalBlockStore};
 pub use compactor::Compactor;
 pub use index::{
     advance_wal_commit, block_footer_wal_range, reconcile, BlockIndex, BlockIndexStore,
-    IndexReceipt, PendingIndex,
+    DatasetStats, IndexReceipt, PendingIndex,
 };
 pub use log_index::{LogIndexBuilder, LogIndexTable, LogSkipIndex, LOG_INDEX_FOOTER_KEY};
 pub use object_catalog::{

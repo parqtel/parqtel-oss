@@ -1103,6 +1103,7 @@ mod receipt_tests {
             label_values: Default::default(),
             signal_type: Default::default(),
             wal_range: Some(range),
+            services: None,
         }
     }
 

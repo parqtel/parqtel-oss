@@ -56,6 +56,7 @@ fn block(dir: &std::path::Path, n: usize) -> BlockMetadata {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     }
 }
 

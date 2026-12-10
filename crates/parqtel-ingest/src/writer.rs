@@ -331,6 +331,7 @@ impl BlockWriter {
             size_bytes,
             metric_names,
             label_names: index.names,
+            services: BlockMetadata::services_from_label_values(&index.values),
             label_values: index.values,
             signal_type: parqtel_core::models::storage::SignalType::Metrics,
             wal_range: self.wal_range,
@@ -471,6 +472,7 @@ impl LogWriter {
             label_values,
             signal_type: parqtel_core::models::storage::SignalType::Logs,
             wal_range: self.wal_range,
+            services: None,
         })
     }
 }
@@ -578,6 +580,7 @@ impl TraceWriter {
             label_values: Default::default(),
             signal_type: parqtel_core::models::storage::SignalType::Traces,
             wal_range: self.wal_range,
+            services: None,
         })
     }
 }
@@ -842,6 +845,43 @@ mod tests {
         let meta = writer.flush().unwrap();
         assert!(meta.path.exists());
         assert_eq!(meta.row_count, 1);
+    }
+
+    /// A flushed metric block names the services it holds, taken from the resource
+    /// and from point labels; a block with no `service.name` holds none.
+    #[test]
+    fn flushed_block_records_its_services() {
+        let dir = tempdir().unwrap();
+        let mut writer = BlockWriter::new(BlockConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        let metric = |svc: Option<&str>| Metric {
+            name: "m".into(),
+            kind: MetricKind::Gauge,
+            resource_attributes: match svc {
+                Some(s) => LabelSet::try_from_iter(vec![("service.name", s)]).unwrap(),
+                None => LabelSet::default(),
+            },
+            data_points: vec![DataPoint::new(
+                1,
+                MetricValue::Double(1.0),
+                LabelSet::try_from_iter(vec![("host", "h")]).unwrap(),
+            )
+            .unwrap()],
+            ..Default::default()
+        };
+        writer.push(metric(Some("api"))).unwrap();
+        writer.push(metric(Some("web"))).unwrap();
+        let meta = writer.flush().unwrap();
+        assert_eq!(
+            meta.services,
+            Some(["api".to_string(), "web".to_string()].into())
+        );
+
+        writer.push(metric(None)).unwrap();
+        let meta = writer.flush().unwrap();
+        assert_eq!(meta.services, Some(Default::default()));
     }
 
     /// The layout the reader's row-group pruning relies on: rows grouped by

@@ -3,7 +3,9 @@ mod reader;
 mod schema;
 mod writer;
 
-pub use schema::{logs_schema, metrics_schema, traces_schema, BlockMetadata, SignalType};
+pub use schema::{
+    logs_schema, metrics_schema, traces_schema, BlockMetadata, SignalType, MAX_BLOCK_LABEL_VALUES,
+};
 pub use writer::{logs_to_block, metric_runs_to_block, metric_runs_to_chunk, MetricRun};
 
 use crate::error::Result;
@@ -255,6 +257,7 @@ mod tests {
             label_values: Default::default(),
             signal_type: SignalType::Metrics,
             wal_range: None,
+            services: None,
         };
         let json = serde_json::to_string(&meta).unwrap();
         let decoded: BlockMetadata = serde_json::from_str(&json).unwrap();

@@ -65,6 +65,7 @@ fn block_meta(path: std::path::PathBuf) -> BlockMetadata {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     }
 }
 
@@ -533,6 +534,7 @@ fn a_damaged_log_index_is_ignored() {
             label_values: Default::default(),
             signal_type: SignalType::Logs,
             wal_range: None,
+            services: None,
         };
         let (got, stats, _) =
             Scanner::scan_log_block_filtered(meta, 0, i64::MAX, usize::MAX, false, None, None, 0)

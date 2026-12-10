@@ -2667,6 +2667,7 @@ mod tests {
             label_values: Default::default(),
             signal_type: Default::default(),
             wal_range,
+            services: None,
         }
     }
 

@@ -229,14 +229,16 @@ impl Compactor {
                 return Ok(None);
             }
             let label_values = union_label_values(&to_compact, MAX_LABEL_VALUES_PER_FIELD);
-            Ok(Some(Self::write_merged(
+            let mut merged = Self::write_merged(
                 &config,
                 signal_type,
                 all_points,
                 all_logs,
                 all_spans,
                 label_values,
-            )?))
+            )?;
+            merged.services = BlockMetadata::union_services(&to_compact);
+            Ok(Some(merged))
         })
         .await
         .map_err(|e| Error::Internal(format!("compaction task panicked: {e}")))??;
@@ -374,14 +376,16 @@ impl Compactor {
                         }
                         let label_values =
                             union_label_values(&source_group, MAX_LABEL_VALUES_PER_FIELD);
-                        Ok(Some(Self::write_merged(
+                        let mut merged = Self::write_merged(
                             &config,
                             *signal_type,
                             all_points,
                             all_logs,
                             all_spans,
                             label_values,
-                        )?))
+                        )?;
+                        merged.services = BlockMetadata::union_services(&source_group);
+                        Ok(Some(merged))
                     })
                     .await
                     .map_err(|e| {
@@ -767,6 +771,7 @@ impl Compactor {
             label_values,
             signal_type,
             wal_range,
+            services: None,
         })
     }
 }

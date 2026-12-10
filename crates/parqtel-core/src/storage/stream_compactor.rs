@@ -107,6 +107,7 @@ struct OutputPlan {
     metric_names: HashSet<String>,
     label_names: HashSet<String>,
     label_values: BTreeMap<String, BTreeSet<String>>,
+    services: Option<BTreeSet<String>>,
 }
 
 #[derive(Default)]
@@ -391,6 +392,15 @@ fn same_series_key(
         && series_a.labels == series_b.labels
 }
 
+/// The union of the sources' service membership, unknown if any source's is.
+fn services_of(sources: &[SourceTable]) -> Option<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for source in sources {
+        out.extend(source.meta.services.as_ref()?.iter().cloned());
+    }
+    Some(out)
+}
+
 fn build_output_plan(sources: &[SourceTable]) -> Result<OutputPlan> {
     if sources.is_empty() || sources.len() > MAX_MERGE_FAN_IN {
         return Err(Error::Internal("invalid metrics compaction fan-in".into()));
@@ -532,6 +542,7 @@ fn build_output_plan(sources: &[SourceTable]) -> Result<OutputPlan> {
         metric_names,
         label_names: catalog.names,
         label_values: catalog.values,
+        services: services_of(sources),
     })
 }
 
@@ -1012,6 +1023,7 @@ fn compact_metric_blocks(
         label_values: plan.label_values,
         signal_type: SignalType::Metrics,
         wal_range,
+        services: plan.services,
     })
 }
 
@@ -1558,7 +1570,9 @@ fn normalize_legacy_metric_block(
         catalog.observe(resource);
         catalog.observe(&point.labels);
     }
-    super::Compactor::write_merged_with_provenance(
+    // Every point was observed above, so this is the block's exact membership.
+    let services = BlockMetadata::services_from_label_values(&catalog.values);
+    let mut merged = super::Compactor::write_merged_with_provenance(
         config,
         SignalType::Metrics,
         points,
@@ -1568,7 +1582,9 @@ fn normalize_legacy_metric_block(
         source.wal_range,
         Some("m_n"),
         &sources,
-    )
+    )?;
+    merged.services = services;
+    Ok(merged)
 }
 
 fn read_normalization_points(
@@ -1772,6 +1788,7 @@ mod tests {
             ]),
             signal_type: SignalType::Metrics,
             wal_range: Some(wal_range),
+            services: None,
         }
     }
 
@@ -1965,6 +1982,7 @@ mod tests {
             label_values: BTreeMap::new(),
             signal_type: SignalType::Metrics,
             wal_range,
+            services: None,
         };
 
         let error = compact_metric_blocks(
@@ -2031,6 +2049,7 @@ mod tests {
             label_values: BTreeMap::new(),
             signal_type: SignalType::Metrics,
             wal_range: None,
+            services: None,
         };
 
         let error = normalize_legacy_metric_block(&block, &config).unwrap_err();

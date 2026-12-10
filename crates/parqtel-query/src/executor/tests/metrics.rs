@@ -552,6 +552,7 @@ fn write_q4_block(
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     }
 }
 
@@ -1250,6 +1251,7 @@ fn cpu_block(path: &Path, hosts: &[&str]) -> BlockMetadata {
         label_values: BTreeMap::new(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     }
 }
 
