@@ -229,26 +229,28 @@ pub(crate) fn spawn_catalog_sync_task(
                 let slots: Vec<usize> = head_requests.iter().map(|(slot, _)| *slot).collect();
                 let paths: Vec<std::path::PathBuf> =
                     head_requests.iter().map(|(_, path)| path.clone()).collect();
-                let count = paths.len();
-                let in_bucket = tokio::task::spawn_blocking(move || {
+                // Catalog writes replace this writer's entries. Omitting an
+                // unverified key would withdraw it, so skip the whole tick
+                // rather than publish a partial snapshot.
+                let in_bucket = match tokio::task::spawn_blocking(move || {
+                    let store = parqtel_core::storage::block_store::store();
                     paths
                         .iter()
-                        .map(|path| {
-                            parqtel_core::storage::block_store::store()
-                                .head(path)
-                                .ok()
-                                .flatten()
-                                .is_some()
-                        })
-                        .collect::<Vec<_>>()
+                        .map(|path| store.head(path).map(|object| object.is_some()))
+                        .collect::<parqtel_core::Result<Vec<_>>>()
                 })
                 .await
-                .unwrap_or_else(|e| {
-                    // Do not delete blocks because the probe failed; shipping
-                    // them is recoverable, deleting live data is not.
-                    tracing::warn!(error = %e, "block head probe failed");
-                    vec![true; count]
-                });
+                {
+                    Ok(Ok(presence)) => presence,
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "block head probe failed; skipping catalog sync");
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "block head probe task failed; skipping catalog sync");
+                        continue;
+                    }
+                };
                 for (slot, present) in slots.into_iter().zip(in_bucket) {
                     local_entries[slot].2 = present;
                 }

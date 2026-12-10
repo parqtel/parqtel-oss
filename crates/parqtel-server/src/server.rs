@@ -297,6 +297,25 @@ pub(crate) async fn run_server(
         contention.clone(),
     );
 
+    // Keep retention, compaction, and rollups behind the recovery barrier.
+    // Replay before the listener binds, so nothing is served until recovered
+    // telemetry is back in the write path. The order lives in `recover_wal`,
+    // which the startup restart test drives with the same indexes.
+    let wal_replay = crate::recovery::recover_wal(
+        object_catalog.as_deref(),
+        role,
+        &config,
+        &crate::recovery::RecoveryTargets {
+            metrics_index: &index,
+            trace_index: &trace_index,
+            log_index: &log_index,
+            metrics: &ingestion_service,
+            logs: &log_ingestion_service,
+            traces: &trace_ingestion_service,
+        },
+    )
+    .await?;
+
     let persist_interval_secs = config.server.index_persist_interval_secs;
     // Rollups need every raw block of the node and a local disk to hold the
     // tiers. Sharded roles and object storage key blocks by filename in a shared
@@ -460,26 +479,6 @@ pub(crate) async fn run_server(
     } else {
         None
     };
-
-    // Resolve the block store before recovery. The replay decides which blocks
-    // are durable, and in a remote deployment a block that never reached the
-
-    // Replay before the listener binds, so nothing is served until recovered
-    // telemetry is back in the write path. The order lives in `recover_wal`,
-    // which the startup restart test drives with the same indexes.
-    let wal_replay = crate::recovery::recover_wal(
-        role,
-        &config,
-        &crate::recovery::RecoveryTargets {
-            metrics_index: &index,
-            trace_index: &trace_index,
-            log_index: &log_index,
-            metrics: &ingestion_service,
-            logs: &log_ingestion_service,
-            traces: &trace_ingestion_service,
-        },
-    )
-    .await?;
 
     let state = AppState::new(
         ingestion_service,
