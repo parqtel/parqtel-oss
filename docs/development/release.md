@@ -126,6 +126,13 @@ make cut-release               # commit + tag + push
 
 Add `--no-push` to stop after the local commit and tag.
 
+When `main` requires a reviewed pull request, the script cannot push to it.
+Run it with `--no-push`, move the release commit to a branch, delete the local
+tag, and open the pull request. After it merges, create the annotated tag on
+the merged commit on `main` and push only that tag. Until then the changelog
+freshness check sees a `chore(release): vX.Y.Z` commit without its tag and
+leaves the generated block alone instead of failing.
+
 The tag push starts `release.yml`, which re-runs **clippy and the full test
 suite on the tagged commit** before anything is published. A tag can point at
 an untested commit; this gate is what makes that harmless. It also runs the

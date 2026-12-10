@@ -485,6 +485,30 @@ def changelog_update(dry_run: bool = False) -> None:
             stderr=subprocess.DEVNULL,
         ).returncode == 0
         if not tag_exists:
+            # A release pull request carries the `chore(release): vX.Y.Z` commit
+            # before the tag exists: the tag is created on the merged commit, and
+            # pushing it earlier would publish from an unmerged one. The block was
+            # written empty by `prepare-changelog`, so leave it alone.
+            release_commit = subprocess.run(
+                [
+                    "git",
+                    "log",
+                    "-1",
+                    "--format=%H",
+                    "--fixed-strings",
+                    f"--grep=chore(release): {newest}",
+                ],
+                cwd=ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            if release_commit:
+                print(
+                    f"CHANGELOG.md: {newest} is not tagged yet (release commit "
+                    f"{release_commit[:7]} is in history); generated block left as is"
+                )
+                return
             raise ReleaseError(
                 f"tag {newest} is missing locally; run `git fetch --tags` "
                 "(without it every commit looks unreleased)"
