@@ -390,6 +390,7 @@ default 2). `parqtel compact` runs the same passes offline.
 | `buffer_max_bytes` | Integer | `2147483648` | Approximate buffered bytes; `0` disables. |
 | `buffer_overflow_policy` | String | `"drop_oldest"` | `drop_oldest` or `reject_new`. Both count drops. |
 | `max_concurrent_requests` | Integer | `64` | Concurrent HTTP ingest requests. Saturation returns `429` + `Retry-After`. |
+| (fixed) span-metrics queue | 64 batches | A trace request needs a free slot in the RED queue before it is accepted. When the metrics path falls behind, HTTP returns `429` + `Retry-After: 1` and gRPC returns `UNAVAILABLE`. Nothing was written, so retry the whole request. |
 | `load_shed_retry_after_secs` | Integer | `1` | `Retry-After` value; clamped to at least 1 s. |
 | `json_timestamp_field` | String | `"timestamp"` | Generic JSON timestamp field. RFC3339 or integer s/ms/µs/ns. |
 | `json_body_field` | String | `"message"` | Generic JSON body field; absent uses the whole object. |

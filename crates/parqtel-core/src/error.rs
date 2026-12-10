@@ -30,6 +30,11 @@ pub enum Error {
     #[error("Validation error: {0}")]
     Validation(String),
 
+    /// A bounded internal queue is full. Nothing was accepted, so the caller
+    /// may retry the whole request.
+    #[error("Overloaded: {0}")]
+    Overloaded(String),
+
     #[error("Internal error: {0}")]
     Internal(String),
 

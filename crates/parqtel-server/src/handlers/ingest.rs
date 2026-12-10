@@ -260,13 +260,21 @@ fn map_error(e: parqtel_core::Error) -> Response {
         parqtel_core::Error::Validation(_) | parqtel_core::Error::InvalidOtlp(_) => {
             StatusCode::BAD_REQUEST
         }
+        parqtel_core::Error::Overloaded(_) => StatusCode::TOO_MANY_REQUESTS,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (
+    let mut response = (
         status,
         Json(json!({"status": "error", "error": e.to_string()})),
     )
-        .into_response()
+        .into_response();
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("1"),
+        );
+    }
+    response
 }
 
 /// OTLP content negotiation for `/v1/metrics`: protobuf when the request is

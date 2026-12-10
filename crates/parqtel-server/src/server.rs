@@ -25,6 +25,10 @@ use std::io::Write;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+/// Derived RED batches that may wait for the metrics path. Each batch is
+/// bounded by the span request that produced it, so this also bounds memory.
+const SPAN_METRICS_QUEUE_BATCHES: usize = 64;
+
 const UI_HTML: &str = include_str!("ui.html");
 
 /// The embedded console, gzipped once at startup, with the ETag served for it.
@@ -241,7 +245,8 @@ pub(crate) async fn run_server(
     // Span-metrics RED bridge: trace ingestion derives
     // traces_service_{requests,errors,duration_ms} metrics and feeds them
     // back through the normal metrics path.
-    let (span_metrics_tx, span_metrics_rx) = mpsc::unbounded_channel::<Vec<parqtel_core::Metric>>();
+    let (span_metrics_tx, span_metrics_rx) =
+        mpsc::channel::<Vec<parqtel_core::Metric>>(SPAN_METRICS_QUEUE_BATCHES);
     // Trace blocks live under their own directory so the trace index's
     // sidecar parent is also the directory reconcile scans. Keeping them in
     // the metrics directory made a restart drop every trace entry as orphaned.

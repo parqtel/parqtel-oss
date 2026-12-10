@@ -1702,7 +1702,7 @@ async fn test_span_metrics_red_bridge_end_to_end() {
     // The test-state trace service has no span-metrics sink wired (it's built
     // by main.rs in production), so drive the bridge directly through the
     // public channel surface the same way main.rs does.
-    let (span_metrics_tx, mut rx) = mpsc::unbounded_channel();
+    let (span_metrics_tx, mut rx) = mpsc::channel(8);
     // Rebuild a trace service with the sink to exercise process_traces.
     let (ttx, _trx) = mpsc::unbounded_channel();
     let config = temp_config();
@@ -1798,7 +1798,7 @@ async fn test_tail_sampling_keeps_red_full_fidelity() {
         sampling_ratio: 0.0,
         per_service: std::collections::HashMap::new(),
     };
-    let (span_metrics_tx, mut rx) = mpsc::unbounded_channel();
+    let (span_metrics_tx, mut rx) = mpsc::channel(8);
     let (ttx, _trx) = mpsc::unbounded_channel();
     let config = temp_config();
     let trace_service = TraceIngestionService::new(config.storage.clone(), ttx)

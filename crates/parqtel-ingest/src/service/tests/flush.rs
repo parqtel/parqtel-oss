@@ -435,3 +435,100 @@ async fn test_a_stalled_index_bounds_flushes_and_delays_the_next_request() {
     forward.abort();
     index_task.abort();
 }
+
+/// Total bytes in a signal's WAL segments.
+fn wal_bytes(dir: &std::path::Path, signal: &str) -> u64 {
+    let wal_dir = parqtel_core::wal::signal_dir(dir, signal);
+    parqtel_core::wal::segment_lengths(&wal_dir)
+        .unwrap()
+        .iter()
+        .map(|(_, len)| len)
+        .sum()
+}
+
+fn red_service(
+    dir: &std::path::Path,
+    queue: usize,
+    sampling: parqtel_core::TailSamplingConfig,
+) -> (
+    TraceIngestionService,
+    mpsc::Receiver<Vec<Metric>>,
+    parqtel_core::MemoryBuffer,
+) {
+    let buffer = parqtel_core::MemoryBuffer::new();
+    let (tx, rx) = mpsc::unbounded_channel::<PendingIndex>();
+    let _index = spawn_index_task(rx);
+    let (red_tx, red_rx) = mpsc::channel(queue);
+    let svc = TraceIngestionService::with_wal(
+        BlockConfig {
+            data_dir: dir.to_path_buf(),
+            max_rows_per_block: 10_000,
+            block_duration_secs: 3600,
+            ..Default::default()
+        },
+        tx,
+        Some(WalWriter::open(dir, "traces", WalSyncMode::None, Duration::from_secs(1)).unwrap()),
+    )
+    .with_memory_buffer(buffer.clone())
+    .with_span_metrics(red_tx)
+    .with_tail_sampling(sampling);
+    (svc, red_rx, buffer)
+}
+
+/// A stalled RED consumer must reject new requests before anything is
+/// accepted: no WAL bytes, no buffered spans. Once it drains, the same request
+/// is accepted and produces RED exactly once, so rejected attempts add none.
+#[tokio::test]
+async fn test_saturated_red_bridge_rejects_before_acceptance() {
+    let dir = tempdir().unwrap();
+    let (svc, mut red, buffer) = red_service(dir.path(), 1, Default::default());
+
+    svc.ingest_spans(vec![test_span(1)]).await.unwrap();
+    let wal_before = wal_bytes(dir.path(), "traces");
+    assert!(wal_before > 0);
+
+    for _ in 0..3 {
+        let err = svc.ingest_spans(vec![test_span(2)]).await.unwrap_err();
+        assert!(matches!(err, parqtel_core::Error::Overloaded(_)), "{err}");
+    }
+    assert_eq!(wal_bytes(dir.path(), "traces"), wal_before);
+    assert_eq!(buffer.scan_spans(0, i64::MAX).await.len(), 1);
+
+    red.recv().await.expect("the accepted request's RED batch");
+    svc.ingest_spans(vec![test_span(2)]).await.unwrap();
+    assert_eq!(buffer.scan_spans(0, i64::MAX).await.len(), 2);
+    red.recv().await.expect("the retried request's RED batch");
+    assert!(red.try_recv().is_err(), "rejected attempts produced no RED");
+}
+
+/// RED counts the pre-sampling population: a trace the sampler drops is still
+/// counted, and it needs a free slot like any other request.
+#[tokio::test]
+async fn test_sampled_out_trace_still_contributes_red() {
+    let dir = tempdir().unwrap();
+    let sampling = parqtel_core::TailSamplingConfig {
+        keep_errors: false,
+        sampling_ratio: 0.0,
+        ..Default::default()
+    };
+    let (svc, mut red, buffer) = red_service(dir.path(), 1, sampling);
+
+    svc.ingest_spans(vec![test_span(1)]).await.unwrap();
+    assert!(buffer.scan_spans(0, i64::MAX).await.is_empty());
+    assert_eq!(wal_bytes(dir.path(), "traces"), 0);
+    assert!(!red
+        .recv()
+        .await
+        .expect("RED from a sampled-out trace")
+        .is_empty());
+}
+
+/// After shutdown the RED consumer is gone; trace ingest stays available.
+#[tokio::test]
+async fn test_closed_red_consumer_does_not_fail_ingest() {
+    let dir = tempdir().unwrap();
+    let (svc, red, buffer) = red_service(dir.path(), 1, Default::default());
+    drop(red);
+    svc.ingest_spans(vec![test_span(1)]).await.unwrap();
+    assert_eq!(buffer.scan_spans(0, i64::MAX).await.len(), 1);
+}

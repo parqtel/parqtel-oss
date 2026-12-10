@@ -254,7 +254,10 @@ impl TraceService for OtlpGrpcService {
             }
             Err(e) => {
                 warn!("gRPC trace export rejected: {e}");
-                Err(Status::invalid_argument(e.to_string()))
+                Err(match e {
+                    parqtel_core::Error::Overloaded(_) => Status::unavailable(e.to_string()),
+                    _ => Status::invalid_argument(e.to_string()),
+                })
             }
         }
     }

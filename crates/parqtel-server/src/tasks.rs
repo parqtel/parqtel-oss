@@ -432,7 +432,7 @@ pub(crate) fn spawn_index_task(
 /// series) into the ordinary metrics ingestion path.
 pub(crate) fn spawn_span_metrics_consumer(
     state: AppState,
-    mut rx: mpsc::UnboundedReceiver<Vec<parqtel_core::Metric>>,
+    mut rx: mpsc::Receiver<Vec<parqtel_core::Metric>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(metrics) = rx.recv().await {

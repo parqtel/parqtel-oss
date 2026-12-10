@@ -27,7 +27,7 @@ pub struct TraceIngestionService {
     memory_buffer: Option<MemoryBuffer>,
     /// When set, span-metrics RED derivation sends metric batches here
     /// (consumed by a task that feeds the metrics ingestion service).
-    span_metrics_tx: Option<mpsc::UnboundedSender<Vec<Metric>>>,
+    span_metrics_tx: Option<mpsc::Sender<Vec<Metric>>>,
     /// Tail-sampling policy; default (keep-all) short-circuits to zero cost.
     tail_sampling: TailSamplingConfig,
     contention: Option<Arc<ContentionMetrics>>,
@@ -90,7 +90,11 @@ impl TraceIngestionService {
     /// Enable the span-metrics RED bridge: derived metrics
     /// (`traces_service_{requests,errors,duration_ms}_total`) are sent to
     /// this channel for ingestion as normal metrics.
-    pub fn with_span_metrics(mut self, tx: mpsc::UnboundedSender<Vec<Metric>>) -> Self {
+    ///
+    /// The channel bounds the batches in flight. A slot is reserved before a
+    /// request is derived or accepted, and a full channel rejects the request
+    /// with a retryable [`Error::Overloaded`] before anything is written.
+    pub fn with_span_metrics(mut self, tx: mpsc::Sender<Vec<Metric>>) -> Self {
         self.span_metrics_tx = Some(tx);
         self
     }
@@ -175,13 +179,25 @@ impl TraceIngestionService {
         let count = spans.len() as u64;
         // Span-metrics RED bridge: derive metrics from the FULL span set
         // (BEFORE tail sampling) so RED rates stay accurate while trace
-        // storage is sampled.
-        if let Some(ref tx) = self.span_metrics_tx {
-            let derived = crate::span_metrics::derive_span_metrics(&spans);
-            if !derived.is_empty() {
-                let _ = tx.send(derived);
-            }
-        }
+        // storage is sampled. The slot is reserved first, so a saturated
+        // bridge rejects the request while it can still be retried whole; the
+        // derived batch is handed over only once the spans are accepted.
+        let red = match self.span_metrics_tx {
+            Some(ref tx) => match tx.try_reserve() {
+                Ok(permit) => {
+                    let derived = crate::span_metrics::derive_span_metrics(&spans);
+                    Some((permit, derived))
+                }
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    return Err(Error::Overloaded(
+                        "span-metrics queue is full; retry shortly".into(),
+                    ));
+                }
+                // The consumer is gone (shutdown): RED is best-effort.
+                Err(mpsc::error::TrySendError::Closed(())) => None,
+            },
+            None => None,
+        };
         // Tail sampling: decide which traces to persist.
         let (spans, dropped) = crate::tail_sampling::sample_spans(&self.tail_sampling, spans);
         if dropped > 0 {
@@ -208,6 +224,12 @@ impl TraceIngestionService {
         let mut flushed = rotator
             .push_batch(spans, wal_records, contention.as_ref())
             .await?;
+        // Accepted: only now does the reserved slot carry the derived batch.
+        if let Some((permit, derived)) = red {
+            if !derived.is_empty() {
+                permit.send(derived);
+            }
+        }
         if rotator.check_and_flush(contention.as_ref()).await? {
             flushed = true;
         }
