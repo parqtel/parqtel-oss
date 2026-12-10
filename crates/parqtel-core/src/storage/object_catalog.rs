@@ -186,41 +186,54 @@ impl ObjectCatalog {
         self
     }
 
-    /// Proves this process can publish: reads the manifest, then writes it back
-    /// unchanged under the version just read.
+    /// Proves this process can publish, without touching the manifest.
     ///
-    /// A bucket that allows reads but not writes, or one without conditional
-    /// puts, would otherwise fail on the first flush, after the node reported
-    /// itself healthy. The write changes nothing but the generation counter, so
-    /// it is safe against concurrent writers: a lost race is retried like any
-    /// other publish.
-    pub async fn check_publish(&self) -> Result<()> {
-        for attempt in 0..self.retries {
-            let (mut manifest, mode) = match self.read().await? {
-                Some((manifest, version)) => (manifest, PutMode::Update(version)),
-                None => (CatalogManifest::default(), PutMode::Create),
-            };
-            manifest.generation = manifest.generation.saturating_add(1);
-            let body = serde_json::to_vec(&manifest).map_err(Error::Serde)?;
-            let options = PutOptions {
-                mode,
-                ..Default::default()
-            };
-            match self.store.put_opts(&self.key, body.into(), options).await {
-                Ok(_) => return Ok(()),
-                Err(object_store::Error::Precondition { .. })
-                | Err(object_store::Error::AlreadyExists { .. }) => {
-                    if attempt + 1 < self.retries {
-                        tokio::time::sleep(backoff_delay(attempt)).await;
-                    }
-                }
-                Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
-            }
+    /// Writes a scratch object next to the manifest with a conditional create,
+    /// repeats the create and expects the store to refuse it, then deletes the
+    /// object. That shows write, conditional-put and delete rights before the
+    /// first flush, where a read-only credential or a store that ignores
+    /// preconditions would otherwise fail. The manifest itself is never written:
+    /// an absent manifest means "unknown" to recovery and the catalog task, and
+    /// creating an empty one here would turn that into "known and empty".
+    ///
+    /// `probe` names the scratch object, so two nodes booting together do not
+    /// collide.
+    pub async fn check_publish(&self, probe: &str) -> Result<()> {
+        let key = self
+            .key
+            .parent()
+            .unwrap_or_default()
+            .join(format!(".probe-{probe}"));
+        let create = || PutOptions {
+            mode: PutMode::Create,
+            ..Default::default()
+        };
+        let io = |e: object_store::Error| Error::Io(std::io::Error::other(e.to_string()));
+        // A leftover from a crashed boot of this node would make the first
+        // create fail for the wrong reason.
+        match self.store.delete(&key).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(io(e)),
         }
-        Err(Error::Validation(format!(
-            "catalog publish check lost {} CAS races",
-            self.retries
-        )))
+        self.store
+            .put_opts(&key, "probe".into(), create())
+            .await
+            .map_err(io)?;
+        let second = self.store.put_opts(&key, "probe".into(), create()).await;
+        let deleted = self.store.delete(&key).await;
+        match second {
+            Err(object_store::Error::AlreadyExists { .. })
+            | Err(object_store::Error::Precondition { .. }) => {}
+            Ok(_) => {
+                return Err(Error::Validation(
+                    "the object store ignored a conditional create; the catalog needs \
+                     compare-and-swap writes"
+                        .into(),
+                ))
+            }
+            Err(e) => return Err(io(e)),
+        }
+        deleted.map_err(io)
     }
 
     /// Reads the current manifest and its CAS version.
@@ -580,26 +593,40 @@ mod tests {
         );
     }
 
+    /// The probe must never create or change the manifest: an absent one means
+    /// "unknown", and an empty one written here would mean "known and empty".
     #[tokio::test]
-    async fn publish_check_writes_without_changing_the_blocks() {
+    async fn publish_check_leaves_the_manifest_alone() {
         let store = Arc::new(object_store::memory::InMemory::new());
-        let catalog = ObjectCatalog::new(store, "p");
-        // An absent manifest is created.
-        catalog.check_publish().await.unwrap();
-        let (first, _) = catalog.read().await.unwrap().unwrap();
-        assert!(first.blocks.is_empty());
+        let catalog = ObjectCatalog::new(store.clone(), "p");
+        catalog.check_publish("node-a").await.unwrap();
+        assert!(
+            catalog.read().await.unwrap().is_none(),
+            "an absent manifest stays absent"
+        );
 
         let mut kept = block("a.parquet", 1);
         kept.writer = Some("node-a".into());
         catalog
-            .add_blocks(vec![kept.clone()], Some("node-a".into()))
+            .add_blocks(vec![kept], Some("node-a".into()))
             .await
             .unwrap();
         let (before, _) = catalog.read().await.unwrap().unwrap();
-        catalog.check_publish().await.unwrap();
+        catalog.check_publish("node-a").await.unwrap();
         let (after, _) = catalog.read().await.unwrap().unwrap();
-        assert_eq!(after.blocks, before.blocks);
-        assert!(after.generation > before.generation);
+        assert_eq!(
+            after, before,
+            "an existing manifest is byte-for-byte unchanged"
+        );
+
+        // The scratch object is gone.
+        use futures::TryStreamExt as _;
+        let left: Vec<_> = store.list(None).try_collect().await.unwrap();
+        assert!(
+            left.iter()
+                .all(|meta| !meta.location.to_string().contains(".probe-")),
+            "{left:?}"
+        );
     }
 
     /// A store that refuses writes must fail the check, so a read-only bucket
@@ -609,7 +636,7 @@ mod tests {
         let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let denied = Arc::new(DeniedStore { inner });
         let catalog = ObjectCatalog::new(denied, "p");
-        let error = catalog.check_publish().await.unwrap_err();
+        let error = catalog.check_publish("node-a").await.unwrap_err();
         assert!(error.to_string().contains("denied"), "{error}");
     }
 

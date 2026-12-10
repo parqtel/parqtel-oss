@@ -141,7 +141,8 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(catalog.check_publish())
+            tokio::runtime::Handle::current()
+                .block_on(catalog.check_publish(&config.server.resolved_node_id()))
         })
         .map_err(|e| anyhow::anyhow!("object store publish check failed: {e}"))
     })?;
