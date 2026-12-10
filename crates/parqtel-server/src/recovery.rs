@@ -565,57 +565,71 @@ pub(crate) async fn replay_all_wals(
     indexed: &DurableSpans,
 ) -> anyhow::Result<Vec<(&'static str, WalReplayOutcome)>> {
     let mut out = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
 
+    // Each signal replays on its own so one corrupt WAL cannot cost the other
+    // two their recovery. The failing signal keeps its WAL and its checkpoint
+    // untouched, and startup still reports the failure after the healthy
+    // signals are durable.
     if config.ingest.wal_enabled {
         let started = std::time::Instant::now();
-        let (records, skipped, truncated) = replay_metrics(
+        match replay_metrics(
             &config.storage.data_dir,
             metrics,
             config.storage.max_rows_per_block,
             &indexed.metrics,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("metrics WAL replay failed: {e}"))?;
-        out.push((
-            "metrics",
-            finish_replay("metrics", started, records, skipped, truncated),
-        ));
+        {
+            Ok((records, skipped, truncated)) => out.push((
+                "metrics",
+                finish_replay("metrics", started, records, skipped, truncated),
+            )),
+            Err(e) => failures.push(format!("metrics WAL replay failed: {e}")),
+        }
     }
 
     if config.ingest.log_wal_enabled {
         let started = std::time::Instant::now();
-        let (records, skipped, truncated) = replay_logs(
+        match replay_logs(
             &config.logs.data_dir,
             logs,
             config.logs.max_rows_per_block,
             &indexed.logs,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("logs WAL replay failed: {e}"))?;
-        out.push((
-            "logs",
-            finish_replay("logs", started, records, skipped, truncated),
-        ));
+        {
+            Ok((records, skipped, truncated)) => out.push((
+                "logs",
+                finish_replay("logs", started, records, skipped, truncated),
+            )),
+            Err(e) => failures.push(format!("logs WAL replay failed: {e}")),
+        }
     }
 
     if config.ingest.wal_enabled {
         let started = std::time::Instant::now();
         // Trace blocks share the metrics data dir (TraceWriter is built from
         // config.storage), so the trace WAL lives there too.
-        let (records, skipped, truncated) = replay_traces(
+        match replay_traces(
             &config.storage.data_dir,
             traces,
             config.storage.max_rows_per_block,
             &indexed.traces,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("traces WAL replay failed: {e}"))?;
-        out.push((
-            "traces",
-            finish_replay("traces", started, records, skipped, truncated),
-        ));
+        {
+            Ok((records, skipped, truncated)) => out.push((
+                "traces",
+                finish_replay("traces", started, records, skipped, truncated),
+            )),
+            Err(e) => failures.push(format!("traces WAL replay failed: {e}")),
+        }
     }
 
+    if !failures.is_empty() {
+        anyhow::bail!("{}", failures.join("; "));
+    }
     Ok(out)
 }
 
@@ -1502,6 +1516,186 @@ mod tests {
         assert_eq!(
             logs_outcome.records, 0,
             "a restart with no new writes replays nothing"
+        );
+    }
+
+    /// Restart with a WAL whose every frame is already durable on disk: the
+    /// sidecar knows all of them, but the commit still reads START. Replay has
+    /// nothing to write, so only the startup advance can move the checkpoint.
+    /// It must reach the WAL end, or the next restart rereads the whole WAL.
+    /// One frame per signal, the named signal's newest segment corrupted, then
+    /// the production recovery entry twice. Returns what each start saw.
+    struct ThreeSignals {
+        /// Held so the fixture outlives the helper.
+        _dir: tempfile::TempDir,
+        outcome: anyhow::Result<Vec<(&'static str, WalReplayOutcome)>>,
+        second: anyhow::Result<Vec<(&'static str, WalReplayOutcome)>>,
+        blocks: [usize; 3],
+        blocks_after_second: [usize; 3],
+        commits: [u64; 3],
+        segment: std::path::PathBuf,
+        corrupt_bytes: Vec<u8>,
+    }
+
+    async fn recover_three_signals(corrupt: &str) -> ThreeSignals {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.data_dir = dir.path().join("metric-blocks");
+        config.logs.data_dir = dir.path().join("log-blocks");
+        config.ingest.wal_enabled = true;
+        config.ingest.log_wal_enabled = true;
+
+        let metric = |name: &str, ts: i64| Metric {
+            name: name.into(),
+            data_points: vec![DataPoint {
+                timestamp_ns: ts,
+                value: MetricValue::Double(1.0),
+                labels: labels("pod"),
+            }],
+            ..Default::default()
+        };
+        write_wal(&config.storage.data_dir, "metrics", &[metric("a", 10)]);
+        write_wal(
+            &config.logs.data_dir,
+            "logs",
+            &[test_log(10, labels("a"), labels("r"))],
+        );
+        write_wal(
+            &config.storage.data_dir,
+            "traces",
+            &[test_span(10, labels("a"), labels("e"), labels("r"))],
+        );
+
+        // A complete frame with a flipped byte is corruption, not a torn tail.
+        let data_dir = if corrupt == "logs" {
+            config.logs.data_dir.clone()
+        } else {
+            config.storage.data_dir.clone()
+        };
+        let wal_dir = parqtel_core::wal::signal_dir(&data_dir, corrupt);
+        let (seq, _) = *parqtel_core::wal::segment_lengths(&wal_dir)
+            .unwrap()
+            .last()
+            .unwrap();
+        let segment = parqtel_core::wal::segment_path(&wal_dir, seq).unwrap();
+        let mut bytes = std::fs::read(&segment).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&segment, &bytes).unwrap();
+        let corrupt_bytes = std::fs::read(&segment).unwrap();
+
+        // Every signal needs a live index task: a receipt nobody answers is a
+        // timeout, not a success. Each index keeps its own sidecar.
+        let (log_tx, log_index) = real_log_index(&dir.path().join("log-index"));
+        let logs = LogIngestionService::new(config.logs.clone(), log_tx);
+        let (metric_tx, metric_index) = real_log_index(&dir.path().join("metric-index"));
+        let metrics = IngestionService::new(config.storage.clone(), metric_tx);
+        let (trace_tx, trace_index) = real_log_index(&dir.path().join("trace-index"));
+        let traces = TraceIngestionService::new(config.storage.clone(), trace_tx);
+
+        let outcome = recover_wal(
+            parqtel_core::config::NodeRole::All,
+            &config,
+            &RecoveryTargets {
+                metrics_index: &metric_index,
+                trace_index: &trace_index,
+                log_index: &log_index,
+                metrics: &metrics,
+                logs: &logs,
+                traces: &traces,
+            },
+        )
+        .await;
+        let blocks = [
+            metric_index.read().await.total_blocks(),
+            log_index.read().await.total_blocks(),
+            trace_index.read().await.total_blocks(),
+        ];
+        let commits = [
+            parqtel_core::wal::read_commit(&config.storage.data_dir, "metrics").0,
+            parqtel_core::wal::read_commit(&config.logs.data_dir, "logs").0,
+            parqtel_core::wal::read_commit(&config.storage.data_dir, "traces").0,
+        ];
+
+        // A second start with the corruption still in place adds nothing.
+        let second = recover_wal(
+            parqtel_core::config::NodeRole::All,
+            &config,
+            &RecoveryTargets {
+                metrics_index: &metric_index,
+                trace_index: &trace_index,
+                log_index: &log_index,
+                metrics: &metrics,
+                logs: &logs,
+                traces: &traces,
+            },
+        )
+        .await;
+        let blocks_after_second = [
+            metric_index.read().await.total_blocks(),
+            log_index.read().await.total_blocks(),
+            trace_index.read().await.total_blocks(),
+        ];
+
+        ThreeSignals {
+            _dir: dir,
+            outcome,
+            second,
+            blocks,
+            blocks_after_second,
+            commits,
+            segment,
+            corrupt_bytes,
+        }
+    }
+
+    /// A corrupt first signal must not cost the later two their recovery. The
+    /// failing signal keeps every byte of its WAL and its old checkpoint, so an
+    /// operator can reconcile it, and startup still reports the failure.
+    #[tokio::test]
+    async fn a_corrupt_metrics_wal_leaves_logs_and_traces_recovered() {
+        let run = recover_three_signals("metrics").await;
+        let message = run.outcome.unwrap_err().to_string();
+        assert!(
+            message.contains("metrics WAL replay failed"),
+            "the failure names the signal, got: {message}"
+        );
+        assert_eq!(
+            std::fs::read(&run.segment).unwrap(),
+            run.corrupt_bytes,
+            "a failed replay must not rewrite or trim the corrupt segment"
+        );
+        assert_eq!(run.commits[0], 0, "the corrupt signal keeps its checkpoint");
+        assert_eq!(run.blocks[1], 1, "logs recovered");
+        assert_eq!(run.blocks[2], 1, "traces recovered");
+        assert!(run.commits[1] > 0, "the log checkpoint advances");
+        assert!(run.commits[2] > 0, "the trace checkpoint advances");
+        assert!(run.second.is_err(), "the corruption still fails startup");
+        assert_eq!(
+            run.blocks_after_second, run.blocks,
+            "no block is written twice"
+        );
+    }
+
+    /// A corrupt middle signal must not undo the earlier one or stop the later
+    /// one: the recovered signals are durable before the failure is reported.
+    #[tokio::test]
+    async fn a_corrupt_log_wal_still_leaves_metrics_and_traces_recovered() {
+        let run = recover_three_signals("logs").await;
+        let message = run.outcome.unwrap_err().to_string();
+        assert!(
+            message.contains("logs WAL replay failed"),
+            "the failure names the signal, got: {message}"
+        );
+        assert_eq!(run.blocks[0], 1, "metrics recovered before the failure");
+        assert!(run.commits[0] > 0, "the metric checkpoint advances");
+        assert_eq!(run.commits[1], 0, "the corrupt signal keeps its checkpoint");
+        assert_eq!(run.blocks[2], 1, "traces recovered after the failure");
+        assert!(run.commits[2] > 0, "the trace checkpoint advances");
+        assert!(run.second.is_err(), "the corruption still fails startup");
+        assert_eq!(
+            run.blocks_after_second, run.blocks,
+            "no block is written twice"
         );
     }
 
