@@ -57,6 +57,14 @@ pub struct BlockRotator {
     pub(super) flush_tx: std::sync::Mutex<Option<mpsc::Sender<FlushJob>>>,
     /// Handle to the worker, awaited on shutdown so nothing is left in flight.
     pub(super) worker: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Capacity for flush jobs that are sealed, encoding, or awaiting a receipt.
+    ///
+    /// One bound, taken **before** a shard is swapped and released only once the
+    /// job's index receipt lands. Counting the seal, the encode and the receipt
+    /// against the same limit is what keeps held rows bounded: bounding the queue
+    /// and the encodes separately allowed `max_inflight_flushes` queued on top of
+    /// `max_inflight_flushes` encoding, and the inline fallback escaped both.
+    pub(super) flush_permits: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// Buffer to drain once a flush is **durable**.
     ///
     /// The rotator owns this rather than the service because with a background
@@ -116,6 +124,7 @@ impl BlockRotator {
             flush_lock: tokio::sync::Mutex::new(()),
             flush_tx: std::sync::Mutex::new(None),
             worker: std::sync::Mutex::new(None),
+            flush_permits: std::sync::Mutex::new(None),
             buffer: std::sync::Mutex::new(None),
             buffered: AtomicUsize::new(0),
             max_duration_ms: config.block_duration_secs.saturating_mul(1000),
@@ -194,12 +203,15 @@ impl BlockRotator {
         // Shared with the workers so a *completed* background flush is what
         // resets the rotation clock; the field cannot be reassigned via `&self`.
         let last_flush = Arc::clone(&self.last_flush_unix_ms);
-        let permits = Arc::new(tokio::sync::Semaphore::new(max_in_flight));
+        // The limit is published here rather than kept inside the worker: the
+        // flush path reserves capacity before it swaps a shard, and the job
+        // carries its permit until the receipt lands.
+        *self.flush_permits.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::new(tokio::sync::Semaphore::new(max_in_flight)));
 
         let handle = tokio::spawn(async move {
-            // One task **per job**, bounded by the semaphore, rather than a
-            // sequential loop: a single loop would encode one block at a time,
-            // which is exactly the serialisation the worker exists to remove.
+            // One task **per job**. The job's own permit bounds how many run, so a
+            // single loop would only add serialisation.
             let mut inflight = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
@@ -214,29 +226,22 @@ impl BlockRotator {
                         let wal = wal.clone();
                         let metadata_tx = metadata_tx.clone();
                         let buffer = buffer.clone();
-                        let permits = Arc::clone(&permits);
                         let last_flush = Arc::clone(&last_flush);
                         inflight.spawn(async move {
-                            // Bound the encodes themselves; the channel bound
-                            // only limits how many are queued.
-                            if let Ok(_permit) =
-                                Arc::clone(&permits).acquire_owned().await
+                            let rows = job.row_count;
+                            if let Err(e) =
+                                run_flush_job(job, &metadata_tx, wal.as_ref(), &buffer).await
                             {
-                                let rows = job.row_count;
-                                if let Err(e) =
-                                    run_flush_job(job, &metadata_tx, wal.as_ref(), &buffer).await
-                                {
-                                    // The rows are still in the WAL, so an
-                                    // encode failure is recoverable rather than
-                                    // data loss. Log loudly and keep going.
-                                    tracing::error!(
-                                        signal = "metrics",
-                                        rows,
-                                        "background flush failed: {e}"
-                                    );
-                                }
-                                last_flush.store(unix_millis(), Ordering::Relaxed);
+                                // The rows are still in the WAL, so an encode
+                                // failure is recoverable rather than data loss.
+                                // Log loudly and keep going.
+                                tracing::error!(
+                                    signal = "metrics",
+                                    rows,
+                                    "background flush failed: {e}"
+                                );
                             }
+                            last_flush.store(unix_millis(), Ordering::Relaxed);
                         });
                     }
                 }
@@ -466,6 +471,23 @@ impl BlockRotator {
 
     /// Flush body, with the flush lock already held.
     async fn flush_locked(&self, contention: Option<Arc<ContentionMetrics>>) -> Result<()> {
+        // Capacity is reserved here, before a single shard is swapped: a count
+        // that is only checked after the rows have left the writers would let the
+        // sealed jobs pile up unbounded. Waiting is the backpressure — the caller
+        // has not been acknowledged yet, because its rows are only logged after
+        // this returns.
+        // Cloned out of the mutex first: the guard is not `Send`, and awaiting
+        // while it is alive would make this future unspawnable.
+        let permits = self
+            .flush_permits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let permit = match permits {
+            // A closed semaphore is unreachable: this rotator owns it for life.
+            Some(permits) => permits.acquire_owned().await.ok(),
+            None => None,
+        };
         let mut writers = Vec::with_capacity(self.shards.len());
         let mut sealed = vec![0u64; self.shards.len()];
         let mut row_count = 0usize;
@@ -532,6 +554,7 @@ impl BlockRotator {
             covered,
             row_count,
             contention,
+            permit,
         };
 
         // Clone the sender out and drop the guard before any await: holding a
@@ -551,16 +574,13 @@ impl BlockRotator {
             return run_flush_job(job, &self.metadata_tx, self.wal.as_ref(), &buffer).await;
         };
 
-        match tx.try_send(job) {
-            // Queued: the caller is acknowledged now. The rows are already in the
-            // WAL, so nothing is lost if this process dies before the encode
-            // lands.
+        // This job holds a permit, so at most `max_inflight_flushes - 1` others
+        // exist and a channel of that capacity always has room. Waiting is still
+        // the right shape: it cannot spin, and it keeps the queue a queue rather
+        // than a second, larger bound.
+        match tx.send(job).await {
             Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(job)) => {
-                tracing::warn!("flush queue full; encoding inline (backpressure)");
-                run_flush_job(job, &self.metadata_tx, self.wal.as_ref(), &buffer).await
-            }
-            Err(mpsc::error::TrySendError::Closed(job)) => {
+            Err(mpsc::error::SendError(job)) => {
                 // Worker gone (shutdown). Encode inline rather than drop.
                 tracing::warn!("flush worker is gone; encoding inline");
                 run_flush_job(job, &self.metadata_tx, self.wal.as_ref(), &buffer).await

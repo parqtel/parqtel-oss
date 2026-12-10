@@ -333,3 +333,105 @@ async fn test_log_rotator_flush() {
     let meta = rx.recv().await.unwrap().meta;
     assert_eq!(meta.row_count, 1);
 }
+
+/// Capacity is reserved before a shard is swapped, so a stalled index holds the
+/// limit instead of the flush escaping it: the next request waits before its
+/// rows reach the WAL, and no second encode starts beside the first.
+#[tokio::test]
+async fn test_a_stalled_index_bounds_flushes_and_delays_the_next_request() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let config = BlockConfig {
+        data_dir: data_dir.clone(),
+        max_rows_per_block: 4,
+        block_duration_secs: 3600,
+        ..Default::default()
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel::<PendingIndex>();
+    let (index_tx, index_rx) = mpsc::unbounded_channel::<PendingIndex>();
+    let index_task = spawn_index_task(index_rx);
+    let wal = WalWriter::open_with_segment_limit(
+        &data_dir,
+        "metrics",
+        WalSyncMode::Always,
+        Duration::from_millis(0),
+        64 * 1024 * 1024,
+    )
+    .unwrap();
+    let svc = IngestionService::with_shards(config, tx, 1, Some(wal));
+    svc.start_flush_worker(1);
+
+    // The first push fills the cap; the second crosses it and queues one job.
+    svc.ingest_metrics(vec![
+        metric_named("a0", 1),
+        metric_named("a1", 2),
+        metric_named("a2", 3),
+        metric_named("a3", 4),
+    ])
+    .await
+    .unwrap();
+    svc.ingest_metrics(vec![
+        metric_named("b0", 5),
+        metric_named("b1", 6),
+        metric_named("b2", 7),
+        metric_named("b3", 8),
+    ])
+    .await
+    .unwrap();
+
+    let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.meta.row_count, 4);
+    let rows_in_wal = || {
+        let mut n = 0;
+        parqtel_core::wal::replay::<parqtel_core::models::Metric, _>(
+            &data_dir,
+            "metrics",
+            WalPosition::START,
+            |_| n += 1,
+        )
+        .unwrap();
+        n
+    };
+    assert_eq!(rows_in_wal(), 8, "the queued job's rows are in the WAL");
+    assert_eq!(block_file_count(&data_dir), 1);
+
+    // The third push cannot proceed: one permit is held by the stalled job.
+    let blocked = svc.ingest_metrics(vec![
+        metric_named("c0", 9),
+        metric_named("c1", 10),
+        metric_named("c2", 11),
+        metric_named("c3", 12),
+    ]);
+    tokio::pin!(blocked);
+    std::future::poll_fn(|cx| {
+        use std::future::Future as _;
+        assert!(blocked.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    assert_eq!(
+        rows_in_wal(),
+        8,
+        "a request waiting for capacity must not add WAL rows"
+    );
+    assert_eq!(block_file_count(&data_dir), 1);
+
+    index_tx.send(first).unwrap();
+    let forward = tokio::spawn(async move {
+        while let Some(pending) = rx.recv().await {
+            index_tx.send(pending).unwrap();
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), blocked)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows_in_wal(), 12, "the delayed request is admitted whole");
+    svc.shutdown().await.unwrap();
+    assert_eq!(block_file_count(&data_dir), 3);
+    forward.abort();
+    index_task.abort();
+}

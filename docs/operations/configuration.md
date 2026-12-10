@@ -383,7 +383,7 @@ default 2). `parqtel compact` runs the same passes offline.
 | `wal_sync_mode` | String | `"interval"` | `none` (process-crash safe only), `interval`, or `always`. |
 | `wal_sync_interval_ms` | Integer | `1000` | fsync period in `interval` mode. |
 | `wal_max_segment_bytes` | Integer | `67108864` | WAL segment roll size. |
-| `max_inflight_flushes` | Integer | `4` | Concurrent block encodes and queue depth. Full queue encodes inline. |
+| `max_inflight_flushes` | Integer | `4` | Blocks sealed, encoding or awaiting their index receipt. Reached capacity delays the request before it is acknowledged. |
 | `rotator_shards` | Integer | `4` | Metrics writer shards. Clamped to 1–256; shards are merged into one block. |
 | `label_interner_capacity` | Integer | `1048576` | Distinct label sets interned. Set to at least twice the active series count. |
 | `buffer_max_points` | Integer | `5000000` | Maximum buffered rows across signals; `0` disables. |

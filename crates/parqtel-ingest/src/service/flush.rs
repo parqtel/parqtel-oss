@@ -94,6 +94,9 @@ pub(super) struct FlushJob {
     pub(super) covered: WalPosition,
     pub(super) row_count: usize,
     pub(super) contention: Option<Arc<ContentionMetrics>>,
+    /// Capacity reserved before the shards were swapped, held until this job's
+    /// index receipt lands. Dropping it is what admits the next flush.
+    pub(super) permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// Encodes a job into a block and publishes it, in the order the WAL contract
@@ -152,6 +155,9 @@ async fn encode_publish_commit(
         covered,
         row_count,
         contention,
+        // Named to keep it alive for the whole job: the receipt at the end of
+        // this function is what releases the capacity.
+        permit: _permit,
     } = job;
 
     let started = std::time::Instant::now();
