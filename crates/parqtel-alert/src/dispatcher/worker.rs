@@ -115,11 +115,23 @@ pub async fn deliver_with_retry(
     Ok(())
 }
 
+type Delivery = (ResolvedRoute, NotificationBatch);
+
+/// The outcome of asking a receiver's queue for a slot, without waiting.
+pub enum Reservation {
+    /// A slot is held; sending into it cannot fail or wait.
+    Ready(mpsc::OwnedPermit<Delivery>),
+    /// The queue is full. The batch must stay pending and be offered again.
+    Full,
+    /// No worker exists for the receiver, or it has stopped. The batch can
+    /// never be delivered, so it is reported and dropped rather than retried.
+    Unavailable,
+}
+
 /// Per-receiver bounded delivery queues backed by isolated worker tasks.
 #[derive(Debug)]
 pub struct DeliveryQueue {
-    senders: HashMap<String, mpsc::Sender<(ResolvedRoute, NotificationBatch)>>,
-    metrics: Arc<RoutingMetrics>,
+    senders: HashMap<String, mpsc::Sender<Delivery>>,
     ledger: Arc<DeliveryLedger>,
 }
 
@@ -136,7 +148,7 @@ impl DeliveryQueue {
         let mut senders = HashMap::with_capacity(notifiers.len());
 
         for (receiver, receiver_notifiers) in notifiers {
-            let (tx, mut rx) = mpsc::channel::<(ResolvedRoute, NotificationBatch)>(cap);
+            let (tx, mut rx) = mpsc::channel::<Delivery>(cap);
             let policy_clone = policy.clone();
             let metrics_clone = Arc::clone(&metrics);
             let ledger_clone = Arc::clone(&ledger);
@@ -190,11 +202,7 @@ impl DeliveryQueue {
             senders.insert(receiver, tx);
         }
 
-        Self {
-            senders,
-            metrics,
-            ledger,
-        }
+        Self { senders, ledger }
     }
 
     pub fn with_ledger(mut self, ledger: DeliveryLedger) -> Self {
@@ -202,26 +210,19 @@ impl DeliveryQueue {
         self
     }
 
-    /// Enqueue a batch onto the target receiver's worker without blocking other receivers.
-    pub async fn enqueue(&self, route: ResolvedRoute, batch: NotificationBatch) {
-        let Some(tx) = self.senders.get(&route.receiver) else {
-            tracing::warn!(receiver = %route.receiver, "no delivery worker registered for receiver");
-            return;
+    /// Reserves a slot on `receiver`'s queue without waiting.
+    ///
+    /// The caller marks a batch notified only once it holds a slot, so a full
+    /// queue delays that receiver's batch and nobody else's. Waiting here would
+    /// stall the shared dispatcher tick behind the slowest receiver.
+    pub fn reserve(&self, receiver: &str) -> Reservation {
+        let Some(tx) = self.senders.get(receiver) else {
+            return Reservation::Unavailable;
         };
-
-        // Brief backpressure instead of silently dropping a paging batch. A
-        // receiver that stays full for a second is reported and the metric
-        // counts the loss.
-        match tokio::time::timeout(Duration::from_secs(1), tx.send((route, batch))).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                self.metrics.inc_dropped_notification();
-                tracing::warn!(error = %err, "notification worker closed");
-            }
-            Err(_) => {
-                self.metrics.inc_dropped_notification();
-                tracing::warn!("notification queue stayed full for 1s; batch dropped");
-            }
+        match tx.clone().try_reserve_owned() {
+            Ok(permit) => Reservation::Ready(permit),
+            Err(mpsc::error::TrySendError::Full(_)) => Reservation::Full,
+            Err(mpsc::error::TrySendError::Closed(_)) => Reservation::Unavailable,
         }
     }
 }
@@ -457,21 +458,8 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
-    async fn test_delivery_queue_unknown_receiver_and_empty_notifier_list() {
-        let metrics = Arc::new(RoutingMetrics::new());
-        let mut map = HashMap::new();
-        // Receiver with no notifiers: the worker exits as soon as the queue closes.
-        map.insert("empty".to_string(), Vec::new());
-        let queue = DeliveryQueue::new(
-            map,
-            RetryPolicy::default(),
-            Arc::clone(&metrics),
-            Arc::new(DeliveryLedger::in_memory()),
-            1,
-        );
-
-        let route = |receiver: &str| ResolvedRoute {
+    fn route_to(receiver: &str) -> ResolvedRoute {
+        ResolvedRoute {
             route_path_id: "root".to_string(),
             receiver: receiver.to_string(),
             group_by: vec![],
@@ -479,83 +467,93 @@ mod tests {
             group_wait: Duration::from_secs(0),
             group_interval: Duration::from_secs(0),
             repeat_interval: Duration::from_secs(60),
-        };
-
-        // Unknown receiver -> warn + drop.
-        queue.enqueue(route("nope"), sample_firing_batch()).await;
-
-        // The lone capacity-1 slot is taken by the worker immediately (it has no
-        // notifiers), so this send is either queued or dropped, never panicking.
-        queue.enqueue(route("empty"), sample_firing_batch()).await;
-
-        // A non-zero capacity clamps to at least one slot, so `new(.., 0)` is legal.
-        let zero = DeliveryQueue::new(
-            HashMap::new(),
-            RetryPolicy::default(),
-            metrics,
-            Arc::new(DeliveryLedger::in_memory()),
-            0,
-        );
-        zero.enqueue(route("nope"), sample_firing_batch()).await;
+        }
     }
 
-    #[tokio::test]
-    async fn test_delivery_queue_drops_batch_when_channel_is_full() {
-        // A notifier whose send() blocks forever keeps the worker busy, so the
-        // bounded channel stays full and try_send fails.
-        struct BlockingNotifier;
-        #[async_trait::async_trait]
-        impl Notifier for BlockingNotifier {
-            fn name(&self) -> &str {
-                "blocked"
-            }
-            fn channel_type(&self) -> &'static str {
-                "webhook"
-            }
-            fn send_resolved(&self) -> bool {
-                true
-            }
-            async fn send(&self, _batch: &NotificationBatch) -> Result<(), NotificationError> {
-                std::future::pending::<()>().await;
-                Ok(())
-            }
+    /// A notifier whose `send` never returns keeps its worker busy, so the
+    /// bounded queue behind it fills and stays full.
+    struct BlockingNotifier;
+    #[async_trait::async_trait]
+    impl Notifier for BlockingNotifier {
+        fn name(&self) -> &str {
+            "blocked"
         }
+        fn channel_type(&self) -> &'static str {
+            "webhook"
+        }
+        fn send_resolved(&self) -> bool {
+            true
+        }
+        async fn send(&self, _batch: &NotificationBatch) -> Result<(), NotificationError> {
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+    }
 
+    fn queue_for(
+        receivers: Vec<(&str, Arc<dyn Notifier>)>,
+        capacity: usize,
+    ) -> (DeliveryQueue, Arc<RoutingMetrics>) {
         let metrics = Arc::new(RoutingMetrics::new());
-        let mut map = HashMap::new();
-        map.insert(
-            "blocked".to_string(),
-            vec![Arc::new(BlockingNotifier) as Arc<dyn Notifier>],
-        );
+        let map = receivers
+            .into_iter()
+            .map(|(name, notifier)| (name.to_string(), vec![notifier]))
+            .collect();
         let queue = DeliveryQueue::new(
             map,
             RetryPolicy::default(),
             Arc::clone(&metrics),
             Arc::new(DeliveryLedger::in_memory()),
-            1,
+            capacity,
         );
-        let route = ResolvedRoute {
-            route_path_id: "root".to_string(),
-            receiver: "blocked".to_string(),
-            group_by: vec![],
-            disable_grouping: false,
-            group_wait: Duration::from_secs(0),
-            group_interval: Duration::from_secs(0),
-            repeat_interval: Duration::from_secs(60),
-        };
+        (queue, metrics)
+    }
 
-        queue.enqueue(route.clone(), sample_firing_batch()).await;
-        // Let the worker pick up the first batch before filling the channel.
+    /// The slot a test expects to be free.
+    fn ready(reservation: Reservation) -> mpsc::OwnedPermit<Delivery> {
+        match reservation {
+            Reservation::Ready(permit) => permit,
+            Reservation::Full => unreachable!("queue unexpectedly full"),
+            Reservation::Unavailable => unreachable!("receiver unexpectedly unavailable"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reserve_reports_unknown_and_stopped_receivers_as_unavailable() {
+        let (queue, _) = queue_for(vec![], 1);
+        assert!(matches!(queue.reserve("nope"), Reservation::Unavailable));
+
+        // A worker whose queue closed cannot take a batch either.
+        let mut map = HashMap::new();
+        map.insert("empty".to_string(), Vec::<Arc<dyn Notifier>>::new());
+        let queue = DeliveryQueue::new(
+            map,
+            RetryPolicy::default(),
+            Arc::new(RoutingMetrics::new()),
+            Arc::new(DeliveryLedger::in_memory()),
+            0, // clamps to one slot
+        );
+        assert!(matches!(queue.reserve("empty"), Reservation::Ready(_)));
+    }
+
+    #[tokio::test]
+    async fn test_reserve_does_not_wait_when_the_queue_is_full() {
+        let (queue, _) = queue_for(vec![("blocked", Arc::new(BlockingNotifier))], 1);
+
+        // First batch is picked up by the worker, which then blocks in send().
+        let permit = ready(queue.reserve("blocked"));
+        permit.send((route_to("blocked"), sample_firing_batch()));
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
-        queue.enqueue(route.clone(), sample_firing_batch()).await;
-        // Third enqueue cannot fit: capacity 1 already holds the second batch.
-        queue.enqueue(route, sample_firing_batch()).await;
-        assert_eq!(
-            metrics.get_notification_count("blocked", "webhook", "success"),
-            0
-        );
+        // The second fills the single slot.
+        let permit = ready(queue.reserve("blocked"));
+        permit.send((route_to("blocked"), sample_firing_batch()));
+
+        // Full now: the answer is immediate, not a wait.
+        let started = tokio::time::Instant::now();
+        assert!(matches!(queue.reserve("blocked"), Reservation::Full));
+        assert!(started.elapsed() < Duration::from_millis(50));
     }
 
     /// `handle_seq` replies with the configured `Retry-After` header, or none.
@@ -669,16 +667,8 @@ mod tests {
             Arc::new(DeliveryLedger::in_memory()),
             8,
         );
-        let route = ResolvedRoute {
-            route_path_id: "root".to_string(),
-            receiver: "ops".to_string(),
-            group_by: vec![],
-            disable_grouping: false,
-            group_wait: Duration::from_secs(0),
-            group_interval: Duration::from_secs(0),
-            repeat_interval: Duration::from_secs(60),
-        };
-        queue.enqueue(route, sample_firing_batch()).await;
+        let permit = ready(queue.reserve("ops"));
+        permit.send((route_to("ops"), sample_firing_batch()));
 
         for _ in 0..50 {
             if calls.load(Ordering::SeqCst) == 1 {

@@ -294,6 +294,24 @@ impl GroupManager {
     /// Collect all batches whose timers (`group_wait`, `group_interval`, `repeat_interval`)
     /// have elapsed at `now`, and garbage-collect expired resolved groups.
     pub fn collect_due_batches(&mut self, now: Instant) -> Vec<(ResolvedRoute, NotificationBatch)> {
+        self.collect_due_batches_with(now, |_| Some(()))
+            .into_iter()
+            .map(|(route, batch, ())| (route, batch))
+            .collect()
+    }
+
+    /// As [`Self::collect_due_batches`], but a due group is notified only if
+    /// `admit` returns a value for its route, typically a reserved delivery slot.
+    ///
+    /// A group `admit` refuses is left exactly as it was: still dirty, still due,
+    /// `last_notified` unchanged, phase unchanged. The next call asks again. That
+    /// is what keeps a batch the receiver's queue could not take from being
+    /// counted as sent.
+    pub fn collect_due_batches_with<P>(
+        &mut self,
+        now: Instant,
+        mut admit: impl FnMut(&ResolvedRoute) -> Option<P>,
+    ) -> Vec<(ResolvedRoute, NotificationBatch, P)> {
         let mut due = Vec::new();
         let mut keys: Vec<GroupKey> = self.groups.keys().cloned().collect();
         keys.sort_by(|a, b| {
@@ -307,57 +325,50 @@ impl GroupManager {
                 continue;
             };
 
+            let elapsed = |group: &AlertGroup, interval: Duration| {
+                group.last_notified.is_none_or(|t| now >= t + interval)
+            };
+            let reason = match group.phase {
+                GroupPhase::WaitingInitial => {
+                    (now >= group.created_at + group.route.group_wait).then_some("initial")
+                }
+                GroupPhase::Active if group.dirty => {
+                    elapsed(group, group.route.group_interval).then_some("update")
+                }
+                GroupPhase::Active if group.has_notifiable_firing() => {
+                    elapsed(group, group.route.repeat_interval).then_some("repeat")
+                }
+                GroupPhase::Resolved if group.dirty => {
+                    elapsed(group, group.route.group_interval).then_some("resolved")
+                }
+                _ => None,
+            };
+            let Some(reason) = reason else {
+                continue;
+            };
+            let Some(admitted) = admit(&group.route) else {
+                continue;
+            };
+
+            due.push((
+                group.route.clone(),
+                group.to_notification_batch(reason),
+                admitted,
+            ));
+            group.last_notified = Some(now);
             match group.phase {
                 GroupPhase::WaitingInitial => {
-                    if now >= group.created_at + group.route.group_wait {
-                        due.push((group.route.clone(), group.to_notification_batch("initial")));
-                        group.last_notified = Some(now);
-                        group.dirty = false;
-                        if group.all_resolved() {
-                            group.phase = GroupPhase::Resolved;
-                            if group.resolved_at.is_none() {
-                                group.resolved_at = Some(now);
-                            }
-                        } else {
-                            group.phase = GroupPhase::Active;
-                        }
+                    group.dirty = false;
+                    if group.all_resolved() {
+                        group.phase = GroupPhase::Resolved;
+                        group.resolved_at.get_or_insert(now);
+                    } else {
+                        group.phase = GroupPhase::Active;
                     }
                 }
-                GroupPhase::Active => {
-                    if group.dirty {
-                        let ready = group
-                            .last_notified
-                            .is_none_or(|t| now >= t + group.route.group_interval);
-                        if ready {
-                            due.push((group.route.clone(), group.to_notification_batch("update")));
-                            group.last_notified = Some(now);
-                            group.dirty = false;
-                        }
-                    } else if group.has_notifiable_firing() {
-                        let ready = group
-                            .last_notified
-                            .is_none_or(|t| now >= t + group.route.repeat_interval);
-                        if ready {
-                            due.push((group.route.clone(), group.to_notification_batch("repeat")));
-                            group.last_notified = Some(now);
-                        }
-                    }
-                }
-                GroupPhase::Resolved => {
-                    if group.dirty {
-                        let ready = group
-                            .last_notified
-                            .is_none_or(|t| now >= t + group.route.group_interval);
-                        if ready {
-                            due.push((
-                                group.route.clone(),
-                                group.to_notification_batch("resolved"),
-                            ));
-                            group.last_notified = Some(now);
-                            group.dirty = false;
-                        }
-                    }
-                }
+                // A repeat re-sends unchanged state, so it leaves `dirty` alone.
+                GroupPhase::Active if reason == "repeat" => {}
+                GroupPhase::Active | GroupPhase::Resolved => group.dirty = false,
             }
         }
 
@@ -495,6 +506,55 @@ mod tests {
         assert_ne!(ku1, ku2);
         assert_eq!(lu1, a1.labels);
         assert_eq!(lu2, a2.labels);
+    }
+
+    /// A group the caller refuses stays exactly as it was, so the same batch is
+    /// due again next time instead of being counted as sent.
+    #[tokio::test]
+    async fn test_a_refused_group_stays_pending_and_is_offered_again() {
+        tokio::time::pause();
+        let mut mgr = GroupManager::new(100, Duration::from_secs(600));
+        let route = sample_route("ops", &["service"], false);
+        let alert = sample_alert(10, AlertState::Firing, &[("service", "api")]);
+        let (key, _) = compute_group_key(&route, &alert);
+        mgr.ingest(route, alert, Instant::now());
+        tokio::time::advance(Duration::from_secs(30)).await;
+
+        let refused = mgr.collect_due_batches_with(Instant::now(), |_| None::<()>);
+        assert!(refused.is_empty());
+        let group = mgr.get(&key).unwrap();
+        assert_eq!(group.phase, GroupPhase::WaitingInitial, "phase unchanged");
+        assert!(group.last_notified.is_none(), "not marked notified");
+        assert!(group.dirty, "still dirty");
+
+        let admitted = mgr.collect_due_batches_with(Instant::now(), |_| Some(()));
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted[0].1.reason, "initial", "the same batch, once");
+        assert_eq!(mgr.get(&key).unwrap().phase, GroupPhase::Active);
+        assert!(mgr
+            .collect_due_batches_with(Instant::now(), |_| Some(()))
+            .is_empty());
+    }
+
+    /// One refused route does not hold back a group for another route.
+    #[tokio::test]
+    async fn test_refusing_one_receiver_does_not_hold_back_another() {
+        tokio::time::pause();
+        let mut mgr = GroupManager::new(100, Duration::from_secs(600));
+        for receiver in ["slow", "ok"] {
+            let route = sample_route(receiver, &["service"], false);
+            mgr.ingest(
+                route,
+                sample_alert(1, AlertState::Firing, &[("service", "api")]),
+                Instant::now(),
+            );
+        }
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let due = mgr.collect_due_batches_with(Instant::now(), |route| {
+            (route.receiver != "slow").then_some(())
+        });
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0.receiver, "ok");
     }
 
     #[tokio::test]

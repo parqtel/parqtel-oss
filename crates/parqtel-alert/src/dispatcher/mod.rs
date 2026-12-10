@@ -141,11 +141,24 @@ impl AlertDispatcher {
         self.metrics.set_active_groups(groups.active_count());
     }
 
-    /// Collect all due batches from `GroupManager` and enqueue them onto `DeliveryQueue`.
+    /// Collect all due batches from `GroupManager` and hand them to `DeliveryQueue`.
+    ///
+    /// A batch is taken only when its receiver's queue has a free slot, which is
+    /// reserved before the group is marked notified. A full queue leaves that
+    /// group pending for the next tick and does not delay any other receiver.
     pub async fn flush_due(&self) {
         let batches = {
             let mut groups = self.groups.lock().await;
-            let batches = groups.collect_due_batches(tokio::time::Instant::now());
+            let batches = groups.collect_due_batches_with(tokio::time::Instant::now(), |route| {
+                match self.queue.reserve(&route.receiver) {
+                    worker::Reservation::Ready(permit) => Some(Some(permit)),
+                    worker::Reservation::Unavailable => Some(None),
+                    worker::Reservation::Full => {
+                        self.metrics.inc_deferred_notification();
+                        None
+                    }
+                }
+            });
             for _ in 0..groups.take_evicted_groups() {
                 self.metrics.inc_evicted_group();
             }
@@ -156,8 +169,19 @@ impl AlertDispatcher {
             batches
         };
 
-        for (route, batch) in batches {
-            self.queue.enqueue(route, batch).await;
+        for (route, batch, permit) in batches {
+            match permit {
+                Some(permit) => {
+                    permit.send((route, batch));
+                }
+                None => {
+                    self.metrics.inc_dropped_notification();
+                    tracing::warn!(
+                        receiver = %route.receiver,
+                        "no delivery worker for receiver; batch dropped"
+                    );
+                }
+            }
         }
     }
 
@@ -416,5 +440,147 @@ mod tests {
         assert_eq!(payload["receiver"], "wh");
         assert_eq!(payload["status"], "firing");
         handle.abort();
+    }
+
+    struct Recorder {
+        name: &'static str,
+        sent: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::notifier::Notifier for Recorder {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn channel_type(&self) -> &'static str {
+            "webhook"
+        }
+        fn send_resolved(&self) -> bool {
+            true
+        }
+        async fn send(
+            &self,
+            _batch: &crate::notifier::NotificationBatch,
+        ) -> Result<(), NotificationError> {
+            self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    async fn wait_for(count: &std::sync::atomic::AtomicUsize, want: usize) -> usize {
+        for _ in 0..200 {
+            if count.load(std::sync::atomic::Ordering::SeqCst) >= want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A full queue for one receiver must not delay a healthy receiver's batch
+    /// in the same tick, and its own batch must stay pending, then be delivered
+    /// exactly once when capacity returns.
+    #[tokio::test]
+    async fn test_full_receiver_queue_defers_only_its_own_batch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut cfg = test_config("http://127.0.0.1:1/hook".to_string());
+        cfg.inhibit_rules.clear();
+        let hook = |name: &str| ReceiverConfig {
+            name: name.to_string(),
+            webhook_configs: vec![WebhookReceiverConfig {
+                url: "http://127.0.0.1:1/hook".to_string(),
+                send_resolved: true,
+                headers: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        cfg.receivers = vec![hook("ok"), hook("slow")];
+        cfg.route = Some(AlertRouteConfig {
+            receiver: Some("ok".to_string()),
+            group_by: Some(vec!["service".to_string()]),
+            group_wait: Some("1ms".to_string()),
+            group_interval: Some("1h".to_string()),
+            repeat_interval: Some("1h".to_string()),
+            routes: vec![AlertRouteConfig {
+                matchers: vec!["team = slow".to_string()],
+                receiver: Some("slow".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let metrics = Arc::new(RoutingMetrics::new());
+        let mut dispatcher = AlertDispatcher::from_config(&cfg, Arc::clone(&metrics)).unwrap();
+
+        let ok_sent = Arc::new(AtomicUsize::new(0));
+        let slow_sent = Arc::new(AtomicUsize::new(0));
+        let recorder = |name: &'static str, sent: &Arc<AtomicUsize>| {
+            vec![Arc::new(Recorder {
+                name,
+                sent: Arc::clone(sent),
+            }) as Arc<dyn crate::notifier::Notifier>]
+        };
+        // One slot per receiver, so a single held slot is a full queue.
+        dispatcher.queue = DeliveryQueue::new(
+            std::collections::HashMap::from([
+                ("ok".to_string(), recorder("ok", &ok_sent)),
+                ("slow".to_string(), recorder("slow", &slow_sent)),
+            ]),
+            RetryPolicy::default(),
+            Arc::clone(&metrics),
+            Arc::new(DeliveryLedger::in_memory()),
+            1,
+        );
+        let held = match dispatcher.queue.reserve("slow") {
+            worker::Reservation::Ready(permit) => permit,
+            _ => unreachable!("a fresh queue has a free slot"),
+        };
+
+        dispatcher
+            .ingest_event(
+                make_alert(1, &[("service", "a"), ("team", "slow")]),
+                &[],
+                &[],
+            )
+            .await;
+        dispatcher
+            .ingest_event(
+                make_alert(2, &[("service", "b"), ("team", "fast")]),
+                &[],
+                &[],
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        dispatcher.flush_due().await;
+        assert_eq!(
+            wait_for(&ok_sent, 1).await,
+            1,
+            "the healthy receiver was served in the same tick"
+        );
+        assert_eq!(slow_sent.load(Ordering::SeqCst), 0);
+        assert_eq!(metrics.deferred_notifications(), 1);
+        assert_eq!(metrics.dropped_notifications(), 0, "deferred, not lost");
+
+        // Still full: the batch stays pending and is not delivered or dropped.
+        dispatcher.flush_due().await;
+        assert_eq!(metrics.deferred_notifications(), 2);
+        assert_eq!(slow_sent.load(Ordering::SeqCst), 0);
+
+        // Capacity returns: delivered once, then not again.
+        drop(held);
+        dispatcher.flush_due().await;
+        assert_eq!(wait_for(&slow_sent, 1).await, 1);
+        dispatcher.flush_due().await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            slow_sent.load(Ordering::SeqCst),
+            1,
+            "delivered exactly once"
+        );
+        assert_eq!(
+            ok_sent.load(Ordering::SeqCst),
+            1,
+            "the healthy receiver is not re-sent"
+        );
     }
 }
