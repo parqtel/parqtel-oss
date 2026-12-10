@@ -410,6 +410,25 @@ async fn replay_signal<S: RecoverySink>(
     let commit = parqtel_core::wal::read_commit(data_dir, signal);
     let segments = parqtel_core::wal::segment_lengths(&dir)?;
     let newest = segments.last().map(|(seq, _)| *seq);
+    // Segments are numbered one after another. Those at or below the checkpoint's
+    // segment are covered and may be removed in any pattern (a failed delete
+    // leaves holes), so only a gap from the checkpoint's segment up is lost data.
+    // Replaying across it would write a block claiming coverage the WAL cannot
+    // back.
+    // Segments below it hold only covered frames; chaining positions through
+    // them from the checkpoint would number the live frames wrongly, so skip them.
+    let segments: Vec<(u64, u64)> = segments
+        .into_iter()
+        .filter(|(seq, _)| *seq >= commit.0 >> 32)
+        .collect();
+    if let Some(pair) = segments.windows(2).find(|w| w[1].0 != w[0].0 + 1) {
+        anyhow::bail!(
+            "{signal} WAL segment {} is missing between {} and {}; startup halted",
+            pair[0].0 + 1,
+            pair[0].0,
+            pair[1].0
+        );
+    }
     // Chain from the checkpoint: the first uncovered frame starts there, so a
     // block never claims coverage back to position zero.
     let mut previous = commit;
@@ -1018,6 +1037,126 @@ mod tests {
             (seq << 32) | (len + 1),
             "the checkpoint reaches the end of the segment"
         );
+    }
+
+    /// A segment missing between two that exist is lost data, not a clean
+    /// end: replay must halt and name it, and must not write a block that
+    /// claims coverage across the hole.
+    #[tokio::test]
+    async fn a_missing_middle_segment_halts_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = parqtel_core::wal::WalWriter::open_with_segment_limit(
+            dir.path(),
+            "metrics",
+            parqtel_core::wal::WalSyncMode::None,
+            Duration::ZERO,
+            1,
+        )
+        .unwrap();
+        for i in 0..3 {
+            wal.append(&Metric {
+                name: format!("m{i}"),
+                data_points: vec![DataPoint {
+                    timestamp_ns: 10 + i,
+                    value: MetricValue::Double(1.0),
+                    labels: labels("pod"),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        drop(wal);
+        let wal_dir = parqtel_core::wal::signal_dir(dir.path(), "metrics");
+        let segments = parqtel_core::wal::segments(&wal_dir).unwrap();
+        assert!(segments.len() >= 3, "the tiny limit rolls: {segments:?}");
+        std::fs::remove_file(parqtel_core::wal::segment_path(&wal_dir, segments[1]).unwrap())
+            .unwrap();
+
+        let (tx, index) = real_log_index(&dir.path().join("metric-blocks"));
+        let service = IngestionService::new(
+            BlockConfig {
+                data_dir: dir.path().join("metric-blocks"),
+                ..Default::default()
+            },
+            tx,
+        );
+        let err = replay_metrics(dir.path(), &service, 1000, &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("missing") && err.contains(&segments[1].to_string()),
+            "the error names the missing segment, got: {err}"
+        );
+        assert_eq!(
+            index.read().await.total_blocks(),
+            0,
+            "nothing is written across the hole"
+        );
+        assert_eq!(
+            parqtel_core::wal::read_commit(dir.path(), "metrics").0,
+            0,
+            "the checkpoint does not move"
+        );
+    }
+
+    /// A hole below the checkpoint is covered data whose delete failed, not
+    /// loss: startup must go on and replay only what follows the checkpoint.
+    #[tokio::test]
+    async fn a_missing_segment_below_the_checkpoint_does_not_halt_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = parqtel_core::wal::WalWriter::open_with_segment_limit(
+            dir.path(),
+            "metrics",
+            parqtel_core::wal::WalSyncMode::None,
+            Duration::ZERO,
+            1,
+        )
+        .unwrap();
+        for i in 0..4 {
+            wal.append(&Metric {
+                name: format!("m{i}"),
+                data_points: vec![DataPoint {
+                    timestamp_ns: 10 + i,
+                    value: MetricValue::Double(1.0),
+                    labels: labels("pod"),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        drop(wal);
+        let wal_dir = parqtel_core::wal::signal_dir(dir.path(), "metrics");
+        let segments = parqtel_core::wal::segments(&wal_dir).unwrap();
+        assert!(segments.len() >= 4, "{segments:?}");
+        // Checkpoint at the end of segment 1; segment 1 is gone, 0 remains.
+        let lens = parqtel_core::wal::segment_lengths(&wal_dir).unwrap();
+        let end_of_1 = (lens[1].0 << 32) | (lens[1].1 + 1);
+        parqtel_core::wal::commit_position(
+            dir.path(),
+            "metrics",
+            parqtel_core::wal::WalPosition(end_of_1),
+        )
+        .unwrap();
+        std::fs::remove_file(parqtel_core::wal::segment_path(&wal_dir, segments[1]).unwrap())
+            .unwrap();
+
+        let (tx, index) = real_log_index(&dir.path().join("metric-blocks"));
+        let service = IngestionService::new(
+            BlockConfig {
+                data_dir: dir.path().join("metric-blocks"),
+                ..Default::default()
+            },
+            tx,
+        );
+        let (records, _, _) = replay_metrics(dir.path(), &service, 1000, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            records, 2,
+            "only the two frames after the checkpoint replay"
+        );
+        assert_eq!(index.read().await.total_rows(), 2);
     }
 
     #[test]
