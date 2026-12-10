@@ -1523,6 +1523,54 @@ mod tests {
     /// sidecar knows all of them, but the commit still reads START. Replay has
     /// nothing to write, so only the startup advance can move the checkpoint.
     /// It must reach the WAL end, or the next restart rereads the whole WAL.
+    /// Two genuinely identical observations are two rows, not one. A replay
+    /// that deduplicated on timestamp and labels would lose data that the
+    /// writer accepted twice.
+    #[tokio::test]
+    async fn identical_observations_survive_a_restart_as_two_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.data_dir = dir.path().join("metric-blocks");
+        config.logs.data_dir = dir.path().join("log-blocks");
+        config.ingest.wal_enabled = false;
+        config.ingest.log_wal_enabled = true;
+
+        let one = test_log(10, labels("a"), labels("r"));
+        write_wal(&config.logs.data_dir, "logs", &[one.clone(), one]);
+
+        let (log_tx, log_index) = real_log_index(&config.logs.data_dir);
+        let logs = LogIngestionService::new(config.logs.clone(), log_tx);
+        let (metric_tx, metric_index) = real_log_index(&dir.path().join("metric-index"));
+        let metrics = IngestionService::new(config.storage.clone(), metric_tx);
+        let (trace_tx, trace_index) = real_log_index(&dir.path().join("trace-index"));
+        let traces = TraceIngestionService::new(config.storage.clone(), trace_tx);
+
+        let outcomes = recover_wal(
+            parqtel_core::config::NodeRole::All,
+            &config,
+            &RecoveryTargets {
+                metrics_index: &metric_index,
+                trace_index: &trace_index,
+                log_index: &log_index,
+                metrics: &metrics,
+                logs: &logs,
+                traces: &traces,
+            },
+        )
+        .await
+        .unwrap();
+        let logs_outcome = outcomes.iter().find(|(n, _)| *n == "logs").unwrap().1;
+        assert_eq!(logs_outcome.records, 2, "both observations are replayed");
+
+        let index = log_index.read().await;
+        assert_eq!(index.total_blocks(), 1, "they share one block");
+        assert_eq!(
+            index.blocks.iter().map(|b| b.row_count).sum::<usize>(),
+            2,
+            "identical observations stay two rows"
+        );
+    }
+
     /// A reader shares the bucket with the writers. It must not replay or
     /// publish into it, so its recovery step returns before touching anything.
     #[tokio::test]
