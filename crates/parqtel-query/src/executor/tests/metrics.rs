@@ -991,6 +991,49 @@ fn assert_same(got: &QueryResult, want: &QueryResult) {
     }
 }
 
+/// Several selectors of one rollup-served metric share one read and still
+/// answer what the raw data answers: `f(A) + g(B)` over expired history, with
+/// overlapping, nested and disjoint selectors.
+#[tokio::test]
+async fn overlapping_selectors_over_rollup_history_match_the_raw_answer() {
+    let (rolled, truth, base, _dir) = rollup_pair().await;
+    let (five, _) = rolled.rollups.as_ref().unwrap();
+    let mut five = five.write().await;
+    let expired: Vec<_> = five
+        .blocks
+        .iter()
+        .filter(|b| b.start_timestamp_ns < base + 24 * HOUR_NS)
+        .map(|b| b.path.clone())
+        .collect();
+    for path in expired {
+        five.remove(&path);
+    }
+    drop(five);
+    let (start, end) = (base + 6 * HOUR_NS, base + 60 * HOUR_NS);
+    for query in [
+        "sum(rate(q4_metric{host=~\"a|b\"}[1h])) + sum(rate(q4_metric{host=\"a\"}[1h]))",
+        "sum(rate(q4_metric[1h])) + sum(rate(q4_metric{host=\"b\"}[1h]))",
+        "sum(avg_over_time(q4_metric{host=\"a\"}[1h])) + sum(max_over_time(q4_metric{host=\"b\"}[1h]))",
+        "sum(increase(q4_metric{host!=\"a\"}[1h])) + sum(increase(q4_metric{host=~\"a|b\"}[1h]))",
+    ] {
+        let expr = crate::parser::parse_expr(query).unwrap();
+        let got = rolled
+            .execute_ast(&expr, start, end, Some(HOUR_NS))
+            .await
+            .unwrap();
+        let want = truth
+            .execute_ast(&expr, start, end, Some(HOUR_NS))
+            .await
+            .unwrap();
+        assert!(
+            got.warnings.iter().any(|w| w.contains("1h+5m rollups")),
+            "{query}: {:?}",
+            got.warnings
+        );
+        assert_same(&got, &want);
+    }
+}
+
 #[tokio::test]
 async fn range_functions_over_expired_history_match_the_raw_answer() {
     let (rolled, truth, base, _dir) = rollup_pair().await;
