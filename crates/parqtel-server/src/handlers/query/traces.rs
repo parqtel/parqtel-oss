@@ -1,6 +1,6 @@
 //! Trace search and cross-signal correlation endpoints.
 
-use super::common::map_error;
+use super::common::{map_error, with_truncation_header};
 use crate::state::AppState;
 use axum::{
     extract::{rejection::QueryRejection, Query, State},
@@ -170,21 +170,37 @@ pub async fn search_traces(
                 obj
             }).collect();
 
-            (
+            // Two separate facts: `truncated` says more matches exist than the
+            // limit returned; `scan_complete` says the scan read the whole
+            // range. A rare match in an unread part is missing from the result
+            // whatever `truncated` says.
+            let warnings = if result.scan_complete {
+                Vec::new()
+            } else {
+                vec![format!(
+                    "trace search stopped after examining {} spans; matches in the unread part of the range are not included",
+                    result.spans_examined
+                )]
+            };
+            let response = (
                 StatusCode::OK,
                 Json(json!({
                     "status": "success",
+                    "warnings": warnings,
                     "data": {
                         "trace_id": tid,
                         "spans": span_json,
                         "total_spans_in_range": result.total_spans_in_range,
                         "spans_matched": result.spans_matched,
                         "truncated": result.truncated,
+                        "scan_complete": result.scan_complete,
+                        "spans_examined": result.spans_examined,
                         "limit": limit,
                     }
                 })),
             )
-                .into_response()
+                .into_response();
+            with_truncation_header(response, usize::from(!result.scan_complete))
         }
         Err(e) => map_error(e),
     }

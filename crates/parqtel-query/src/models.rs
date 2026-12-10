@@ -87,11 +87,25 @@ pub struct TraceQueryResult {
     /// Total span rows stored in the time range (exact, from block
     /// metadata — never capped by the scan limit).
     pub total_spans_in_range: usize,
-    /// Number of matches found by the bounded scan pass (before the
-    /// final truncation to `limit`).
+    /// Matches found. An exact count of the range only when `scan_complete`;
+    /// otherwise a lower bound over what was read.
     pub spans_matched: usize,
-    /// Whether the returned span set was truncated to `limit`.
+    /// Whether the returned span set was truncated to `limit`: more matches
+    /// exist than were returned.
     pub truncated: bool,
+    /// False when a physical cap ended the scan before every block in range was
+    /// read (`query_traces` block cap or span-examine cap). The spans returned
+    /// are then the newest matches among those read, and a rare match in the
+    /// unread part is not in them.
+    #[serde(default = "default_true")]
+    pub scan_complete: bool,
+    /// Spans decoded from storage and tested against the filter.
+    #[serde(default)]
+    pub spans_examined: usize,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// A single event correlated with an anchor.

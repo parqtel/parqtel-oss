@@ -25,6 +25,7 @@ pub use pruning::{
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
+pub use traces::TraceSearch;
 
 pub const SCAN_BLOCK_LEVELS: [&str; 7] =
     ["l0", "l1", "l2", "normalized", "other", "logs", "traces"];

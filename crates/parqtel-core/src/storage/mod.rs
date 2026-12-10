@@ -30,7 +30,9 @@ pub use rollup::{
     read_tier, record_rollup_read, rollup_metrics_snapshot, start_rollups, Bucket, RollupHandle,
     RollupMetricsSnapshot, RollupService, Tier, TierRead,
 };
-pub use scanner::{LogColumnPrefilter, LogRowFilter, LogScanStats, ScanMetricsSnapshot, Scanner};
+pub use scanner::{
+    LogColumnPrefilter, LogRowFilter, LogScanStats, ScanMetricsSnapshot, Scanner, TraceSearch,
+};
 pub use series_index::{
     SeriesIndex, SeriesSelector, SeriesTable, SeriesTableBuilder, SeriesTableRun, ValueTest,
     SERIES_INDEX_FOOTER_KEY,

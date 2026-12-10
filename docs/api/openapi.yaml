@@ -3421,9 +3421,16 @@ paths:
                         description: Exact span rows stored in the time range (from block metadata).
                       spans_matched:
                         type: integer
-                        description: Matches found by the bounded scan pass.
+                        description: Matches found. Exact for the range only when `scan_complete` is true; otherwise a lower bound over the spans read.
                       truncated:
                         type: boolean
+                        description: More matches exist than the `limit` returned.
+                      scan_complete:
+                        type: boolean
+                        description: False when a physical cap (block count or spans examined) ended the scan before the whole range was read. A match in the unread part is not in the result, whatever `truncated` says. The response also carries `warnings` and `X-Parqtel-Truncated`.
+                      spans_examined:
+                        type: integer
+                        description: Spans decoded from storage and tested against the filter.
                       limit:
                         type: integer
                         description: Effective result cap applied to the scan.
