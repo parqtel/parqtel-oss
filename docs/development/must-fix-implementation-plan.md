@@ -204,7 +204,7 @@ Commits: `ac4399f` (item 1 core replay and island skip), `42f0fb7` (item 2 barri
 
 ### Open: item 1 crash gates (integration owner's gate)
 - Crash injection at upload and at sidecar save: covered by `d1b8e2e`.
-- Missing segment at startup: a gap between two existing segments halts replay (`a_missing_middle_segment_halts_replay`).
+- Missing segment at startup: a gap between two existing segments at or above the checkpoint's segment halts replay (`a_missing_middle_segment_halts_replay`); a hole below the checkpoint is covered data and does not (`a_missing_segment_below_the_checkpoint_does_not_halt_replay`).
 - Oversized legacy frame with bounded decode staging: not done. `FrameCursor` allocates one frame's payload after checking it fits the segment limit, so staging is bounded by the segment size, not by a frame cap. A frame cap is a format decision.
 
 ### Item 2 status (updated after 6fcf1fc)
@@ -220,7 +220,7 @@ Commits: `ac4399f` (item 1 core replay and island skip), `42f0fb7` (item 2 barri
 
 ### Open: 8a
 - Catalog and ownership come from the same resolved config, and read-only roles never get publish rights. Not audited.
-- Publish check is not implemented. Read probe only (`list` on the configured prefix).
+- Publish check: done in `a9909ec` and `82645a4` (a scratch-key write and delete, never the manifest).
 - Fail-closed test takes about 1.6 s against the closed local port.
 
 ### Status of the remaining items
