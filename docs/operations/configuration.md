@@ -1001,7 +1001,7 @@ pipelines:
 
 Stage types: `preprocessor`, `processor` (`regex_extract`, `add_fields`, `cast`),
 `metric_extract` (`gauge`, `counter`, `histogram`), `masker`, and `router`
-(`drop` or `route` + `destination`). Condition operators: `=`, `!=`, `>`, `>=`,
+(`drop` only; a `route` action is rejected when the pipeline is loaded). Condition operators: `=`, `!=`, `>`, `>=`,
 `<`, `<=`, `contains`, `=~`, `exists`, `in`, `between`.
 
 The shipped example is

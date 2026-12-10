@@ -54,10 +54,6 @@ impl SignalRecord {
 pub enum StageResult {
     Continue(SignalRecord),
     Drop,
-    RouteTo {
-        destination: String,
-        record: SignalRecord,
-    },
 }
 
 /// Trait for pipeline stages.
@@ -93,7 +89,7 @@ impl PipelineExecutor {
                 };
                 match stage.process(record, &mut extracted_metrics) {
                     StageResult::Continue(r) => current = Some(r),
-                    StageResult::Drop | StageResult::RouteTo { .. } => continue 'outer,
+                    StageResult::Drop => continue 'outer,
                 }
             }
 
