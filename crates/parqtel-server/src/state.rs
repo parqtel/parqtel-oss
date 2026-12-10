@@ -44,6 +44,64 @@ pub struct AppStateInner {
     pub audit: Arc<crate::audit::AuditLog>,
 }
 
+/// Resolves and installs the process-wide block store, and returns the shared
+/// object catalog when the backend is remote.
+///
+/// This runs before startup recovery: the WAL replay decides which blocks are
+/// durable, and a local-only block in a remote deployment is not durable. A
+/// store resolved later would leave recovery reading the local filesystem while
+/// the authoritative copy lived in the bucket.
+pub(crate) fn resolve_block_store(
+    config: &Config,
+) -> anyhow::Result<Option<Arc<parqtel_core::storage::ObjectCatalog>>> {
+    let data_dir = config.storage.data_dir.clone();
+    // The server owns block I/O for the process. Absolute block paths are
+    // unchanged; the store is the seam an object-store backend replaces.
+    let mut object_catalog = None;
+    let object_store: Arc<dyn parqtel_core::storage::BlockStore> = if config.object_store.enabled {
+        let cache_dir = config
+            .object_store
+            .cache_dir
+            .clone()
+            .unwrap_or_else(|| data_dir.join("cache"));
+        // An enabled remote backend must work or startup fails. A silent
+        // fall back to local disk would run scoped ownership against the
+        // wrong store.
+        let store = parqtel_core::storage::block_store::ObjectBlockStore::s3(
+            &config.object_store.bucket,
+            &config.object_store.region,
+            config.object_store.endpoint.as_deref(),
+            config.object_store.access_key.as_deref(),
+            config.object_store.secret_key.as_deref(),
+            &config.object_store.prefix,
+            cache_dir,
+            config.object_store.cache_bytes,
+            tokio::runtime::Handle::current(),
+        )
+        .map_err(|e| anyhow::anyhow!("object store build failed: {e}"))?;
+        use parqtel_core::storage::BlockStore as _;
+        // Required read check before serving. `list` prepends the configured
+        // prefix itself, so an empty path checks exactly it.
+        store
+            .list(std::path::Path::new(""))
+            .map_err(|e| anyhow::anyhow!("object store read check failed: {e}"))?;
+        object_catalog = Some(Arc::new(store.catalog(&config.object_store.prefix)));
+        Arc::new(store)
+    } else {
+        Arc::new(parqtel_core::storage::LocalBlockStore::new(data_dir))
+    };
+    // One atomic install. A remote store must be the installed one, so any
+    // failure is fatal. A local store only resolves local paths, so when a
+    // store is already installed in this process (tests build many states)
+    // the existing one is kept.
+    match parqtel_core::storage::block_store::install(object_store) {
+        Ok(()) => {}
+        Err(_) if !config.object_store.enabled => {}
+        Err(e) => return Err(anyhow::anyhow!("block store install failed: {e}")),
+    }
+    Ok(object_catalog)
+}
+
 impl AppState {
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
@@ -58,55 +116,9 @@ impl AppState {
         ui_etag: String,
         contention: Arc<parqtel_core::ContentionMetrics>,
         index_stores: [Arc<parqtel_core::BlockIndexStore>; 3],
+        object_catalog: Option<Arc<parqtel_core::storage::ObjectCatalog>>,
     ) -> anyhow::Result<Self> {
         let data_dir = config.storage.data_dir.clone();
-        // The server owns block I/O for the process. Absolute block paths are
-        // unchanged; the store is the seam an object-store backend replaces.
-        let mut object_catalog = None;
-        let object_store: std::sync::Arc<dyn parqtel_core::storage::BlockStore> =
-            if config.object_store.enabled {
-                let cache_dir = config
-                    .object_store
-                    .cache_dir
-                    .clone()
-                    .unwrap_or_else(|| data_dir.join("cache"));
-                // An enabled remote backend must work or startup fails. A silent
-                // fall back to local disk would run scoped ownership against the
-                // wrong store.
-                let store = parqtel_core::storage::block_store::ObjectBlockStore::s3(
-                    &config.object_store.bucket,
-                    &config.object_store.region,
-                    config.object_store.endpoint.as_deref(),
-                    config.object_store.access_key.as_deref(),
-                    config.object_store.secret_key.as_deref(),
-                    &config.object_store.prefix,
-                    cache_dir,
-                    config.object_store.cache_bytes,
-                    tokio::runtime::Handle::current(),
-                )
-                .map_err(|e| anyhow::anyhow!("object store build failed: {e}"))?;
-                use parqtel_core::storage::BlockStore as _;
-                // Required read check before serving. `list` prepends the
-                // configured prefix itself, so an empty path checks exactly it.
-                store
-                    .list(std::path::Path::new(""))
-                    .map_err(|e| anyhow::anyhow!("object store read check failed: {e}"))?;
-                object_catalog = Some(Arc::new(store.catalog(&config.object_store.prefix)));
-                std::sync::Arc::new(store)
-            } else {
-                std::sync::Arc::new(parqtel_core::storage::LocalBlockStore::new(
-                    data_dir.clone(),
-                ))
-            };
-        // One atomic install. A remote store must be the installed one, so any
-        // failure is fatal. A local store only resolves local paths, so when a
-        // store is already installed in this process (tests build many states)
-        // the existing one is kept.
-        match parqtel_core::storage::block_store::install(object_store) {
-            Ok(()) => {}
-            Err(_) if !config.object_store.enabled => {}
-            Err(e) => return Err(anyhow::anyhow!("block store install failed: {e}")),
-        }
         let saved_search_dir = config.storage.data_dir.clone();
         let dashboard_dir = config.storage.data_dir.clone();
         let auth = Arc::new(
@@ -301,6 +313,7 @@ impl AppState {
             "".into(),
             contention,
             index_stores,
+            None,
         )
         .await
     }

@@ -182,6 +182,10 @@ async fn setup_test_state_with_role(role: parqtel_core::config::NodeRole) -> App
 /// panicking, so a test can assert that a configuration is refused.
 #[cfg(test)]
 async fn try_setup_test_state_from(config: Config) -> anyhow::Result<AppState> {
+    // Production resolves the block store before anything else touches it, so
+    // an unreachable bucket refuses startup here too instead of silently
+    // serving local disk.
+    let object_catalog = crate::state::resolve_block_store(&config)?;
     let dir = config.storage.data_dir.clone();
     let (tx, _) = mpsc::unbounded_channel();
     let (ltx, _) = mpsc::unbounded_channel();
@@ -209,6 +213,7 @@ async fn try_setup_test_state_from(config: Config) -> anyhow::Result<AppState> {
                 dir.join("index.json"),
             ))
         }),
+        object_catalog,
     )
     .await
 }
@@ -277,6 +282,7 @@ async fn setup_test_state_from(config: Config) -> AppState {
                 dir.join("index.json"),
             ))
         }),
+        None,
     )
     .await
     .expect("the test configuration builds an app state");

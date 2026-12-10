@@ -460,6 +460,11 @@ pub(crate) async fn run_server(
         None
     };
 
+    // Resolve the block store before recovery. The replay decides which blocks
+    // are durable, and in a remote deployment a block that never reached the
+    // bucket is not durable, however complete its local copy is.
+    let object_catalog = crate::state::resolve_block_store(&config)?;
+
     // Replay before the listener binds, so nothing is served until recovered
     // telemetry is back in the write path. The order lives in `recover_wal`,
     // which the startup restart test drives with the same indexes.
@@ -493,6 +498,7 @@ pub(crate) async fn run_server(
             log_index_store.clone(),
             trace_index_store.clone(),
         ],
+        object_catalog,
     )
     .await?;
     tracing::debug!(

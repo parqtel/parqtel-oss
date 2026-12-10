@@ -13,6 +13,21 @@ use uuid::Uuid;
 /// Upper bound on distinct values remembered per label in the block index.
 const MAX_VALUES_PER_FIELD: usize = 10_000;
 
+/// Uploads a closed block, and removes the local file when the upload fails.
+///
+/// A block that never reached the authoritative store must not stay on disk. It
+/// has no index entry, because its metadata is not returned to the caller, so a
+/// later reconcile would adopt it beside the block a replay writes for the same
+/// WAL frames and the rows would be stored twice. The WAL still holds those
+/// frames, so the replay after the failed flush re-encodes them.
+fn publish_or_discard(path: &std::path::Path) -> Result<()> {
+    let published = parqtel_core::storage::block_store::store().publish(path);
+    if published.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    published
+}
+
 /// Distinct label names and (bounded) values seen while writing a block.
 ///
 /// Each distinct [`LabelSet`] is observed once, however many rows share it, and
@@ -280,7 +295,7 @@ impl BlockWriter {
             Some(FooterIndex::Series(&series)),
         )?;
         fs::rename(&tmp_path, &final_path)?;
-        parqtel_core::storage::block_store::store().publish(&final_path)?;
+        publish_or_discard(&final_path)?;
         let size_bytes = fs::metadata(&final_path)?.len();
         self.batches.clear();
         self.rows = 0;
@@ -419,7 +434,7 @@ impl LogWriter {
             Some(FooterIndex::Logs(&skip_index)),
         )?;
         fs::rename(&tmp_path, &final_path)?;
-        parqtel_core::storage::block_store::store().publish(&final_path)?;
+        publish_or_discard(&final_path)?;
         let size_bytes = fs::metadata(&final_path)?.len();
         self.buffer.clear();
 
@@ -526,7 +541,7 @@ impl TraceWriter {
             None,
         )?;
         fs::rename(&tmp_path, &final_path)?;
-        parqtel_core::storage::block_store::store().publish(&final_path)?;
+        publish_or_discard(&final_path)?;
         let size_bytes = fs::metadata(&final_path)?.len();
         self.buffer.clear();
 

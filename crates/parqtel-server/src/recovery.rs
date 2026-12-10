@@ -66,6 +66,9 @@ pub(crate) fn reconcile_and_persist(
 /// ingest entry points. Roles without ingest never opened a WAL, so there is
 /// nothing to replay.
 /// The three signal indexes and their ingest services, as `serve` builds them.
+/// The live block index of one signal, shared with the query path.
+type IndexRef = tokio::sync::RwLock<BlockIndex>;
+
 pub(crate) struct RecoveryTargets<'a> {
     pub metrics_index: &'a tokio::sync::RwLock<BlockIndex>,
     pub trace_index: &'a tokio::sync::RwLock<BlockIndex>,
@@ -91,6 +94,19 @@ pub(crate) async fn recover_wal(
     if !role.runs_ingest() {
         return Ok(Vec::new());
     }
+    // A remote deployment may not trust a block the bucket does not hold: the
+    // advance below moves the checkpoint over it, and the replay skips frames
+    // the index covers, so the rows would exist on one node's local disk only.
+    publish_uncommitted_blocks(
+        config,
+        [
+            (index, "metrics", &config.storage.data_dir),
+            (trace_index, "traces", &config.storage.data_dir),
+            (log_index, "logs", &config.logs.data_dir),
+        ],
+        parqtel_core::storage::block_store::store().clone(),
+    )
+    .await?;
     // Blocks already on disk may cover WAL ranges whose commit never happened
     // (a crash between the two); skip those instead of writing them twice.
     if config.ingest.wal_enabled {
@@ -113,6 +129,82 @@ pub(crate) async fn recover_wal(
         traces: DurableSpans::from_index(&*trace_index.read().await),
     };
     replay_all_wals(config, metrics, logs, traces, &durable).await
+}
+
+/// Uploads staged blocks the checkpoint is about to trust.
+///
+/// The commit advance and the replay skip both read the index, so a staged block
+/// that never reached the bucket would let the checkpoint move past frames no
+/// writer can read back, and the catalog task would then discard the only copy.
+/// `store` is a parameter rather than a lookup so a test can drive a failing or
+/// partial backend without installing one for the whole process.
+async fn publish_uncommitted_blocks(
+    config: &Config,
+    indexes: [(&IndexRef, &str, &std::path::Path); 3],
+    store: std::sync::Arc<dyn parqtel_core::storage::BlockStore>,
+) -> anyhow::Result<()> {
+    if !config.object_store.enabled {
+        return Ok(());
+    }
+    let cache_dir = config
+        .object_store
+        .cache_dir
+        .clone()
+        .unwrap_or_else(|| config.storage.data_dir.join("cache"));
+    for (index, signal, data_dir) in indexes {
+        let commit = parqtel_core::wal::read_commit(data_dir, signal);
+        let pending = {
+            let index = index.read().await;
+            uncommitted_block_paths(&index, commit.0, &cache_dir)
+        };
+        if pending.is_empty() {
+            continue;
+        }
+        let count = pending.len();
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            for path in pending {
+                if store.head(&path)?.is_none() {
+                    store.publish(&path)?;
+                }
+                if store.head(&path)?.is_none() {
+                    anyhow::bail!(
+                        "{} is still absent from the bucket after its upload",
+                        path.display()
+                    );
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("block upload task failed: {e}"))??;
+        tracing::warn!(
+            signal,
+            blocks = count,
+            "uploaded blocks the bucket was missing before advancing the checkpoint"
+        );
+    }
+    Ok(())
+}
+
+/// Staged blocks at or beyond the commit point whose bytes are on this node.
+///
+/// Everything behind the commit was made durable by an earlier run, and probing
+/// it would cost one HEAD per block on every start. A path under the read cache
+/// is another node's block, which this node must never upload under its own
+/// writer tag.
+fn uncommitted_block_paths(
+    index: &BlockIndex,
+    commit: u64,
+    cache_dir: &std::path::Path,
+) -> Vec<std::path::PathBuf> {
+    index
+        .blocks
+        .iter()
+        .filter(|block| block.wal_range.is_some_and(|range| range.1 > commit))
+        .map(|block| block.path.clone())
+        .filter(|path| !path.starts_with(cache_dir) && path.exists())
+        .collect()
 }
 
 /// What a WAL replay did, for the startup log and `/api/v1/stats`.
@@ -1942,5 +2034,207 @@ mod tests {
         );
         assert_eq!(index.read().await.total_blocks(), 1, "no second block");
         assert_eq!(wal_bytes(&wal_dir), bytes_before);
+    }
+    /// A bucket that records what it was given, so a test can tell an upload
+    /// from a block that was already there.
+    #[derive(Debug, Default)]
+    struct FakeBucket {
+        objects: std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+        uploads: std::sync::Mutex<Vec<std::path::PathBuf>>,
+    }
+
+    impl parqtel_core::storage::BlockStore for FakeBucket {
+        fn open(&self, key: &std::path::Path) -> parqtel_core::Result<std::fs::File> {
+            Err(parqtel_core::Error::Internal(format!(
+                "no read path in this fake: {}",
+                key.display()
+            )))
+        }
+
+        fn delete(&self, key: &std::path::Path) -> parqtel_core::Result<bool> {
+            Ok(self.objects.lock().unwrap().remove(key))
+        }
+
+        fn head(
+            &self,
+            key: &std::path::Path,
+        ) -> parqtel_core::Result<Option<parqtel_core::storage::BlockObject>> {
+            Ok(self.objects.lock().unwrap().contains(key).then(|| {
+                parqtel_core::storage::BlockObject {
+                    key: key.to_path_buf(),
+                    size_bytes: 1,
+                }
+            }))
+        }
+
+        fn list(
+            &self,
+            _prefix: &std::path::Path,
+        ) -> parqtel_core::Result<Vec<parqtel_core::storage::BlockObject>> {
+            Ok(Vec::new())
+        }
+
+        fn publish(&self, key: &std::path::Path) -> parqtel_core::Result<()> {
+            self.uploads.lock().unwrap().push(key.to_path_buf());
+            self.objects.lock().unwrap().insert(key.to_path_buf());
+            Ok(())
+        }
+    }
+
+    fn block_at(path: &std::path::Path, wal_range: (u64, u64)) -> parqtel_core::BlockMetadata {
+        parqtel_core::BlockMetadata {
+            path: path.to_path_buf(),
+            start_timestamp_ns: 0,
+            end_timestamp_ns: 1,
+            row_count: 1,
+            size_bytes: 1,
+            metric_names: Default::default(),
+            label_names: Default::default(),
+            label_values: Default::default(),
+            signal_type: Default::default(),
+            wal_range: Some(wal_range),
+        }
+    }
+
+    /// The loss path this guards: the writer renames a block into place, the
+    /// upload fails, and the local file is all that is left. The checkpoint then
+    /// advances over its frames, replay skips them as covered, and the catalog
+    /// task discards the only copy.
+    #[tokio::test]
+    async fn a_block_the_bucket_lacks_is_uploaded_before_the_checkpoint_advances() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let staged = data_dir.join("m_l0_1_2_staged.parquet");
+        std::fs::write(&staged, b"block").unwrap();
+        let mut index = parqtel_core::BlockIndex::new(&data_dir);
+        index.blocks.push(block_at(&staged, (0, 100)));
+        let index = Arc::new(tokio::sync::RwLock::new(index));
+
+        let mut config = parqtel_core::Config::default();
+        config.storage.data_dir = data_dir.clone();
+        config.object_store.enabled = true;
+        let empty = Arc::new(tokio::sync::RwLock::new(parqtel_core::BlockIndex::new(
+            &data_dir,
+        )));
+
+        let bucket = Arc::new(FakeBucket::default());
+        publish_uncommitted_blocks(
+            &config,
+            [
+                (&index, "metrics", &data_dir),
+                (&empty, "traces", &data_dir),
+                (&empty, "logs", &data_dir),
+            ],
+            bucket.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            bucket.uploads.lock().unwrap().as_slice(),
+            std::slice::from_ref(&staged),
+            "the staged block must be uploaded"
+        );
+        assert!(
+            bucket.objects.lock().unwrap().contains(&staged),
+            "the bucket must hold the block"
+        );
+    }
+
+    /// A block the bucket already holds is a HEAD, not an upload: the retry
+    /// after a crash that had uploaded but not committed must stay cheap.
+    #[tokio::test]
+    async fn a_block_the_bucket_already_holds_is_not_uploaded_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let staged = data_dir.join("m_l0_1_2_staged.parquet");
+        std::fs::write(&staged, b"block").unwrap();
+        let mut index = parqtel_core::BlockIndex::new(&data_dir);
+        index.blocks.push(block_at(&staged, (0, 100)));
+        let index = Arc::new(tokio::sync::RwLock::new(index));
+
+        let mut config = parqtel_core::Config::default();
+        config.storage.data_dir = data_dir.clone();
+        config.object_store.enabled = true;
+        let empty = Arc::new(tokio::sync::RwLock::new(parqtel_core::BlockIndex::new(
+            &data_dir,
+        )));
+
+        let bucket = Arc::new(FakeBucket::default());
+        bucket.objects.lock().unwrap().insert(staged.clone());
+        publish_uncommitted_blocks(
+            &config,
+            [
+                (&index, "metrics", &data_dir),
+                (&empty, "traces", &data_dir),
+                (&empty, "logs", &data_dir),
+            ],
+            bucket.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            bucket.uploads.lock().unwrap().is_empty(),
+            "an uploaded block must not be uploaded again"
+        );
+    }
+
+    /// Local mode has no bucket to consult, so the check must cost nothing.
+    #[tokio::test]
+    async fn a_local_deployment_never_contacts_a_bucket() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let staged = data_dir.join("m_l0_1_2_staged.parquet");
+        std::fs::write(&staged, b"block").unwrap();
+        let mut index = parqtel_core::BlockIndex::new(&data_dir);
+        index.blocks.push(block_at(&staged, (0, 100)));
+        let index = Arc::new(tokio::sync::RwLock::new(index));
+
+        let mut config = parqtel_core::Config::default();
+        config.storage.data_dir = data_dir.clone();
+        let empty = Arc::new(tokio::sync::RwLock::new(parqtel_core::BlockIndex::new(
+            &data_dir,
+        )));
+
+        let bucket = Arc::new(FakeBucket::default());
+        publish_uncommitted_blocks(
+            &config,
+            [
+                (&index, "metrics", &data_dir),
+                (&empty, "traces", &data_dir),
+                (&empty, "logs", &data_dir),
+            ],
+            bucket.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert!(bucket.uploads.lock().unwrap().is_empty());
+        assert!(bucket.objects.lock().unwrap().is_empty());
+    }
+
+    /// Only blocks at or beyond the commit are probed, and a read-cache copy is
+    /// another node's block: this node must never upload it under its own tag.
+    #[test]
+    fn the_probe_skips_committed_blocks_and_cached_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let cache_dir = data_dir.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let staged = data_dir.join("m_l0_1_2_staged.parquet");
+        let cached = cache_dir.join("m_l0_1_2_cached.parquet");
+        let committed = data_dir.join("m_l0_1_2_committed.parquet");
+        for path in [&staged, &cached, &committed] {
+            std::fs::write(path, b"block").unwrap();
+        }
+        let mut index = parqtel_core::BlockIndex::new(&data_dir);
+        index.blocks.push(block_at(&staged, (0, 100)));
+        index.blocks.push(block_at(&cached, (0, 100)));
+        index.blocks.push(block_at(&committed, (0, 10)));
+
+        let selected = uncommitted_block_paths(&index, 20, &cache_dir);
+
+        assert_eq!(selected, vec![staged]);
     }
 }
