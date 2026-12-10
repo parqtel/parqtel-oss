@@ -213,6 +213,24 @@ impl IngestionService {
         self.process_metrics(metrics).await
     }
 
+    /// As [`Self::ingest_metrics`], but a batch that the series cap would only
+    /// partly admit is refused whole, before anything is written.
+    ///
+    /// For callers whose progress advances on success, such as the recording
+    /// rules: `Ok` means every point was accepted. A failure after admission
+    /// (a WAL append, say) can still leave the earlier metrics of the batch
+    /// stored, so a retry may store them again; this is at-least-once.
+    pub async fn ingest_metrics_all_or_nothing(&self, metrics: Vec<Metric>) -> Result<u64> {
+        self.stats.total_batches.fetch_add(1, Ordering::Relaxed);
+        if let Err(rejected) = self.series_limiter.admit_all(&metrics) {
+            self.stats.failed_batches.fetch_add(1, Ordering::Relaxed);
+            return Err(Error::Overloaded(format!(
+                "series cap reached: {rejected} points not admitted, batch refused"
+            )));
+        }
+        self.process_metrics(metrics).await
+    }
+
     pub async fn ingest_json(&self, body: Bytes) -> Result<u64> {
         self.stats.total_batches.fetch_add(1, Ordering::Relaxed);
         let metrics = decode_offloading(move || {

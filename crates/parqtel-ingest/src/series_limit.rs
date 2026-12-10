@@ -54,6 +54,56 @@ impl SeriesLimiter {
         rejected
     }
 
+    /// Admits every point of `metrics` or none of them.
+    ///
+    /// [`Self::admit`] drops the points past the cap and lets the rest through,
+    /// which suits live ingest. A caller that must know its whole batch was
+    /// stored (a recording rule, whose progress advances on success) cannot
+    /// accept a partial batch. Nothing is recorded as admitted unless all of it
+    /// fits; on refusal the rejected points are counted and returned.
+    pub fn admit_all(&self, metrics: &[Metric]) -> Result<(), u64> {
+        if self.limit == 0 {
+            return Ok(());
+        }
+        let Ok(mut series) = self.series.lock() else {
+            return Ok(());
+        };
+        let mut added: HashMap<&str, HashSet<u64>> = HashMap::new();
+        let mut rejected: HashMap<&str, u64> = HashMap::new();
+        for metric in metrics {
+            let known = series.get(&metric.name);
+            let extra = added.entry(metric.name.as_str()).or_default();
+            for point in &metric.data_points {
+                let fingerprint = point.labels.fingerprint();
+                if known.is_some_and(|k| k.contains(&fingerprint)) || extra.contains(&fingerprint) {
+                    continue;
+                }
+                if known.map_or(0, HashSet::len) + extra.len() < self.limit {
+                    extra.insert(fingerprint);
+                } else {
+                    *rejected.entry(metric.name.as_str()).or_default() += 1;
+                }
+            }
+        }
+        if rejected.is_empty() {
+            for (name, fingerprints) in added {
+                series
+                    .entry(name.to_string())
+                    .or_default()
+                    .extend(fingerprints);
+            }
+            return Ok(());
+        }
+        drop(series);
+        let total = rejected.values().sum();
+        if let Ok(mut counts) = self.rejected.lock() {
+            for (name, count) in rejected {
+                *counts.entry(name.to_string()).or_default() += count;
+            }
+        }
+        Err(total)
+    }
+
     /// Prometheus text for rejected points, labelled by metric name.
     pub fn render_metrics(&self) -> String {
         let Ok(rejected) = self.rejected.lock() else {
@@ -116,6 +166,25 @@ mod tests {
             .collect();
         assert_eq!(labels, ["b", "a"]);
         assert!(limiter.render_metrics().contains("metric=\"m\""));
+    }
+
+    #[test]
+    fn admit_all_takes_the_whole_batch_or_nothing() {
+        let limiter = SeriesLimiter::new(2);
+        let fits = [metric("m", &["a", "b", "a"])];
+        assert_eq!(limiter.admit_all(&fits), Ok(()));
+
+        // "c" is a third series: the batch is refused whole and records nothing,
+        // so "b", which was already known, is not what gets it in.
+        let over = [metric("m", &["b", "c"]), metric("other", &["x"])];
+        assert_eq!(limiter.admit_all(&over), Err(1));
+        assert!(limiter.render_metrics().contains("metric=\"m\""));
+        let mut later = metric("other", &["x", "y", "z"]);
+        assert_eq!(
+            limiter.admit(&mut later),
+            1,
+            "the refused batch left no series behind: `other` still has room for two"
+        );
     }
 
     #[test]

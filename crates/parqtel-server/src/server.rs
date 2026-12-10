@@ -558,8 +558,7 @@ pub(crate) async fn run_server(
     // through the same metrics ingestion service as live OTLP data. A role
     // without ingest has no sink, so it does not evaluate them.
     let ruler_runtime = if role.runs_ingest() && config.alerts.recording_rules_enabled {
-        let (ruler_tx, mut ruler_rx) = mpsc::channel::<Vec<parqtel_core::Metric>>(64);
-        let sink = Arc::new(crate::ruler::ChannelMetricSink::new(ruler_tx));
+        let sink = Arc::new(crate::ruler::IngestMetricSink::new(state.clone()));
         let query = Arc::new(crate::ruler::ServerQueryExecutor::new(state.clone()));
         let evaluator = Arc::new(RulerEvaluator::new(query, sink));
         let ruler_config = RulerConfig {
@@ -585,17 +584,7 @@ pub(crate) async fn run_server(
         let task = tokio::spawn(async move {
             task_scheduler.run(shutdown_rx).await;
         });
-        let metrics_task = {
-            let state = state.clone();
-            tokio::spawn(async move {
-                while let Some(metrics) = ruler_rx.recv().await {
-                    if let Err(e) = state.inner.ingestion_service.ingest_metrics(metrics).await {
-                        tracing::warn!(error = %e, "failed to ingest recording-rule metrics");
-                    }
-                }
-            })
-        };
-        Some((scheduler, shutdown_tx, task, metrics_task))
+        Some((scheduler, shutdown_tx, task))
     } else {
         None
     };
@@ -772,13 +761,20 @@ pub(crate) async fn run_server(
     if let Some(task) = pipeline_metrics_task {
         task.abort();
     }
-    if let Some((scheduler, shutdown_tx, task, metrics_task)) = &ruler_runtime {
+    if let Some((scheduler, shutdown_tx, task)) = ruler_runtime {
         let _ = shutdown_tx.send(true);
+        // The scheduler finishes the evaluation it is in before it stops, so its
+        // output is accepted (or refused) before progress is written. Aborting
+        // first would save a timestamp for output that was never stored.
+        if tokio::time::timeout(std::time::Duration::from_secs(30), task)
+            .await
+            .is_err()
+        {
+            tracing::warn!("ruler did not stop in time; saving the progress it recorded");
+        }
         if let Err(e) = scheduler.save_state().await {
             tracing::warn!(error = %e, "failed to save ruler state");
         }
-        task.abort();
-        metrics_task.abort();
     }
     if let Some(task) = alert_router_task {
         task.abort();

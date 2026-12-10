@@ -38,6 +38,15 @@ impl MetricSink for parqtel_core::engine::parquet::ParquetStorageEngine {
     }
 }
 
+/// An evaluation that stopped early: the rule whose output was not accepted,
+/// and why. A retry resumes at `next_rule` so the rules before it, whose output
+/// the sink already accepted, are not written a second time.
+#[derive(Debug)]
+pub struct GroupFailure {
+    pub next_rule: usize,
+    pub error: crate::Error,
+}
+
 /// Evaluates recording rules and writes results to a metric sink.
 pub struct RulerEvaluator {
     query_executor: Arc<dyn QueryExecutor>,
@@ -53,12 +62,32 @@ impl RulerEvaluator {
     }
 
     /// Evaluate all rules in a group at the given timestamp.
+    ///
+    /// Fails when the sink does not accept a rule's output; see
+    /// [`Self::evaluate_group_from`].
     pub async fn evaluate_group(
         &self,
         group: &RecordingRuleGroup,
         eval_timestamp_ns: i64,
     ) -> crate::Result<()> {
-        for rule in &group.rules {
+        self.evaluate_group_from(group, eval_timestamp_ns, 0)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// Evaluates the rules of `group` from index `start_rule` on.
+    ///
+    /// Stops at the first rule whose output the sink refuses and reports it, so
+    /// the caller does not treat the evaluation as done. A rule that cannot be
+    /// evaluated (bad expression, failed query) is logged and skipped as before:
+    /// retrying it would not change the outcome of the sink.
+    pub async fn evaluate_group_from(
+        &self,
+        group: &RecordingRuleGroup,
+        eval_timestamp_ns: i64,
+        start_rule: usize,
+    ) -> std::result::Result<(), GroupFailure> {
+        for (index, rule) in group.rules.iter().enumerate().skip(start_rule) {
             // Validate expression
             if let Err(e) = PromQlExpr::parse(&rule.expr) {
                 error!("Invalid expression for rule '{}': {}", rule.record, e);
@@ -115,8 +144,12 @@ impl RulerEvaluator {
             );
 
             // Write through the sink so the server path uses its WAL/buffer.
-            if let Err(e) = self.sink.write_metrics(metrics).await {
-                error!("Failed to write rule '{}' results: {}", rule.record, e);
+            if let Err(error) = self.sink.write_metrics(metrics).await {
+                error!("Failed to write rule '{}' results: {}", rule.record, error);
+                return Err(GroupFailure {
+                    next_rule: index,
+                    error,
+                });
             }
         }
         info!(
