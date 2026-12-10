@@ -341,3 +341,67 @@ fn label_sidecar_cut_mid_write_keeps_blocks_and_the_last_complete_dictionary() {
         .expect("the last complete dictionary must survive the cut");
     assert!(job.contains("api"), "the saved value must load back");
 }
+
+/// End times are not monotonic in start order: a long block can outlive later
+/// short ones. The lookup must still match a linear scan for every window,
+/// including touching endpoints and blocks whose metric names are unknown.
+#[test]
+fn query_matches_a_linear_oracle_for_nested_and_reversed_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut idx = BlockIndex::new(dir.path());
+    // (start, end): a long block first, short ones nested inside, one after.
+    let spans = [
+        (0, 1_000),
+        (10, 20),
+        (15, 18),
+        (30, 30),
+        (500, 600),
+        (1_000, 1_000),
+        (1_001, 1_100),
+    ];
+    for (i, (start, end)) in spans.into_iter().enumerate() {
+        let mut block = meta(
+            dir.path().join(format!("b{i}.parquet")),
+            start,
+            end,
+            SignalType::Metrics,
+        );
+        if i == 4 {
+            // Unknown metric names must stay visible, never pruned.
+            block.metric_names.clear();
+        }
+        idx.add(block);
+    }
+
+    for lo in [-5, 0, 10, 19, 20, 21, 30, 31, 600, 999, 1_000, 1_001, 1_200] {
+        for hi in [lo, lo + 1, lo + 25, 1_000, 2_000] {
+            for name in [None, Some("m"), Some("other")] {
+                let mut got: Vec<_> = idx
+                    .query(lo, hi, name)
+                    .into_iter()
+                    .map(|b| b.path)
+                    .collect();
+                let mut want: Vec<_> = idx
+                    .blocks
+                    .iter()
+                    .filter(|b| b.start_timestamp_ns <= hi && b.end_timestamp_ns >= lo)
+                    .filter(|b| {
+                        name.is_none_or(|n| b.metric_names.is_empty() || b.metric_names.contains(n))
+                    })
+                    .map(|b| b.path.clone())
+                    .collect();
+                got.sort();
+                want.sort();
+                assert_eq!(got, want, "window [{lo}, {hi}] metric {name:?}");
+            }
+        }
+    }
+    // The case the old end-based search skipped: a window past the short
+    // blocks but still inside the long one.
+    let hit: Vec<_> = idx
+        .query(700, 800, Some("m"))
+        .into_iter()
+        .map(|b| b.path)
+        .collect();
+    assert_eq!(hit, vec![dir.path().join("b0.parquet")]);
+}

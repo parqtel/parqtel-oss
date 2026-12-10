@@ -163,7 +163,7 @@ impl BlockIndex {
     /// [BlockIndexStore].
     ///
     /// The vector is sorted in place, which is what keeps [`Self::query`]'s
-    /// `partition_point` correct. The sort is O(n log n) on an already sorted
+    /// start-ordered candidate bound correct. The sort is O(n log n) on an already sorted
     /// vector for all but the inserted element in practice; a bsearch insert
     /// would be marginal here and is left as a follow-up.
     pub fn add(&mut self, mut meta: BlockMetadata) {
@@ -191,19 +191,26 @@ impl BlockIndex {
         self.blocks.sort_by_key(|b| b.start_timestamp_ns);
     }
 
-    /// Finds blocks overlapping a time range, optionally filtered by metric name.
+    /// Finds blocks overlapping the inclusive range `[start_ns, end_ns]`,
+    /// optionally filtered by metric name.
+    ///
+    /// Blocks are ordered by start time only. End times are not monotonic in
+    /// that order (a long block can end after later, shorter ones), so a
+    /// binary search on the end would skip overlapping blocks. The start order
+    /// bounds the candidates instead (`start <= end_ns`), and each candidate's
+    /// end is then checked.
     pub fn query(
         &self,
         start_ns: i64,
         end_ns: i64,
         metric_name: Option<&str>,
     ) -> Vec<BlockMetadata> {
-        let start_idx = self
+        let candidates = self
             .blocks
-            .partition_point(|b| b.end_timestamp_ns < start_ns);
-        self.blocks[start_idx..]
+            .partition_point(|b| b.start_timestamp_ns <= end_ns);
+        self.blocks[..candidates]
             .iter()
-            .take_while(|b| b.start_timestamp_ns <= end_ns)
+            .filter(|b| b.end_timestamp_ns >= start_ns)
             .filter(|b| {
                 // An **empty** `metric_names` means "this block's metrics are not
                 // known", not "it has none": a block recovered by `reconcile`

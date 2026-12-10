@@ -719,3 +719,79 @@ async fn raw_below_the_one_hour_retention_is_abandoned_not_held() {
         "a converged pass builds nothing from the removed raw"
     );
 }
+
+/// A long raw block starts before the hour it feeds and ends after later,
+/// shorter blocks. The old end-based lookup could skip it, so the sealed hour
+/// silently lost its samples and the raw hold then released them.
+#[tokio::test]
+async fn a_long_block_starting_before_the_hour_still_feeds_it() {
+    let dir = tempdir().unwrap();
+    let mut idx = BlockIndex::new(dir.path());
+    raw_block(
+        dir.path(),
+        &mut idx,
+        "m_l0_long.parquet",
+        "g",
+        MetricKind::Gauge,
+        vec![
+            point(base() + 10 * NS, 1.0, "a"),
+            point(base() + HOUR + 10 * NS, 2.0, "a"),
+            point(base() + 2 * HOUR + 10 * NS, 4.0, "a"),
+        ],
+    );
+    // Several short blocks inside hour 0 that start after the long one and end
+    // before the hours it still covers.
+    for i in 0..6i64 {
+        raw_block(
+            dir.path(),
+            &mut idx,
+            &format!("m_l0_short{i}.parquet"),
+            "g",
+            MetricKind::Gauge,
+            vec![point(base() + (20 + i) * NS, 8.0, "b")],
+        );
+    }
+    let raw = Arc::new(RwLock::new(idx));
+    let (svc, _hold) = open(dir.path(), &raw, RollupConfig::default());
+    drain(&svc, base() + 6 * HOUR).await;
+
+    let blocks = tier_blocks(&svc.tiers().0).await;
+    let (_, got) = read_all(&blocks, "g", "a").remove(0);
+    let sums: Vec<f64> = got.iter().map(|b| b.sum).collect();
+    assert_eq!(sums, vec![1.0, 2.0, 4.0], "every hour holds its sample");
+}
+
+/// A source that cannot be scanned must not seal its window or release the raw
+/// data that window summarises.
+#[tokio::test]
+async fn a_failed_source_scan_neither_seals_nor_releases_raw() {
+    let dir = tempdir().unwrap();
+    let mut idx = BlockIndex::new(dir.path());
+    raw_block(
+        dir.path(),
+        &mut idx,
+        "m_l0_gone.parquet",
+        "g",
+        MetricKind::Gauge,
+        vec![point(base() + 10 * NS, 1.0, "a")],
+    );
+    let raw = Arc::new(RwLock::new(idx));
+    let (svc, hold) = open(dir.path(), &raw, RollupConfig::default());
+    std::fs::remove_file(dir.path().join("m_l0_gone.parquet")).unwrap();
+
+    let now = base() + 6 * HOUR;
+    for _ in 0..3 {
+        let _guard = crate::storage::COMPACTION_BUDGET_TEST.lock().await;
+        svc.pass(now).await;
+    }
+    let built = tier_blocks(&svc.tiers().0).await;
+    // Later hours have no sources and may seal empty; the failed hour must not.
+    assert!(
+        built.iter().all(|b| b.start_timestamp_ns != base()),
+        "the window whose source failed to scan must stay unsealed"
+    );
+    assert!(
+        hold.floor() <= base(),
+        "raw data of a window that failed to build must be kept"
+    );
+}
