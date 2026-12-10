@@ -2,7 +2,6 @@
 
 use super::Evaluator;
 use crate::ast::*;
-use crate::matcher::evaluate_matchers;
 use parqtel_core::{Error, Result};
 
 /// The newest sample a series' rollup buckets can show at or before `at`, with
@@ -38,8 +37,9 @@ impl<'a> Evaluator<'a> {
         };
         let lookback = ctx.range_ns.max(self.lookback_ns);
         let rolled = self.rolled.and_then(|r| r.get(name));
+        let kept = self.kept_series(sel, name);
         for (i, (labels, points)) in series.iter().enumerate() {
-            if !evaluate_matchers(&sel.matchers, labels, name) {
+            if !Self::selects(sel, kept, labels, name) {
                 continue;
             }
             // Instant selector: last sample within lookback ending at ts.
@@ -85,8 +85,9 @@ impl<'a> Evaluator<'a> {
                 let Some(series) = self.data.get(name) else {
                     return Ok(out);
                 };
+                let kept = self.kept_series(sel, name);
                 for (labels, points) in series {
-                    if !evaluate_matchers(&sel.matchers, labels, name) {
+                    if !Self::selects(sel, kept, labels, name) {
                         continue;
                     }
                     let lo = points.partition_point(|(t, _)| *t < window_start);

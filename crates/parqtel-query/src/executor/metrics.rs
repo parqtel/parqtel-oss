@@ -5,6 +5,7 @@ use super::series::{
     evaluate_steps_to_series, max_range_ns, metric_usage, series_filter, series_selector, v_to_f64,
 };
 use super::QueryExecutor;
+use crate::matcher::{selector_key, SelectorMembers};
 use crate::models::{QueryResult, Sample, TimeSeries};
 use crate::plan::{bounded_step, QueryPlan};
 use parqtel_core::{LabelSet, MetricValue, Result, Scanner};
@@ -38,6 +39,15 @@ impl QueryExecutor {
         // Collect referenced metric names + their selectors' matchers.
         let mut refs: Vec<(String, Vec<crate::matcher::LabelMatcher>)> = Vec::new();
         collect_metric_refs(expr, &mut refs);
+        // A selector written twice reads the same series once. Loading it per
+        // leaf would append its series to the metric's slot again, and every
+        // selector over that metric would then see each series twice.
+        let mut seen_selectors = std::collections::HashSet::new();
+        // The series each capped selector kept. Their union is what the shared
+        // slot below holds, so each selector is narrowed back to its own at
+        // evaluation time.
+        let mut members = SelectorMembers::new();
+        refs.retain(|(name, matchers)| seen_selectors.insert(selector_key(name, matchers)));
         // Selector-free expressions (time(), pi(), vector(1), minute(), …)
         // are still valid instant queries — evaluate them against an empty
         // SeriesData instead of short-circuiting to an empty result.
@@ -143,6 +153,10 @@ impl QueryExecutor {
                 })?;
                 let mut numeric = built.numeric;
                 let mut metric_total = built.total_series;
+                // This selector's own cap: the smallest fingerprints it matched.
+                let mut kept_fps: Option<std::collections::HashSet<u64>> = (metric_total
+                    > self.max_series)
+                    .then(|| matched.iter().take(self.max_series).copied().collect());
                 let mut buckets: Option<(i64, Vec<Vec<crate::ast::RolledBucket>>)> = None;
                 if let Some(plan) = plan {
                     // One series limit over raw and rolled series together, by
@@ -154,6 +168,7 @@ impl QueryExecutor {
                     metric_total = fps.len();
                     let keep: std::collections::HashSet<u64> =
                         fps.into_iter().take(self.max_series).collect();
+                    kept_fps = (metric_total > self.max_series).then(|| keep.clone());
                     numeric.retain(|(l, _)| keep.contains(&l.fingerprint()));
                     let mut by_fp: std::collections::HashMap<u64, Vec<crate::ast::RolledBucket>> =
                         Default::default();
@@ -187,22 +202,48 @@ impl QueryExecutor {
                     }
                     buckets = Some((plan.seam, aligned));
                 }
-                total_series += metric_total;
+                if let Some(kept) = kept_fps {
+                    members.insert(selector_key(name, matchers), kept);
+                }
                 for (acc, b) in volume_summary.iter_mut().zip(built.volume) {
                     *acc += b;
                 }
+                // Distinct selectors of one metric can match the same series.
+                // The slot holds each series once; every selector picks its own
+                // members out of it by its matchers when it is evaluated.
                 let slot = data.entry(name.clone()).or_default();
-                if let Some((seam, aligned)) = buckets {
+                let known: std::collections::HashSet<u64> =
+                    slot.iter().map(|(l, _)| l.fingerprint()).collect();
+                let mut overlap = 0usize;
+                let mut fresh = Vec::with_capacity(numeric.len());
+                let mut fresh_buckets = Vec::new();
+                for (i, entry) in numeric.into_iter().enumerate() {
+                    if known.contains(&entry.0.fingerprint()) {
+                        overlap += 1;
+                        continue;
+                    }
+                    if let Some((_, aligned)) = buckets.as_mut() {
+                        fresh_buckets.push(std::mem::take(&mut aligned[i]));
+                    }
+                    fresh.push(entry);
+                }
+                total_series += metric_total.saturating_sub(overlap);
+                if let Some((seam, _)) = buckets {
                     let r = rolled.entry(name.clone()).or_default();
                     r.seam_ns = seam;
                     r.buckets.resize(slot.len(), Vec::new());
-                    r.buckets.extend(aligned);
+                    r.buckets.extend(fresh_buckets);
                 }
-                slot.extend(numeric);
-                hist_data
-                    .entry(name.clone())
-                    .or_default()
-                    .extend(built.histograms);
+                slot.extend(fresh);
+                let hist_slot = hist_data.entry(name.clone()).or_default();
+                let known_hist: std::collections::HashSet<u64> =
+                    hist_slot.iter().map(|(l, _)| l.fingerprint()).collect();
+                hist_slot.extend(
+                    built
+                        .histograms
+                        .into_iter()
+                        .filter(|(l, _)| !known_hist.contains(&l.fingerprint())),
+                );
             }
         } // refs non-empty
 
@@ -240,6 +281,7 @@ impl QueryExecutor {
                 &data,
                 &hist_data,
                 &rolled,
+                &members,
                 lookback_ns,
                 (start_ns, end_ns, step),
             )

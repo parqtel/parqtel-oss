@@ -365,8 +365,9 @@ impl<'a> Evaluator<'a> {
         let window_end = ctx.ts_ns - ctx.offset_ns;
         let window_start = window_end - range_expr.range_ns;
         let mut out = Vec::new();
+        let kept = self.kept_series(sel, metric);
         for ((labels, points), buckets) in series.iter().zip(all_buckets) {
-            if !crate::matcher::evaluate_matchers(&sel.matchers, labels, metric) {
+            if !Self::selects(sel, kept, labels, metric) {
                 continue;
             }
             let lo = points.partition_point(|(t, _)| *t < window_start);

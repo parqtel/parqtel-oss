@@ -64,6 +64,31 @@ impl LabelMatcher {
     }
 }
 
+/// Identity of a selector's read: the metric and its matcher set, independent
+/// of matcher order.
+///
+/// Matchers are ANDed, so order never changes the answer. Operator and value are
+/// kept exactly as written, so `{a=""}` (which matches series without `a`) and
+/// `{}` stay distinct, and two regexes are the same only when their text is.
+pub type SelectorKey = (String, Vec<(String, u8, String)>);
+
+pub fn selector_key(metric: &str, matchers: &[LabelMatcher]) -> SelectorKey {
+    let mut parts: Vec<_> = matchers
+        .iter()
+        .map(|m| (m.name.clone(), m.op as u8, m.value.clone()))
+        .collect();
+    parts.sort();
+    (metric.to_string(), parts)
+}
+
+/// The series each series-capped selector kept, by fingerprint.
+///
+/// Distinct selectors of one metric share a single copy of the series they read,
+/// so a selector that was cut to `query.max_series` would otherwise also see the
+/// series only another selector kept. A selector with no entry kept everything
+/// it matched.
+pub type SelectorMembers = std::collections::HashMap<SelectorKey, std::collections::HashSet<u64>>;
+
 /// Evaluates a list of matchers against a set of labels and a metric name.
 pub fn evaluate_matchers(matchers: &[LabelMatcher], labels: &LabelSet, metric_name: &str) -> bool {
     for m in matchers {

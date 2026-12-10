@@ -336,12 +336,14 @@ pub(super) fn evaluate_steps_to_series(
     data: &crate::ast::SeriesData,
     hist_data: &crate::ast::HistData,
     rolled: &crate::ast::RollupData,
+    members: &crate::matcher::SelectorMembers,
     lookback_ns: i64,
     (start_ns, end_ns, step): (i64, i64, i64),
 ) -> Result<Vec<TimeSeries>> {
     let eval = crate::eval::Evaluator::with_lookback(data, lookback_ns)
         .with_hist_data(hist_data)
-        .with_rolled(rolled);
+        .with_rolled(rolled)
+        .with_members(members);
 
     // Fold each step into the result as it is produced. Collecting every step
     // first kept one instant vector per step live until the last step

@@ -624,6 +624,7 @@ async fn reference_ast(
             &data,
             &hist_data,
             &Default::default(),
+            &Default::default(),
             exec.lookback_ns,
             (start_ns, end_ns, step_ns),
         )
@@ -1095,4 +1096,112 @@ async fn rollup_reads_widen_a_fine_step_and_refuse_raw_only_functions() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("expired"), "{err}");
+}
+
+/// The first series' value at its last evaluation step (t = 4000).
+fn only_value(res: &QueryResult) -> Option<f64> {
+    res.series
+        .first()
+        .and_then(|s| s.samples.last())
+        .map(|s| s.value)
+}
+
+/// A selector written twice, or two selectors that overlap, must read each
+/// series once. `cpu` holds h1 = {10 @1000, 20 @2000} and h2 = {30 @3000}.
+#[tokio::test]
+async fn repeated_and_overlapping_selectors_count_each_series_once() {
+    let (exec, _dir) = setup_with_data().await;
+    let at = |q: &str| {
+        let exec = &exec;
+        let expr = crate::parser::parse_expr(q).unwrap();
+        async move { exec.execute_ast(&expr, 0, 4000, Some(1000)).await.unwrap() }
+    };
+
+    let one = at("sum(cpu)").await;
+    assert_eq!(only_value(&one), Some(50.0), "h1 latest 20 + h2 30");
+
+    let twice = at("sum(cpu) + sum(cpu)").await;
+    assert_eq!(
+        only_value(&twice),
+        Some(100.0),
+        "each sum counts the series once"
+    );
+    assert_eq!(
+        twice.points_scanned, one.points_scanned,
+        "one physical read"
+    );
+    assert_eq!(twice.total_series_count, one.total_series_count);
+
+    // Overlapping, not identical: h1 is matched by both selectors.
+    let overlap = at("sum(cpu{host=\"h1\"}) + sum(cpu)").await;
+    assert_eq!(only_value(&overlap), Some(70.0), "20 + (20 + 30)");
+    assert_eq!(overlap.total_series_count, 2, "h1 and h2, each once");
+
+    // Disjoint selectors read their own series.
+    let disjoint = at("sum(cpu{host=\"h1\"}) + sum(cpu{host=\"h2\"})").await;
+    assert_eq!(only_value(&disjoint), Some(50.0));
+    assert_eq!(disjoint.total_series_count, 2);
+
+    // Matcher order does not make a selector a different read.
+    let reordered =
+        at("sum(cpu{host=\"h1\",__name__=\"cpu\"}) + sum(cpu{__name__=\"cpu\",host=\"h1\"})").await;
+    assert_eq!(only_value(&reordered), Some(40.0));
+}
+
+/// The raw-sample budget counts physical reads. `cpu` holds 3 samples, so a
+/// budget of 3 fits one read of it however many times the expression names it,
+/// and a budget of 2 fails with the configured error rather than half-answering.
+#[tokio::test]
+async fn repeated_selector_is_charged_to_the_raw_budget_once() {
+    let (exec, _dir) = setup_with_data().await;
+    let exec = exec.with_max_raw_samples(3);
+    for q in ["sum(cpu)", "sum(cpu) + sum(cpu)"] {
+        let expr = crate::parser::parse_expr(q).unwrap();
+        assert!(
+            exec.execute_ast(&expr, 0, 4000, Some(1000)).await.is_ok(),
+            "{q}: one read of 3 samples fits a budget of 3"
+        );
+    }
+
+    let (tight, _dir) = setup_with_data().await;
+    let tight = tight.with_max_raw_samples(2);
+    let expr = crate::parser::parse_expr("sum(cpu) + sum(cpu)").unwrap();
+    let err = tight
+        .execute_ast(&expr, 0, 4000, Some(1000))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("query.max_raw_samples"), "{err}");
+}
+
+/// With `query.max_series = 1`, each selector keeps its own smallest series, and
+/// a series that only a different selector kept must not leak into it. `cpu` has
+/// two series, h1 and h2; `count(cpu{host="h1"})` matches one, `count(cpu)` two.
+#[tokio::test]
+async fn each_selector_keeps_its_own_series_under_the_cap() {
+    let (exec, _dir) = setup_with_data().await;
+    let exec = exec.with_result_limits(1, 10_000);
+    let at = |q: &str| {
+        let exec = &exec;
+        let expr = crate::parser::parse_expr(q).unwrap();
+        async move { only_value(&exec.execute_ast(&expr, 0, 4000, Some(1000)).await.unwrap()) }
+    };
+
+    let broad = at("count(cpu)").await;
+    let narrow = at("count(cpu{host=\"h1\"})").await;
+    let h2 = at("count(cpu{host=\"h2\"})").await;
+    assert_eq!(broad, Some(1.0), "the cap cuts `cpu` to its first series");
+    assert_eq!(narrow, Some(1.0));
+    assert_eq!(h2, Some(1.0));
+
+    // Together, each selector is still evaluated on its own series. Whichever of
+    // h1 and h2 the broad selector kept, one of these two narrow selectors names
+    // the other, whose series lands in the shared slot only because of it. The
+    // broad selector must still see one series (1), not both (2): 1 + 1 = 2.
+    assert_eq!(at("count(cpu) + count(cpu{host=\"h1\"})").await, Some(2.0));
+    assert_eq!(at("count(cpu) + count(cpu{host=\"h2\"})").await, Some(2.0));
+    assert_eq!(
+        at("count(cpu{host=\"h1\"}) + count(cpu{host=\"h2\"})").await,
+        Some(2.0)
+    );
 }
