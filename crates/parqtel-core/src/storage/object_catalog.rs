@@ -370,7 +370,7 @@ impl ObjectCatalog {
             let manifest_unsettled = unsettled_keys(&manifest);
             let mut by_key: BTreeMap<String, CatalogBlock> = manifest
                 .blocks
-                .into_iter()
+                .iter()
                 .filter(|block| {
                     // A retired source stays out even if the writer is still
                     // publishing it; the replacement block in `blocks` wins.
@@ -388,18 +388,32 @@ impl ObjectCatalog {
                         // have left legitimately yet.
                         || manifest_unsettled.contains(block.key.as_str())
                 })
-                .map(|block| (block.key.clone(), block))
+                .map(|block| (block.key.clone(), block.clone()))
                 .collect();
             for block in &blocks {
                 by_key.insert(block.key.clone(), block.clone());
             }
-            let mut blocks: Vec<_> = by_key.into_values().collect();
-            blocks.sort_by(|a, b| {
+            let mut desired: Vec<_> = by_key.into_values().collect();
+            desired.sort_by(|a, b| {
                 (a.start_timestamp_ns, &a.key).cmp(&(b.start_timestamp_ns, &b.key))
             });
+            // Nothing to change: the manifest this call just read already lists
+            // exactly these blocks. The lease is not part of that comparison: it
+            // records which writer published last, nothing reads it, and with
+            // several writers on one manifest each publish would otherwise flip
+            // it and make every idle writer's next tick write again. A skipped
+            // call leaves whichever lease is stored. Writing it again would only
+            // bump the generation, serialise the whole manifest and spend a PUT
+            // that every other node's CAS can then lose to. Every entry a peer
+            // holds is in `desired` (the filter above removes only what this call
+            // retires or withdraws), so skipping loses no peer's entry. A missing
+            // manifest is always created.
+            if matches!(mode, PutMode::Update(_)) && desired == manifest.blocks {
+                return Ok(manifest);
+            }
             manifest.generation = manifest.generation.saturating_add(1);
             manifest.writer_lease = writer_lease.clone();
-            manifest.blocks = blocks;
+            manifest.blocks = desired;
             let body = serde_json::to_vec(&manifest).map_err(Error::Serde)?;
             let options = PutOptions {
                 mode,
@@ -791,6 +805,325 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("3 CAS races"), "{error}");
+    }
+
+    /// Delegates to an in-memory store and counts the calls the catalog makes.
+    #[derive(Debug)]
+    struct CountingStore {
+        inner: Arc<dyn ObjectStore>,
+        gets: AtomicUsize,
+        puts: AtomicUsize,
+    }
+
+    impl CountingStore {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(object_store::memory::InMemory::new()),
+                gets: AtomicUsize::new(0),
+                puts: AtomicUsize::new(0),
+            })
+        }
+        fn counts(&self) -> (usize, usize) {
+            (
+                self.gets.load(Ordering::SeqCst),
+                self.puts.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    impl std::fmt::Display for CountingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "counting({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CountingStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// An idle writer republishes the block set it already published. That reads
+    /// the manifest and must write nothing: no PUT, no generation bump.
+    #[tokio::test]
+    async fn an_unchanged_snapshot_issues_no_put() {
+        let store = CountingStore::new();
+        let catalog = ObjectCatalog::new(store.clone(), "p");
+        let set = || vec![block("a", 1), block("b", 2)];
+        catalog.publish(set(), Some("n".into())).await.unwrap();
+        let (_, first_puts) = store.counts();
+        let generation = catalog.read().await.unwrap().unwrap().0.generation;
+
+        let (gets_before, puts_before) = store.counts();
+        for _ in 0..10 {
+            catalog.publish(set(), Some("n".into())).await.unwrap();
+        }
+        let (gets, puts) = store.counts();
+        assert_eq!(puts - puts_before, 0, "ten idle ticks, no manifest write");
+        assert_eq!(
+            gets - gets_before,
+            10,
+            "each tick still reads the manifest once"
+        );
+        assert_eq!(first_puts, 1);
+        let after = catalog.read().await.unwrap().unwrap().0;
+        assert_eq!(after.generation, generation, "the generation did not move");
+    }
+
+    /// The snapshot is unchanged only if every field matches: a new block, a
+    /// retirement, a changed entry or another lease still write.
+    #[tokio::test]
+    async fn a_changed_snapshot_still_writes() {
+        let store = CountingStore::new();
+        let catalog = ObjectCatalog::new(store.clone(), "p");
+        catalog
+            .publish(vec![block("a", 1), block("b", 2)], Some("n".into()))
+            .await
+            .unwrap();
+        let puts = || store.counts().1;
+
+        let before = puts();
+        catalog
+            .publish(
+                vec![block("a", 1), block("b", 2), block("c", 3)],
+                Some("n".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(puts() - before, 1, "a new block");
+
+        let before = puts();
+        let mut changed = block("a", 1);
+        changed.row_count = 99;
+        catalog
+            .publish(
+                vec![changed, block("b", 2), block("c", 3)],
+                Some("n".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(puts() - before, 1, "an existing entry changed");
+
+        // Only the lease differs: the blocks are exactly what the manifest holds.
+        // The lease is informational, so this writes nothing and keeps the stored one.
+        let current = catalog.read().await.unwrap().unwrap().0;
+        let before = puts();
+        catalog
+            .publish(current.blocks.clone(), Some("other".into()))
+            .await
+            .unwrap();
+        assert_eq!(puts() - before, 0, "a lease alone is not a change");
+        let kept = catalog.read().await.unwrap().unwrap().0.writer_lease;
+        assert_eq!(kept, current.writer_lease, "the stored lease is untouched");
+
+        let before = puts();
+        let retired: HashSet<String> = ["c".to_string()].into_iter().collect();
+        catalog
+            .publish_with_retirements(Vec::new(), Some("other".into()), &retired)
+            .await
+            .unwrap();
+        assert_eq!(puts() - before, 1, "a retirement");
+        let keys: Vec<String> = catalog
+            .read()
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .blocks
+            .into_iter()
+            .map(|b| b.key)
+            .collect();
+        assert_eq!(keys, ["a", "b"], "the retired key is gone, the rest kept");
+
+        // Retiring a key that is already gone is a no-op.
+        let before = puts();
+        catalog
+            .publish_with_retirements(Vec::new(), Some("other".into()), &retired)
+            .await
+            .unwrap();
+        assert_eq!(puts() - before, 0, "nothing left to retire");
+    }
+
+    /// Two writers publish their own, unchanged blocks to one manifest every
+    /// tick. Once each has published, no round writes anything: each writer's
+    /// publish used to flip the lease the other compared against, so every idle
+    /// tick of every writer rewrote the manifest.
+    #[tokio::test]
+    async fn two_idle_writers_stop_writing_after_they_have_published() {
+        let store = CountingStore::new();
+        let catalog = ObjectCatalog::new(store.clone(), "p");
+        let mut mine = block("mine", 1);
+        mine.writer = Some("a".into());
+        let mut theirs = block("theirs", 2);
+        theirs.writer = Some("b".into());
+
+        let mut writes_per_round = Vec::new();
+        for _ in 0..4 {
+            let before = store.counts().1;
+            catalog
+                .publish(vec![mine.clone()], Some("a".into()))
+                .await
+                .unwrap();
+            catalog
+                .publish(vec![theirs.clone()], Some("b".into()))
+                .await
+                .unwrap();
+            writes_per_round.push(store.counts().1 - before);
+        }
+        // Round one writes a, then b (b's block is new). After that, nothing.
+        assert_eq!(writes_per_round, vec![2, 0, 0, 0]);
+        let keys: Vec<String> = catalog
+            .read()
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .blocks
+            .into_iter()
+            .map(|b| b.key)
+            .collect();
+        assert_eq!(keys, ["mine", "theirs"]);
+    }
+
+    /// A manifest that does not exist yet is created, even by a publish with no
+    /// blocks: absence is not "unchanged".
+    #[tokio::test]
+    async fn a_missing_manifest_is_created_even_when_empty() {
+        let store = CountingStore::new();
+        let catalog = ObjectCatalog::new(store.clone(), "p");
+        catalog.publish(Vec::new(), None).await.unwrap();
+        assert_eq!(store.counts().1, 1, "the first publish creates the object");
+        assert!(catalog.read().await.unwrap().is_some());
+        catalog.publish(Vec::new(), None).await.unwrap();
+        assert_eq!(
+            store.counts().1,
+            1,
+            "the second, now unchanged, writes nothing"
+        );
+    }
+
+    /// Skipping an unchanged write must not cost a peer its entries: with writers
+    /// publishing the same snapshots in a loop, a peer's block is never dropped,
+    /// and every block either writer added is in the final manifest.
+    #[tokio::test]
+    async fn idle_writers_do_not_drop_a_peers_blocks() {
+        let store = CountingStore::new();
+        let catalog = Arc::new(ObjectCatalog::new(store.clone(), "p"));
+        let mut mine = block("mine", 1);
+        mine.writer = Some("a".into());
+        let mut theirs = block("theirs", 2);
+        theirs.writer = Some("b".into());
+        catalog
+            .publish(vec![mine.clone()], Some("a".into()))
+            .await
+            .unwrap();
+
+        let idle = {
+            let (catalog, mine) = (catalog.clone(), mine.clone());
+            tokio::spawn(async move {
+                for _ in 0..50 {
+                    catalog
+                        .publish(vec![mine.clone()], Some("a".into()))
+                        .await
+                        .unwrap();
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        let peer = {
+            let (catalog, theirs) = (catalog.clone(), theirs.clone());
+            tokio::spawn(async move {
+                for i in 0..10 {
+                    let mut extra = block(&format!("peer-{i}"), 10 + i);
+                    extra.writer = Some("b".into());
+                    catalog
+                        .add_blocks(vec![extra], Some("b".into()))
+                        .await
+                        .unwrap();
+                    tokio::task::yield_now().await;
+                }
+                catalog
+                    .add_blocks(vec![theirs], Some("b".into()))
+                    .await
+                    .unwrap();
+            })
+        };
+        idle.await.unwrap();
+        peer.await.unwrap();
+
+        let keys: HashSet<String> = catalog
+            .read()
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .blocks
+            .into_iter()
+            .map(|b| b.key)
+            .collect();
+        assert!(keys.contains("mine") && keys.contains("theirs"));
+        for i in 0..10 {
+            assert!(keys.contains(&format!("peer-{i}")), "peer-{i} was dropped");
+        }
     }
 
     /// Delegates to an in-memory store but fails the first `fail_puts` writes
