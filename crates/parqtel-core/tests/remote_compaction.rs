@@ -98,6 +98,7 @@ async fn two_remote_only_writer_blocks_compact_with_exact_results() {
     std::fs::create_dir_all(&data_dir).unwrap();
     let bucket: Arc<dyn object_store::ObjectStore> =
         Arc::new(object_store::memory::InMemory::new());
+    let bucket_for_catalog = bucket.clone();
     let remote = ObjectBlockStore::new(
         bucket.clone(),
         "blocks",
@@ -148,6 +149,11 @@ async fn two_remote_only_writer_blocks_compact_with_exact_results() {
     // Before: a reader sees both writers' rows straight from the bucket.
     let before = read_cpu(vec![a.clone(), b.clone()]).await;
     assert_eq!(before.len(), 6);
+    // That read filled the cache. The compactor must go to the bucket itself,
+    // not borrow those copies, so empty it.
+    let cache = dir.path().join("cache");
+    std::fs::remove_dir_all(&cache).unwrap();
+    std::fs::create_dir_all(&cache).unwrap();
 
     let mut index = BlockIndex::new(&data_dir);
     index.add(a.clone());
@@ -178,6 +184,45 @@ async fn two_remote_only_writer_blocks_compact_with_exact_results() {
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.starts_with("m_l1_")));
     assert_eq!(out.row_count, 6);
+
+    // The catalog cutover: publishing the merged block retires both sources in
+    // one update, and the merged key is listed. The node that wrote it owns the
+    // merged key.
+    let catalog = parqtel_core::storage::ObjectCatalog::new(bucket_for_catalog, "p");
+    let source_keys: HashSet<String> = [&a, &b]
+        .iter()
+        .map(|m| m.path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    let mut sources = Vec::new();
+    for key in &source_keys {
+        let mut block = parqtel_core::storage::CatalogBlock::from_metadata(
+            if a.path.file_name().unwrap().to_string_lossy() == key.as_str() {
+                &a
+            } else {
+                &b
+            },
+        )
+        .unwrap();
+        block.writer = Some("writer".into());
+        sources.push(block);
+    }
+    catalog
+        .add_blocks(sources, Some("writer".into()))
+        .await
+        .unwrap();
+    let mut merged_entry = parqtel_core::storage::CatalogBlock::from_metadata(&out).unwrap();
+    merged_entry.writer = Some("compactor".into());
+    let merged_key = merged_entry.key.clone();
+    let manifest = catalog
+        .publish_with_retirements(vec![merged_entry], Some("compactor".into()), &source_keys)
+        .await
+        .unwrap();
+    let keys: HashSet<&str> = manifest.blocks.iter().map(|b| b.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        HashSet::from([merged_key.as_str()]),
+        "sources retired, merged listed"
+    );
 
     // The output was published, so a reader that lost its local copy still
     // reads it, and sees exactly what it saw before the cutover.

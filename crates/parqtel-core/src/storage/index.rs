@@ -408,7 +408,15 @@ pub fn reconcile(index: &mut BlockIndex, signal: SignalType) -> Result<Reconcile
     let mut superseded = std::collections::HashSet::new();
     if signal == SignalType::Metrics {
         for path in on_disk.iter().filter(|path| is_levelled_metric_block(path)) {
-            match super::block_file::read_compacted_sources(path) {
+            // The file is already on this node's disk (it came from the
+            // directory listing), so read it directly: going through the block
+            // store would fetch every levelled object from a bucket at startup,
+            // and an unreachable bucket would silently drop the provenance
+            // filter.
+            match std::fs::File::open(path)
+                .map_err(Error::Io)
+                .and_then(|file| super::block_file::read_compacted_sources_from(&file))
+            {
                 Ok(sources) => superseded.extend(sources.into_iter().map(|name| dir.join(name))),
                 Err(e) => {
                     tracing::warn!(path = ?path, error = %e, "cannot read compaction provenance")
