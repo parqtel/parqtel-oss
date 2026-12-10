@@ -79,6 +79,7 @@ pub(crate) async fn run_server(
     log_index: Arc<tokio::sync::RwLock<BlockIndex>>,
     log_index_store: Arc<BlockIndexStore>,
     telemetry_guard: telemetry::TelemetryGuard,
+    object_catalog: Option<Arc<parqtel_core::storage::ObjectCatalog>>,
 ) -> anyhow::Result<()> {
     let role = config.server.role;
     let node_id = config.server.resolved_node_id();
@@ -462,8 +463,6 @@ pub(crate) async fn run_server(
 
     // Resolve the block store before recovery. The replay decides which blocks
     // are durable, and in a remote deployment a block that never reached the
-    // bucket is not durable, however complete its local copy is.
-    let object_catalog = crate::state::resolve_block_store(&config)?;
 
     // Replay before the listener binds, so nothing is served until recovered
     // telemetry is back in the write path. The order lives in `recover_wal`,

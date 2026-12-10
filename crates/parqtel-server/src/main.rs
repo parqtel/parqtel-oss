@@ -128,6 +128,12 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.storage.data_dir)?;
     std::fs::create_dir_all(&config.logs.data_dir)?;
 
+    // Resolve the configured backend once, before any index is loaded,
+    // reconciled or dispatched on. An enabled but unreachable or unreadable
+    // object store fails here for every command, including the read-only ones,
+    // instead of quietly serving whatever happens to be on local disk.
+    let object_catalog = state::resolve_block_store(&config)?;
+
     // The store is built while the index is still held directly, so the
     // sidecar path is defined in exactly one place (BlockIndex::new).
     let mut index = BlockIndex::new(&config.storage.data_dir);
@@ -167,6 +173,7 @@ async fn main() -> anyhow::Result<()> {
                 log_index,
                 log_index_store,
                 telemetry_guard,
+                object_catalog,
             )
             .await?
         }

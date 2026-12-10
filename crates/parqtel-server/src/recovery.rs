@@ -1523,6 +1523,70 @@ mod tests {
     /// sidecar knows all of them, but the commit still reads START. Replay has
     /// nothing to write, so only the startup advance can move the checkpoint.
     /// It must reach the WAL end, or the next restart rereads the whole WAL.
+    /// A reader shares the bucket with the writers. It must not replay or
+    /// publish into it, so its recovery step returns before touching anything.
+    #[tokio::test]
+    async fn a_reader_role_replays_and_publishes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.data_dir = dir.path().join("metric-blocks");
+        config.logs.data_dir = dir.path().join("log-blocks");
+        config.ingest.wal_enabled = true;
+        config.ingest.log_wal_enabled = true;
+        config.object_store.enabled = true;
+        config.object_store.bucket = "shared".into();
+        config.object_store.region = "us-east-1".into();
+
+        write_wal(
+            &config.logs.data_dir,
+            "logs",
+            &[test_log(10, labels("a"), labels("r"))],
+        );
+        let wal_dir = parqtel_core::wal::signal_dir(&config.logs.data_dir, "logs");
+        let bytes_before = std::fs::read(parqtel_core::wal::segment_path(&wal_dir, 0).unwrap())
+            .unwrap_or_default();
+
+        let (log_tx, log_index) = real_log_index(&config.logs.data_dir);
+        let logs = LogIngestionService::new(config.logs.clone(), log_tx);
+        let (metric_tx, metric_index) = real_log_index(&dir.path().join("metric-index"));
+        let metrics = IngestionService::new(config.storage.clone(), metric_tx);
+        let (trace_tx, trace_index) = real_log_index(&dir.path().join("trace-index"));
+        let traces = TraceIngestionService::new(config.storage.clone(), trace_tx);
+
+        let outcomes = recover_wal(
+            parqtel_core::config::NodeRole::Reader,
+            &config,
+            &RecoveryTargets {
+                metrics_index: &metric_index,
+                trace_index: &trace_index,
+                log_index: &log_index,
+                metrics: &metrics,
+                logs: &logs,
+                traces: &traces,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(outcomes.is_empty(), "a reader replays nothing");
+        assert_eq!(
+            log_index.read().await.total_blocks(),
+            0,
+            "a reader writes no block"
+        );
+        assert_eq!(
+            parqtel_core::wal::read_commit(&config.logs.data_dir, "logs").0,
+            0,
+            "a reader never moves the writer's checkpoint"
+        );
+        assert_eq!(
+            std::fs::read(parqtel_core::wal::segment_path(&wal_dir, 0).unwrap())
+                .unwrap_or_default(),
+            bytes_before,
+            "a reader leaves the WAL exactly as the writer left it"
+        );
+    }
+
     /// One frame per signal, the named signal's newest segment corrupted, then
     /// the production recovery entry twice. Returns what each start saw.
     struct ThreeSignals {
