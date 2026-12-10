@@ -753,12 +753,23 @@ async fn a_long_block_starting_before_the_hour_still_feeds_it() {
     }
     let raw = Arc::new(RwLock::new(idx));
     let (svc, _hold) = open(dir.path(), &raw, RollupConfig::default());
-    drain(&svc, base() + 6 * HOUR).await;
+    // Far enough for day 0 to settle, so the 1h tier is built from the 5m one.
+    drain(&svc, base() + DAY + 6 * HOUR).await;
 
     let blocks = tier_blocks(&svc.tiers().0).await;
     let (_, got) = read_all(&blocks, "g", "a").remove(0);
-    let sums: Vec<f64> = got.iter().map(|b| b.sum).collect();
-    assert_eq!(sums, vec![1.0, 2.0, 4.0], "every hour holds its sample");
+    let sums: Vec<f64> = got.iter().filter(|b| b.count > 0).map(|b| b.sum).collect();
+    assert_eq!(sums, vec![1.0, 2.0, 4.0], "every 5m hour holds its sample");
+
+    let days = tier_blocks(&svc.tiers().1).await;
+    let (_, got) = read_all(&days, "g", "a").remove(0);
+    let total: f64 = got.iter().map(|b| b.sum).sum();
+    let count: i64 = got.iter().map(|b| b.count).sum();
+    assert_eq!(
+        (count, total),
+        (3, 7.0),
+        "the daily tier sums all three hours"
+    );
 }
 
 /// A source that cannot be scanned must not seal its window or release the raw
@@ -780,10 +791,12 @@ async fn a_failed_source_scan_neither_seals_nor_releases_raw() {
     std::fs::remove_file(dir.path().join("m_l0_gone.parquet")).unwrap();
 
     let now = base() + 6 * HOUR;
+    let mut deferred = 0;
     for _ in 0..3 {
         let _guard = crate::storage::COMPACTION_BUDGET_TEST.lock().await;
-        svc.pass(now).await;
+        deferred += svc.pass(now).await.deferred;
     }
+    assert!(deferred > 0, "the failed build is reported, not swallowed");
     let built = tier_blocks(&svc.tiers().0).await;
     // Later hours have no sources and may seal empty; the failed hour must not.
     assert!(
