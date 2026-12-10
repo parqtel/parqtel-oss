@@ -14,6 +14,7 @@ mod correlate;
 mod labels;
 mod logs;
 mod metrics;
+mod pipeline;
 mod remote;
 mod series;
 mod traces;

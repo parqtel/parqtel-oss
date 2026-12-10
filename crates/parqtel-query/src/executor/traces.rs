@@ -14,7 +14,12 @@ impl QueryExecutor {
         first_filter: &Option<crate::logql::Predicate>,
     ) -> Result<Vec<Row>> {
         use serde_json::json;
-        let spans = self.query_traces(start_ns, end_ns, None, 10_000).await?;
+        // Every span in range, or an error: a pipeline that aggregates over a
+        // silently partial set would report numbers that look complete.
+        let spans = self.pipeline_spans(start_ns, end_ns).await?;
+        let filter = first_filter
+            .as_ref()
+            .map(crate::pipeline_exec::PreparedRowPredicate::new);
         let mut rows = Vec::with_capacity(spans.len());
         for s in spans {
             let mut fields = std::collections::BTreeMap::new();
@@ -51,12 +56,9 @@ impl QueryExecutor {
                 fields.insert("service".to_string(), json!(svc));
             }
             let row = Row { fields };
-            if let Some(pred) = first_filter {
-                if !crate::pipeline_exec::row_matches_pred(&row, pred) {
-                    continue;
-                }
+            if filter.as_ref().is_none_or(|f| f.matches(&row)) {
+                rows.push(row);
             }
-            rows.push(row);
         }
         Ok(rows)
     }

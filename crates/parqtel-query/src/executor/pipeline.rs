@@ -1,13 +1,22 @@
 //! Row sources for pipeline queries.
 
 use super::QueryExecutor;
-use crate::pipeline_exec::Row;
-use parqtel_core::{Result, Scanner};
+use crate::pipeline_exec::{apply_stage, PreparedRowPredicate, Row, StageOutcome};
+use parqtel_core::{Error, Result, Scanner};
+use serde_json::json;
 
 impl QueryExecutor {
-    /// Executes a parsed ParqtelQL pipeline. Fetch materializes rows from
-    /// the log scan; correlate enriches rows with trace context when
-    /// requested (dimension-priority join on trace_id/service).
+    /// Executes a parsed ParqtelQL pipeline, stage by stage in the order written.
+    ///
+    /// Only the `filter` stages directly after `fetch` are pushed into row
+    /// materialization: they see the same row the stage would have, so pushing
+    /// them changes only how many rows are built. A filter after `parse`,
+    /// `limit` or `correlate` stays where it is, because those stages change the
+    /// rows it would judge. `correlate` runs at its own position for the same
+    /// reason.
+    ///
+    /// Rows are bounded by `query.max_pipeline_rows`: a pipeline that would
+    /// build more fails instead of aggregating a partial set.
     pub async fn execute_pipeline(
         &self,
         pipeline: &crate::pipeline::Pipeline,
@@ -15,52 +24,109 @@ impl QueryExecutor {
         end_ns: i64,
     ) -> Result<crate::pipeline_exec::PipelineResult> {
         use crate::pipeline::Stage;
-        use crate::pipeline_exec::run_stages;
-        use serde_json::json;
 
         let signal = pipeline.fetch_signal();
-        // push the first filter stage into row materialization.
-        let first_filter = pipeline.stages.iter().find_map(|s| match s {
-            Stage::Filter { pred } => Some(pred.clone()),
-            _ => None,
-        });
-        let rows: Vec<Row> = match signal.as_str() {
-            // G9a: metrics rows — one row per data point.
-            "metrics" => {
-                self.fetch_metric_rows(start_ns, end_ns, &first_filter)
-                    .await?
-            }
-            // G9b: trace rows — one row per span.
-            "traces" => {
-                self.fetch_trace_rows(start_ns, end_ns, &first_filter)
-                    .await?
-            }
-            _ => self.fetch_log_rows(start_ns, end_ns, &first_filter).await?,
+        let after_fetch = pipeline
+            .stages
+            .iter()
+            .position(|s| matches!(s, Stage::Fetch { .. }))
+            .map_or(0, |i| i + 1);
+        let leading: Vec<crate::logql::Predicate> = pipeline.stages[after_fetch..]
+            .iter()
+            .map_while(|s| match s {
+                Stage::Filter { pred } => Some(pred.clone()),
+                _ => None,
+            })
+            .collect();
+        let rest = &pipeline.stages[after_fetch + leading.len()..];
+        let pushed = (!leading.is_empty()).then_some(crate::logql::Predicate::And(leading));
+
+        let mut rows: Vec<Row> = match signal.as_str() {
+            "metrics" => self.fetch_metric_rows(start_ns, end_ns, &pushed).await?,
+            "traces" => self.fetch_trace_rows(start_ns, end_ns, &pushed).await?,
+            _ => self.fetch_log_rows(start_ns, end_ns, &pushed).await?,
         };
 
-        // Correlate enrichment: join related signal data per row —
-        // trace_id first, service+window fallback when absent.
-        if let Some(Stage::Correlate {
-            signal: corr_signal,
-            window_ns,
-        }) = pipeline.stages.iter().find_map(|s| match s {
-            Stage::Correlate { signal, window_ns } => Some(Stage::Correlate {
-                signal: signal.clone(),
-                window_ns: *window_ns,
-            }),
-            _ => None,
-        }) {
-            if corr_signal == "traces" {
-                let spans = self.query_traces(start_ns, end_ns, None, 10_000).await?;
-                let by_trace: std::collections::HashMap<String, Vec<&parqtel_core::Span>> = {
-                    let mut m: std::collections::HashMap<String, Vec<&parqtel_core::Span>> =
-                        std::collections::HashMap::new();
-                    for s in &spans {
-                        m.entry(hex::encode(s.trace_id)).or_default().push(s);
-                    }
-                    m
-                };
-                // service+window index for rows lacking trace_id.
+        for stage in rest {
+            rows = match stage {
+                Stage::Correlate {
+                    signal: corr_signal,
+                    window_ns,
+                } => {
+                    self.correlate_rows(rows, corr_signal, *window_ns, start_ns, end_ns)
+                        .await?
+                }
+                other => match apply_stage(other, rows)? {
+                    StageOutcome::Rows(next) => next,
+                    StageOutcome::Done(result) => return Ok(result),
+                },
+            };
+        }
+        Ok(crate::pipeline_exec::PipelineResult::Rows(rows))
+    }
+
+    /// Fails when a pipeline has built more rows than its budget allows.
+    pub(super) fn check_pipeline_rows(&self, rows: usize) -> Result<()> {
+        if rows > self.max_pipeline_rows {
+            return Err(Error::Validation(format!(
+                "pipeline reads more than {} rows (query.max_pipeline_rows); \
+                 narrow the time range or filter right after `fetch`",
+                self.max_pipeline_rows
+            )));
+        }
+        Ok(())
+    }
+
+    /// Spans for a pipeline: every span in range, or an error. A pipeline that
+    /// aggregates over a partial set would report numbers that look complete.
+    pub(super) async fn pipeline_spans(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+    ) -> Result<Vec<parqtel_core::Span>> {
+        let found = self
+            .query_traces_filtered_counted(start_ns, end_ns, None, self.max_pipeline_rows, None)
+            .await?;
+        if found.truncated || !found.scan_complete {
+            return Err(Error::Validation(format!(
+                "pipeline reads more than {} spans or the span scan was cut short \
+                 (query.max_pipeline_rows); narrow the time range",
+                self.max_pipeline_rows
+            )));
+        }
+        Ok(found.spans)
+    }
+
+    /// Enriches rows with related data from `corr_signal`: by trace id first,
+    /// then by service within `window_ns` of the row's timestamp. Signals other
+    /// than `traces` and `logs` leave the rows unchanged.
+    async fn correlate_rows(
+        &self,
+        rows: Vec<Row>,
+        corr_signal: &str,
+        window_ns: i64,
+        start_ns: i64,
+        end_ns: i64,
+    ) -> Result<Vec<Row>> {
+        match corr_signal {
+            "traces" => {
+                let spans = self.pipeline_spans(start_ns, end_ns).await?;
+                let mut by_trace: std::collections::HashMap<String, Vec<&parqtel_core::Span>> =
+                    std::collections::HashMap::new();
+                for s in &spans {
+                    by_trace.entry(hex::encode(s.trace_id)).or_default().push(s);
+                }
+                // Rows without a matching trace compare against every span.
+                let fallback_rows = rows
+                    .iter()
+                    .filter(|r| {
+                        !r.fields
+                            .get("trace_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|t| by_trace.contains_key(t))
+                    })
+                    .count();
+                self.check_correlate_work(fallback_rows, spans.len())?;
                 let by_service_time: Vec<&parqtel_core::Span> = spans.iter().collect();
                 let mut enriched: Vec<Row> = Vec::with_capacity(rows.len());
                 for mut row in rows {
@@ -69,26 +135,27 @@ impl QueryExecutor {
                     let matched: Vec<&parqtel_core::Span> = match trace_spans {
                         Some(ts) => ts.to_vec(),
                         None => {
-                            // Fallback: same service, within the window of
-                            // the row's timestamp.
-                            if let Some(svc) = row
+                            // Fallback: same service, within the window of the
+                            // row's timestamp.
+                            match row
                                 .fields
                                 .get("service")
                                 .and_then(|v| v.as_str())
                                 .map(str::to_string)
                             {
-                                let ts = row.ts_ns();
-                                let w = window_ns.max(1);
-                                by_service_time
-                                    .iter()
-                                    .filter(|s| {
-                                        s.attributes.get("service.name") == Some(svc.as_str())
-                                            && (s.start_time_ns - ts).abs() <= w
-                                    })
-                                    .copied()
-                                    .collect()
-                            } else {
-                                Vec::new()
+                                Some(svc) => {
+                                    let ts = row.ts_ns();
+                                    let w = window_ns.max(1);
+                                    by_service_time
+                                        .iter()
+                                        .filter(|s| {
+                                            s.attributes.get("service.name") == Some(svc.as_str())
+                                                && (s.start_time_ns - ts).abs() <= w
+                                        })
+                                        .copied()
+                                        .collect()
+                                }
+                                None => Vec::new(),
                             }
                         }
                     };
@@ -110,11 +177,12 @@ impl QueryExecutor {
                     }
                     enriched.push(row);
                 }
-                return run_stages(pipeline, || Ok(enriched));
+                Ok(enriched)
             }
-            if corr_signal == "logs" {
+            "logs" => {
                 // Correlate logs onto metric/trace rows via service+window.
                 let logs = self.fetch_log_rows(start_ns, end_ns, &None).await?;
+                self.check_correlate_work(rows.len(), logs.len())?;
                 let mut enriched: Vec<Row> = Vec::with_capacity(rows.len());
                 for mut row in rows {
                     let svc = row
@@ -155,21 +223,30 @@ impl QueryExecutor {
                     }
                     enriched.push(row);
                 }
-                return run_stages(pipeline, || Ok(enriched));
+                Ok(enriched)
             }
+            _ => Ok(rows),
         }
-
-        run_stages(pipeline, || Ok(rows))
     }
 
-    /// Logs → rows (filter pushed into materialization).
+    /// Bounds the row-by-row comparisons one `correlate` stage makes.
+    pub(super) fn check_correlate_work(&self, rows: usize, candidates: usize) -> Result<()> {
+        if rows.saturating_mul(candidates) > Self::MAX_CORRELATE_WORK {
+            return Err(Error::Validation(format!(
+                "correlate would compare {rows} rows with {candidates} candidates; \
+                 narrow the time range or filter before it"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Logs → rows (leading filters pushed into materialization).
     async fn fetch_log_rows(
         &self,
         start_ns: i64,
         end_ns: i64,
         first_filter: &Option<crate::logql::Predicate>,
     ) -> Result<Vec<Row>> {
-        use serde_json::json;
         let blocks = {
             let idx = self.log_index.read().await;
             idx.query(start_ns, end_ns, None)
@@ -185,32 +262,32 @@ impl QueryExecutor {
             all
         };
 
-        Ok(logs
-            .into_iter()
-            .filter_map(|l| {
-                let mut fields = std::collections::BTreeMap::new();
-                fields.insert("timestamp_ns".to_string(), json!(l.timestamp_ns));
-                fields.insert("body".to_string(), json!(l.body));
-                fields.insert("severity".to_string(), json!(l.severity_text));
-                fields.insert("severity_number".to_string(), json!(l.severity_number));
-                fields.insert("trace_id".to_string(), json!(hex::encode(l.trace_id)));
-                for (k, v) in l.attributes.iter() {
-                    fields.insert(format!("attr.{k}"), json!(v));
-                    fields.insert(k.to_string(), json!(v));
-                }
-                for (k, v) in l.resource_attributes.iter() {
-                    fields.insert(k.to_string(), json!(v));
-                }
-                if let Some(svc) = l.resource_attributes.get("service.name") {
-                    fields.insert("service".to_string(), json!(svc));
-                }
-                let row = Row { fields };
-                match first_filter {
-                    Some(pred) => crate::pipeline_exec::row_matches_pred(&row, pred).then_some(row),
-                    None => Some(row),
-                }
-            })
-            .collect())
+        let filter = first_filter.as_ref().map(PreparedRowPredicate::new);
+        let mut rows = Vec::new();
+        for l in logs {
+            let mut fields = std::collections::BTreeMap::new();
+            fields.insert("timestamp_ns".to_string(), json!(l.timestamp_ns));
+            fields.insert("body".to_string(), json!(l.body));
+            fields.insert("severity".to_string(), json!(l.severity_text));
+            fields.insert("severity_number".to_string(), json!(l.severity_number));
+            fields.insert("trace_id".to_string(), json!(hex::encode(l.trace_id)));
+            for (k, v) in l.attributes.iter() {
+                fields.insert(format!("attr.{k}"), json!(v));
+                fields.insert(k.to_string(), json!(v));
+            }
+            for (k, v) in l.resource_attributes.iter() {
+                fields.insert(k.to_string(), json!(v));
+            }
+            if let Some(svc) = l.resource_attributes.get("service.name") {
+                fields.insert("service".to_string(), json!(svc));
+            }
+            let row = Row { fields };
+            if filter.as_ref().is_none_or(|f| f.matches(&row)) {
+                rows.push(row);
+                self.check_pipeline_rows(rows.len())?;
+            }
+        }
+        Ok(rows)
     }
 
     /// Metrics → rows: one row per data point (G9a).
@@ -220,7 +297,6 @@ impl QueryExecutor {
         end_ns: i64,
         first_filter: &Option<crate::logql::Predicate>,
     ) -> Result<Vec<Row>> {
-        use serde_json::json;
         // Every metric name from the index AND the buffer (buffered
         // metrics aren't in the index until flush).
         let mut names: Vec<String> = {
@@ -230,6 +306,7 @@ impl QueryExecutor {
         names.extend(self.buffer.metric_names().await);
         names.sort();
         names.dedup();
+        let filter = first_filter.as_ref().map(PreparedRowPredicate::new);
         let mut rows = Vec::new();
         for name in names {
             let blocks = {
@@ -264,12 +341,10 @@ impl QueryExecutor {
                     fields.insert("service".to_string(), json!(svc));
                 }
                 let row = Row { fields };
-                if let Some(pred) = first_filter {
-                    if !crate::pipeline_exec::row_matches_pred(&row, pred) {
-                        continue;
-                    }
+                if filter.as_ref().is_none_or(|f| f.matches(&row)) {
+                    rows.push(row);
+                    self.check_pipeline_rows(rows.len())?;
                 }
-                rows.push(row);
             }
         }
         Ok(rows)

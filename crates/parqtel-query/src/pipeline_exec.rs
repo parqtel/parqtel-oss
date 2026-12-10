@@ -35,57 +35,69 @@ pub struct TimeseriesTable {
     pub series: Vec<SeriesValues>,
 }
 
+/// What one stage did with the rows.
+pub enum StageOutcome {
+    /// The rows after the stage; the next stage runs on them.
+    Rows(Vec<Row>),
+    /// The pipeline ended here (`stats` is terminal).
+    Done(PipelineResult),
+}
+
+/// Applies one stage to `rows`.
+///
+/// `correlate` is a pass-through here: it enriches rows with another signal, so
+/// the executor that holds both signals runs it, at its written position.
+pub fn apply_stage(stage: &Stage, mut rows: Vec<Row>) -> Result<StageOutcome> {
+    match stage {
+        Stage::Fetch { .. } | Stage::Correlate { .. } => {}
+        Stage::Filter { pred } => {
+            let pred = PreparedRowPredicate::new(pred);
+            rows.retain(|r| pred.matches(r));
+        }
+        Stage::Parse { pattern, field } => {
+            let re = regex::Regex::new(pattern)
+                .map_err(|e| Error::Validation(format!("parse regex: {e}")))?;
+            for row in &mut rows {
+                if let Some(body) = row
+                    .fields
+                    .get("body")
+                    .and_then(|b| b.as_str())
+                    .map(str::to_string)
+                {
+                    if let Some(caps) = re.captures(&body) {
+                        if let Some(m) = caps.get(1) {
+                            let text = m.as_str().to_string();
+                            let value: Json = if let Ok(n) = text.parse::<f64>() {
+                                json!(n)
+                            } else {
+                                json!(text)
+                            };
+                            row.fields.insert(field.clone(), value);
+                        }
+                    }
+                }
+            }
+        }
+        Stage::Stats {
+            aggs,
+            by,
+            interval_ns,
+        } => return finish_stats(rows, aggs, by, *interval_ns).map(StageOutcome::Done),
+        Stage::Limit(n) => rows.truncate(*n),
+    }
+    Ok(StageOutcome::Rows(rows))
+}
+
 /// Runs the parsed pipeline stages over rows produced by `fetch`.
 pub fn run_stages(
     pipeline: &Pipeline,
     fetch: impl FnOnce() -> Result<Vec<Row>>,
 ) -> Result<PipelineResult> {
     let mut rows: Vec<Row> = fetch()?;
-
     for stage in &pipeline.stages {
-        match stage {
-            Stage::Fetch { .. } => {} // handled by the fetch closure
-            Stage::Filter { pred } => {
-                rows.retain(|r| row_matches_pred(r, pred));
-            }
-            Stage::Parse { pattern, field } => {
-                let re = regex::Regex::new(pattern)
-                    .map_err(|e| Error::Validation(format!("parse regex: {e}")))?;
-                for row in &mut rows {
-                    if let Some(body) = row
-                        .fields
-                        .get("body")
-                        .and_then(|b| b.as_str())
-                        .map(str::to_string)
-                    {
-                        if let Some(caps) = re.captures(&body) {
-                            if let Some(m) = caps.get(1) {
-                                let text = m.as_str().to_string();
-                                let value: Json = if let Ok(n) = text.parse::<f64>() {
-                                    json!(n)
-                                } else {
-                                    json!(text)
-                                };
-                                row.fields.insert(field.clone(), value);
-                            }
-                        }
-                    }
-                }
-            }
-            Stage::Stats {
-                aggs,
-                by,
-                interval_ns,
-            } => {
-                return finish_stats(rows, aggs, by, *interval_ns);
-            }
-            Stage::Limit(n) => {
-                rows.truncate(*n);
-            }
-            Stage::Correlate { .. } => {
-                // Correlate enrichment runs server-side where the executor
-                // has both signals; declared here for parse validation.
-            }
+        match apply_stage(stage, rows)? {
+            StageOutcome::Rows(next) => rows = next,
+            StageOutcome::Done(result) => return Ok(result),
         }
     }
     Ok(PipelineResult::Rows(rows))

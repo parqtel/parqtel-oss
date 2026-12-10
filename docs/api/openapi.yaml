@@ -1137,6 +1137,8 @@ paths:
                                 type: integer
                               max_raw_samples:
                                 type: integer
+                              max_pipeline_rows:
+                                type: integer
                               timeout_secs:
                                 type: integer
 

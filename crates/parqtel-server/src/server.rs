@@ -379,7 +379,8 @@ pub(crate) async fn run_server(
     )
     .with_query_lookback(config.query.lookback_delta_ns)
     .with_result_limits(config.query.max_series, config.query.max_samples_per_series)
-    .with_max_raw_samples(config.query.max_raw_samples);
+    .with_max_raw_samples(config.query.max_raw_samples)
+    .with_max_pipeline_rows(config.query.max_pipeline_rows);
     if let Some(rollups) = &rollups {
         let (five_minute, one_hour) = rollups.service().tiers();
         query_executor = query_executor.with_rollups(five_minute, one_hour);
