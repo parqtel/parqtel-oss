@@ -128,7 +128,57 @@ pub(crate) async fn recover_wal(
         metrics: DurableSpans::from_index(&*index.read().await),
         traces: DurableSpans::from_index(&*trace_index.read().await),
     };
-    replay_all_wals(config, metrics, logs, traces, &durable).await
+    let outcomes = replay_all_wals(config, metrics, logs, traces, &durable).await?;
+    for (signal, outcome) in &outcomes {
+        if outcome.records == 0 {
+            continue;
+        }
+        let Some(signal_index) = (match *signal {
+            "metrics" => Some(index),
+            "traces" => Some(trace_index),
+            "logs" => Some(log_index),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let untagged = untagged_blocks(&*signal_index.read().await);
+        if untagged.is_empty() {
+            continue;
+        }
+        // A block without a WAL range cannot prove which frames it holds, so the
+        // replay above may have written rows that block already contains. Refusing
+        // would also stop a legitimate upgrade, so name the blocks and carry on.
+        tracing::warn!(
+            signal,
+            untagged_blocks = untagged.len(),
+            replayed_records = outcome.records,
+            blocks = %untagged.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+            "replayed WAL frames while the index holds blocks with no WAL range; \
+             rows those blocks already hold may be written twice. Keep the WAL and \
+             the blocks and reconcile this volume by hand."
+        );
+    }
+    Ok(outcomes)
+}
+
+/// Blocks the index holds that cannot prove which WAL frames they cover.
+///
+/// Written before the range footer existed, or copied in from elsewhere. They
+/// contribute no coverage to the commit advance or the replay skip, so a frame
+/// they already hold reads as uncovered.
+fn untagged_blocks(index: &BlockIndex) -> Vec<String> {
+    index
+        .blocks
+        .iter()
+        .filter(|block| block.wal_range.is_none())
+        .map(|block| {
+            block
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| block.path.display().to_string())
+        })
+        .collect()
 }
 
 /// Uploads staged blocks the checkpoint is about to trust.
@@ -643,6 +693,20 @@ mod tests {
     };
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// Collects what a test's subscriber formats, so a warning can be asserted.
+    struct CapturedWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     /// A real log index for recovery tests: the production `spawn_index_task`
     /// over a fresh `BlockIndex` and `BlockIndexStore`, so each receipt is
@@ -1523,6 +1587,149 @@ mod tests {
     /// sidecar knows all of them, but the commit still reads START. Replay has
     /// nothing to write, so only the startup advance can move the checkpoint.
     /// It must reach the WAL end, or the next restart rereads the whole WAL.
+    /// A volume that only holds old blocks and has nothing to replay boots
+    /// quietly: the warning is about rows actually written twice, not about the
+    /// age of the blocks.
+    #[tokio::test]
+    async fn a_quiet_start_over_old_blocks_warns_about_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.data_dir = dir.path().join("metric-blocks");
+        config.logs.data_dir = dir.path().join("log-blocks");
+        config.ingest.wal_enabled = false;
+        config.ingest.log_wal_enabled = true;
+
+        let (log_tx, log_index) = real_log_index(&config.logs.data_dir);
+        {
+            let mut index = log_index.write().await;
+            index
+                .blocks
+                .push(block_at(&config.logs.data_dir.join("logs"), None));
+        }
+        let logs = LogIngestionService::new(config.logs.clone(), log_tx);
+        let (metric_tx, metric_index) = real_log_index(&dir.path().join("metric-index"));
+        let metrics = IngestionService::new(config.storage.clone(), metric_tx);
+        let (trace_tx, trace_index) = real_log_index(&dir.path().join("trace-index"));
+        let traces = TraceIngestionService::new(config.storage.clone(), trace_tx);
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer({
+                    let captured = Arc::clone(&captured);
+                    move || CapturedWriter(Arc::clone(&captured))
+                })
+                .finish(),
+        );
+        let outcomes = recover_wal(
+            parqtel_core::config::NodeRole::All,
+            &config,
+            &RecoveryTargets {
+                metrics_index: &metric_index,
+                trace_index: &trace_index,
+                log_index: &log_index,
+                metrics: &metrics,
+                logs: &logs,
+                traces: &traces,
+            },
+        )
+        .await
+        .unwrap();
+        drop(guard);
+
+        let text = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
+        assert_eq!(
+            outcomes
+                .iter()
+                .find(|(n, _)| *n == "logs")
+                .unwrap()
+                .1
+                .records,
+            0
+        );
+        assert!(
+            !text.contains("no WAL range"),
+            "nothing was replayed, so there is nothing to warn about: {text}"
+        );
+    }
+
+    /// Blocks without a WAL range cannot prove what they hold, so a replay over
+    /// them may write rows twice. The preflight names them instead of guessing.
+    #[tokio::test]
+    async fn a_block_without_a_wal_range_is_named_before_rows_are_replayed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.data_dir = dir.path().join("metric-blocks");
+        config.logs.data_dir = dir.path().join("log-blocks");
+        config.ingest.wal_enabled = false;
+        config.ingest.log_wal_enabled = true;
+
+        write_wal(
+            &config.logs.data_dir,
+            "logs",
+            &[test_log(10, labels("a"), labels("r"))],
+        );
+        let (log_tx, log_index) = real_log_index(&config.logs.data_dir);
+        {
+            let mut index = log_index.write().await;
+            index
+                .blocks
+                .push(block_at(&config.logs.data_dir.join("logs"), None));
+        }
+        let logs = LogIngestionService::new(config.logs.clone(), log_tx);
+        let (metric_tx, metric_index) = real_log_index(&dir.path().join("metric-index"));
+        let metrics = IngestionService::new(config.storage.clone(), metric_tx);
+        let (trace_tx, trace_index) = real_log_index(&dir.path().join("trace-index"));
+        let traces = TraceIngestionService::new(config.storage.clone(), trace_tx);
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer({
+                    let captured = Arc::clone(&captured);
+                    move || CapturedWriter(Arc::clone(&captured))
+                })
+                .finish(),
+        );
+        let outcomes = recover_wal(
+            parqtel_core::config::NodeRole::All,
+            &config,
+            &RecoveryTargets {
+                metrics_index: &metric_index,
+                trace_index: &trace_index,
+                log_index: &log_index,
+                metrics: &metrics,
+                logs: &logs,
+                traces: &traces,
+            },
+        )
+        .await
+        .unwrap();
+        drop(guard);
+
+        let text = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
+        let rows = outcomes
+            .iter()
+            .find(|(n, _)| *n == "logs")
+            .unwrap()
+            .1
+            .records;
+        assert_eq!(
+            rows, 1,
+            "the frame is replayed: nothing proves it is covered"
+        );
+        assert!(
+            text.contains("no WAL range"),
+            "the preflight must warn: {text}"
+        );
+        assert!(
+            text.contains("logs"),
+            "the warning must name the signal and block: {text}"
+        );
+    }
+
     /// Two genuinely identical observations are two rows, not one. A replay
     /// that deduplicated on timestamp and labels would lose data that the
     /// writer accepted twice.
@@ -2387,7 +2594,10 @@ mod tests {
         }
     }
 
-    fn block_at(path: &std::path::Path, wal_range: (u64, u64)) -> parqtel_core::BlockMetadata {
+    fn block_at(
+        path: &std::path::Path,
+        wal_range: Option<(u64, u64)>,
+    ) -> parqtel_core::BlockMetadata {
         parqtel_core::BlockMetadata {
             path: path.to_path_buf(),
             start_timestamp_ns: 0,
@@ -2398,7 +2608,7 @@ mod tests {
             label_names: Default::default(),
             label_values: Default::default(),
             signal_type: Default::default(),
-            wal_range: Some(wal_range),
+            wal_range,
         }
     }
 
@@ -2413,7 +2623,7 @@ mod tests {
         let staged = data_dir.join("m_l0_1_2_staged.parquet");
         std::fs::write(&staged, b"block").unwrap();
         let mut index = parqtel_core::BlockIndex::new(&data_dir);
-        index.blocks.push(block_at(&staged, (0, 100)));
+        index.blocks.push(block_at(&staged, Some((0, 100))));
         let index = Arc::new(tokio::sync::RwLock::new(index));
 
         let mut config = parqtel_core::Config::default();
@@ -2456,7 +2666,7 @@ mod tests {
         let staged = data_dir.join("m_l0_1_2_staged.parquet");
         std::fs::write(&staged, b"block").unwrap();
         let mut index = parqtel_core::BlockIndex::new(&data_dir);
-        index.blocks.push(block_at(&staged, (0, 100)));
+        index.blocks.push(block_at(&staged, Some((0, 100))));
         let index = Arc::new(tokio::sync::RwLock::new(index));
 
         let mut config = parqtel_core::Config::default();
@@ -2494,7 +2704,7 @@ mod tests {
         let staged = data_dir.join("m_l0_1_2_staged.parquet");
         std::fs::write(&staged, b"block").unwrap();
         let mut index = parqtel_core::BlockIndex::new(&data_dir);
-        index.blocks.push(block_at(&staged, (0, 100)));
+        index.blocks.push(block_at(&staged, Some((0, 100))));
         let index = Arc::new(tokio::sync::RwLock::new(index));
 
         let mut config = parqtel_core::Config::default();
@@ -2535,9 +2745,9 @@ mod tests {
             std::fs::write(path, b"block").unwrap();
         }
         let mut index = parqtel_core::BlockIndex::new(&data_dir);
-        index.blocks.push(block_at(&staged, (0, 100)));
-        index.blocks.push(block_at(&cached, (0, 100)));
-        index.blocks.push(block_at(&committed, (0, 10)));
+        index.blocks.push(block_at(&staged, Some((0, 100))));
+        index.blocks.push(block_at(&cached, Some((0, 100))));
+        index.blocks.push(block_at(&committed, Some((0, 10))));
 
         let selected = uncommitted_block_paths(&index, 20, &cache_dir);
 
