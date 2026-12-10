@@ -16,6 +16,9 @@ mod dictionary;
 mod indexed;
 mod prefetch;
 
+/// The between-passes seam is process-global, so tests that install it take turns.
+static BETWEEN_PASSES_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[test]
 fn scan_limits_lazily_default_to_query_config() {
     let limits = ScanLimits::defaults();
@@ -79,6 +82,7 @@ async fn over_limit_scan_reports_truncated_blocks() {
         label_values: Default::default(),
         signal_type: crate::models::storage::SignalType::Metrics,
         wal_range: None,
+        services: None,
     };
     let blocks = vec![meta("a.parquet"), meta("b.parquet"), meta("c.parquet")];
     let scan = Scanner::scan_filtered_with_limit(

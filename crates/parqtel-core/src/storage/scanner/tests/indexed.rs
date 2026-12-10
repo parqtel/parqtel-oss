@@ -65,6 +65,7 @@ fn block_meta(path: std::path::PathBuf) -> BlockMetadata {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     }
 }
 
@@ -533,6 +534,7 @@ fn a_damaged_log_index_is_ignored() {
             label_values: Default::default(),
             signal_type: SignalType::Logs,
             wal_range: None,
+            services: None,
         };
         let (got, stats, _) =
             Scanner::scan_log_block_filtered(meta, 0, i64::MAX, usize::MAX, false, None, None, 0)
@@ -600,4 +602,425 @@ async fn limited_scan_fails_over_the_raw_sample_budget() {
         let err = scan(vec![block], buffered, ROWS).await.unwrap_err();
         assert!(matches!(err, Error::Validation(_)), "{err}");
     }
+}
+
+/// A block written as one file of `hosts`, each host with `rows` samples.
+fn small_block(path: &std::path::Path, hosts: &[&str], rows: i64) -> BlockMetadata {
+    let ms = [Metric {
+        name: "scan.cpu".into(),
+        kind: MetricKind::Gauge,
+        data_points: hosts
+            .iter()
+            .flat_map(|h| {
+                (1..=rows).map(move |i| {
+                    DataPoint::new(
+                        i,
+                        MetricValue::Double(i as f64),
+                        LabelSet::try_from_iter(vec![("host", *h)]).unwrap(),
+                    )
+                    .unwrap()
+                })
+            })
+            .collect(),
+        ..Default::default()
+    }];
+    let runs: Vec<MetricRun<'_>> = ms
+        .iter()
+        .map(|m| {
+            let mut points: Vec<&DataPoint> = m.data_points.iter().collect();
+            points.sort_by(|a, b| {
+                a.labels
+                    .fingerprint()
+                    .cmp(&b.labels.fingerprint())
+                    .then(a.timestamp_ns.cmp(&b.timestamp_ns))
+            });
+            MetricRun {
+                name: &m.name,
+                kind: m.kind,
+                resource: &m.resource_attributes,
+                points,
+            }
+        })
+        .collect();
+    let (batch, table) = StorageModel::metric_runs_to_block(&runs).unwrap();
+    write_block_file(
+        path,
+        batch,
+        "uncompressed",
+        None,
+        4,
+        None,
+        Some(crate::storage::FooterIndex::Series(&table)),
+    )
+    .unwrap();
+    let mut meta = block_meta(path.to_path_buf());
+    meta.end_timestamp_ns = rows;
+    meta.row_count = hosts.len() * rows as usize;
+    meta
+}
+
+async fn limited(blocks: Vec<BlockMetadata>) -> crate::Result<LimitedMetricScan> {
+    Scanner::scan_filtered_limited(
+        blocks,
+        "scan.cpu".into(),
+        0,
+        i64::MAX,
+        SeriesSelector::all(),
+        1000,
+        0,
+        0,
+        Vec::new(),
+        0,
+        usize::MAX,
+    )
+    .await
+}
+
+/// The plan names series by id in the file it planned. If that file is gone or
+/// replaced before the value pass, the scan says so; it must not read the
+/// replacement with the old ids, and must not quietly return nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planned_block_that_changes_before_the_value_pass_is_reported() {
+    let _guard = super::BETWEEN_PASSES_TEST.lock().await;
+    for how in ["retired", "replaced"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.parquet");
+        let a = small_block(&path, &["h1", "h2"], 5);
+
+        let hook_path = path.clone();
+        // "Replaced" writes a different row count (7 rows per host, not 5), so
+        // the length always differs and the identity check does not depend on the
+        // filesystem's modification-time resolution.
+        super::super::set_between_passes(Some(Box::new(move |planned| {
+            if !planned.contains(&hook_path) {
+                return;
+            }
+            std::fs::remove_file(&hook_path).unwrap();
+            if how == "replaced" {
+                small_block(&hook_path, &["z1", "z2", "z3"], 7);
+            }
+        })));
+        let outcome = limited(vec![a]).await;
+        super::super::set_between_passes(None);
+        assert!(
+            matches!(outcome, Err(crate::Error::SourceChanged(_))),
+            "{how}: {outcome:?}"
+        );
+    }
+}
+
+/// Retiring a planned block between the passes loses nothing: the caller scans
+/// the current list again and gets exactly the rows the merged block holds, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_source_is_rescanned_from_the_merged_block() {
+    let _guard = super::BETWEEN_PASSES_TEST.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let a_path = dir.path().join("a.parquet");
+    let b_path = dir.path().join("b.parquet");
+    let merged_path = dir.path().join("merged.parquet");
+    let a = small_block(&a_path, &["h1"], 5);
+    let b = small_block(&b_path, &["h2"], 5);
+    // What the executor would hold: the merged block that replaces a and b.
+    let merged = small_block(&merged_path, &["h1", "h2"], 5);
+
+    let (ra, rb) = (a_path.clone(), b_path.clone());
+    super::super::set_between_passes(Some(Box::new(move |planned| {
+        if !planned.contains(&ra) {
+            return;
+        }
+        let _ = std::fs::remove_file(&ra);
+        let _ = std::fs::remove_file(&rb);
+    })));
+    let first = limited(vec![a.clone(), b.clone()]).await;
+    super::super::set_between_passes(None);
+    assert!(
+        matches!(first, Err(crate::Error::SourceChanged(_))),
+        "the stale list must be reported, not read: {first:?}"
+    );
+
+    let again = limited(vec![merged]).await.unwrap();
+    assert_eq!(again.points.len(), 10, "h1 and h2, five samples each, once");
+    assert_eq!(again.total_series, 2);
+}
+
+/// A cache refill rewrites the same bytes under a new modification time. That is
+/// the same block, not a changed one: the scan must read it, not report a change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refilled_cache_file_is_the_same_block() {
+    let _guard = super::BETWEEN_PASSES_TEST.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.parquet");
+    let a = small_block(&path, &["h1", "h2"], 5);
+    let before = limited(vec![a.clone()]).await.unwrap();
+
+    let hook_path = path.clone();
+    super::super::set_between_passes(Some(Box::new(move |planned| {
+        if !planned.contains(&hook_path) {
+            return;
+        }
+        // Evict and refill: identical bytes, new inode, new modification time.
+        let bytes = std::fs::read(&hook_path).unwrap();
+        std::fs::remove_file(&hook_path).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&hook_path, bytes).unwrap();
+    })));
+    let after = limited(vec![a]).await;
+    super::super::set_between_passes(None);
+    let after = after.unwrap();
+    assert_eq!(canonical(after.points), canonical(before.points));
+    assert_eq!(after.total_series, 2);
+}
+
+/// One scan for several selectors, against a separate scan per selector.
+async fn separate_and_together(
+    blocks: &[BlockMetadata],
+    picks: &[&str],
+    max_series: usize,
+) -> (Vec<LimitedMetricScan>, LimitedMetricScan) {
+    let all = selectors();
+    let chosen: Vec<SeriesSelector> = picks
+        .iter()
+        .map(|name| all.iter().find(|(n, _)| n == name).unwrap().1.clone())
+        .collect();
+    let scan = |selectors: Vec<SeriesSelector>| {
+        Scanner::scan_selectors_limited(
+            blocks.to_vec(),
+            "scan.cpu".into(),
+            0,
+            ROWS as i64,
+            selectors,
+            max_series,
+            0,
+            ROWS as i64 / 60,
+            Vec::new(),
+            0,
+            usize::MAX,
+        )
+    };
+    let mut apart = Vec::new();
+    for selector in &chosen {
+        apart.push(scan(vec![selector.clone()]).await.unwrap());
+    }
+    let together = scan(chosen).await.unwrap();
+    (apart, together)
+}
+
+/// Overlapping and disjoint selectors in one read return exactly the union of
+/// their separate reads, each matched row once, and report what each selector
+/// matched. The block with a series table and the one without must agree.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_read_for_many_selectors_equals_the_union_of_separate_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, indexed) = pair(dir.path());
+    for (label, block) in [("plain", plain), ("indexed", indexed)] {
+        // "service a" and "host equality" overlap; "regex narrowing" is mostly
+        // disjoint from both; "absent value" matches nothing.
+        let picks = [
+            "service",
+            "host equality",
+            "regex narrowing",
+            "absent value",
+        ];
+        let (apart, together) =
+            separate_and_together(std::slice::from_ref(&block), &picks, usize::MAX).await;
+
+        let mut union: Vec<_> = apart
+            .iter()
+            .flat_map(|scan| canonical(scan.points.clone()))
+            .collect();
+        union.sort();
+        union.dedup();
+        assert_eq!(canonical(together.points.clone()), union, "{label}: points");
+        assert_eq!(
+            together.points.len(),
+            union.len(),
+            "{label}: a row two selectors match is returned once"
+        );
+        for (i, separate) in apart.iter().enumerate() {
+            assert_eq!(
+                together.selector_matched(i),
+                separate.matched_fingerprints.as_slice(),
+                "{label}: selector {} ({}) matched the same series alone and together",
+                i,
+                picks[i]
+            );
+        }
+        let mut every: Vec<u64> = apart
+            .iter()
+            .flat_map(|s| s.matched_fingerprints.iter().copied())
+            .collect();
+        every.sort_unstable();
+        every.dedup();
+        assert_eq!(together.matched_fingerprints, every, "{label}: union");
+        assert_eq!(together.total_series, every.len(), "{label}: series count");
+
+        // Rows read and volume count each physical row once: no more than the
+        // widest single selector would ever need plus the others' extra series,
+        // and strictly less than reading each selector on its own.
+        let separate_rows: u64 = apart.iter().map(|s| s.rows_considered).sum();
+        assert!(
+            together.rows_considered < separate_rows,
+            "{label}: {} rows together against {separate_rows} read separately",
+            together.rows_considered
+        );
+        // Volume counts each matched row once: a row two selectors match is not
+        // counted twice. (`rows_considered` is rows read, which on a block without
+        // a series table includes rows no selector accepted.)
+        let volume: u64 = together.volume.iter().sum();
+        assert_eq!(volume, union.len() as u64, "{label}: volume");
+    }
+}
+
+/// Each selector keeps its own `max_series` smallest fingerprints, and the scan
+/// returns points for the union. Clipping the union at one cap would give a
+/// selector series that only another selector let in, or too few of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_selector_gets_its_own_series_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, indexed) = pair(dir.path());
+    for (label, block) in [("plain", plain), ("indexed", indexed)] {
+        let picks = ["service", "regex narrowing"];
+        let (apart, together) =
+            separate_and_together(std::slice::from_ref(&block), &picks, 2).await;
+        let mut want: Vec<u64> = apart
+            .iter()
+            .flat_map(|scan| scan.points.iter().map(|p| p.labels.fingerprint()))
+            .collect();
+        want.sort_unstable();
+        want.dedup();
+        let mut got: Vec<u64> = together
+            .points
+            .iter()
+            .map(|p| p.labels.fingerprint())
+            .collect();
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(
+            got, want,
+            "{label}: the series read are the union of each cap"
+        );
+        for (i, separate) in apart.iter().enumerate() {
+            let kept: Vec<u64> = together
+                .selector_matched(i)
+                .iter()
+                .take(2)
+                .copied()
+                .collect();
+            let alone: Vec<u64> = separate
+                .matched_fingerprints
+                .iter()
+                .take(2)
+                .copied()
+                .collect();
+            assert_eq!(kept, alone, "{label}: selector {i} keeps its own two");
+        }
+        assert!(
+            got.len() > 2,
+            "{label}: the two selectors' caps together keep more than one cap"
+        );
+    }
+}
+
+/// The raw-sample budget counts physical rows: overlapping selectors that fit
+/// once fit together, and the budget fails at its boundary, as for one selector.
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_selectors_are_charged_to_the_raw_budget_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, indexed) = pair(dir.path());
+    let all = selectors();
+    let pick = |name: &str| all.iter().find(|(n, _)| *n == name).unwrap().1.clone();
+    for (label, block) in [("plain", plain), ("indexed", indexed)] {
+        let scan = |budget: usize| {
+            Scanner::scan_selectors_limited(
+                vec![block.clone()],
+                "scan.cpu".into(),
+                0,
+                ROWS as i64,
+                // `everything` contains every row the other selector reads.
+                vec![pick("everything"), pick("host equality")],
+                usize::MAX,
+                0,
+                ROWS as i64 / 60,
+                Vec::new(),
+                0,
+                budget,
+            )
+        };
+        let ok = scan(ROWS).await.unwrap();
+        assert_eq!(ok.points.len(), ROWS, "{label}: each row once");
+        let err = scan(ROWS - 1).await.unwrap_err();
+        assert!(matches!(err, Error::Validation(_)), "{label}: {err}");
+    }
+}
+
+/// More selectors than the scan can tell apart are refused rather than
+/// misattributed.
+#[tokio::test]
+async fn too_many_selectors_are_refused() {
+    let none = |selectors: Vec<SeriesSelector>| {
+        Scanner::scan_selectors_limited(
+            Vec::new(),
+            "scan.cpu".into(),
+            0,
+            1,
+            selectors,
+            10,
+            0,
+            0,
+            Vec::new(),
+            0,
+            usize::MAX,
+        )
+    };
+    assert!(none(Vec::new()).await.is_err());
+    let too_many = vec![SeriesSelector::all(); crate::storage::scanner::MAX_SCAN_SELECTORS + 1];
+    assert!(none(too_many).await.is_err());
+    let at_limit = vec![SeriesSelector::all(); crate::storage::scanner::MAX_SCAN_SELECTORS];
+    assert!(none(at_limit).await.is_ok());
+}
+
+/// A series that appears in two blocks is attributed to every selector that
+/// accepts it, once. Block one holds h1 and h2, block two h2 and h3; selector A
+/// accepts h1 and h2, selector B h2 and h3. Together they must report what each
+/// reports alone, and h2 counts as one series.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_series_in_two_blocks_keeps_every_selector_that_matched_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = small_block(&dir.path().join("one.parquet"), &["h1", "h2"], 3);
+    let two = small_block(&dir.path().join("two.parquet"), &["h2", "h3"], 3);
+    let host = |hosts: &'static [&'static str]| {
+        let filter: SeriesFilter =
+            Arc::new(move |l: &LabelSet| l.get("host").is_some_and(|h| hosts.contains(&h)));
+        SeriesSelector::all().with_filter(Some(filter))
+    };
+    let scan = |selectors: Vec<SeriesSelector>, cap: usize| {
+        Scanner::scan_selectors_limited(
+            vec![one.clone(), two.clone()],
+            "scan.cpu".into(),
+            0,
+            i64::MAX,
+            selectors,
+            cap,
+            0,
+            0,
+            Vec::new(),
+            0,
+            usize::MAX,
+        )
+    };
+    let a = host(&["h1", "h2"]);
+    let b = host(&["h2", "h3"]);
+    let together = scan(vec![a.clone(), b.clone()], usize::MAX).await.unwrap();
+    let alone_a = scan(vec![a], usize::MAX).await.unwrap();
+    let alone_b = scan(vec![b], usize::MAX).await.unwrap();
+    assert_eq!(
+        together.selector_matched(0),
+        alone_a.matched_fingerprints.as_slice()
+    );
+    assert_eq!(
+        together.selector_matched(1),
+        alone_b.matched_fingerprints.as_slice(),
+        "h2 is in both blocks and both selectors"
+    );
+    assert_eq!(together.total_series, 3);
 }

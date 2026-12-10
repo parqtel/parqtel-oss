@@ -5,7 +5,7 @@ use crate::rule::schema::StageType;
 
 use super::stage::{SignalRecord, Stage, StageResult};
 
-/// Routes records to different destinations or drops them.
+/// Drops the records its condition matches.
 pub struct Router {
     pub name: String,
     pub condition: CompiledCondition,
@@ -15,7 +15,6 @@ pub struct Router {
 #[derive(Debug, Clone)]
 pub enum RouterAction {
     Drop,
-    RouteTo(String),
 }
 
 impl Stage for Router {
@@ -31,10 +30,6 @@ impl Stage for Router {
         if self.condition.evaluate(&record.fields) {
             match &self.action {
                 RouterAction::Drop => StageResult::Drop,
-                RouterAction::RouteTo(dest) => StageResult::RouteTo {
-                    destination: dest.clone(),
-                    record,
-                },
             }
         } else {
             StageResult::Continue(record)

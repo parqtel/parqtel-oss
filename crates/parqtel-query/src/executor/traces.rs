@@ -13,50 +13,17 @@ impl QueryExecutor {
         end_ns: i64,
         first_filter: &Option<crate::logql::Predicate>,
     ) -> Result<Vec<Row>> {
-        use serde_json::json;
-        let spans = self.query_traces(start_ns, end_ns, None, 10_000).await?;
+        // Every span in range, or an error: a pipeline that aggregates over a
+        // silently partial set would report numbers that look complete.
+        let filter = first_filter
+            .as_ref()
+            .map(crate::pipeline_exec::PreparedRowPredicate::new);
+        let spans = self
+            .pipeline_spans(start_ns, end_ns, filter.map(std::sync::Arc::new))
+            .await?;
         let mut rows = Vec::with_capacity(spans.len());
         for s in spans {
-            let mut fields = std::collections::BTreeMap::new();
-            fields.insert("timestamp_ns".to_string(), json!(s.start_time_ns));
-            fields.insert("name".to_string(), json!(s.name));
-            fields.insert("trace_id".to_string(), json!(hex::encode(s.trace_id)));
-            fields.insert(
-                "duration_ms".to_string(),
-                json!(s.duration_ns() as f64 / 1_000_000.0),
-            );
-            fields.insert(
-                "status".to_string(),
-                json!(match s.status.code {
-                    2 => "ERROR",
-                    1 => "OK",
-                    _ => "UNSET",
-                }),
-            );
-            fields.insert(
-                "kind".to_string(),
-                json!(match s.kind {
-                    1 => "internal",
-                    2 => "server",
-                    3 => "client",
-                    4 => "producer",
-                    5 => "consumer",
-                    _ => "unspecified",
-                }),
-            );
-            for (k, v) in s.attributes.iter() {
-                fields.insert(k.to_string(), json!(v));
-            }
-            if let Some(svc) = s.attributes.get("service.name") {
-                fields.insert("service".to_string(), json!(svc));
-            }
-            let row = Row { fields };
-            if let Some(pred) = first_filter {
-                if !crate::pipeline_exec::row_matches_pred(&row, pred) {
-                    continue;
-                }
-            }
-            rows.push(row);
+            rows.push(span_row(&s));
         }
         Ok(rows)
     }
@@ -100,12 +67,33 @@ impl QueryExecutor {
         limit: usize,
         filter: Option<&crate::logql::SearchQuery>,
     ) -> Result<crate::models::TraceQueryResult> {
+        let prepared = std::sync::Arc::new(filter.map(crate::logql::PreparedSpanQuery::new));
+        let keep = move |span: &parqtel_core::Span| match prepared.as_ref() {
+            Some(p) => p.matches(span),
+            None => true,
+        };
+        self.search_spans(start_ns, end_ns, trace_id_filter, limit, keep)
+            .await
+    }
+
+    /// The trace search over any span predicate: it runs on every candidate span
+    /// on disk, in the live buffer and from remote writers, before the limit.
+    pub(super) async fn search_spans(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        trace_id_filter: Option<&str>,
+        limit: usize,
+        keep: impl Fn(&parqtel_core::Span) -> bool + Clone + Send + Sync + 'static,
+    ) -> Result<crate::models::TraceQueryResult> {
         let start_time = Instant::now();
         // Cap blocks scanned to bound I/O — most recent blocks first for
         // relevance. 256 covers a week of hourly blocks or a day of
         // 5-minute log-trace flush intervals (raised from 64 after the
         // multi-block baseline showed coverage loss at scale).
         const MAX_BLOCKS: usize = 256;
+        // Physical work cap: spans decoded across all blocks for one search.
+        const MAX_SPANS_EXAMINED: usize = 1_000_000;
         let mut blocks = {
             let idx = self.trace_index.read().await;
             idx.query(start_ns, end_ns, None)
@@ -123,49 +111,86 @@ impl QueryExecutor {
                         total_spans_in_range,
                         spans_matched: 0,
                         truncated: false,
+                        scan_complete: true,
+                        spans_examined: 0,
                     });
                 }
             },
             None => None,
         };
 
-        // Scan more when predicates apply (they reduce the result, so a
-        // larger scan keeps filtered result sets meaningful).
-        let base_scan_cap = if filter.is_some() { 10_000 } else { 200 };
-        let cap_for_truncation = limit.saturating_add(if trace_id.is_some() { 1 } else { 0 });
-        let scan_cap = base_scan_cap.max(cap_for_truncation);
-        // Reverse so newest blocks are scanned first (more useful for debugging)
+        // The predicate runs on every candidate while scanning, before any limit.
+        // A trace-id lookup is the same idea at row level: the scanner prunes on
+        // it before decoding.
         blocks.reverse();
+        let dropped_blocks = blocks.len().saturating_sub(MAX_BLOCKS);
         blocks.truncate(MAX_BLOCKS);
-        let mut spans = if blocks.is_empty() {
-            Vec::new()
+
+        // The newest `limit + 1` matches: one extra tells a full result from a
+        // result that merely has more matches than the limit.
+        let want = limit.saturating_add(1);
+        let disk = if blocks.is_empty() {
+            parqtel_core::storage::TraceSearch {
+                complete: true,
+                ..Default::default()
+            }
         } else {
-            Scanner::scan_traces_filtered(blocks, start_ns, end_ns, scan_cap, trace_id).await?
+            Scanner::search_traces(
+                blocks,
+                start_ns,
+                end_ns,
+                trace_id,
+                want,
+                MAX_SPANS_EXAMINED,
+                std::sync::Arc::new(keep.clone()),
+            )
+            .await?
         };
 
-        // Merge in spans still buffered in memory (not yet flushed to a block).
-        // Buffered spans cannot overlap flushed blocks: the buffer is drained
-        // whenever a flush completes, so a plain extend is safe.
-        spans.extend(self.buffer.scan_spans(start_ns, end_ns).await);
-        spans.extend(self.remote_spans(start_ns, end_ns).await);
-
-        // Sort newest-first for deterministic, relevance-ordered results.
-        spans.sort_unstable_by_key(|s| std::cmp::Reverse(s.start_time_ns));
-
-        // The disk scan filters first; apply the same predicate to the memory buffer.
-        if let Some(trace_id) = trace_id {
-            spans.retain(|s| s.trace_id == trace_id);
+        // Live spans. Buffered spans cannot overlap flushed blocks: the buffer is
+        // drained once a flush is indexed. Remote rows are another node's unflushed
+        // spans. Both pass the same trace-id and span predicate as disk rows.
+        let mut spans = disk.spans;
+        // Live spans are de-duplicated against each other and the disk result by
+        // (trace, span) before they are counted: a span on this node and on a
+        // writer, from a retried export, is one span.
+        let mut seen: std::collections::HashSet<_> =
+            spans.iter().map(|s| (s.trace_id, s.span_id)).collect();
+        let mut live_matched = 0usize;
+        for span in self
+            .buffer
+            .scan_spans(start_ns, end_ns)
+            .await
+            .into_iter()
+            .chain(self.remote_spans(start_ns, end_ns).await)
+        {
+            if trace_id.is_some_and(|id| span.trace_id != id) || !keep(&span) {
+                continue;
+            }
+            if seen.insert((span.trace_id, span.span_id)) {
+                live_matched += 1;
+                spans.push(span);
+            }
         }
+        // Newest first; equal start times fall back to trace and span id, so the
+        // same data always keeps the same spans.
+        spans.sort_by(|a, b| {
+            b.start_time_ns
+                .cmp(&a.start_time_ns)
+                .then_with(|| a.trace_id.cmp(&b.trace_id))
+                .then_with(|| a.span_id.cmp(&b.span_id))
+        });
 
-        // ParqtelQL span predicates (push-down, before the limit). Prepared
-        // once so the clause regexes are not compiled per span.
-        if let Some(sq) = filter {
-            let prepared = crate::logql::PreparedSpanQuery::new(sq);
-            spans.retain(|s| prepared.matches(s));
-        }
-
-        let spans_matched = spans.len();
+        // Incomplete means the scan did not read everything in range: blocks were
+        // cut by the block cap, a block could not be read, or the examine cap
+        // ended it. That is independent of whether more matches than `limit` exist.
+        let complete = disk.complete && dropped_blocks == 0;
         let truncated = spans.len() > limit;
+        // Blocks that cannot hold a newer match than the `limit + 1` already in
+        // hand are skipped, so the disk count is the matches among the spans read.
+        // It is exact only when every candidate was read, which an early stop does
+        // not do. What is safe to say: at least this many matched.
+        let spans_matched = disk.matched + live_matched;
         spans.truncate(limit);
 
         Ok(crate::models::TraceQueryResult {
@@ -174,8 +199,49 @@ impl QueryExecutor {
             total_spans_in_range,
             spans_matched,
             truncated,
+            scan_complete: complete,
+            spans_examined: disk.examined,
         })
     }
+}
+
+/// A span as a pipeline row, with the fields ParqtelQL names.
+pub(super) fn span_row(s: &parqtel_core::Span) -> Row {
+    use serde_json::json;
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert("timestamp_ns".to_string(), json!(s.start_time_ns));
+    fields.insert("name".to_string(), json!(s.name));
+    fields.insert("trace_id".to_string(), json!(hex::encode(s.trace_id)));
+    fields.insert(
+        "duration_ms".to_string(),
+        json!(s.duration_ns() as f64 / 1_000_000.0),
+    );
+    fields.insert(
+        "status".to_string(),
+        json!(match s.status.code {
+            2 => "ERROR",
+            1 => "OK",
+            _ => "UNSET",
+        }),
+    );
+    fields.insert(
+        "kind".to_string(),
+        json!(match s.kind {
+            1 => "internal",
+            2 => "server",
+            3 => "client",
+            4 => "producer",
+            5 => "consumer",
+            _ => "unspecified",
+        }),
+    );
+    for (k, v) in s.attributes.iter() {
+        fields.insert(k.to_string(), json!(v));
+    }
+    if let Some(svc) = s.attributes.get("service.name") {
+        fields.insert("service".to_string(), json!(svc));
+    }
+    Row { fields }
 }
 
 fn parse_trace_id(value: &str) -> Option<[u8; 16]> {

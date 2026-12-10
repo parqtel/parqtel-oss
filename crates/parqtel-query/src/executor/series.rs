@@ -182,6 +182,23 @@ pub(super) fn series_filter(
     }))
 }
 
+/// A filter that accepts what any of `filters` accepts. A selector with no
+/// filter accepts every series, so one of those makes the union accept them all.
+pub(super) fn union_series_filter(
+    filters: &[Option<parqtel_core::storage::scanner::SeriesFilter>],
+) -> Option<parqtel_core::storage::scanner::SeriesFilter> {
+    if let [only] = filters {
+        return only.clone();
+    }
+    if filters.iter().any(Option::is_none) {
+        return None;
+    }
+    let filters: Vec<_> = filters.iter().flatten().cloned().collect();
+    Some(Arc::new(move |labels: &parqtel_core::LabelSet| {
+        filters.iter().any(|filter| filter(labels))
+    }))
+}
+
 /// What a block's series table can use to find a selector's series without
 /// reading rows: the equalities and positive regexes of the matchers.
 ///
@@ -336,12 +353,14 @@ pub(super) fn evaluate_steps_to_series(
     data: &crate::ast::SeriesData,
     hist_data: &crate::ast::HistData,
     rolled: &crate::ast::RollupData,
+    members: &crate::matcher::SelectorMembers,
     lookback_ns: i64,
     (start_ns, end_ns, step): (i64, i64, i64),
 ) -> Result<Vec<TimeSeries>> {
     let eval = crate::eval::Evaluator::with_lookback(data, lookback_ns)
         .with_hist_data(hist_data)
-        .with_rolled(rolled);
+        .with_rolled(rolled)
+        .with_members(members);
 
     // Fold each step into the result as it is produced. Collecting every step
     // first kept one instant vector per step live until the last step

@@ -51,7 +51,11 @@ async fn test_wal_commit_waits_for_the_sidecar_to_be_durable() {
                     std::sync::atomic::Ordering::SeqCst,
                 );
                 if let Some(ack) = pending.durable {
-                    let _ = ack.send(());
+                    let _ = ack.send(IndexReceipt::Durable {
+                        generation: 1,
+                        path: pending.meta.path.clone(),
+                        wal_range: pending.meta.wal_range,
+                    });
                 }
             }
         }
@@ -105,6 +109,615 @@ fn test_wal_commit_never_passes_an_unfinished_flush() {
     // And the frontier keeps going for later flushes.
     let d = f.begin();
     assert_eq!(f.wal_complete(d, WalPosition(40)), Some(WalPosition(40)));
+}
+
+/// A later flush whose receipt arrives first must not release its WAL position
+/// while an earlier flush is still unfinished. This is the B-before-A barrier.
+#[test]
+fn test_barrier_later_receipt_first_waits_for_the_earlier_flush() {
+    let mut f = FlushOrder::default();
+    let (a, b) = (f.begin(), f.begin());
+    // B's receipt lands first: nothing is releasable yet.
+    assert_eq!(f.wal_complete(b, WalPosition(20)), None);
+    // A lands: both release, up to B's position, in order.
+    assert_eq!(f.wal_complete(a, WalPosition(10)), Some(WalPosition(20)));
+}
+
+/// A flush that never reports (a failed or dropped receipt) holds every later
+/// commit back. Replay must recover its rows and the later flushes' rows.
+#[test]
+fn test_barrier_unreported_flush_blocks_all_later_commits() {
+    let mut f = FlushOrder::default();
+    let (_failed, ok) = (f.begin(), f.begin());
+    // The later flush is durable but the earlier one never reports.
+    assert_eq!(f.wal_complete(ok, WalPosition(30)), None);
+    // More flushes finishing afterwards still cannot pass the unreported one.
+    let later = f.begin();
+    assert_eq!(f.wal_complete(later, WalPosition(40)), None);
+}
+
+/// A `Failed` receipt must not commit the WAL. The rows stay in the WAL and a
+/// replay recovers them; committing here would lose them.
+#[tokio::test]
+async fn test_barrier_failed_receipt_leaves_the_wal_uncommitted() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let (tx, mut rx) = mpsc::unbounded_channel::<PendingIndex>();
+    // An index that reports every save as failed.
+    let index = tokio::spawn(async move {
+        while let Some(pending) = rx.recv().await {
+            if let Some(ack) = pending.durable {
+                let _ = ack.send(IndexReceipt::Failed {
+                    path: pending.meta.path.clone(),
+                    reason: "injected save failure".into(),
+                });
+            }
+        }
+    });
+    let svc = IngestionService::with_shards(
+        BlockConfig {
+            data_dir: data_dir.clone(),
+            max_rows_per_block: 10_000,
+            block_duration_secs: 3600,
+            ..Default::default()
+        },
+        tx,
+        1,
+        Some(
+            WalWriter::open_with_segment_limit(
+                &data_dir,
+                "metrics",
+                WalSyncMode::Always,
+                Duration::from_millis(0),
+                64 * 1024 * 1024,
+            )
+            .unwrap(),
+        ),
+    );
+    svc.ingest_metrics(vec![metric_named("failed", 1)])
+        .await
+        .unwrap();
+    svc.shutdown().await.unwrap();
+    index.abort();
+
+    assert_eq!(
+        parqtel_core::wal::read_commit(&data_dir, "metrics"),
+        WalPosition::START,
+        "a failed index save must not commit the WAL"
+    );
+    let mut replayed = 0;
+    parqtel_core::wal::replay::<Metric, _>(&data_dir, "metrics", WalPosition::START, |_| {
+        replayed += 1
+    })
+    .unwrap();
+    assert_eq!(replayed, 1, "the row stays in the WAL for recovery");
+}
+
+/// An index that never answers is a timeout: an unknown outcome. The WAL must
+/// stay uncommitted so the rows replay. The paused clock makes the bounded wait
+/// elapse instantly, so the test does not sleep for the real 30 seconds.
+#[tokio::test]
+async fn test_barrier_timeout_leaves_the_wal_uncommitted() {
+    tokio::time::pause();
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let (tx, mut rx) = mpsc::unbounded_channel::<PendingIndex>();
+    // Hold every receipt open and never answer: the flush waits until timeout.
+    let index = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Some(pending) = rx.recv().await {
+            held.push(pending);
+        }
+    });
+    let svc = IngestionService::with_shards(
+        BlockConfig {
+            data_dir: data_dir.clone(),
+            max_rows_per_block: 10_000,
+            block_duration_secs: 3600,
+            ..Default::default()
+        },
+        tx,
+        1,
+        Some(
+            WalWriter::open_with_segment_limit(
+                &data_dir,
+                "metrics",
+                WalSyncMode::Always,
+                Duration::from_millis(0),
+                64 * 1024 * 1024,
+            )
+            .unwrap(),
+        ),
+    );
+    svc.ingest_metrics(vec![metric_named("timed_out", 1)])
+        .await
+        .unwrap();
+    svc.shutdown().await.unwrap();
+    index.abort();
+
+    assert_eq!(
+        parqtel_core::wal::read_commit(&data_dir, "metrics"),
+        WalPosition::START,
+        "a timed-out receipt is unknown and must not commit the WAL"
+    );
+    let mut replayed = 0;
+    parqtel_core::wal::replay::<Metric, _>(&data_dir, "metrics", WalPosition::START, |_| {
+        replayed += 1
+    })
+    .unwrap();
+    assert_eq!(replayed, 1, "the row stays replayable after a timeout");
+}
+
+/// The index is durable, but the checkpoint write fails. The rows are already in
+/// a durable block; the WAL keeps them as a replayable tail. Nothing is lost:
+/// the commit point stays at START and no covered segment is removed.
+#[tokio::test]
+async fn test_barrier_checkpoint_write_failure_keeps_the_wal_tail() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let wal_dir = parqtel_core::wal::signal_dir(&data_dir, "metrics");
+    let config = || BlockConfig {
+        data_dir: data_dir.clone(),
+        max_rows_per_block: 10_000,
+        block_duration_secs: 3600,
+        ..Default::default()
+    };
+    let open_wal = || {
+        WalWriter::open_with_segment_limit(
+            &data_dir,
+            "metrics",
+            WalSyncMode::Always,
+            Duration::from_millis(0),
+            64 * 1024 * 1024,
+        )
+        .unwrap()
+    };
+    let blocks_on_disk = || {
+        std::fs::read_dir(&data_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "parquet"))
+            .count()
+    };
+
+    // Phase 1: the checkpoint write is blocked. `write_commit` cannot create
+    // `commit.tmp` while a directory sits there, so the flush fails at the
+    // commit. `shutdown` drains the flush worker before it returns.
+    let (tx, rx) = mpsc::unbounded_channel::<PendingIndex>();
+    let index = spawn_index_task(rx);
+    let svc = IngestionService::with_shards(config(), tx, 1, Some(open_wal()));
+    svc.start_flush_worker(1);
+    std::fs::create_dir_all(wal_dir.join("commit.tmp")).unwrap();
+    svc.ingest_metrics(vec![metric_named("first", 1)])
+        .await
+        .unwrap();
+    svc.schedule_flush_for_test().await.unwrap();
+    svc.shutdown().await.unwrap();
+    index.abort();
+    assert!(
+        blocks_on_disk() > 0,
+        "the flush must have written its block; otherwise the commit was never reached"
+    );
+    assert_eq!(
+        parqtel_core::wal::read_commit(&data_dir, "metrics"),
+        WalPosition::START,
+        "the blocked checkpoint write must leave the commit point unmoved"
+    );
+    let mut replayed = 0;
+    parqtel_core::wal::replay::<Metric, _>(&data_dir, "metrics", WalPosition::START, |_| {
+        replayed += 1
+    })
+    .unwrap();
+    assert_eq!(
+        replayed, 1,
+        "the failed commit leaves the first row in the WAL"
+    );
+
+    // Phase 2: a fresh service over the same WAL, with the blocker cleared. This
+    // does not replay: it ingests one new row and flushes it. It checks only
+    // that a later successful commit advances past the failed one. Replay of the
+    // uncovered first frame is covered by the server recovery tests.
+    std::fs::remove_dir(wal_dir.join("commit.tmp")).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel::<PendingIndex>();
+    let index = spawn_index_task(rx);
+    let svc = IngestionService::with_shards(config(), tx, 1, Some(open_wal()));
+    svc.start_flush_worker(1);
+    svc.ingest_metrics(vec![metric_named("second", 2)])
+        .await
+        .unwrap();
+    svc.schedule_flush_for_test().await.unwrap();
+    svc.shutdown().await.unwrap();
+    index.abort();
+    let after = parqtel_core::wal::read_commit(&data_dir, "metrics");
+    assert!(
+        after > WalPosition::START,
+        "a later successful commit must advance past the failed one, got {after:?}"
+    );
+}
+
+/// A failed checkpoint after a successful one must hold the commit at the last
+/// good value, not drop it to START, and a later success must move past it.
+/// Flush 1 commits c1. The checkpoint is then blocked and flush 2 fails. The
+/// commit must stay at c1. After the block clears, flush 3 must advance past c1.
+#[tokio::test]
+async fn test_barrier_failed_checkpoint_holds_the_last_good_commit() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let wal_dir = parqtel_core::wal::signal_dir(&data_dir, "metrics");
+    let config = || BlockConfig {
+        data_dir: data_dir.clone(),
+        max_rows_per_block: 10_000,
+        block_duration_secs: 3600,
+        ..Default::default()
+    };
+    let open_wal = || {
+        WalWriter::open_with_segment_limit(
+            &data_dir,
+            "metrics",
+            WalSyncMode::Always,
+            Duration::from_millis(0),
+            64 * 1024 * 1024,
+        )
+        .unwrap()
+    };
+    // Each phase is its own service over the same WAL, and `shutdown` drains
+    // its flush worker, so every commit attempt has finished before the check.
+    // This avoids racing a detached flush.
+    let run_phase = |rows: Vec<Metric>| {
+        let config = config();
+        let open_wal = open_wal();
+        async move {
+            let (tx, rx) = mpsc::unbounded_channel::<PendingIndex>();
+            let index = spawn_index_task(rx);
+            let svc = IngestionService::with_shards(config, tx, 1, Some(open_wal));
+            svc.start_flush_worker(1);
+            svc.ingest_metrics(rows).await.unwrap();
+            svc.schedule_flush_for_test().await.unwrap();
+            svc.shutdown().await.unwrap();
+            index.abort();
+        }
+    };
+
+    // Phase 1: a successful flush commits a nonzero c1.
+    run_phase(vec![metric_named("one", 1)]).await;
+    let c1 = parqtel_core::wal::read_commit(&data_dir, "metrics");
+    assert!(c1 > WalPosition::START, "phase 1 must commit a nonzero c1");
+
+    // Phase 2: the checkpoint is blocked. The flush fails at the commit, so the
+    // commit point must hold at c1, not drop to START.
+    std::fs::create_dir_all(wal_dir.join("commit.tmp")).unwrap();
+    run_phase(vec![metric_named("two", 2)]).await;
+    assert_eq!(
+        parqtel_core::wal::read_commit(&data_dir, "metrics"),
+        c1,
+        "a failed checkpoint must hold the last good commit, not drop to START"
+    );
+
+    // Phase 3: the blocker clears. The next flush must advance past c1.
+    std::fs::remove_dir(wal_dir.join("commit.tmp")).unwrap();
+    run_phase(vec![metric_named("three", 3)]).await;
+    assert!(
+        parqtel_core::wal::read_commit(&data_dir, "metrics") > c1,
+        "a later successful commit must advance past c1"
+    );
+}
+
+/// The timer and an explicit flush each produce a block and a receipt. Both
+/// receipts must land, each block covers its own WAL span, and the spans do not
+/// overlap, so no row is indexed twice or lost. This is the timer-versus-explicit
+/// receipt gate from the plan.
+#[tokio::test]
+async fn test_barrier_timer_and_explicit_receipts_cover_each_row_once() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let (tx, mut rx) = mpsc::unbounded_channel::<PendingIndex>();
+    // Records each block's WAL span, acking Durable as the real index does.
+    let spans = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&spans);
+    let index = tokio::spawn(async move {
+        while let Some(pending) = rx.recv().await {
+            recorded.lock().unwrap().push(pending.meta.wal_range);
+            if let Some(ack) = pending.durable {
+                let _ = ack.send(IndexReceipt::Durable {
+                    generation: 1,
+                    path: pending.meta.path.clone(),
+                    wal_range: pending.meta.wal_range,
+                });
+            }
+        }
+    });
+    // A zero block duration makes `check_and_flush` fire on every call: a real
+    // timer path, with no sleep.
+    let svc = IngestionService::with_shards(
+        BlockConfig {
+            data_dir: data_dir.clone(),
+            max_rows_per_block: 10_000,
+            block_duration_secs: 0,
+            ..Default::default()
+        },
+        tx,
+        1,
+        Some(
+            WalWriter::open_with_segment_limit(
+                &data_dir,
+                "metrics",
+                WalSyncMode::Always,
+                Duration::from_millis(0),
+                64 * 1024 * 1024,
+            )
+            .unwrap(),
+        ),
+    );
+    svc.start_flush_worker(2);
+    svc.ingest_metrics(vec![metric_named("timer", 1)])
+        .await
+        .unwrap();
+    assert!(
+        svc.check_and_flush().await.unwrap(),
+        "the timer must fire, or the test proves nothing about it"
+    );
+    svc.ingest_metrics(vec![metric_named("explicit", 2)])
+        .await
+        .unwrap();
+    svc.schedule_flush_for_test().await.unwrap();
+    svc.shutdown().await.unwrap();
+    index.abort();
+
+    let spans: Vec<(u64, u64)> = spans
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.expect("every WAL-backed block carries its span"))
+        .collect();
+    assert_eq!(spans.len(), 2, "one block per flush, got {spans:?}");
+    let (a, b) = (spans[0], spans[1]);
+    assert!(
+        a.1 <= b.0 || b.1 <= a.0,
+        "the two blocks' WAL spans must not overlap: {a:?} {b:?}"
+    );
+    assert_eq!(
+        parqtel_core::wal::read_commit(&data_dir, "metrics").0,
+        a.1.max(b.1),
+        "the commit covers both receipts' spans"
+    );
+}
+
+/// A later successful flush must not commit past an earlier failed range. Flush
+/// A's index save fails, flush B's succeeds. B's receipt arrives after A's, so
+/// the commit must hold at A's start: the WAL behind the failed block stays
+/// replayable. The commit is checked after `shutdown` drains both flushes.
+#[tokio::test]
+async fn test_barrier_success_cannot_cross_a_failed_range() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let (tx, mut rx) = mpsc::unbounded_channel::<PendingIndex>();
+    // The block that starts at WAL offset 0 is refused; the rest are durable.
+    // The refusal keys on the span, not on arrival order: the two encodes run
+    // concurrently, so the order in which the index sees them varies by run.
+    let index = tokio::spawn(async move {
+        while let Some(pending) = rx.recv().await {
+            let span = pending.meta.wal_range.expect("WAL-backed block");
+            if let Some(ack) = pending.durable {
+                let receipt = if span.0 == 0 {
+                    IndexReceipt::Failed {
+                        path: pending.meta.path.clone(),
+                        reason: "injected: the earlier block's save fails".into(),
+                    }
+                } else {
+                    IndexReceipt::Durable {
+                        generation: 1,
+                        path: pending.meta.path.clone(),
+                        wal_range: pending.meta.wal_range,
+                    }
+                };
+                let _ = ack.send(receipt);
+            }
+        }
+    });
+    let svc = IngestionService::with_shards(
+        BlockConfig {
+            data_dir: data_dir.clone(),
+            max_rows_per_block: 10_000,
+            block_duration_secs: 3600,
+            ..Default::default()
+        },
+        tx,
+        1,
+        Some(
+            WalWriter::open_with_segment_limit(
+                &data_dir,
+                "metrics",
+                WalSyncMode::Always,
+                Duration::from_millis(0),
+                64 * 1024 * 1024,
+            )
+            .unwrap(),
+        ),
+    );
+    svc.start_flush_worker(2);
+    svc.ingest_metrics(vec![metric_named("a", 1)])
+        .await
+        .unwrap();
+    svc.schedule_flush_for_test().await.unwrap();
+    svc.ingest_metrics(vec![metric_named("b", 2)])
+        .await
+        .unwrap();
+    svc.schedule_flush_for_test().await.unwrap();
+    svc.shutdown().await.unwrap();
+    index.abort();
+
+    // The span starting at 0 was refused, so the commit must not reach past
+    // its start: the WAL it covers must stay replayable.
+    let commit = parqtel_core::wal::read_commit(&data_dir, "metrics");
+    assert_eq!(
+        commit,
+        WalPosition::START,
+        "the commit {commit:?} must not pass the refused block starting at 0"
+    );
+}
+
+#[tokio::test]
+async fn test_barrier_later_refusal_commits_up_to_the_refused_start() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let (tx, mut rx) = mpsc::unbounded_channel::<PendingIndex>();
+    // The block that starts at WAL offset 0 is refused; the rest are durable.
+    // The refusal keys on the span, not on arrival order: the two encodes run
+    // concurrently, so the order in which the index sees them varies by run.
+    let durable_end = Arc::new(std::sync::Mutex::new(None::<u64>));
+    let recorded = Arc::clone(&durable_end);
+    let index = tokio::spawn(async move {
+        while let Some(pending) = rx.recv().await {
+            let span = pending.meta.wal_range.expect("WAL-backed block");
+            if let Some(ack) = pending.durable {
+                let receipt = if span.0 > 0 {
+                    IndexReceipt::Failed {
+                        path: pending.meta.path.clone(),
+                        reason: "injected: the earlier block's save fails".into(),
+                    }
+                } else {
+                    *recorded.lock().unwrap() = Some(span.1);
+                    IndexReceipt::Durable {
+                        generation: 1,
+                        path: pending.meta.path.clone(),
+                        wal_range: pending.meta.wal_range,
+                    }
+                };
+                let _ = ack.send(receipt);
+            }
+        }
+    });
+    let svc = IngestionService::with_shards(
+        BlockConfig {
+            data_dir: data_dir.clone(),
+            max_rows_per_block: 10_000,
+            block_duration_secs: 3600,
+            ..Default::default()
+        },
+        tx,
+        1,
+        Some(
+            WalWriter::open_with_segment_limit(
+                &data_dir,
+                "metrics",
+                WalSyncMode::Always,
+                Duration::from_millis(0),
+                64 * 1024 * 1024,
+            )
+            .unwrap(),
+        ),
+    );
+    svc.start_flush_worker(2);
+    svc.ingest_metrics(vec![metric_named("a", 1)])
+        .await
+        .unwrap();
+    svc.schedule_flush_for_test().await.unwrap();
+    svc.ingest_metrics(vec![metric_named("b", 2)])
+        .await
+        .unwrap();
+    svc.schedule_flush_for_test().await.unwrap();
+    svc.shutdown().await.unwrap();
+    index.abort();
+
+    // The block starting at 0 is durable and the later one is refused. The
+    // commit must advance to the first block's end, and no further.
+    let expected = durable_end
+        .lock()
+        .unwrap()
+        .expect("the block starting at 0 must have been acked durable");
+    let commit = parqtel_core::wal::read_commit(&data_dir, "metrics");
+    assert_eq!(
+        commit,
+        WalPosition(expected),
+        "the commit must stop at the end of the durable first block"
+    );
+}
+
+/// Positive control for the negative barrier tests: the same fixture with a
+/// durable receipt must commit the WAL. Without this, a harness that never
+/// finishes a flush would pass every "must not commit" test.
+#[tokio::test]
+async fn test_barrier_durable_receipt_commits_the_wal() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let (tx, rx) = mpsc::unbounded_channel::<PendingIndex>();
+    let index = spawn_index_task(rx);
+    let svc = IngestionService::with_shards(
+        BlockConfig {
+            data_dir: data_dir.clone(),
+            max_rows_per_block: 10_000,
+            block_duration_secs: 3600,
+            ..Default::default()
+        },
+        tx,
+        1,
+        Some(
+            WalWriter::open_with_segment_limit(
+                &data_dir,
+                "metrics",
+                WalSyncMode::Always,
+                Duration::from_millis(0),
+                64 * 1024 * 1024,
+            )
+            .unwrap(),
+        ),
+    );
+    svc.ingest_metrics(vec![metric_named("durable", 1)])
+        .await
+        .unwrap();
+    svc.shutdown().await.unwrap();
+    index.abort();
+
+    assert_ne!(
+        parqtel_core::wal::read_commit(&data_dir, "metrics"),
+        WalPosition::START,
+        "a durable receipt must commit the WAL; the harness must complete the flush"
+    );
+}
+
+/// A closed receipt (the index task dropped the sender) must not commit either.
+#[tokio::test]
+async fn test_barrier_closed_receipt_leaves_the_wal_uncommitted() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let (tx, mut rx) = mpsc::unbounded_channel::<PendingIndex>();
+    // Drop every receipt without answering.
+    let index = tokio::spawn(async move {
+        while let Some(pending) = rx.recv().await {
+            drop(pending.durable);
+        }
+    });
+    let svc = IngestionService::with_shards(
+        BlockConfig {
+            data_dir: data_dir.clone(),
+            max_rows_per_block: 10_000,
+            block_duration_secs: 3600,
+            ..Default::default()
+        },
+        tx,
+        1,
+        Some(
+            WalWriter::open_with_segment_limit(
+                &data_dir,
+                "metrics",
+                WalSyncMode::Always,
+                Duration::from_millis(0),
+                64 * 1024 * 1024,
+            )
+            .unwrap(),
+        ),
+    );
+    svc.ingest_metrics(vec![metric_named("closed", 1)])
+        .await
+        .unwrap();
+    svc.shutdown().await.unwrap();
+    index.abort();
+
+    assert_eq!(
+        parqtel_core::wal::read_commit(&data_dir, "metrics"),
+        WalPosition::START,
+        "a closed receipt is an unknown outcome and must not commit"
+    );
 }
 
 /// Logs: one WAL write per request still replays record by record, and the

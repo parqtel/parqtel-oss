@@ -16,8 +16,8 @@ use crate::error::{Error, Result};
 use crate::models::storage::BlockMetadata;
 pub use logs::{LogColumnPrefilter, LogRowFilter, LogScanStats};
 pub use metrics::{
-    metric_scan_indices, LimitedMetricScan, MetricScan, RowBudget, SeriesFilter,
-    METRIC_SCAN_COLUMNS,
+    metric_scan_indices, LimitedMetricScan, MetricScan, RowBudget, SelectorSeries, SeriesFilter,
+    MAX_SCAN_SELECTORS, METRIC_SCAN_COLUMNS,
 };
 pub use pruning::{
     project_present, row_groups_in_range, row_groups_matching_metric, row_groups_matching_value,
@@ -25,6 +25,7 @@ pub use pruning::{
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
+pub use traces::TraceSearch;
 
 pub const SCAN_BLOCK_LEVELS: [&str; 7] =
     ["l0", "l1", "l2", "normalized", "other", "logs", "traces"];
@@ -540,3 +541,31 @@ impl Scanner {
 
 #[cfg(test)]
 mod tests;
+
+/// Test seam: runs between a limited scan's planning and value passes, with the
+/// paths of the blocks that scan planned.
+///
+/// The hook is process-global and every scan reaches it, so a hook must act only
+/// when the paths are its own and leave every other scan alone.
+#[cfg(any(test, feature = "test-hooks"))]
+pub type BetweenPasses = Box<dyn FnMut(&[std::path::PathBuf]) + Send>;
+
+#[cfg(any(test, feature = "test-hooks"))]
+static BETWEEN_PASSES: std::sync::Mutex<Option<BetweenPasses>> = std::sync::Mutex::new(None);
+
+/// Installs (or clears) the hook. Process-global: callers serialise themselves.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn set_between_passes(hook: Option<BetweenPasses>) {
+    *BETWEEN_PASSES.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn between_passes(planned: &[std::path::PathBuf]) {
+    if let Some(hook) = BETWEEN_PASSES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        hook(planned);
+    }
+}

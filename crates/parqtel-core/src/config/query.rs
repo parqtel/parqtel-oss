@@ -22,6 +22,14 @@ pub struct QueryConfig {
         deserialize_with = "deserialize_nonzero_max_raw_samples"
     )]
     pub max_raw_samples: usize,
+    /// Maximum rows one ParqtelQL pipeline may materialize, and spans a
+    /// `correlate traces` stage may load. A pipeline that needs more fails
+    /// instead of aggregating a partial set.
+    #[serde(
+        default = "default_max_pipeline_rows",
+        deserialize_with = "deserialize_nonzero_max_pipeline_rows"
+    )]
+    pub max_pipeline_rows: usize,
     /// Default query timeout in seconds.
     pub timeout_secs: u64,
     /// Instant-query lookback window in nanoseconds: the newest sample
@@ -70,6 +78,8 @@ impl QueryConfig {
     /// Raw samples one query may materialise: about 100 bytes each while a
     /// query is grouping them, so roughly 0.5 GiB.
     pub const DEFAULT_MAX_RAW_SAMPLES: usize = 5_000_000;
+    /// Pipeline rows: each is a map of JSON values, far heavier than a sample.
+    pub const DEFAULT_MAX_PIPELINE_ROWS: usize = 250_000;
     /// Compaction's own scan budget.
     pub const DEFAULT_COMPACTION_SCAN_SLOTS: usize = 2;
 
@@ -98,6 +108,23 @@ where
         ));
     }
     Ok(samples)
+}
+
+fn default_max_pipeline_rows() -> usize {
+    QueryConfig::DEFAULT_MAX_PIPELINE_ROWS
+}
+
+fn deserialize_nonzero_max_pipeline_rows<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let rows = usize::deserialize(deserializer)?;
+    if rows == 0 {
+        return Err(serde::de::Error::custom(
+            "max_pipeline_rows must be greater than 0",
+        ));
+    }
+    Ok(rows)
 }
 
 fn default_max_scan_blocks() -> usize {
@@ -181,6 +208,7 @@ impl Default for QueryConfig {
             max_series: 1000,
             max_samples_per_series: 10000,
             max_raw_samples: default_max_raw_samples(),
+            max_pipeline_rows: default_max_pipeline_rows(),
             timeout_secs: 30,
             lookback_delta_ns: default_lookback_delta_ns(),
             writer_endpoints: Vec::new(),
@@ -242,6 +270,7 @@ mod tests {
     fn scan_limits_reject_zero() {
         for body in [
             r#"{"max_raw_samples":0}"#,
+            r#"{"max_pipeline_rows":0}"#,
             r#"{"max_scan_blocks":0}"#,
             r#"{"max_concurrent_scans":0}"#,
             r#"{"compaction_scan_slots":0}"#,

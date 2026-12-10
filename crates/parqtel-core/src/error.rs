@@ -30,8 +30,20 @@ pub enum Error {
     #[error("Validation error: {0}")]
     Validation(String),
 
+    /// A bounded internal queue is full. Nothing was accepted, so the caller
+    /// may retry the whole request.
+    #[error("Overloaded: {0}")]
+    Overloaded(String),
+
     #[error("Internal error: {0}")]
     Internal(String),
+
+    /// A block a scan had planned was retired, replaced or rewritten before the
+    /// scan read it. The planned series ids no longer describe the file, and the
+    /// block list the scan was given is stale. Nothing was returned: the caller
+    /// takes the current block list and scans again.
+    #[error("Source changed: {0}")]
+    SourceChanged(String),
 
     /// Serialization/Deserialization error.
     #[error("Serde error: {0}")]

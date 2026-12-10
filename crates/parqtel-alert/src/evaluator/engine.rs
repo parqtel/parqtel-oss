@@ -80,174 +80,211 @@ impl EvaluationEngine {
         rca: Option<crate::RcaSummary>,
     ) {
         let fingerprint = AlertInstance::compute_fingerprint(&rule.id, &labels);
-        let existing = self.store.get_by_fingerprint(fingerprint).await;
+        // Read, decide and store as one step: a change another task makes to
+        // this alert between a read and a write can no longer be overwritten
+        // with a stale copy. The decision does no I/O; events leave after the
+        // lock is released, and the file is written by `flush`.
+        let events = self
+            .store
+            .apply(fingerprint, |existing| {
+                self.decide(
+                    rule,
+                    fingerprint,
+                    value,
+                    labels,
+                    condition_met,
+                    evidence,
+                    rca,
+                    existing,
+                )
+            })
+            .await;
+        for event in events {
+            let _ = self.event_tx.send(event);
+        }
+    }
 
-        match existing {
-            Some(mut instance) => {
-                if condition_met {
-                    let event = match instance.state {
-                        AlertState::Pending => {
-                            let elapsed = Utc::now()
-                                .signed_duration_since(instance.started_at)
-                                .num_seconds() as u64;
-                            if elapsed >= rule.condition.for_duration_secs {
-                                Some(TransitionEvent::DurationElapsed)
-                            } else {
-                                None
-                            }
-                        }
-                        AlertState::Resolved => Some(TransitionEvent::ConditionMet),
-                        _ => None,
-                    };
-                    if let Some(evt) = event {
-                        if let Some((new_state, transition)) =
-                            AlertStateMachine::transition(instance.state, evt)
-                        {
-                            let was_not_firing = instance.state != AlertState::Firing;
-                            let prior_noise = instance.noise_score;
-                            let now = Utc::now();
-                            let was_rearmed = new_state == AlertState::Pending;
-                            instance.state = new_state;
-                            instance.updated_at = now;
-                            instance.value = Some(value);
-                            if evidence.is_some() {
-                                instance.evidence = evidence.clone();
-                            }
-                            if rca.is_some() {
-                                instance.rca = rca.clone();
-                            }
-                            if was_rearmed {
-                                // A resolved instance that starts firing again is a
-                                // new incident. Reusing the previous start time
-                                // makes for_duration look already satisfied and
-                                // reports a stale duration in the UI.
-                                instance.started_at = now;
-                                instance.resolved_at = None;
-                                instance.acknowledged_by = None;
-                                instance.notification_sent = false;
-                            }
-                            instance.transition_log.push(transition);
-                            instance.noise_score = self.noise_score(&instance.transition_log);
-                            self.store.save(&instance).await;
+    /// Writes the changes of a tick. The evaluator stages every change and the
+    /// caller flushes once per tick, so a tick over many series is one write.
+    pub async fn flush(&self) -> Result<(), crate::StoreError> {
+        self.store.flush().await
+    }
 
-                            if new_state == AlertState::Firing && was_not_firing {
-                                let firing_count = instance
-                                    .transition_log
-                                    .iter()
-                                    .filter(|t| t.to == AlertState::Firing)
-                                    .count();
-                                let threshold = rule
-                                    .noise_suppression_threshold
-                                    .unwrap_or(self.default_noise_threshold)
-                                    .clamp(0.0, 1.0);
-                                let should_suppress = firing_count >= 3
-                                    && threshold < 1.0
-                                    && prior_noise >= threshold;
-                                if should_suppress {
-                                    if let Some((suppressed, transition)) =
-                                        AlertStateMachine::transition(
-                                            instance.state,
-                                            TransitionEvent::NoiseSuppressed,
-                                        )
-                                    {
-                                        instance.state = suppressed;
-                                        instance.updated_at = Utc::now();
-                                        instance.transition_log.push(transition);
-                                        self.store.save(&instance).await;
-                                        tracing::warn!(
-                                            rule_id = %rule.id,
-                                            fingerprint = %fingerprint,
-                                            noise_score = instance.noise_score,
-                                            "alert suppressed by noise policy"
-                                        );
-                                        let _ = self.event_tx.send(AlertFiringEvent {
-                                            instance: instance.clone(),
-                                        });
-                                        return;
-                                    }
-                                }
-                                let _ = self.event_tx.send(AlertFiringEvent {
-                                    instance: instance.clone(),
-                                });
-                                tracing::info!(
-                                    rule_id = %rule.id,
-                                    fingerprint = %fingerprint,
-                                    value = value,
-                                    "alert fired: condition met for duration"
-                                );
-                            }
-                        }
+    /// The state-machine step for one series: the instance to store, if it
+    /// changed, and the events to emit.
+    #[allow(clippy::too_many_arguments)]
+    fn decide(
+        &self,
+        rule: &AlertRule,
+        fingerprint: u64,
+        value: f64,
+        labels: BTreeMap<String, String>,
+        condition_met: bool,
+        evidence: Option<crate::AlertEvidence>,
+        rca: Option<crate::RcaSummary>,
+        existing: Option<&AlertInstance>,
+    ) -> (Option<AlertInstance>, Vec<AlertFiringEvent>) {
+        let mut events = Vec::new();
+        let Some(existing) = existing else {
+            if !condition_met {
+                return (None, events);
+            }
+            let instance = AlertInstance {
+                id: Ulid::new(),
+                rule_id: rule.id.clone(),
+                rule_name: rule.name.clone(),
+                fingerprint,
+                labels,
+                annotations: rule.annotations.clone(),
+                state: AlertState::Pending,
+                severity: rule.severity,
+                value: Some(value),
+                started_at: Utc::now(),
+                updated_at: Utc::now(),
+                resolved_at: None,
+                acknowledged_by: None,
+                noise_score: 0.0,
+                transition_log: Vec::new(),
+                notification_sent: false,
+                source_rule_type: rule.rule_type(),
+                evidence,
+                rca,
+            };
+            return (Some(instance), events);
+        };
+        let mut instance = existing.clone();
+
+        if condition_met {
+            let event = match instance.state {
+                AlertState::Pending => {
+                    let elapsed = Utc::now()
+                        .signed_duration_since(instance.started_at)
+                        .num_seconds() as u64;
+                    if elapsed >= rule.condition.for_duration_secs {
+                        Some(TransitionEvent::DurationElapsed)
                     } else {
-                        instance.value = Some(value);
+                        None
+                    }
+                }
+                AlertState::Resolved => Some(TransitionEvent::ConditionMet),
+                _ => None,
+            };
+            let Some(evt) = event else {
+                instance.value = Some(value);
+                instance.updated_at = Utc::now();
+                if evidence.is_some() {
+                    instance.evidence = evidence;
+                }
+                if rca.is_some() {
+                    instance.rca = rca;
+                }
+                return (Some(instance), events);
+            };
+            let Some((new_state, transition)) = AlertStateMachine::transition(instance.state, evt)
+            else {
+                return (None, events);
+            };
+            let was_not_firing = instance.state != AlertState::Firing;
+            let prior_noise = instance.noise_score;
+            let now = Utc::now();
+            let was_rearmed = new_state == AlertState::Pending;
+            instance.state = new_state;
+            instance.updated_at = now;
+            instance.value = Some(value);
+            if evidence.is_some() {
+                instance.evidence = evidence;
+            }
+            if rca.is_some() {
+                instance.rca = rca;
+            }
+            if was_rearmed {
+                // A resolved instance that starts firing again is a new
+                // incident. Reusing the previous start time makes for_duration
+                // look already satisfied and reports a stale duration in the UI.
+                instance.started_at = now;
+                instance.resolved_at = None;
+                instance.acknowledged_by = None;
+                instance.notification_sent = false;
+            }
+            instance.transition_log.push(transition);
+            instance.noise_score = self.noise_score(&instance.transition_log);
+
+            if new_state == AlertState::Firing && was_not_firing {
+                let firing_count = instance
+                    .transition_log
+                    .iter()
+                    .filter(|t| t.to == AlertState::Firing)
+                    .count();
+                let threshold = rule
+                    .noise_suppression_threshold
+                    .unwrap_or(self.default_noise_threshold)
+                    .clamp(0.0, 1.0);
+                let should_suppress =
+                    firing_count >= 3 && threshold < 1.0 && prior_noise >= threshold;
+                if should_suppress {
+                    if let Some((suppressed, transition)) = AlertStateMachine::transition(
+                        instance.state,
+                        TransitionEvent::NoiseSuppressed,
+                    ) {
+                        instance.state = suppressed;
                         instance.updated_at = Utc::now();
-                        if evidence.is_some() {
-                            instance.evidence = evidence.clone();
-                        }
-                        if rca.is_some() {
-                            instance.rca = rca.clone();
-                        }
-                        self.store.save(&instance).await;
-                    }
-                } else {
-                    let event = match instance.state {
-                        AlertState::Pending
-                        | AlertState::Firing
-                        | AlertState::Acknowledged
-                        | AlertState::Suppressed
-                        | AlertState::NoiseFlagged => Some(TransitionEvent::ConditionCleared),
-                        _ => None,
-                    };
-                    if let Some(evt) = event {
-                        if let Some((new_state, transition)) =
-                            AlertStateMachine::transition(instance.state, evt)
-                        {
-                            instance.state = new_state;
-                            instance.updated_at = Utc::now();
-                            instance.resolved_at = Some(Utc::now());
-                            if evidence.is_some() {
-                                instance.evidence = evidence.clone();
-                            }
-                            if rca.is_some() {
-                                instance.rca = rca.clone();
-                            }
-                            instance.transition_log.push(transition);
-                            instance.noise_score = self.noise_score(&instance.transition_log);
-                            self.store.save(&instance).await;
-                            if new_state == AlertState::Resolved {
-                                let _ = self.event_tx.send(AlertFiringEvent {
-                                    instance: instance.clone(),
-                                });
-                            }
-                        }
+                        instance.transition_log.push(transition);
+                        tracing::warn!(
+                            rule_id = %rule.id,
+                            fingerprint = %fingerprint,
+                            noise_score = instance.noise_score,
+                            "alert suppressed by noise policy"
+                        );
+                        events.push(AlertFiringEvent {
+                            instance: instance.clone(),
+                        });
+                        return (Some(instance), events);
                     }
                 }
+                events.push(AlertFiringEvent {
+                    instance: instance.clone(),
+                });
+                tracing::info!(
+                    rule_id = %rule.id,
+                    fingerprint = %fingerprint,
+                    value = value,
+                    "alert fired: condition met for duration"
+                );
             }
-            None => {
-                if condition_met {
-                    let instance = AlertInstance {
-                        id: Ulid::new(),
-                        rule_id: rule.id.clone(),
-                        rule_name: rule.name.clone(),
-                        fingerprint,
-                        labels,
-                        annotations: rule.annotations.clone(),
-                        state: AlertState::Pending,
-                        severity: rule.severity,
-                        value: Some(value),
-                        started_at: Utc::now(),
-                        updated_at: Utc::now(),
-                        resolved_at: None,
-                        acknowledged_by: None,
-                        noise_score: 0.0,
-                        transition_log: Vec::new(),
-                        notification_sent: false,
-                        source_rule_type: rule.rule_type(),
-                        evidence,
-                        rca,
-                    };
-                    self.store.save(&instance).await;
-                }
+            (Some(instance), events)
+        } else {
+            let event = match instance.state {
+                AlertState::Pending
+                | AlertState::Firing
+                | AlertState::Acknowledged
+                | AlertState::Suppressed
+                | AlertState::NoiseFlagged => Some(TransitionEvent::ConditionCleared),
+                _ => None,
+            };
+            let Some(evt) = event else {
+                return (None, events);
+            };
+            let Some((new_state, transition)) = AlertStateMachine::transition(instance.state, evt)
+            else {
+                return (None, events);
+            };
+            instance.state = new_state;
+            instance.updated_at = Utc::now();
+            instance.resolved_at = Some(Utc::now());
+            if evidence.is_some() {
+                instance.evidence = evidence;
             }
+            if rca.is_some() {
+                instance.rca = rca;
+            }
+            instance.transition_log.push(transition);
+            instance.noise_score = self.noise_score(&instance.transition_log);
+            if new_state == AlertState::Resolved {
+                events.push(AlertFiringEvent {
+                    instance: instance.clone(),
+                });
+            }
+            (Some(instance), events)
         }
     }
 }
@@ -452,7 +489,7 @@ mod tests {
 
             rca: None,
         };
-        store.save(&resolved).await;
+        store.save(&resolved).await.unwrap();
 
         engine.evaluate_rule_with_value(&rule, 1.0, labels).await;
 

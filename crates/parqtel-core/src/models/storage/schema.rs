@@ -27,6 +27,46 @@ pub struct BlockMetadata {
     /// were not cut from a WAL range (compaction output, inline closes).
     #[serde(default)]
     pub wal_range: Option<(u64, u64)>,
+    /// The `service.name` values with rows in this block. `None` means unknown,
+    /// which is what a block indexed before this field existed, a block adopted
+    /// from a footer with no series table, and a block whose service set hit the
+    /// per-field cap all carry; it is never read as "no services". `Some` and empty means the block
+    /// holds no rows of its own to attribute (a rollup summarises other blocks).
+    /// Tracked for metric blocks only. Unlike `label_values`, the index keeps it
+    /// per block: it is one short set, and dataset statistics need to know which
+    /// block each service is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<BTreeSet<String>>,
+}
+
+/// Per-field cap on distinct label values recorded for one block. A block whose
+/// `service.name` set reaches it may have lost services, so its membership is
+/// reported as unknown.
+pub const MAX_BLOCK_LABEL_VALUES: usize = 10_000;
+
+impl BlockMetadata {
+    /// Service membership from a flush-time label-value map: unknown when the
+    /// `service.name` set reached the cap, otherwise the set (empty when the block
+    /// has no `service.name` at all).
+    pub fn services_from_label_values(
+        label_values: &BTreeMap<String, BTreeSet<String>>,
+    ) -> Option<BTreeSet<String>> {
+        match label_values.get("service.name") {
+            Some(values) if values.len() >= MAX_BLOCK_LABEL_VALUES => None,
+            Some(values) => Some(values.clone()),
+            None => Some(BTreeSet::new()),
+        }
+    }
+
+    /// Membership of a block merged from `sources`: the union, or unknown when any
+    /// source is unknown.
+    pub fn union_services(sources: &[BlockMetadata]) -> Option<BTreeSet<String>> {
+        let mut out = BTreeSet::new();
+        for source in sources {
+            out.extend(source.services.as_ref()?.iter().cloned());
+        }
+        Some(out)
+    }
 }
 
 /// Supported signal types in parqtel.

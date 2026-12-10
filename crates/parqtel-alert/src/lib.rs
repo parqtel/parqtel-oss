@@ -17,7 +17,7 @@ pub use evidence::{AlertEvidence, EvidencePoint, RcaSummary, MAX_EVIDENCE_POINTS
 pub use rule::registry::AlertRuleRegistry;
 pub use rule::types::{AlertRule, Condition, RuleSource, RuleType, Severity};
 pub use state::machine::{AlertState, AlertStateMachine, StateTransition};
-pub use store::alert_store::AlertStore;
+pub use store::alert_store::{AlertStore, StoreError, Update};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

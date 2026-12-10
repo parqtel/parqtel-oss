@@ -24,6 +24,16 @@ struct Sidecar {
     label_values: LabelValueMap,
 }
 
+/// What the index holds for one service; see [`BlockIndex::dataset_stats`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DatasetStats {
+    pub blocks: usize,
+    pub rows: usize,
+    pub bytes: u64,
+    pub newest_timestamp_ns: i64,
+    pub metrics: BTreeSet<String>,
+}
+
 /// In-memory index of all Parquet blocks on disk.
 ///
 /// Deliberately free of filesystem I/O. The index is read by every query
@@ -163,7 +173,7 @@ impl BlockIndex {
     /// [BlockIndexStore].
     ///
     /// The vector is sorted in place, which is what keeps [`Self::query`]'s
-    /// `partition_point` correct. The sort is O(n log n) on an already sorted
+    /// start-ordered candidate bound correct. The sort is O(n log n) on an already sorted
     /// vector for all but the inserted element in practice; a bsearch insert
     /// would be marginal here and is left as a follow-up.
     pub fn add(&mut self, mut meta: BlockMetadata) {
@@ -191,19 +201,26 @@ impl BlockIndex {
         self.blocks.sort_by_key(|b| b.start_timestamp_ns);
     }
 
-    /// Finds blocks overlapping a time range, optionally filtered by metric name.
+    /// Finds blocks overlapping the inclusive range `[start_ns, end_ns]`,
+    /// optionally filtered by metric name.
+    ///
+    /// Blocks are ordered by start time only. End times are not monotonic in
+    /// that order (a long block can end after later, shorter ones), so a
+    /// binary search on the end would skip overlapping blocks. The start order
+    /// bounds the candidates instead (`start <= end_ns`), and each candidate's
+    /// end is then checked.
     pub fn query(
         &self,
         start_ns: i64,
         end_ns: i64,
         metric_name: Option<&str>,
     ) -> Vec<BlockMetadata> {
-        let start_idx = self
+        let candidates = self
             .blocks
-            .partition_point(|b| b.end_timestamp_ns < start_ns);
-        self.blocks[start_idx..]
+            .partition_point(|b| b.start_timestamp_ns <= end_ns);
+        self.blocks[..candidates]
             .iter()
-            .take_while(|b| b.start_timestamp_ns <= end_ns)
+            .filter(|b| b.end_timestamp_ns >= start_ns)
             .filter(|b| {
                 // An **empty** `metric_names` means "this block's metrics are not
                 // known", not "it has none": a block recovered by `reconcile`
@@ -227,6 +244,33 @@ impl BlockIndex {
             counts[b.signal_type.index()] += 1;
         }
         counts
+    }
+
+    /// Totals for the blocks that hold rows of `service`.
+    ///
+    /// `Err(n)` when `n` blocks have unknown membership (indexed before the
+    /// field existed, adopted from a footer with no series table, or past the
+    /// per-field cap): a count
+    /// that skipped them would look exact and be low, so none is reported. It
+    /// clears as compaction and retention replace those blocks.
+    pub fn dataset_stats(&self, service: &str) -> std::result::Result<DatasetStats, usize> {
+        let unknown = self.blocks.iter().filter(|b| b.services.is_none()).count();
+        if unknown > 0 {
+            return Err(unknown);
+        }
+        let mut stats = DatasetStats::default();
+        for block in self
+            .blocks
+            .iter()
+            .filter(|b| b.services.as_ref().is_some_and(|s| s.contains(service)))
+        {
+            stats.blocks += 1;
+            stats.rows += block.row_count;
+            stats.bytes += block.size_bytes;
+            stats.newest_timestamp_ns = stats.newest_timestamp_ns.max(block.end_timestamp_ns);
+            stats.metrics.extend(block.metric_names.iter().cloned());
+        }
+        Ok(stats)
     }
 
     pub fn total_blocks(&self) -> usize {
@@ -401,7 +445,15 @@ pub fn reconcile(index: &mut BlockIndex, signal: SignalType) -> Result<Reconcile
     let mut superseded = std::collections::HashSet::new();
     if signal == SignalType::Metrics {
         for path in on_disk.iter().filter(|path| is_levelled_metric_block(path)) {
-            match super::block_file::read_compacted_sources(path) {
+            // The file is already on this node's disk (it came from the
+            // directory listing), so read it directly: going through the block
+            // store would fetch every levelled object from a bucket at startup,
+            // and an unreachable bucket would silently drop the provenance
+            // filter.
+            match std::fs::File::open(path)
+                .map_err(Error::Io)
+                .and_then(|file| super::block_file::read_compacted_sources_from(&file))
+            {
                 Ok(sources) => superseded.extend(sources.into_iter().map(|name| dir.join(name))),
                 Err(e) => {
                     tracing::warn!(path = ?path, error = %e, "cannot read compaction provenance")
@@ -498,6 +550,8 @@ fn read_block_metadata(path: &Path, signal: SignalType) -> Result<Option<BlockMe
         metric_names: HashSet::new(),
         label_names: HashSet::new(),
         label_values: Default::default(),
+        // Filled from the series table below when the footer has one.
+        services: None,
         signal_type: signal,
         // A block adopted without an index entry still says what it covers.
         wal_range: md
@@ -558,6 +612,27 @@ fn read_block_metadata(path: &Path, signal: SignalType) -> Result<Option<BlockMe
         }
     }
 
+    // A metric block's series table lists every series' labels with the resource's
+    // `service.name` merged in, so it names the services exactly. Without one
+    // (a block written before series tables) the services stay unknown.
+    if signal == SignalType::Metrics {
+        let table = md
+            .file_metadata()
+            .key_value_metadata()
+            .and_then(|kv| {
+                kv.iter()
+                    .find(|e| e.key == super::series_index::SERIES_INDEX_FOOTER_KEY)
+                    .and_then(|e| e.value.as_deref())
+            })
+            .and_then(|value| super::series_index::SeriesTable::from_footer_value(value).ok());
+        meta.services = table
+            .and_then(|table| table.distinct_label_values("service.name"))
+            .and_then(|values| {
+                let labelled = BTreeMap::from([("service.name".to_string(), values)]);
+                BlockMetadata::services_from_label_values(&labelled)
+            });
+    }
+
     // `metric_names` is deliberately left **empty**. The metric_name column's
     // statistics describe the lexicographic min and max, which is a *range*,
     // not the set of names present - and `query` tests set membership, so
@@ -584,8 +659,28 @@ fn read_block_metadata(path: &Path, signal: SignalType) -> Result<Option<BlockMe
 #[derive(Debug)]
 pub struct PendingIndex {
     pub meta: BlockMetadata,
-    /// Fired by the index task once the sidecar write has completed.
-    pub durable: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Fired by the index task with the outcome of the sidecar write that
+    /// covers this block. `Ok` only after the sidecar generation holding it is
+    /// durable; `Err` when the save failed or never ran.
+    pub durable: Option<tokio::sync::oneshot::Sender<IndexReceipt>>,
+}
+
+/// The shared durability receipt for one block.
+///
+/// Success names the sidecar generation that holds the block, the block's
+/// path, and the WAL span `(from, to]` the block covers. A consumer that
+/// commits the WAL must check the receipt, not the channel: a closed channel,
+/// a timeout, and a failed save are all different from success.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexReceipt {
+    /// The sidecar generation `generation` is durable and contains `path`.
+    Durable {
+        generation: u64,
+        path: PathBuf,
+        wal_range: Option<(u64, u64)>,
+    },
+    /// The sidecar save for this block failed. The WAL must stay uncommitted.
+    Failed { path: PathBuf, reason: String },
 }
 
 impl PendingIndex {
@@ -599,7 +694,7 @@ impl PendingIndex {
     }
 
     /// A block whose sender must wait for the sidecar to become durable.
-    pub fn tracked(meta: BlockMetadata) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+    pub fn tracked(meta: BlockMetadata) -> (Self, tokio::sync::oneshot::Receiver<IndexReceipt>) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         (
             Self {
@@ -638,6 +733,27 @@ fn decode_sidecar(bytes: &[u8]) -> Result<String> {
     }
 }
 
+/// The WAL span a block's footer records, read from the file as startup does.
+///
+/// Exposed for tests and tooling that must check the on-disk span, not the
+/// in-memory metadata. `None` when the footer carries no span.
+pub fn block_footer_wal_range(path: &Path) -> Result<Option<(u64, u64)>> {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let file = fs::File::open(path)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(|e| Error::Parquet(e.to_string()))?;
+    Ok(builder
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .and_then(|kv| {
+            kv.iter()
+                .find(|e| e.key == crate::wal::WAL_RANGE_FOOTER_KEY)
+                .and_then(|e| e.value.as_deref())
+        })
+        .and_then(crate::wal::decode_wal_range))
+}
+
 /// Owns persistence of a [`BlockIndex`] sidecar.
 ///
 /// Mutations mark the store dirty; a background pass serialises under a
@@ -657,6 +773,13 @@ pub struct BlockIndexStore {
     /// Byte length of the last payload, used to pre-size the next serialisation
     /// so building it does not reallocate up to twice its final size.
     last_len: std::sync::atomic::AtomicUsize,
+    /// Incremented once per successful sidecar write. A receipt names the
+    /// generation whose write covers its mutation, so success is never inferred
+    /// from a pass that did nothing.
+    generation: std::sync::atomic::AtomicU64,
+    /// Serialises persistence passes, so a waiter's view of the generation is
+    /// the result of a pass that covers its mutation.
+    pass: tokio::sync::Mutex<()>,
 }
 
 impl BlockIndexStore {
@@ -675,7 +798,14 @@ impl BlockIndexStore {
             dirty: std::sync::atomic::AtomicBool::new(false),
             persisted: std::sync::atomic::AtomicBool::new(false),
             last_len: std::sync::atomic::AtomicUsize::new(0),
+            generation: std::sync::atomic::AtomicU64::new(0),
+            pass: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// The lock that orders persistence passes.
+    pub fn pass_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.pass
     }
 
     /// Path of the sidecar this store writes.
@@ -728,11 +858,19 @@ impl BlockIndexStore {
 
     /// Records that a payload of `payload_len` bytes was written. Dirtiness set
     /// while it was in flight is left alone, so another pass follows.
-    pub fn complete(&self, payload_len: usize) {
+    pub fn complete(&self, payload_len: usize) -> u64 {
         self.last_len
             .store(payload_len, std::sync::atomic::Ordering::Relaxed);
         self.persisted
             .store(true, std::sync::atomic::Ordering::Release);
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1
+    }
+
+    /// The last sidecar generation written by this store, 0 before any write.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Capacity to reserve for the next payload: the last size plus headroom

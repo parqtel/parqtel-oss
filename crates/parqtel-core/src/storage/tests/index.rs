@@ -125,6 +125,7 @@ fn reconcile_drops_entries_whose_file_vanished() {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     });
     assert_eq!(index.total_blocks(), 1);
 
@@ -209,6 +210,7 @@ async fn test_index_persistence() {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     });
 
     // `add` is in-memory only; persistence is the store's job.
@@ -236,6 +238,7 @@ async fn test_index_query_time_range() {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     });
     index.add(BlockMetadata {
         path: dir.path().join("b2.parquet"),
@@ -248,6 +251,7 @@ async fn test_index_query_time_range() {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     });
 
     assert_eq!(index.query(150, 250, None).len(), 1);
@@ -271,6 +275,7 @@ async fn test_index_remove() {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     });
     assert_eq!(index.total_blocks(), 1);
     index.remove(&path);
@@ -292,9 +297,86 @@ async fn test_index_stats() {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     });
     assert_eq!(index.total_rows(), 10);
     assert_eq!(index.total_bytes(), 500);
     assert_eq!(index.all_metrics().len(), 2);
     assert_eq!(index.all_labels().len(), 1);
+}
+
+/// A block adopted after a crash, with no index entry, still names its services:
+/// the series table in its footer lists them. Dataset stats stay available
+/// instead of switching off until retention drops the block. A block without the
+/// table (written by an older version) stays unknown.
+#[tokio::test]
+async fn reconcile_recovers_services_from_the_series_table() {
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+    let dir = tempdir().unwrap();
+    let config = BlockConfig {
+        data_dir: dir.path().to_path_buf(),
+        compression: "uncompressed".into(),
+        ..Default::default()
+    };
+    let store = Arc::new(BlockIndexStore::at_path(dir.path().join("index.json")));
+    let mut source = BlockIndex::new(dir.path());
+    for (b, service) in ["api", "web"].into_iter().enumerate() {
+        let b = b as i64;
+        let path = dir.path().join(format!("m{b}.parquet"));
+        write_metrics_parquet(
+            &path,
+            &[Metric {
+                name: "cpu".into(),
+                kind: MetricKind::Gauge,
+                resource_attributes: LabelSet::try_from_iter(vec![("service.name", service)])
+                    .unwrap(),
+                data_points: vec![DataPoint::new(
+                    b + 1,
+                    MetricValue::Double(1.0),
+                    LabelSet::default(),
+                )
+                .unwrap()],
+                ..Default::default()
+            }],
+        );
+        source.add(BlockMetadata {
+            path: path.clone(),
+            start_timestamp_ns: b + 1,
+            end_timestamp_ns: b + 1,
+            row_count: 1,
+            size_bytes: fs::metadata(&path).unwrap().len(),
+            metric_names: HashSet::from(["cpu".to_string()]),
+            label_names: HashSet::new(),
+            label_values: BTreeMap::new(),
+            signal_type: SignalType::Metrics,
+            wal_range: None,
+            services: Some(BTreeSet::from([service.to_string()])),
+        });
+    }
+    let source = Arc::new(RwLock::new(source));
+    Compactor::compact_once(&source, &store, &config)
+        .await
+        .unwrap();
+    assert_eq!(source.read().await.total_blocks(), 1);
+
+    // The sidecar never made it to disk: a fresh index knows nothing.
+    let mut lost = BlockIndex::new(dir.path());
+    let stats = reconcile(&mut lost, SignalType::Metrics).unwrap();
+    assert_eq!(stats.adopted, 1);
+    assert_eq!(
+        lost.blocks[0].services,
+        Some(BTreeSet::from(["api".to_string(), "web".to_string()]))
+    );
+    assert_eq!(lost.dataset_stats("api").unwrap().blocks, 1);
+    assert_eq!(lost.dataset_stats("web").unwrap().blocks, 1);
+    assert_eq!(lost.dataset_stats("db").unwrap().blocks, 0);
+
+    // A block with no series table cannot say, and is reported unknown.
+    let old = tempdir().unwrap();
+    write_one_of_each(old.path());
+    let mut index = BlockIndex::new(old.path());
+    reconcile(&mut index, SignalType::Metrics).unwrap();
+    assert_eq!(index.blocks[0].services, None);
+    assert_eq!(index.dataset_stats("api"), Err(1));
 }

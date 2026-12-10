@@ -510,3 +510,57 @@ async fn test_trace_ingestion_service_shutdown() {
     let service = TraceIngestionService::new(config, tx);
     service.shutdown().await.unwrap();
 }
+
+fn labelled_metric(name: &str, series: &[&str]) -> Metric {
+    Metric {
+        name: name.into(),
+        kind: parqtel_core::MetricKind::Gauge,
+        data_points: series
+            .iter()
+            .map(|s| {
+                parqtel_core::DataPoint::new(
+                    10,
+                    parqtel_core::MetricValue::Double(1.0),
+                    parqtel_core::LabelSet::try_from_iter(vec![("s", *s)]).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// A batch the series cap would only partly admit is refused whole: the metric
+/// before the one over the cap must not be stored, or a retry would store it
+/// twice. The plain path keeps its partial behaviour for live ingest.
+#[tokio::test]
+async fn test_all_or_nothing_ingest_refuses_a_partly_admitted_batch() {
+    let dir = tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let service = IngestionService::new(tiny_metrics_config(dir.path()), tx).with_series_limit(1);
+
+    let batch = vec![
+        labelled_metric("first", &["a"]),
+        labelled_metric("second", &["a", "b"]),
+    ];
+    let err = service
+        .ingest_metrics_all_or_nothing(batch.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, parqtel_core::Error::Overloaded(_)), "{err}");
+    service.shutdown().await.unwrap();
+    assert!(
+        rx.try_recv().is_err(),
+        "nothing was written for a refused batch"
+    );
+    assert_eq!(service.stats().2, 0, "no point counted as ingested");
+
+    // The refusal left no series behind, so the same cap still admits "first".
+    assert_eq!(
+        service
+            .ingest_metrics_all_or_nothing(vec![labelled_metric("first", &["a"])])
+            .await
+            .unwrap(),
+        1
+    );
+}

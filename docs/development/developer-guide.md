@@ -125,7 +125,7 @@ We use the `perf_bench` example for hot-path micro-benchmarking (hand-rolled tim
 - To run micro-benchmarks: `cargo run --release -p parqtel-server --example perf_bench`
 - To run a system audit: `make perf-audit` (release build + `scripts/bench/run_perf_audit.sh`)
 - To drive synthetic load: `make load` (10k points) or `make load-test LOAD_RATE=... LOAD_TIME=...`
-- To roll metric blocks up into their 5-minute L1 windows offline: `parqtel compact`
+- To roll metric blocks up into their 5-minute L1 windows offline: `parqtel compact` (local blocks only; it refuses when `object_store.enabled`, where the compactor role does this)
 
 ### Changing the storage layout
 

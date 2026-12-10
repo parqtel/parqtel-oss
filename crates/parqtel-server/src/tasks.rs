@@ -123,8 +123,12 @@ pub(crate) fn spawn_catalog_sync_task(
     node_id: Option<String>,
     publish_local: bool,
     ownership: Arc<parqtel_core::OwnershipRegistry>,
+    wal_dirs: Option<[std::path::PathBuf; 3]>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        // The last WAL commit this node recorded in the manifest, per signal.
+        let mut recorded_commits: std::collections::BTreeMap<String, u64> =
+            std::collections::BTreeMap::new();
         let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Keys adopted from the manifest, remembered across ticks. A cache
@@ -148,6 +152,34 @@ pub(crate) fn spawn_catalog_sync_task(
                 }
             };
             let manifest_known = remote.is_some();
+            // Blocks past their writer's published commit are not retirable by
+            // anyone, whichever node reads the manifest.
+            // An absent manifest is a valid snapshot: nothing is listed, so
+            // nothing is unsettled. A failed read `continue`d above and never
+            // seeds the registry.
+            ownership.set_unsettled(
+                remote
+                    .as_ref()
+                    .map(parqtel_core::storage::unsettled_keys)
+                    .unwrap_or_default(),
+            );
+            // This writer's real WAL checkpoint, published only after it moved.
+            // A compactor reads it to learn which of our blocks it may retire.
+            if let (true, Some(dirs), Some(node)) = (publish_local, &wal_dirs, &node_id) {
+                let mut commits = std::collections::BTreeMap::new();
+                for (dir, signal) in dirs.iter().zip(["metrics", "traces", "logs"]) {
+                    let position = parqtel_core::wal::read_commit(dir, signal).0;
+                    if position > recorded_commits.get(signal).copied().unwrap_or(0) {
+                        commits.insert(signal.to_string(), position);
+                    }
+                }
+                if !commits.is_empty() {
+                    match catalog.record_commits(node, &commits).await {
+                        Ok(()) => recorded_commits.extend(commits),
+                        Err(e) => tracing::warn!(error = %e, "catalog commit record failed"),
+                    }
+                }
+            }
             let (remote_blocks, manifest_keys, foreign_keys) = match remote {
                 Some(manifest) => {
                     let keys = manifest
@@ -229,26 +261,28 @@ pub(crate) fn spawn_catalog_sync_task(
                 let slots: Vec<usize> = head_requests.iter().map(|(slot, _)| *slot).collect();
                 let paths: Vec<std::path::PathBuf> =
                     head_requests.iter().map(|(_, path)| path.clone()).collect();
-                let count = paths.len();
-                let in_bucket = tokio::task::spawn_blocking(move || {
+                // Catalog writes replace this writer's entries. Omitting an
+                // unverified key would withdraw it, so skip the whole tick
+                // rather than publish a partial snapshot.
+                let in_bucket = match tokio::task::spawn_blocking(move || {
+                    let store = parqtel_core::storage::block_store::store();
                     paths
                         .iter()
-                        .map(|path| {
-                            parqtel_core::storage::block_store::store()
-                                .head(path)
-                                .ok()
-                                .flatten()
-                                .is_some()
-                        })
-                        .collect::<Vec<_>>()
+                        .map(|path| store.head(path).map(|object| object.is_some()))
+                        .collect::<parqtel_core::Result<Vec<_>>>()
                 })
                 .await
-                .unwrap_or_else(|e| {
-                    // Do not delete blocks because the probe failed; shipping
-                    // them is recoverable, deleting live data is not.
-                    tracing::warn!(error = %e, "block head probe failed");
-                    vec![true; count]
-                });
+                {
+                    Ok(Ok(presence)) => presence,
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "block head probe failed; skipping catalog sync");
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "block head probe task failed; skipping catalog sync");
+                        continue;
+                    }
+                };
                 for (slot, present) in slots.into_iter().zip(in_bucket) {
                     local_entries[slot].2 = present;
                 }
@@ -314,8 +348,10 @@ pub(crate) fn spawn_catalog_sync_task(
                 .await;
             }
 
-            // A reader must not claim blocks: the manifest's writer lease is
-            // what tells the owner its blocks are still live.
+            // A reader must not claim blocks: a publish names its node as the
+            // writer, and a publisher withdraws only entries tagged with its own
+            // name. A block's liveness is its `writer` tag and that writer's
+            // committed WAL position, not the manifest's `writer_lease`.
             if publish_local && (!plan.publish.is_empty() || !plan.retire.is_empty()) {
                 let blocks: Vec<parqtel_core::storage::CatalogBlock> = plan
                     .publish
@@ -386,27 +422,77 @@ pub(crate) fn spawn_catalog_sync_task(
 /// the flush proceeds, or a crash in between would leave the block on disk, absent
 /// from the index and already marked recovered; so the sidecar is written now
 /// instead of waiting for the debounce, and the flush is then told it may go on.
+/// Where a writer node publishes a durable block before it commits its WAL.
+///
+/// The WAL moves past a block only after the shared catalog lists it. A block
+/// past the checkpoint with no entry has therefore never been published, which
+/// is what lets recovery tell it apart from a block a compactor retired.
+#[derive(Clone)]
+pub(crate) struct CatalogReceipt {
+    pub catalog: Arc<parqtel_core::storage::ObjectCatalog>,
+    pub node_id: String,
+}
+
 pub(crate) fn spawn_index_task(
     mut rx: mpsc::UnboundedReceiver<parqtel_core::storage::PendingIndex>,
     index: Arc<RwLock<BlockIndex>>,
     store: Arc<BlockIndexStore>,
     contention: Arc<parqtel_core::ContentionMetrics>,
+    catalog: Option<CatalogReceipt>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(pending) = rx.recv().await {
             let started = Instant::now();
+            // Captured before `add` takes the metadata: the receipt names the
+            // block's path and WAL span whatever the save outcome.
+            let path = pending.meta.path.clone();
+            let wal_range = pending.meta.wal_range;
+            // Built before `add` takes the metadata.
+            let catalog_entry = catalog.as_ref().and_then(|_| {
+                parqtel_core::storage::CatalogBlock::from_metadata(&pending.meta).ok()
+            });
             {
                 let mut idx = index.write().await;
                 contention.record_index_lock_wait(started.elapsed());
                 idx.add(pending.meta);
             }
             store.mark_dirty();
-            if pending.durable.is_some() {
-                let _ = parqtel_core::storage::persist_once(&index, &store).await;
-            }
-            if let Some(ack) = pending.durable {
-                let _ = ack.send(());
-            }
+            let Some(ack) = pending.durable else {
+                continue;
+            };
+            // Only a pass whose write succeeded may acknowledge the block. The
+            // save is awaited here, so every waiter shares this pass's result.
+            let saved = parqtel_core::storage::persist_once(&index, &store).await;
+            // Remote writer: the catalog must list the block before the WAL
+            // may move past it, so a restart can tell "never published" from
+            // "published, then retired". Additive: the writer's other entries
+            // are not touched.
+            let listed = match (&saved, &catalog, catalog_entry) {
+                (Ok(_), Some(sink), Some(mut entry)) => {
+                    entry.writer = Some(sink.node_id.clone());
+                    sink.catalog
+                        .add_blocks(vec![entry], Some(sink.node_id.clone()))
+                        .await
+                        .map(|_| ())
+                }
+                _ => Ok(()),
+            };
+            let receipt = match (saved, listed) {
+                (Ok(outcome), Ok(())) => parqtel_core::storage::IndexReceipt::Durable {
+                    generation: outcome.generation(),
+                    path: path.clone(),
+                    wal_range,
+                },
+                (Err(e), _) => parqtel_core::storage::IndexReceipt::Failed {
+                    path: path.clone(),
+                    reason: e.to_string(),
+                },
+                (Ok(_), Err(e)) => parqtel_core::storage::IndexReceipt::Failed {
+                    path: path.clone(),
+                    reason: format!("catalog publish failed: {e}"),
+                },
+            };
+            let _ = ack.send(receipt);
         }
     })
 }
@@ -415,11 +501,16 @@ pub(crate) fn spawn_index_task(
 /// series) into the ordinary metrics ingestion path.
 pub(crate) fn spawn_span_metrics_consumer(
     state: AppState,
-    mut rx: mpsc::UnboundedReceiver<Vec<parqtel_core::Metric>>,
+    mut rx: mpsc::Receiver<parqtel_ingest::RedBatch>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        while let Some(metrics) = rx.recv().await {
-            if let Err(e) = state.inner.ingestion_service.ingest_metrics(metrics).await {
+        while let Some(mut batch) = rx.recv().await {
+            // The batch holds its memory budget until it is dropped, so a
+            // stalled metrics path keeps the held RED bounded.
+            let metrics = std::mem::take(&mut batch.metrics);
+            let result = state.inner.ingestion_service.ingest_metrics(metrics).await;
+            drop(batch);
+            if let Err(e) = result {
                 tracing::warn!("span-metrics ingestion failed: {e}");
             }
         }
@@ -695,6 +786,10 @@ pub(crate) fn spawn_alert_eval_task(state: AppState, interval_secs: u64) -> Join
                         }
                     }
                 }
+            }
+            // One write for the whole tick, however many series changed.
+            if let Err(e) = state.inner.alert_engine.flush().await {
+                tracing::error!(error = %e, "alert state not persisted; retrying next tick");
             }
         }
     })
@@ -984,5 +1079,87 @@ mod catalog_sync_tests {
         assert!(plan.prune_local.is_empty());
         assert!(plan.prune_adopted.is_empty());
         assert!(plan.retire.is_empty());
+    }
+}
+
+/// The receipt order of a remote writer: the catalog lists a block before the
+/// receipt says durable, so the WAL can never move past an unlisted block.
+#[cfg(test)]
+mod receipt_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::{spawn_index_task, CatalogReceipt};
+    use parqtel_core::storage::{IndexReceipt, ObjectCatalog, PendingIndex};
+    use std::sync::Arc;
+
+    fn block(path: std::path::PathBuf, range: (u64, u64)) -> parqtel_core::BlockMetadata {
+        parqtel_core::BlockMetadata {
+            path,
+            start_timestamp_ns: range.0 as i64,
+            end_timestamp_ns: range.0 as i64 + 1,
+            row_count: 1,
+            size_bytes: 5,
+            metric_names: Default::default(),
+            label_names: Default::default(),
+            label_values: Default::default(),
+            signal_type: Default::default(),
+            wal_range: Some(range),
+            services: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_durable_receipt_means_the_catalog_already_lists_the_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = parqtel_core::BlockIndex::new(dir.path());
+        let store = Arc::new(parqtel_core::BlockIndexStore::new(&fresh));
+        let index = Arc::new(tokio::sync::RwLock::new(fresh));
+        let catalog = Arc::new(ObjectCatalog::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "p",
+        ));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let _task = spawn_index_task(
+            rx,
+            index,
+            store,
+            Arc::new(parqtel_core::ContentionMetrics::new()),
+            Some(CatalogReceipt {
+                catalog: catalog.clone(),
+                node_id: "node-a".into(),
+            }),
+        );
+
+        let mut keys = Vec::new();
+        for (i, range) in [(0u64, 10u64), (10, 20)].into_iter().enumerate() {
+            let name = format!("m_l0_{i}_staged.parquet");
+            let (pending, receipt) = PendingIndex::tracked(block(dir.path().join(&name), range));
+            tx.send(pending).unwrap();
+            let receipt = tokio::time::timeout(std::time::Duration::from_secs(5), receipt)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(receipt, IndexReceipt::Durable { .. }),
+                "{receipt:?}"
+            );
+            // Checked the moment the receipt arrives: no waiting for a tick.
+            let (manifest, _) = catalog.read().await.unwrap().unwrap();
+            assert!(
+                manifest.blocks.iter().any(|b| b.key == name),
+                "block {name} must be listed before it is acknowledged"
+            );
+            keys.push(name);
+        }
+        // Additive: the second block's listing did not withdraw the first.
+        let (manifest, _) = catalog.read().await.unwrap().unwrap();
+        let listed: std::collections::HashSet<_> =
+            manifest.blocks.iter().map(|b| b.key.clone()).collect();
+        assert_eq!(listed, keys.into_iter().collect());
+        assert!(manifest
+            .blocks
+            .iter()
+            .all(|b| b.writer.as_deref() == Some("node-a")));
+        // Listed, but past the writer's published commit, so unretirable.
+        assert_eq!(parqtel_core::storage::unsettled_keys(&manifest).len(), 2);
     }
 }

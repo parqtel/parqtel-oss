@@ -107,6 +107,7 @@ struct OutputPlan {
     metric_names: HashSet<String>,
     label_names: HashSet<String>,
     label_values: BTreeMap<String, BTreeSet<String>>,
+    services: Option<BTreeSet<String>>,
 }
 
 #[derive(Default)]
@@ -216,7 +217,9 @@ fn read_metric_groups(
     table: &SeriesTable,
     row_count: u64,
 ) -> Result<Vec<SourceGroup>> {
-    let file = File::open(path)?;
+    // A source may live in a bucket: read it through the store, as every other
+    // source read does, never by its logical local path.
+    let file = crate::storage::block_store::open(path)?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)
         .map_err(|e| Error::Parquet(e.to_string()))?;
     let runs: Vec<_> = (0..table.metric_run_count())
@@ -389,6 +392,15 @@ fn same_series_key(
         && series_a.labels == series_b.labels
 }
 
+/// The union of the sources' service membership, unknown if any source's is.
+fn services_of(sources: &[SourceTable]) -> Option<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for source in sources {
+        out.extend(source.meta.services.as_ref()?.iter().cloned());
+    }
+    Some(out)
+}
+
 fn build_output_plan(sources: &[SourceTable]) -> Result<OutputPlan> {
     if sources.is_empty() || sources.len() > MAX_MERGE_FAN_IN {
         return Err(Error::Internal("invalid metrics compaction fan-in".into()));
@@ -530,6 +542,7 @@ fn build_output_plan(sources: &[SourceTable]) -> Result<OutputPlan> {
         metric_names,
         label_names: catalog.names,
         label_values: catalog.values,
+        services: services_of(sources),
     })
 }
 
@@ -1010,6 +1023,7 @@ fn compact_metric_blocks(
         label_values: plan.label_values,
         signal_type: SignalType::Metrics,
         wal_range,
+        services: plan.services,
     })
 }
 
@@ -1556,7 +1570,9 @@ fn normalize_legacy_metric_block(
         catalog.observe(resource);
         catalog.observe(&point.labels);
     }
-    super::Compactor::write_merged_with_provenance(
+    // Every point was observed above, so this is the block's exact membership.
+    let services = BlockMetadata::services_from_label_values(&catalog.values);
+    let mut merged = super::Compactor::write_merged_with_provenance(
         config,
         SignalType::Metrics,
         points,
@@ -1566,7 +1582,9 @@ fn normalize_legacy_metric_block(
         source.wal_range,
         Some("m_n"),
         &sources,
-    )
+    )?;
+    merged.services = services;
+    Ok(merged)
 }
 
 fn read_normalization_points(
@@ -1770,6 +1788,7 @@ mod tests {
             ]),
             signal_type: SignalType::Metrics,
             wal_range: Some(wal_range),
+            services: None,
         }
     }
 
@@ -1963,6 +1982,7 @@ mod tests {
             label_values: BTreeMap::new(),
             signal_type: SignalType::Metrics,
             wal_range,
+            services: None,
         };
 
         let error = compact_metric_blocks(
@@ -2029,6 +2049,7 @@ mod tests {
             label_values: BTreeMap::new(),
             signal_type: SignalType::Metrics,
             wal_range: None,
+            services: None,
         };
 
         let error = normalize_legacy_metric_block(&block, &config).unwrap_err();
@@ -2268,6 +2289,7 @@ mod tests {
         let index = Arc::new(RwLock::new(built));
 
         let ownership = OwnershipRegistry::scoped();
+        ownership.set_unsettled(Default::default());
         let owned = [names[0].clone(), names[1].clone()];
         for name in &names {
             let writer = if owned.contains(name) { "me" } else { "other" };
@@ -2313,6 +2335,53 @@ mod tests {
             .collect();
         assert_eq!(merged.len(), 1, "the two owned L1 blocks still merge");
         assert_eq!(merged[0].row_count, 8);
+    }
+
+    /// A compactor never merges a source past its writer's published commit:
+    /// retiring it would leave the writer unable to tell "never published" from
+    /// "retired" after a crash. The same two sources merge once they settle.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compaction_leaves_unsettled_sources_alone_until_they_settle() {
+        let _guard = crate::storage::COMPACTION_BUDGET_TEST.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = BlockConfig {
+            data_dir: dir.path().to_path_buf(),
+            compression: "uncompressed".into(),
+            row_group_size: 2,
+            ..Default::default()
+        };
+        let (names, built) = write_tier_two_sources(dir.path(), completed_two_hour_window());
+        let store = BlockIndexStore::new(&built);
+        let index = Arc::new(RwLock::new(built));
+        let total = index.read().await.total_blocks();
+
+        let ownership = OwnershipRegistry::compactor();
+        for name in &names {
+            ownership.adopt(name, Some("writer"), "compactor");
+        }
+        ownership.set_unsettled(names.iter().cloned().collect());
+        for _ in 0..4 {
+            compact_metrics_levels_once_scoped(&index, &store, &config, &ownership)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            index.read().await.total_blocks(),
+            total,
+            "nothing merges while every source is past its writer's commit"
+        );
+        assert!(names.iter().all(|name| dir.path().join(name).exists()));
+
+        ownership.set_unsettled(Default::default());
+        for _ in 0..8 {
+            compact_metrics_levels_once_scoped(&index, &store, &config, &ownership)
+                .await
+                .unwrap();
+        }
+        assert!(
+            index.read().await.total_blocks() < total,
+            "settled sources merge"
+        );
     }
 
     /// R-2 end-to-end: two writers and one compactor share the object catalog.
@@ -2413,14 +2482,11 @@ mod tests {
 
         // The compactor sees the whole catalog but no local WAL, so it merges
         // the cross-writer pair with WalCheck::Published.
-        let completed = compact_metrics_levels_once_scoped(
-            &index,
-            &store,
-            &config,
-            &OwnershipRegistry::compactor(),
-        )
-        .await
-        .unwrap();
+        let ownership = OwnershipRegistry::compactor();
+        ownership.set_unsettled(Default::default());
+        let completed = compact_metrics_levels_once_scoped(&index, &store, &config, &ownership)
+            .await
+            .unwrap();
         assert_eq!(completed, 1, "only the cross-writer L0 pair merges");
 
         let l1 = {
@@ -2528,7 +2594,9 @@ mod tests {
             idx.add(expired.clone());
             idx.add(fresh.clone());
         }
-        RetentionPolicy::enforce_scoped(&index, &store, 7, &OwnershipRegistry::compactor(), None)
+        let ownership = OwnershipRegistry::compactor();
+        ownership.set_unsettled(Default::default());
+        RetentionPolicy::enforce_scoped(&index, &store, 7, &ownership, None)
             .await
             .unwrap();
         assert!(!expired.path.exists(), "the expired block file is deleted");

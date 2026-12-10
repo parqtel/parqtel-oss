@@ -16,7 +16,8 @@ use parqtel_ingest::otel::collector::metrics::v1::ExportMetricsServiceRequest;
 use parqtel_ingest::otel::collector::trace::v1::ExportTraceServiceRequest;
 use prost::Message;
 use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer};
-use rdkafka::{ClientConfig, Message as KafkaMessage};
+use rdkafka::{ClientConfig, Message as KafkaMessage, Offset};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::time::Duration;
 use tokio::runtime::Handle;
@@ -145,7 +146,11 @@ fn run_consumer(
         return;
     }
     tracing::info!(brokers, topic, group = group_id, "Kafka consumer started");
-    let sink = ServiceSink { state, runtime };
+    let sink = ServiceSink {
+        state,
+        runtime,
+        overloaded: Cell::new(false),
+    };
     loop {
         let Some(result) = consumer.poll(Duration::from_millis(500)) else {
             continue;
@@ -171,6 +176,24 @@ fn run_consumer(
                 error = %e,
                 "Kafka message failed; offset not committed"
             );
+            // A later commit would pass this offset and lose the batch for
+            // good, so a retryable rejection rewinds to it and tries again
+            // after the queue had time to drain.
+            if sink.overloaded.replace(false) {
+                match consumer.seek(
+                    message.topic(),
+                    message.partition(),
+                    Offset::Offset(message.offset()),
+                    Duration::from_secs(5),
+                ) {
+                    Ok(()) => std::thread::sleep(Duration::from_millis(250)),
+                    Err(e) => tracing::error!(
+                        topic,
+                        error = %e,
+                        "Kafka seek back failed; the rejected batch will be skipped"
+                    ),
+                }
+            }
         }
     }
 }
@@ -197,6 +220,8 @@ where
 struct ServiceSink<'a> {
     state: &'a AppState,
     runtime: &'a Handle,
+    /// Set when the last rejection was retryable; the consumer loop rewinds.
+    overloaded: Cell<bool>,
 }
 
 impl BatchSink for ServiceSink<'_> {
@@ -212,6 +237,9 @@ impl BatchSink for ServiceSink<'_> {
                 .runtime
                 .block_on(self.state.inner.trace_ingestion_service.ingest_spans(spans)),
         };
+        if matches!(result, Err(parqtel_core::Error::Overloaded(_))) {
+            self.overloaded.set(true);
+        }
         result.map(|_| ()).map_err(|e| e.to_string())
     }
 }

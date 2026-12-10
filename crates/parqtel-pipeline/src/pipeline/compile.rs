@@ -212,11 +212,15 @@ fn compile_stage(pipeline: &str, stage: &PipelineStage) -> crate::Result<Box<dyn
             };
             let action = match stage.action.as_deref().unwrap_or("drop") {
                 "drop" => RouterAction::Drop,
+                // No destination exists to route to, and the executor would
+                // discard the record, so a route is refused rather than
+                // accepted and silently dropped.
                 "route" | "route_to" => {
-                    let destination = stage.destination.clone().ok_or_else(|| {
-                        stage_error(pipeline, stage, "route action requires destination")
-                    })?;
-                    RouterAction::RouteTo(destination)
+                    return Err(stage_error(
+                        pipeline,
+                        stage,
+                        "router action 'route' is not supported: only 'drop' is",
+                    ))
                 }
                 other => {
                     return Err(stage_error(
@@ -520,6 +524,27 @@ mod tests {
         let health = r#"1.2.3.4 - - [10/Oct/2024:13:55:36 +0000] "GET /health HTTP/1.1" 200 1 "-" "curl" 1.0"#;
         let (surviving, _) = pipeline_set.execute(vec![nginx_log(health)]);
         assert!(surviving.is_empty(), "health check is dropped");
+    }
+
+    #[test]
+    fn a_route_stage_is_refused_and_a_drop_stage_drops() {
+        let router = |action: &str| -> PipelineDefinition {
+            serde_yaml_ng::from_str(&format!(
+                "name: r\nstages:\n  - type: router\n    name: gate\n    condition:\n      field: body\n      op: contains\n      value: secret\n    action: {action}\n    destination: elsewhere\n"
+            ))
+            .unwrap()
+        };
+        for action in ["route", "route_to"] {
+            let err = compile_pipeline(&router(action)).err().unwrap().to_string();
+            assert!(
+                err.contains("gate") && err.contains("not supported"),
+                "{err}"
+            );
+        }
+        let set = PipelineSet::from_definitions(&[router("drop")]).unwrap();
+        let (kept, _) = set.execute(vec![nginx_log("a secret"), nginx_log("plain")]);
+        assert_eq!(kept.len(), 1, "only the matching row is dropped");
+        assert_eq!(kept[0].body, "plain");
     }
 
     #[test]

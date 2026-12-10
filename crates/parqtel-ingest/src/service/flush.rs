@@ -4,7 +4,7 @@
 
 use super::common::INDEX_DURABILITY_TIMEOUT;
 use crate::writer::{BlockMetadata, BlockWriter};
-use parqtel_core::storage::PendingIndex;
+use parqtel_core::storage::{IndexReceipt, PendingIndex};
 use parqtel_core::wal::{WalPosition, WalWriter};
 use parqtel_core::MemoryBuffer;
 use parqtel_core::{ContentionMetrics, Error, Result, SignalType};
@@ -94,6 +94,9 @@ pub(super) struct FlushJob {
     pub(super) covered: WalPosition,
     pub(super) row_count: usize,
     pub(super) contention: Option<Arc<ContentionMetrics>>,
+    /// Capacity reserved before the shards were swapped, held until this job's
+    /// index receipt lands. Dropping it is what admits the next flush.
+    pub(super) permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// Encodes a job into a block and publishes it, in the order the WAL contract
@@ -152,6 +155,9 @@ async fn encode_publish_commit(
         covered,
         row_count,
         contention,
+        // Named to keep it alive for the whole job: the receipt at the end of
+        // this function is what releases the capacity.
+        permit: _permit,
     } = job;
 
     let started = std::time::Instant::now();
@@ -196,7 +202,7 @@ async fn encode_publish_commit(
         // closes. On timeout we do NOT commit, so the rows stay in the WAL and a
         // replay restores them into a fresh block.
         match tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, durable).await {
-            Ok(Ok(())) => {
+            Ok(Ok(IndexReceipt::Durable { .. })) => {
                 // Only the contiguous prefix of finished flushes may be
                 // committed; see `FlushOrder`.
                 let releasable = order
@@ -211,6 +217,9 @@ async fn encode_publish_commit(
                     }
                 }
             }
+            Ok(Ok(IndexReceipt::Failed { reason, .. })) => tracing::error!(
+                "index save failed; leaving the WAL uncommitted so the rows are replayed: {reason}"
+            ),
             Ok(Err(_)) => tracing::warn!(
                 "index task dropped before the sidecar was persisted; leaving the WAL uncommitted so the rows are replayed"
             ),

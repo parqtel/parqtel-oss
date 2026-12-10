@@ -40,9 +40,11 @@ pub struct IngestConfig {
     /// ~125 ms of a ~300 ms request, and it serialises concurrent requests
     /// behind the flush lock.
     ///
-    /// This bounds how many encodes overlap. When the queue is full a flush
-    /// encodes inline instead, so backpressure degrades to the previous
-    /// synchronous behaviour rather than growing an unbounded backlog.
+    /// One bound covers blocks that are sealed, encoding, or waiting for the
+    /// index receipt that makes them durable. Capacity is reserved before a
+    /// shard is swapped, so a request that would exceed it waits there — before
+    /// its rows are acknowledged — rather than growing a backlog of sealed
+    /// blocks. At most this many blocks are in flight, whatever their stage.
     #[serde(default = "default_max_inflight_flushes")]
     pub max_inflight_flushes: usize,
     /// Size at which the WAL rolls to a new segment, in bytes.

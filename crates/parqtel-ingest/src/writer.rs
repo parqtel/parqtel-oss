@@ -13,6 +13,21 @@ use uuid::Uuid;
 /// Upper bound on distinct values remembered per label in the block index.
 const MAX_VALUES_PER_FIELD: usize = 10_000;
 
+/// Uploads a closed block, and removes the local file when the upload fails.
+///
+/// A block that never reached the authoritative store must not stay on disk. It
+/// has no index entry, because its metadata is not returned to the caller, so a
+/// later reconcile would adopt it beside the block a replay writes for the same
+/// WAL frames and the rows would be stored twice. The WAL still holds those
+/// frames, so the replay after the failed flush re-encodes them.
+fn publish_or_discard(path: &std::path::Path) -> Result<()> {
+    let published = parqtel_core::storage::block_store::store().publish(path);
+    if published.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    published
+}
+
 /// Distinct label names and (bounded) values seen while writing a block.
 ///
 /// Each distinct [`LabelSet`] is observed once, however many rows share it, and
@@ -116,29 +131,51 @@ impl BlockWriter {
         let kind = metric.kind;
 
         let mut flushed = Vec::new();
-        let mut remaining = metric.data_points;
-        while !remaining.is_empty() {
+        let mut remaining = metric.data_points.into_iter();
+        let mut left = remaining.len();
+        while left > 0 {
             let room = self.capacity.saturating_sub(self.rows);
             if room == 0 {
                 flushed.push(self.flush()?);
                 continue;
             }
-            // The common case moves the whole vector in without copying a point.
-            let rest = if remaining.len() > room {
-                remaining.split_off(room)
-            } else {
-                Vec::new()
-            };
-            self.rows += remaining.len();
+            // One forward pass: each point moves once into the chunk that owns
+            // it. Splitting off the tail instead would copy it once per block.
+            let take = left.min(room);
+            let points: Vec<DataPoint> = remaining.by_ref().take(take).collect();
+            left -= take;
+            self.rows += take;
             self.batches.push(PushedBatch {
                 name: Arc::clone(&name),
                 kind,
                 resource: resource.clone(),
-                points: remaining,
+                points,
             });
-            remaining = rest;
         }
         Ok(flushed)
+    }
+
+    /// How [`Self::push`] will split `points` points: one `(len, epoch)` per
+    /// chunk, where `epoch` is the writer generation the chunk lands in. A
+    /// chunk that meets a full writer closes it first, so it lands one epoch
+    /// later. The caller feeds the live buffer with exactly these tags, which is
+    /// what lets each closed block retire only the rows it owns.
+    pub fn split_plan(&self, points: usize) -> Vec<(usize, u64)> {
+        let mut plan = Vec::new();
+        let (mut rows, mut epoch, mut left) = (self.rows, self.epoch, points);
+        while left > 0 {
+            let room = self.capacity.saturating_sub(rows);
+            if room == 0 {
+                rows = 0;
+                epoch += 1;
+                continue;
+            }
+            let take = left.min(room);
+            plan.push((take, epoch));
+            rows += take;
+            left -= take;
+        }
+        plan
     }
 
     /// Combines several shard writers into one, so a sharded rotator still
@@ -280,7 +317,7 @@ impl BlockWriter {
             Some(FooterIndex::Series(&series)),
         )?;
         fs::rename(&tmp_path, &final_path)?;
-        parqtel_core::storage::block_store::store().publish(&final_path)?;
+        publish_or_discard(&final_path)?;
         let size_bytes = fs::metadata(&final_path)?.len();
         self.batches.clear();
         self.rows = 0;
@@ -294,6 +331,7 @@ impl BlockWriter {
             size_bytes,
             metric_names,
             label_names: index.names,
+            services: BlockMetadata::services_from_label_values(&index.values),
             label_values: index.values,
             signal_type: parqtel_core::models::storage::SignalType::Metrics,
             wal_range: self.wal_range,
@@ -419,7 +457,7 @@ impl LogWriter {
             Some(FooterIndex::Logs(&skip_index)),
         )?;
         fs::rename(&tmp_path, &final_path)?;
-        parqtel_core::storage::block_store::store().publish(&final_path)?;
+        publish_or_discard(&final_path)?;
         let size_bytes = fs::metadata(&final_path)?.len();
         self.buffer.clear();
 
@@ -434,6 +472,7 @@ impl LogWriter {
             label_values,
             signal_type: parqtel_core::models::storage::SignalType::Logs,
             wal_range: self.wal_range,
+            services: None,
         })
     }
 }
@@ -526,7 +565,7 @@ impl TraceWriter {
             None,
         )?;
         fs::rename(&tmp_path, &final_path)?;
-        parqtel_core::storage::block_store::store().publish(&final_path)?;
+        publish_or_discard(&final_path)?;
         let size_bytes = fs::metadata(&final_path)?.len();
         self.buffer.clear();
 
@@ -541,16 +580,242 @@ impl TraceWriter {
             label_values: Default::default(),
             signal_type: parqtel_core::models::storage::SignalType::Traces,
             wal_range: self.wal_range,
+            services: None,
         })
     }
+}
+
+/// Writes recovered log rows as one block that covers exactly `(from, to]`.
+///
+/// Startup recovery only. The rows keep their original WAL coverage, so the
+/// block's footer names the frames it makes durable and nothing is appended to
+/// the WAL. Going through the live rotator would append fresh frames and derive
+/// the coverage from the rotator's own cursor, which is what replay must avoid.
+///
+/// Rows must fit in one block. `LogWriter::push` auto-flushes at capacity, and
+/// that flush would write a second block under the same `(from, to]`, breaking
+/// exact coverage. Callers split larger spans into batches first.
+///
+/// The caller owns the commit decision: the WAL may advance to `to` only after
+/// the returned block's index receipt is `Durable`.
+pub fn write_recovered_logs(
+    config: LogBlockConfig,
+    rows: Vec<parqtel_core::LogRecord>,
+    covers: (u64, u64),
+) -> Result<BlockMetadata> {
+    if rows.is_empty() {
+        return Err(Error::Internal(
+            "a recovered block must hold at least one row".into(),
+        ));
+    }
+    if rows.len() > config.max_rows_per_block {
+        return Err(Error::Internal(format!(
+            "recovered span of {} rows exceeds the block cap of {}; split it into batches",
+            rows.len(),
+            config.max_rows_per_block
+        )));
+    }
+    let mut writer = LogWriter::new(config);
+    writer.set_wal_range(Some(covers));
+    for row in rows {
+        writer.push(row)?;
+    }
+    writer.flush()
+}
+
+/// Writes one recovered metrics frame as one block that covers exactly `covers`.
+///
+/// Startup recovery only. A frame is never split across blocks: every block
+/// from a frame would carry the same `(from, to]`, so coverage would double.
+/// The writer's capacity is raised to the frame's point count when the frame is
+/// larger than the configured block size, so one flush writes the whole frame.
+/// The block's row groups still follow `row_group_size`.
+///
+/// The caller owns the commit decision, as for [`write_recovered_logs`].
+pub fn write_recovered_metrics(
+    mut config: BlockConfig,
+    metrics: Vec<Metric>,
+    covers: (u64, u64),
+) -> Result<BlockMetadata> {
+    let points: usize = metrics.iter().map(|m| m.data_points.len()).sum();
+    if points == 0 {
+        return Err(Error::Internal(
+            "a recovered metrics block must hold at least one point".into(),
+        ));
+    }
+    // One frame, one block: lift the cap to this frame's points so `push`
+    // never closes a block partway through it.
+    config.max_rows_per_block = config.max_rows_per_block.max(points);
+    let mut writer = BlockWriter::new(config);
+    writer.set_wal_range(Some(covers));
+    for metric in metrics {
+        let flushed = writer.push(metric)?;
+        if !flushed.is_empty() {
+            return Err(Error::Internal(
+                "recovered frame split across blocks despite the raised cap".into(),
+            ));
+        }
+    }
+    writer.flush()
+}
+
+/// Writes recovered spans as one block that covers exactly `covers`.
+///
+/// Startup recovery only, and the same contract as [`write_recovered_metrics`]:
+/// one batch is one block, so every block's `(from, to]` is exact. The writer's
+/// capacity is raised to the batch size when it exceeds the configured block
+/// size, so `push` cannot close a block partway through the batch.
+///
+/// Recovery writes blocks directly: it does not run the RED bridge or tail
+/// sampling, so recovered spans are never re-derived into new metrics and are
+/// not re-sampled.
+pub fn write_recovered_spans(
+    mut config: BlockConfig,
+    spans: Vec<parqtel_core::Span>,
+    covers: (u64, u64),
+) -> Result<BlockMetadata> {
+    if spans.is_empty() {
+        return Err(Error::Internal(
+            "a recovered span block must hold at least one span".into(),
+        ));
+    }
+    config.max_rows_per_block = config.max_rows_per_block.max(spans.len());
+    let mut writer = TraceWriter::new(config);
+    writer.set_wal_range(Some(covers));
+    for span in spans {
+        let flushed = writer.push(span)?;
+        if flushed.is_some() {
+            return Err(Error::Internal(
+                "recovered span batch split across blocks despite the raised cap".into(),
+            ));
+        }
+    }
+    writer.flush()
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
-    use parqtel_core::{DataPoint, LabelSet, Metric, MetricKind, MetricValue};
+    use parqtel_core::{DataPoint, LabelSet, LogRecord, Metric, MetricKind, MetricValue};
     use tempfile::tempdir;
+
+    fn recovered_log(ts: i64, body: &str) -> LogRecord {
+        LogRecord::new(
+            ts,
+            ts,
+            9,
+            "INFO".into(),
+            body.into(),
+            LabelSet::default(),
+            LabelSet::default(),
+            [0u8; 16],
+            [0u8; 8],
+            0,
+            "".into(),
+            "".into(),
+        )
+    }
+
+    /// Recovered rows must land in a block that covers exactly the original
+    /// `(from, to]` they came from. Both the metadata and the footer are checked:
+    /// the footer is what startup reads back on the next restart.
+    #[test]
+    fn recovered_block_covers_exactly_its_original_wal_span() {
+        let dir = tempdir().unwrap();
+        let config = LogBlockConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let rows = vec![recovered_log(10, "a"), recovered_log(10, "a")];
+        let meta = write_recovered_logs(config, rows, (10, 50)).unwrap();
+        let parquet_files = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|x| x == "parquet")
+            })
+            .count();
+        assert_eq!(parquet_files, 1, "one block, not one per row");
+
+        assert_eq!(
+            meta.row_count, 2,
+            "both identical observations must survive"
+        );
+        assert_eq!(meta.wal_range, Some((10, 50)));
+        let file = std::fs::File::open(&meta.path).unwrap();
+        let builder =
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+        let md = builder.metadata().clone();
+        let on_disk = md
+            .file_metadata()
+            .key_value_metadata()
+            .and_then(|kv| {
+                kv.iter()
+                    .find(|e| e.key == parqtel_core::wal::WAL_RANGE_FOOTER_KEY)
+                    .and_then(|e| e.value.as_deref())
+            })
+            .and_then(parqtel_core::wal::decode_wal_range);
+        assert_eq!(on_disk, Some((10, 50)), "the footer must carry the span");
+    }
+
+    /// A metrics frame larger than `max_rows_per_block` is one block, not one
+    /// block per cap-full of points. Every block from a frame would claim the
+    /// same `(from, to]`, so the frame must flush once with its exact range.
+    #[test]
+    fn recovered_metrics_frame_above_the_cap_is_exactly_one_block() {
+        let dir = tempdir().unwrap();
+        let config = BlockConfig {
+            data_dir: dir.path().to_path_buf(),
+            max_rows_per_block: 3,
+            ..Default::default()
+        };
+        let points: Vec<DataPoint> = (0..10)
+            .map(|i| DataPoint {
+                timestamp_ns: 1_000 + i,
+                value: MetricValue::Double(i as f64),
+                labels: LabelSet::try_from_iter([("pod", "p")]).unwrap(),
+            })
+            .collect();
+        let metric = Metric {
+            name: "frame_metric".into(),
+            data_points: points,
+            ..Default::default()
+        };
+
+        let meta = write_recovered_metrics(config, vec![metric], (40, 90)).unwrap();
+
+        assert_eq!(meta.row_count, 10, "every point of the frame survives");
+        assert_eq!(meta.wal_range, Some((40, 90)), "one exact span");
+        let parquet_files = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|x| x == "parquet")
+            })
+            .count();
+        assert_eq!(parquet_files, 1, "one block for the frame, not one per cap");
+    }
+
+    /// A span larger than one block is refused, not split into two blocks that
+    /// both claim the same `(from, to]`.
+    #[test]
+    fn recovered_block_refuses_a_span_larger_than_one_block() {
+        let dir = tempdir().unwrap();
+        let config = LogBlockConfig {
+            data_dir: dir.path().to_path_buf(),
+            max_rows_per_block: 1,
+            ..Default::default()
+        };
+        let rows = vec![recovered_log(10, "a"), recovered_log(10, "a")];
+        assert!(write_recovered_logs(config, rows, (10, 50)).is_err());
+    }
 
     #[test]
     fn test_block_writer_flush() {
@@ -580,6 +845,43 @@ mod tests {
         let meta = writer.flush().unwrap();
         assert!(meta.path.exists());
         assert_eq!(meta.row_count, 1);
+    }
+
+    /// A flushed metric block names the services it holds, taken from the resource
+    /// and from point labels; a block with no `service.name` holds none.
+    #[test]
+    fn flushed_block_records_its_services() {
+        let dir = tempdir().unwrap();
+        let mut writer = BlockWriter::new(BlockConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        let metric = |svc: Option<&str>| Metric {
+            name: "m".into(),
+            kind: MetricKind::Gauge,
+            resource_attributes: match svc {
+                Some(s) => LabelSet::try_from_iter(vec![("service.name", s)]).unwrap(),
+                None => LabelSet::default(),
+            },
+            data_points: vec![DataPoint::new(
+                1,
+                MetricValue::Double(1.0),
+                LabelSet::try_from_iter(vec![("host", "h")]).unwrap(),
+            )
+            .unwrap()],
+            ..Default::default()
+        };
+        writer.push(metric(Some("api"))).unwrap();
+        writer.push(metric(Some("web"))).unwrap();
+        let meta = writer.flush().unwrap();
+        assert_eq!(
+            meta.services,
+            Some(["api".to_string(), "web".to_string()].into())
+        );
+
+        writer.push(metric(None)).unwrap();
+        let meta = writer.flush().unwrap();
+        assert_eq!(meta.services, Some(Default::default()));
     }
 
     /// The layout the reader's row-group pruning relies on: rows grouped by

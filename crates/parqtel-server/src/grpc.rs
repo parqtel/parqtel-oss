@@ -254,7 +254,7 @@ impl TraceService for OtlpGrpcService {
             }
             Err(e) => {
                 warn!("gRPC trace export rejected: {e}");
-                Err(Status::invalid_argument(e.to_string()))
+                Err(ingest_status(&e))
             }
         }
     }
@@ -277,10 +277,27 @@ pub async fn serve_grpc(state: AppState, bind_address: &str) -> anyhow::Result<O
     Ok(Some(()))
 }
 
+/// A full internal queue is retryable (`UNAVAILABLE`); anything else is the
+/// caller's payload.
+fn ingest_status(e: &parqtel_core::Error) -> Status {
+    match e {
+        parqtel_core::Error::Overloaded(_) => Status::unavailable(e.to_string()),
+        _ => Status::invalid_argument(e.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn overload_is_retryable_and_bad_input_is_not() {
+        let busy = ingest_status(&parqtel_core::Error::Overloaded("full".into()));
+        assert_eq!(busy.code(), tonic::Code::Unavailable);
+        let bad = ingest_status(&parqtel_core::Error::Validation("bad".into()));
+        assert_eq!(bad.code(), tonic::Code::InvalidArgument);
+    }
 
     #[test]
     fn limits_track_ingest_body_limit() {

@@ -701,6 +701,19 @@ $('corr-widen').onclick=()=>{if(ST.correlation){ST.correlation.windowMs*=2;$('co
 /* API */
 async function apiFetch(url){if(abortCtrl)abortCtrl.abort();abortCtrl=new AbortController();const r=await fetch(url,{signal:abortCtrl.signal});if(r.status===401&&!location.pathname.startsWith('/auth/')){location.href='/auth/login?redirect='+encodeURIComponent(location.pathname+location.search);throw new Error('authentication required');}if(!r.ok){let m=`HTTP ${r.status}`;try{const j=await r.json();m=j.error||j.message||m;}catch{}throw new Error(m);}return r.json();}
 async function apiPost(url,body){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});if(!r.ok){let m=`HTTP ${r.status}`;try{const j=await r.json();m=j.error||j.message||m;}catch{}throw new Error(m);}return r.json();}
+/* One in-flight GET per URL plus a short-lived result, so the overview refresh, the
+   alert poller and prefetch share one request when a single event wakes them all.
+   A failed GET is never kept. force=true skips both: use it after a write, when a
+   response that started earlier would be stale. */
+const sharedGets=new Map();
+function sharedJson(url,maxAgeMs,force){
+  const hit=sharedGets.get(url),now=Date.now();
+  if(!force&&hit&&(hit.pending||now-hit.at<maxAgeMs))return hit.p;
+  const e={at:now,pending:true};
+  e.p=fetch(url).then(r=>r.ok?r.json():null).catch(()=>null).then(v=>{e.pending=false;e.at=Date.now();if(v===null&&sharedGets.get(url)===e)sharedGets.delete(url);return v;});
+  sharedGets.set(url,e);return e.p;
+}
+const SHARED_MS=2000;
 
 /* STEP */
 function computeStep(){const rS=(ST.range.endNs-ST.range.startNs)/1e9;if(E.selStep.value==='auto'){const s=Math.max(1,Math.ceil(rS/300));ST.stepSecs=s;const lbl=s<60?`${s}s`:s<3600?`${Math.round(s/60)}m`:`${Math.round(s/3600)}h`;tx(E.stepLbl,`(≈${lbl})`);return s;}ST.stepSecs=parseInt(E.selStep.value);tx(E.stepLbl,'');return ST.stepSecs;}
@@ -1394,7 +1407,7 @@ function injectFilter(token){let cur=(E.qIn.value||'').trim();if(ST.sig==='metri
 
 /* AUTOCOMPLETE */
 let acIdx=-1,acList=[];
-async function prefetch(){try{const r=await fetch('/api/v1/label/__name__/values');if(r.ok){const j=await r.json();ST.server.names=(j.data||[]).sort();tx($('srv-count'),ST.server.names.length);if(ST.sig==='overview')tx($('ovw-metrics-val'),ST.server.names.length.toLocaleString());}}catch{}try{const r=await fetch('/api/v1/labels');if(r.ok){const j=await r.json();ST.server.labels=(j.data||[]).filter(l=>l!=='__name__');if(ST.sig==='metrics'&&ST.metrics.builder)bldSync();}}catch{}}
+async function prefetch(){try{const r=await fetch('/api/v1/label/__name__/values');if(r.ok){const j=await r.json();ST.server.names=(j.data||[]).sort();tx($('srv-count'),ST.server.names.length);if(ST.sig==='overview')tx($('ovw-metrics-val'),ST.server.names.length.toLocaleString());}}catch{}try{{const j=await sharedJson('/api/v1/labels',SHARED_MS);if(j){ST.server.labels=(j.data||[]).filter(l=>l!=='__name__');if(ST.sig==='metrics'&&ST.metrics.builder)bldSync();}}}catch{}}
 function showAC(){const raw=E.qIn.value,dd=E.acDrop;dd.innerHTML='';acList=[];acIdx=-1;
 if(!raw){const sv=savedViews()[ST.sig]||[];if(sv.length){const ssec=document.createElement('div');const shdr=document.createElement('div');shdr.className='ac-hdr';shdr.textContent='Starred views';ssec.appendChild(shdr);sv.forEach(v=>{const it=document.createElement('div');it.className='ac-item';const t=document.createElement('span');t.textContent=v.name;const ty=document.createElement('span');ty.className='ac-type';ty.textContent='saved';it.append(t,ty);it.onclick=(e)=>{e.stopPropagation();closeAC();openSavedView(ST.sig,v);};ssec.appendChild(it);});dd.appendChild(ssec);}}
 if(ST.sig==='traces'){const traceHints=['(paste a trace_id to search)','(leave empty for recent traces)'];if(!raw){const sec=document.createElement('div');const hdr=document.createElement('div');hdr.className='ac-hdr';hdr.textContent='Traces';sec.appendChild(hdr);traceHints.forEach(h=>{const it=document.createElement('div');it.className='ac-item';it.style.color='var(--text-muted)';it.textContent=h;sec.appendChild(it);});dd.appendChild(sec);dd.classList.add('open');}else{dd.classList.remove('open');}return;}const inBrace=raw.includes('{');const partial=(inBrace?raw.split(/[{,]/).pop().trim().split('=')[0]:raw).toLowerCase();let src,hdrText,typText;if(ST.sig==='logs'){src=['service_name','k8s_namespace','k8s_pod_name','severity_text','body','trace_id'];hdrText='Log Fields';typText='field';}else{src=!inBrace?ST.server.names:ST.server.labels;hdrText=!inBrace?'Metrics':'Labels';typText=!inBrace?'metric':'key';}const matches=src.filter(n=>!partial||n.toLowerCase().includes(partial)).slice(0,12);if(!matches.length){if(!raw&&dd.children.length){dd.classList.add('open');}else{dd.classList.remove('open');}return;}const sec=document.createElement('div');const hdr=document.createElement('div');hdr.className='ac-hdr';hdr.textContent=hdrText;sec.appendChild(hdr);matches.forEach(m=>{acList.push(m);const it=document.createElement('div');it.className='ac-item';it.dataset.aci=acList.length-1;const txt=document.createElement('span');txt.textContent=m;const typ=document.createElement('span');typ.className='ac-type';typ.textContent=typText;it.append(txt,typ);sec.appendChild(it);});dd.appendChild(sec);dd.classList.add('open');}
@@ -1407,11 +1420,11 @@ E.qIn.addEventListener('keydown',e=>{if(!E.acDrop.classList.contains('open')){if
 E.acDrop.addEventListener('click',e=>{const it=e.target.closest('.ac-item');if(it)selAC(acList[+it.dataset.aci]);});
 document.addEventListener('click',e=>{if(!E.qIn.contains(e.target)&&!E.acDrop.contains(e.target))closeAC();});
 /* ═══ ALERT CONSOLE ═══ */
-async function pollAlerts(){
+async function pollAlerts(force){
   if(document.hidden)return;
   try{
-    const r=await fetch('/api/v1/alerts');if(!r.ok)return;
-    const j=await r.json();const list=(j.data||[]);
+    const j=await sharedJson('/api/v1/alerts',SHARED_MS,force===true);if(!j)return;
+    const list=(j.data||[]);
     const prev=new Map(ST.alerts.list.map(a=>[a.id||a.fingerprint,a]));
     ST.alerts.list=list;
     updateAlertBadge();
@@ -1594,10 +1607,10 @@ function drawMiniChart(cv,series){
 function renderActions(a,body){
   const id=a.id;
   body.innerHTML=`<div style="display:flex;flex-direction:column;gap:8px;"><button class="rca-btn" id="act-ack">Acknowledge</button><button class="rca-btn" id="act-resolve">Resolve</button><button class="rca-btn" id="act-noise">Mark as Noise</button><button class="rca-btn" id="act-signal">Mark as Signal</button></div>`;
-  body.querySelector('#act-ack').onclick=()=>apiPost(`/api/v1/alerts/${id}/acknowledge`,{by:'operator'}).then(()=>{toast('Alert acknowledged');pollAlerts();});
-  body.querySelector('#act-resolve').onclick=()=>apiPost(`/api/v1/alerts/${id}/resolve`).then(()=>{toast('Alert resolved');pollAlerts();});
-  body.querySelector('#act-noise').onclick=()=>{if(confirm('Mark this alert as noise?'))apiPost(`/api/v1/alerts/${id}/noise`).then(()=>{toast('Marked as noise');pollAlerts();});};
-  body.querySelector('#act-signal').onclick=()=>apiPost(`/api/v1/alerts/${id}/signal`).then(()=>{toast('Marked as signal');pollAlerts();});
+  body.querySelector('#act-ack').onclick=()=>apiPost(`/api/v1/alerts/${id}/acknowledge`,{by:'operator'}).then(()=>{toast('Alert acknowledged');pollAlerts(true);});
+  body.querySelector('#act-resolve').onclick=()=>apiPost(`/api/v1/alerts/${id}/resolve`).then(()=>{toast('Alert resolved');pollAlerts(true);});
+  body.querySelector('#act-noise').onclick=()=>{if(confirm('Mark this alert as noise?'))apiPost(`/api/v1/alerts/${id}/noise`).then(()=>{toast('Marked as noise');pollAlerts(true);});};
+  body.querySelector('#act-signal').onclick=()=>apiPost(`/api/v1/alerts/${id}/signal`).then(()=>{toast('Marked as signal');pollAlerts(true);});
 }
 function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML;}
 /* RULES VIEW */
@@ -1913,7 +1926,20 @@ function renderOvwAlerts(list){
 
 
 function ovwStorageEmpty(fb){return['metrics','logs','traces'].every(k=>!fb||!fb[k]||!fb[k].rows);}
-async function loadOverview(){
+/* One refresh in flight. Triggers that arrive meanwhile (the 30s timer, the tab
+   becoming visible) collapse into a single follow-up that starts when it ends, so
+   the page always catches up to the newest data without stacking requests. */
+let ovwBusy=null,ovwAgain=false;
+function loadOverview(){
+  if(ovwBusy){ovwAgain=true;return ovwBusy;}
+  ovwBusy=loadOverviewOnce().finally(()=>{
+    ovwBusy=null;
+    const again=ovwAgain;ovwAgain=false;
+    if(again&&ST.sig==='overview'&&!document.hidden)loadOverview();
+  });
+  return ovwBusy;
+}
+async function loadOverviewOnce(){
   const run=++ovwRun,w=ovwWindow();
   ['ovw-logs-win','ovw-traces-win','ovw-vol-win','ovw-alerts-win'].forEach(id=>tx($(id),`· last ${w.label}`));
   const j=u=>fetch(u).then(r=>r.ok?r.json():null).catch(()=>null);
@@ -1921,10 +1947,10 @@ async function loadOverview(){
   const [logsJ,errJ,tracesJ,alertsJ,statsJ,svcJ,svcLblJ,lblJ]=await Promise.all([
     j(lg),j(`${lg}&severity_min=17`),
     j(`/v1/traces/search?start=${w.start}&end=${w.end}&limit=1`),
-    j('/api/v1/alerts'),j('/api/v1/stats'),
+    sharedJson('/api/v1/alerts',SHARED_MS),j('/api/v1/stats'),
     j('/v1/logs/field_values?field_name=service_name&limit=10'),
     j('/api/v1/label/service.name/values'),
-    j('/api/v1/labels')
+    sharedJson('/api/v1/labels',SHARED_MS)
   ]);
   if(run!==ovwRun)return; // a newer load superseded this one
   const totOf=x=>{const d=(x&&x.data)||{};return d.total_matched||(Array.isArray(d)?d.length:((d.logs||[]).length))||0;};
@@ -2008,7 +2034,7 @@ function startOverview(){
   ovwTmr=setInterval(()=>{if(!document.hidden)loadOverview();},30000);
   loadOverview();
 }
-function stopOverview(){if(ovwTmr){clearInterval(ovwTmr);ovwTmr=null;}}
+function stopOverview(){ovwAgain=false;if(ovwTmr){clearInterval(ovwTmr);ovwTmr=null;}}
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&ST.sig==='overview')loadOverview();});
 
 /* Log-volume histogram for the active window: server-side volume_summary
@@ -2141,9 +2167,9 @@ document.addEventListener('keydown',e=>{
   if(e.key==='k'||e.key==='ArrowUp'){e.preventDefault();ST.alerts.selIdx=Math.max(ST.alerts.selIdx-1,0);renderAlertList();return;}
   if(e.key==='Enter'){e.preventDefault();const a=alerts[ST.alerts.selIdx];if(a)openAlertDetail(a);return;}
   if(e.key==='a'||e.key==='/'){e.preventDefault();$('alert-search').focus();return;}
-  if(e.key==='A'){const a=alerts[ST.alerts.selIdx];if(a&&a.id)apiPost(`/api/v1/alerts/${a.id}/acknowledge`,{by:'operator'}).then(pollAlerts);return;}
-  if(e.key==='R'){const a=alerts[ST.alerts.selIdx];if(a&&a.id)apiPost(`/api/v1/alerts/${a.id}/resolve`).then(pollAlerts);return;}
-  if(e.key==='N'){const a=alerts[ST.alerts.selIdx];if(a&&a.id&&confirm('Mark as noise?'))apiPost(`/api/v1/alerts/${a.id}/noise`).then(pollAlerts);return;}
+  if(e.key==='A'){const a=alerts[ST.alerts.selIdx];if(a&&a.id)apiPost(`/api/v1/alerts/${a.id}/acknowledge`,{by:'operator'}).then(()=>pollAlerts(true));return;}
+  if(e.key==='R'){const a=alerts[ST.alerts.selIdx];if(a&&a.id)apiPost(`/api/v1/alerts/${a.id}/resolve`).then(()=>pollAlerts(true));return;}
+  if(e.key==='N'){const a=alerts[ST.alerts.selIdx];if(a&&a.id&&confirm('Mark as noise?'))apiPost(`/api/v1/alerts/${a.id}/noise`).then(()=>pollAlerts(true));return;}
   if(e.key==='p'){switchAlertView('proposals');return;}
 });
 

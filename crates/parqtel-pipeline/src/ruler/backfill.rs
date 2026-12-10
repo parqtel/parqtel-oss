@@ -53,6 +53,9 @@ impl Backfiller {
                 group.name, to_backfill, last, now_ns
             );
 
+            // Progress stops before the first interval the sink refused, so the
+            // next run starts there instead of skipping it.
+            let mut final_ts = last;
             for i in 1..=to_backfill {
                 let eval_ts = last + (i as i64 * interval_ns);
                 if let Err(e) = self.evaluator.evaluate_group(group, eval_ts).await {
@@ -62,10 +65,10 @@ impl Backfiller {
                         eval_ts,
                         e
                     );
+                    break;
                 }
+                final_ts = eval_ts;
             }
-
-            let final_ts = last + (to_backfill as i64 * interval_ns);
             updated_state.insert(group.name.clone(), final_ts);
         }
 
@@ -142,5 +145,54 @@ mod tests {
 
         let calls = call_count.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(calls, 5);
+    }
+
+    /// A sink that refuses stops the catch-up at the refused interval: progress
+    /// must end before it, so the next run starts there and skips nothing.
+    #[tokio::test]
+    async fn test_backfill_stops_before_a_refused_interval() {
+        struct RefuseFrom(i64);
+        #[async_trait]
+        impl crate::ruler::evaluator::MetricSink for RefuseFrom {
+            async fn write_metrics(&self, metrics: Vec<parqtel_core::Metric>) -> crate::Result<()> {
+                if metrics[0].data_points[0].timestamp_ns >= self.0 {
+                    return Err(crate::Error::Storage("refused".into()));
+                }
+                Ok(())
+            }
+        }
+        let executor = Arc::new(CountingExecutor {
+            call_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        });
+        let minute = 60 * 1_000_000_000i64;
+        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let last = now_ns - 5 * minute;
+        // Intervals 1 and 2 are accepted; the third is refused.
+        let evaluator = Arc::new(RulerEvaluator::new(
+            executor,
+            Arc::new(RefuseFrom(last + 3 * minute)),
+        ));
+        let group = RecordingRuleGroup {
+            name: "g".into(),
+            interval: "1m".into(),
+            rules: vec![crate::rule::schema::RecordingRule {
+                record: "r".into(),
+                expr: "sum(x)".into(),
+                labels: BTreeMap::new(),
+                description: None,
+                retention_override_days: None,
+                for_duration: None,
+            }],
+        };
+        let state = BTreeMap::from([("g".to_string(), last)]);
+        let updated = Backfiller::new(evaluator, 10)
+            .backfill(&[group], &state)
+            .await
+            .unwrap();
+        assert_eq!(
+            updated["g"],
+            last + 2 * minute,
+            "progress stops before the refusal"
+        );
     }
 }

@@ -35,6 +35,11 @@ pub struct QueryExecutor {
     max_samples_per_series: usize,
     /// Maximum raw samples one query may read from storage.
     max_raw_samples: usize,
+    /// Maximum rows one ParqtelQL pipeline may materialize, and the bound on the
+    /// comparisons one `correlate` stage may make.
+    max_pipeline_rows: usize,
+    /// Comparisons one `correlate` stage may make before it fails.
+    max_correlate_work: usize,
     /// Writers to ask for unflushed rows. `None` on a writer or a single node.
     remote: Option<Arc<dyn crate::remote::RemoteBuffer>>,
     /// Indexes of the 5-minute and 1-hour rollup tiers, when rollups run.
@@ -60,6 +65,10 @@ impl QueryExecutor {
     const DEFAULT_MAX_SAMPLES_PER_SERIES: usize = 10_000;
     /// Default raw-sample budget, matching `query.max_raw_samples`.
     const DEFAULT_MAX_RAW_SAMPLES: usize = 5_000_000;
+    /// Default pipeline row budget, matching `query.max_pipeline_rows`.
+    const DEFAULT_MAX_PIPELINE_ROWS: usize = 250_000;
+    /// Default comparisons one `correlate` stage may make before it fails.
+    const DEFAULT_MAX_CORRELATE_WORK: usize = 200_000_000;
 
     /// Sets the instant-selector lookback window (builder).
     pub fn with_query_lookback(mut self, lookback_ns: i64) -> Self {
@@ -86,6 +95,21 @@ impl QueryExecutor {
     /// data. Clamped to at least 1.
     pub fn with_max_raw_samples(mut self, max_raw_samples: usize) -> Self {
         self.max_raw_samples = max_raw_samples.max(1);
+        self
+    }
+
+    /// Sets the row budget of one ParqtelQL pipeline (builder). A pipeline that
+    /// would materialize more rows fails instead of aggregating a partial set.
+    /// Clamped to at least 1.
+    pub fn with_max_pipeline_rows(mut self, max_pipeline_rows: usize) -> Self {
+        self.max_pipeline_rows = max_pipeline_rows.max(1);
+        self
+    }
+
+    /// Sets how many row-by-candidate comparisons one `correlate` stage may make
+    /// before it fails (builder). Clamped to at least 1.
+    pub fn with_max_correlate_work(mut self, max_correlate_work: usize) -> Self {
+        self.max_correlate_work = max_correlate_work.max(1);
         self
     }
 
@@ -118,6 +142,8 @@ impl QueryExecutor {
             max_series: Self::DEFAULT_MAX_SERIES,
             max_samples_per_series: Self::DEFAULT_MAX_SAMPLES_PER_SERIES,
             max_raw_samples: Self::DEFAULT_MAX_RAW_SAMPLES,
+            max_pipeline_rows: Self::DEFAULT_MAX_PIPELINE_ROWS,
+            max_correlate_work: Self::DEFAULT_MAX_CORRELATE_WORK,
             remote: None,
             rollups: None,
         }

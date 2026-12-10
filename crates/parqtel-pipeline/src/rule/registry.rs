@@ -593,4 +593,56 @@ groups:
         assert_eq!(registry.load_errors().len(), 1);
         assert!(registry.load_errors()[0].contains("bad.yaml"));
     }
+
+    #[test]
+    fn load_dir_rejects_a_route_stage_and_keeps_the_pipeline_out() {
+        for action in ["route", "route_to"] {
+            let dir = tempdir().unwrap();
+            let yaml = format!(
+                "pipelines:\n  - name: routed\n    stages:\n      - type: router\n        name: r\n        condition:\n          field: body\n          op: contains\n          value: x\n        action: {action}\n        destination: elsewhere\n"
+            );
+            std::fs::write(dir.path().join("p.yaml"), yaml).unwrap();
+            let registry = RuleRegistry::new();
+            registry.load_dir(dir.path()).unwrap();
+            assert!(
+                registry.get_pipelines().is_empty(),
+                "{action} must not load"
+            );
+            assert!(
+                registry
+                    .load_errors()
+                    .iter()
+                    .any(|e| e.contains("not supported")),
+                "{action}: {:?}",
+                registry.load_errors()
+            );
+        }
+    }
+
+    #[test]
+    fn add_pipeline_rejects_a_route_stage() {
+        for action in ["route", "route_to"] {
+            let registry = RuleRegistry::new();
+            let err = registry
+                .add_pipeline(router_pipeline(action))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("not supported"), "{action}: {err}");
+            assert!(registry.get_pipelines().is_empty());
+        }
+    }
+
+    fn router_pipeline(action: &str) -> PipelineDefinition {
+        let yaml = format!(
+            "name: routed\nstages:\n  - type: router\n    name: r\n    condition:\n      field: body\n      op: contains\n      value: x\n    action: {action}\n    destination: elsewhere\n"
+        );
+        serde_yaml_ng::from_str(&yaml).unwrap()
+    }
+
+    #[test]
+    fn an_explicit_drop_router_still_loads() {
+        let registry = RuleRegistry::new();
+        registry.add_pipeline(router_pipeline("drop")).unwrap();
+        assert_eq!(registry.get_pipelines().len(), 1);
+    }
 }

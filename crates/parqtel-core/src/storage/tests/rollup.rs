@@ -83,6 +83,7 @@ fn raw_block(
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     });
 }
 
@@ -717,5 +718,94 @@ async fn raw_below_the_one_hour_retention_is_abandoned_not_held() {
             .iter()
             .any(|b| b.start_timestamp_ns == raw_day),
         "a converged pass builds nothing from the removed raw"
+    );
+}
+
+/// A long raw block starts before the hour it feeds and ends after later,
+/// shorter blocks. The old end-based lookup could skip it, so the sealed hour
+/// silently lost its samples and the raw hold then released them.
+#[tokio::test]
+async fn a_long_block_starting_before_the_hour_still_feeds_it() {
+    let dir = tempdir().unwrap();
+    let mut idx = BlockIndex::new(dir.path());
+    raw_block(
+        dir.path(),
+        &mut idx,
+        "m_l0_long.parquet",
+        "g",
+        MetricKind::Gauge,
+        vec![
+            point(base() + 10 * NS, 1.0, "a"),
+            point(base() + HOUR + 10 * NS, 2.0, "a"),
+            point(base() + 2 * HOUR + 10 * NS, 4.0, "a"),
+        ],
+    );
+    // Several short blocks inside hour 0 that start after the long one and end
+    // before the hours it still covers.
+    for i in 0..6i64 {
+        raw_block(
+            dir.path(),
+            &mut idx,
+            &format!("m_l0_short{i}.parquet"),
+            "g",
+            MetricKind::Gauge,
+            vec![point(base() + (20 + i) * NS, 8.0, "b")],
+        );
+    }
+    let raw = Arc::new(RwLock::new(idx));
+    let (svc, _hold) = open(dir.path(), &raw, RollupConfig::default());
+    // Far enough for day 0 to settle, so the 1h tier is built from the 5m one.
+    drain(&svc, base() + DAY + 6 * HOUR).await;
+
+    let blocks = tier_blocks(&svc.tiers().0).await;
+    let (_, got) = read_all(&blocks, "g", "a").remove(0);
+    let sums: Vec<f64> = got.iter().filter(|b| b.count > 0).map(|b| b.sum).collect();
+    assert_eq!(sums, vec![1.0, 2.0, 4.0], "every 5m hour holds its sample");
+
+    let days = tier_blocks(&svc.tiers().1).await;
+    let (_, got) = read_all(&days, "g", "a").remove(0);
+    let total: f64 = got.iter().map(|b| b.sum).sum();
+    let count: i64 = got.iter().map(|b| b.count).sum();
+    assert_eq!(
+        (count, total),
+        (3, 7.0),
+        "the daily tier sums all three hours"
+    );
+}
+
+/// A source that cannot be scanned must not seal its window or release the raw
+/// data that window summarises.
+#[tokio::test]
+async fn a_failed_source_scan_neither_seals_nor_releases_raw() {
+    let dir = tempdir().unwrap();
+    let mut idx = BlockIndex::new(dir.path());
+    raw_block(
+        dir.path(),
+        &mut idx,
+        "m_l0_gone.parquet",
+        "g",
+        MetricKind::Gauge,
+        vec![point(base() + 10 * NS, 1.0, "a")],
+    );
+    let raw = Arc::new(RwLock::new(idx));
+    let (svc, hold) = open(dir.path(), &raw, RollupConfig::default());
+    std::fs::remove_file(dir.path().join("m_l0_gone.parquet")).unwrap();
+
+    let now = base() + 6 * HOUR;
+    let mut deferred = 0;
+    for _ in 0..3 {
+        let _guard = crate::storage::COMPACTION_BUDGET_TEST.lock().await;
+        deferred += svc.pass(now).await.deferred;
+    }
+    assert!(deferred > 0, "the failed build is reported, not swallowed");
+    let built = tier_blocks(&svc.tiers().0).await;
+    // Later hours have no sources and may seal empty; the failed hour must not.
+    assert!(
+        built.iter().all(|b| b.start_timestamp_ns != base()),
+        "the window whose source failed to scan must stay unsealed"
+    );
+    assert!(
+        hold.floor() <= base(),
+        "raw data of a window that failed to build must be kept"
     );
 }

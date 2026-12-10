@@ -1,7 +1,7 @@
 //! The `serve` subcommand: wires the ingestion services, indexes, query executor
 //! and background tasks together, serves HTTP and gRPC, and shuts down in order.
 
-use crate::recovery::{open_wal, reconcile_and_persist, replay_all_wals};
+use crate::recovery::{open_wal, reconcile_and_persist};
 use crate::router::build_router;
 use crate::state::AppState;
 use crate::tasks::{
@@ -24,6 +24,10 @@ use std::future::Future;
 use std::io::Write;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+/// Derived RED batches that may wait for the metrics path. Each batch is
+/// bounded by the span request that produced it, so this also bounds memory.
+const SPAN_METRICS_QUEUE_BATCHES: usize = 64;
 
 const UI_HTML: &str = include_str!("ui.html");
 
@@ -79,6 +83,7 @@ pub(crate) async fn run_server(
     log_index: Arc<tokio::sync::RwLock<BlockIndex>>,
     log_index_store: Arc<BlockIndexStore>,
     telemetry_guard: telemetry::TelemetryGuard,
+    object_catalog: Option<Arc<parqtel_core::storage::ObjectCatalog>>,
 ) -> anyhow::Result<()> {
     let role = config.server.role;
     let node_id = config.server.resolved_node_id();
@@ -118,7 +123,20 @@ pub(crate) async fn run_server(
     // because every query handler contends for it.
     let contention = Arc::new(parqtel_core::ContentionMetrics::new());
     let (tx, rx) = mpsc::unbounded_channel::<parqtel_core::storage::PendingIndex>();
-    let index_task = spawn_index_task(rx, index.clone(), index_store.clone(), contention.clone());
+    let receipt_catalog = object_catalog
+        .clone()
+        .filter(|_| role.runs_catalog_publish() && role.runs_ingest())
+        .map(|catalog| crate::tasks::CatalogReceipt {
+            catalog,
+            node_id: node_id.clone(),
+        });
+    let index_task = spawn_index_task(
+        rx,
+        index.clone(),
+        index_store.clone(),
+        contention.clone(),
+        receipt_catalog.clone(),
+    );
 
     // Logs pipeline
     let (log_tx, log_rx) = mpsc::unbounded_channel::<parqtel_core::storage::PendingIndex>();
@@ -127,6 +145,7 @@ pub(crate) async fn run_server(
         log_index.clone(),
         log_index_store.clone(),
         contention.clone(),
+        receipt_catalog.clone(),
     );
 
     // Create shared in-memory buffer for stream-queryable data. The writer and
@@ -240,7 +259,8 @@ pub(crate) async fn run_server(
     // Span-metrics RED bridge: trace ingestion derives
     // traces_service_{requests,errors,duration_ms} metrics and feeds them
     // back through the normal metrics path.
-    let (span_metrics_tx, span_metrics_rx) = mpsc::unbounded_channel::<Vec<parqtel_core::Metric>>();
+    let (span_metrics_tx, span_metrics_rx) =
+        mpsc::channel::<parqtel_ingest::RedBatch>(SPAN_METRICS_QUEUE_BATCHES);
     // Trace blocks live under their own directory so the trace index's
     // sidecar parent is also the directory reconcile scans. Keeping them in
     // the metrics directory made a restart drop every trace entry as orphaned.
@@ -294,7 +314,27 @@ pub(crate) async fn run_server(
         trace_index.clone(),
         trace_index_store.clone(),
         contention.clone(),
+        receipt_catalog.clone(),
     );
+
+    // Keep retention, compaction, and rollups behind the recovery barrier.
+    // Replay before the listener binds, so nothing is served until recovered
+    // telemetry is back in the write path. The order lives in `recover_wal`,
+    // which the startup restart test drives with the same indexes.
+    let wal_replay = crate::recovery::recover_wal(
+        object_catalog.as_deref(),
+        role,
+        &config,
+        &crate::recovery::RecoveryTargets {
+            metrics_index: &index,
+            trace_index: &trace_index,
+            log_index: &log_index,
+            metrics: &ingestion_service,
+            logs: &log_ingestion_service,
+            traces: &trace_ingestion_service,
+        },
+    )
+    .await?;
 
     let persist_interval_secs = config.server.index_persist_interval_secs;
     // Rollups need every raw block of the node and a local disk to hold the
@@ -339,7 +379,8 @@ pub(crate) async fn run_server(
     )
     .with_query_lookback(config.query.lookback_delta_ns)
     .with_result_limits(config.query.max_series, config.query.max_samples_per_series)
-    .with_max_raw_samples(config.query.max_raw_samples);
+    .with_max_raw_samples(config.query.max_raw_samples)
+    .with_max_pipeline_rows(config.query.max_pipeline_rows);
     if let Some(rollups) = &rollups {
         let (five_minute, one_hour) = rollups.service().tiers();
         query_executor = query_executor.with_rollups(five_minute, one_hour);
@@ -460,40 +501,6 @@ pub(crate) async fn run_server(
         None
     };
 
-    // Replay before the listener binds, so nothing is served until recovered
-    // telemetry is back in the write path, and through exactly the entry points
-    // live exporters use.
-    // Blocks already on disk may cover WAL ranges whose commit never happened
-    // (a crash between the two); skip those instead of writing them twice.
-    // Roles without ingest never opened a WAL, so there is nothing to replay.
-    let wal_replay = if role.runs_ingest() {
-        if config.ingest.wal_enabled {
-            let data_dir = &config.storage.data_dir;
-            parqtel_core::storage::advance_wal_commit(data_dir, "metrics", &*index.read().await);
-            parqtel_core::storage::advance_wal_commit(
-                data_dir,
-                "traces",
-                &*trace_index.read().await,
-            );
-        }
-        if config.ingest.log_wal_enabled {
-            parqtel_core::storage::advance_wal_commit(
-                &config.logs.data_dir,
-                "logs",
-                &*log_index.read().await,
-            );
-        }
-        replay_all_wals(
-            &config,
-            &ingestion_service,
-            &log_ingestion_service,
-            &trace_ingestion_service,
-        )
-        .await
-    } else {
-        Vec::new()
-    };
-
     let state = AppState::new(
         ingestion_service,
         log_ingestion_service,
@@ -510,6 +517,7 @@ pub(crate) async fn run_server(
             log_index_store.clone(),
             trace_index_store.clone(),
         ],
+        object_catalog,
     )
     .await?;
     tracing::debug!(
@@ -537,6 +545,13 @@ pub(crate) async fn run_server(
             Some(node_id.clone()),
             role.runs_catalog_publish(),
             ownership.clone(),
+            role.runs_ingest().then(|| {
+                [
+                    config.storage.data_dir.clone(),
+                    config.storage.data_dir.clone(),
+                    config.logs.data_dir.clone(),
+                ]
+            }),
         );
     }
 
@@ -544,8 +559,7 @@ pub(crate) async fn run_server(
     // through the same metrics ingestion service as live OTLP data. A role
     // without ingest has no sink, so it does not evaluate them.
     let ruler_runtime = if role.runs_ingest() && config.alerts.recording_rules_enabled {
-        let (ruler_tx, mut ruler_rx) = mpsc::channel::<Vec<parqtel_core::Metric>>(64);
-        let sink = Arc::new(crate::ruler::ChannelMetricSink::new(ruler_tx));
+        let sink = Arc::new(crate::ruler::IngestMetricSink::new(state.clone()));
         let query = Arc::new(crate::ruler::ServerQueryExecutor::new(state.clone()));
         let evaluator = Arc::new(RulerEvaluator::new(query, sink));
         let ruler_config = RulerConfig {
@@ -571,17 +585,7 @@ pub(crate) async fn run_server(
         let task = tokio::spawn(async move {
             task_scheduler.run(shutdown_rx).await;
         });
-        let metrics_task = {
-            let state = state.clone();
-            tokio::spawn(async move {
-                while let Some(metrics) = ruler_rx.recv().await {
-                    if let Err(e) = state.inner.ingestion_service.ingest_metrics(metrics).await {
-                        tracing::warn!(error = %e, "failed to ingest recording-rule metrics");
-                    }
-                }
-            })
-        };
-        Some((scheduler, shutdown_tx, task, metrics_task))
+        Some((scheduler, shutdown_tx, task))
     } else {
         None
     };
@@ -744,6 +748,10 @@ pub(crate) async fn run_server(
     }
     if let Some(task) = alert_eval_task {
         task.abort();
+        // An aborted tick may have staged changes it never wrote.
+        if let Err(e) = state.inner.alert_store.flush().await {
+            tracing::error!(error = %e, "alert state not persisted at shutdown");
+        }
     }
     if let Some(task) = grpc_task {
         task.abort();
@@ -754,13 +762,24 @@ pub(crate) async fn run_server(
     if let Some(task) = pipeline_metrics_task {
         task.abort();
     }
-    if let Some((scheduler, shutdown_tx, task, metrics_task)) = &ruler_runtime {
+    if let Some((scheduler, shutdown_tx, mut task)) = ruler_runtime {
         let _ = shutdown_tx.send(true);
+        // The scheduler finishes the evaluation it is in before it stops, so its
+        // output is accepted (or refused) before progress is written. Aborting
+        // first would save a timestamp for output that was never stored.
+        if tokio::time::timeout(std::time::Duration::from_secs(30), &mut task)
+            .await
+            .is_err()
+        {
+            // Progress only advances after the sink accepted a group, so
+            // aborting mid-evaluation is safe. The task holds app state, so it
+            // must not outlive this point either way.
+            task.abort();
+            tracing::warn!("ruler did not stop in time; saving the progress it recorded");
+        }
         if let Err(e) = scheduler.save_state().await {
             tracing::warn!(error = %e, "failed to save ruler state");
         }
-        task.abort();
-        metrics_task.abort();
     }
     if let Some(task) = alert_router_task {
         task.abort();

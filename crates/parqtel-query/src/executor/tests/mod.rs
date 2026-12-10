@@ -14,8 +14,10 @@ mod correlate;
 mod labels;
 mod logs;
 mod metrics;
+mod pipeline;
 mod remote;
 mod series;
+mod traces;
 
 /// Persists one of the storage engine's in-memory indexes to its sidecar.
 ///

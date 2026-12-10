@@ -27,6 +27,7 @@ async fn test_retention_policy_deletes_expired_blocks() {
             label_values: Default::default(),
             signal_type: SignalType::Metrics,
             wal_range: None,
+            services: None,
         });
     }
 
@@ -66,6 +67,7 @@ async fn test_retention_keeps_entry_when_the_file_cannot_be_deleted() {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     });
 
     let index = Arc::new(RwLock::new(index));
@@ -95,6 +97,7 @@ async fn test_retention_noop_leaves_no_sidecar() {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     });
     let index = Arc::new(RwLock::new(index));
     let store = Arc::new(BlockIndexStore::at_path(dir.path().join("index.json")));
@@ -136,6 +139,7 @@ async fn test_maintenance_handle_shutdown_persists() {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     });
     store.mark_dirty();
 
@@ -176,10 +180,12 @@ async fn test_scoped_retention_keeps_foreign_blocks() {
             label_values: Default::default(),
             signal_type: SignalType::Metrics,
             wal_range: None,
+            services: None,
         });
     }
 
     let ownership = OwnershipRegistry::scoped();
+    ownership.set_unsettled(HashSet::new());
     ownership.adopt("foreign.parquet", Some("writer-b"), "writer-a");
     ownership.adopt("own.parquet", Some("writer-a"), "writer-a");
 
@@ -194,4 +200,52 @@ async fn test_scoped_retention_keeps_foreign_blocks() {
     let idx = index.read().await;
     assert_eq!(idx.total_blocks(), 1);
     assert_eq!(idx.blocks[0].path, foreign);
+}
+
+/// A block past its writer's published WAL commit may still be needed to
+/// recover that writer. Retention must not expire it, on any node, or a
+/// restarting writer could no longer tell "never published" from "retired".
+#[tokio::test]
+async fn retention_keeps_a_block_past_its_writers_commit() {
+    for ownership in [OwnershipRegistry::scoped(), OwnershipRegistry::compactor()] {
+        let dir = tempfile::tempdir().unwrap();
+        let settled = dir.path().join("settled.parquet");
+        let pending = dir.path().join("pending.parquet");
+        fs::write(&settled, b"s").unwrap();
+        fs::write(&pending, b"p").unwrap();
+
+        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let old_ns = now_ns - (10 * 24 * 3600 * 1_000_000_000);
+        let mut index = BlockIndex::new(dir.path());
+        for path in [&settled, &pending] {
+            index.add(BlockMetadata {
+                path: path.clone(),
+                start_timestamp_ns: old_ns - 1000,
+                end_timestamp_ns: old_ns,
+                row_count: 5,
+                size_bytes: 100,
+                metric_names: HashSet::from(["cpu".into()]),
+                label_names: HashSet::new(),
+                label_values: Default::default(),
+                signal_type: SignalType::Metrics,
+                wal_range: Some((0, 10)),
+                services: None,
+            });
+        }
+        ownership.own("settled.parquet");
+        ownership.own("pending.parquet");
+        ownership.set_unsettled(HashSet::from(["pending.parquet".to_string()]));
+
+        let index = Arc::new(RwLock::new(index));
+        let store = Arc::new(BlockIndexStore::at_path(dir.path().join("index.json")));
+        RetentionPolicy::enforce_scoped(&index, &store, 7, &ownership, None)
+            .await
+            .unwrap();
+
+        assert!(!settled.exists(), "a settled expired block is deleted");
+        assert!(pending.exists(), "an unsettled block is kept");
+        let idx = index.read().await;
+        assert_eq!(idx.total_blocks(), 1);
+        assert_eq!(idx.blocks[0].path, pending);
+    }
 }

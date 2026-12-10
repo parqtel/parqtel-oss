@@ -35,57 +35,69 @@ pub struct TimeseriesTable {
     pub series: Vec<SeriesValues>,
 }
 
+/// What one stage did with the rows.
+pub enum StageOutcome {
+    /// The rows after the stage; the next stage runs on them.
+    Rows(Vec<Row>),
+    /// The pipeline ended here (`stats` is terminal).
+    Done(PipelineResult),
+}
+
+/// Applies one stage to `rows`.
+///
+/// `correlate` is a pass-through here: it enriches rows with another signal, so
+/// the executor that holds both signals runs it, at its written position.
+pub fn apply_stage(stage: &Stage, mut rows: Vec<Row>) -> Result<StageOutcome> {
+    match stage {
+        Stage::Fetch { .. } | Stage::Correlate { .. } => {}
+        Stage::Filter { pred } => {
+            let pred = PreparedRowPredicate::new(pred);
+            rows.retain(|r| pred.matches(r));
+        }
+        Stage::Parse { pattern, field } => {
+            let re = regex::Regex::new(pattern)
+                .map_err(|e| Error::Validation(format!("parse regex: {e}")))?;
+            for row in &mut rows {
+                if let Some(body) = row
+                    .fields
+                    .get("body")
+                    .and_then(|b| b.as_str())
+                    .map(str::to_string)
+                {
+                    if let Some(caps) = re.captures(&body) {
+                        if let Some(m) = caps.get(1) {
+                            let text = m.as_str().to_string();
+                            let value: Json = if let Ok(n) = text.parse::<f64>() {
+                                json!(n)
+                            } else {
+                                json!(text)
+                            };
+                            row.fields.insert(field.clone(), value);
+                        }
+                    }
+                }
+            }
+        }
+        Stage::Stats {
+            aggs,
+            by,
+            interval_ns,
+        } => return finish_stats(rows, aggs, by, *interval_ns).map(StageOutcome::Done),
+        Stage::Limit(n) => rows.truncate(*n),
+    }
+    Ok(StageOutcome::Rows(rows))
+}
+
 /// Runs the parsed pipeline stages over rows produced by `fetch`.
 pub fn run_stages(
     pipeline: &Pipeline,
     fetch: impl FnOnce() -> Result<Vec<Row>>,
 ) -> Result<PipelineResult> {
     let mut rows: Vec<Row> = fetch()?;
-
     for stage in &pipeline.stages {
-        match stage {
-            Stage::Fetch { .. } => {} // handled by the fetch closure
-            Stage::Filter { pred } => {
-                rows.retain(|r| row_matches_pred(r, pred));
-            }
-            Stage::Parse { pattern, field } => {
-                let re = regex::Regex::new(pattern)
-                    .map_err(|e| Error::Validation(format!("parse regex: {e}")))?;
-                for row in &mut rows {
-                    if let Some(body) = row
-                        .fields
-                        .get("body")
-                        .and_then(|b| b.as_str())
-                        .map(str::to_string)
-                    {
-                        if let Some(caps) = re.captures(&body) {
-                            if let Some(m) = caps.get(1) {
-                                let text = m.as_str().to_string();
-                                let value: Json = if let Ok(n) = text.parse::<f64>() {
-                                    json!(n)
-                                } else {
-                                    json!(text)
-                                };
-                                row.fields.insert(field.clone(), value);
-                            }
-                        }
-                    }
-                }
-            }
-            Stage::Stats {
-                aggs,
-                by,
-                interval_ns,
-            } => {
-                return finish_stats(rows, aggs, by, *interval_ns);
-            }
-            Stage::Limit(n) => {
-                rows.truncate(*n);
-            }
-            Stage::Correlate { .. } => {
-                // Correlate enrichment runs server-side where the executor
-                // has both signals; declared here for parse validation.
-            }
+        match apply_stage(stage, rows)? {
+            StageOutcome::Rows(next) => rows = next,
+            StageOutcome::Done(result) => return Ok(result),
         }
     }
     Ok(PipelineResult::Rows(rows))
@@ -306,7 +318,12 @@ fn value_matches(v: &Json, needle: &str) -> bool {
 fn value_str(v: &Json) -> String {
     match v {
         Json::String(s) => s.clone(),
-        Json::Number(n) => n.to_string(),
+        // A whole number prints without a fractional part: `parse` stores `9`
+        // as the float 9.0, and `filter ms=9` must match it.
+        Json::Number(n) => match n.as_f64() {
+            Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < 1e15 => (f as i64).to_string(),
+            _ => n.to_string(),
+        },
         Json::Bool(b) => b.to_string(),
         other => other.to_string(),
     }
@@ -562,5 +579,37 @@ mod tests {
     fn filter_after_stats_rejected() {
         // Rejected at parse time (stats is terminal for row filtering).
         assert!(parse_pipeline("fetch logs | stats count() | filter x").is_err());
+    }
+}
+
+#[cfg(test)]
+mod equality_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+    use crate::pipeline::parse_pipeline;
+
+    fn matches(value: Json, filter: &str) -> bool {
+        let p = parse_pipeline(&format!("fetch logs | filter {filter}")).unwrap();
+        let Stage::Filter { pred } = &p.stages[1] else {
+            unreachable!("second stage is the filter")
+        };
+        let mut row = Row::default();
+        row.fields.insert("n".into(), value);
+        row_matches_pred(&row, pred)
+    }
+
+    /// A number a `parse` stage extracted is a float; equality against the
+    /// number as the user typed it must hold, and must not turn 9.5 into 9.
+    #[test]
+    fn whole_floats_equal_their_integer_text() {
+        assert!(matches(json!(9.0), "n=9"));
+        assert!(matches(json!(9), "n=9"));
+        assert!(matches(json!(9.5), "n=9.5"));
+        assert!(!matches(json!(9.5), "n=9"));
+        assert!(!matches(json!(10.0), "n=9"));
+        assert!(matches(json!(-3.0), "n=-3"));
+        assert!(!matches(json!(9.0), "n!=9"));
+        // Beyond exact integer range the float keeps its own text.
+        assert!(!matches(json!(1e20), "n=100000000000000000000.0x"));
     }
 }

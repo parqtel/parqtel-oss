@@ -197,6 +197,30 @@ async fn drop_sealed_keeps_points_from_later_epochs() {
     assert_eq!(buf.stats().await.0, 0);
 }
 
+/// An exact-epoch drop takes one epoch out of the middle and leaves both the
+/// older epoch (a flush still encoding) and the newer one in place.
+#[tokio::test]
+async fn drop_epoch_removes_only_that_epoch() {
+    let buf = MemoryBuffer::new();
+    buf.push_metrics_tagged("m", &[pt(1), pt(2)], 0, 1).await;
+    buf.push_metrics_tagged("m", &[pt(3), pt(4)], 0, 2).await;
+    buf.push_metrics_tagged("m", &[pt(5)], 0, 3).await;
+
+    buf.drop_epoch_metrics(0, 2).await;
+    assert_eq!(stamps(&buf, "m").await, vec![1, 2, 5]);
+    assert_eq!(buf.stats().await.0, 3, "usage follows the removed points");
+
+    // Marks stayed consistent: a bounded drop of epoch 1 now takes exactly 1, 2.
+    buf.drop_sealed_metrics(&[1]).await;
+    assert_eq!(stamps(&buf, "m").await, vec![5]);
+
+    // Another shard's epoch of the same number is not touched.
+    buf.push_metrics_tagged("n", &[pt(7)], 1, 3).await;
+    buf.drop_epoch_metrics(0, 3).await;
+    assert_eq!(stamps(&buf, "n").await, vec![7]);
+    assert!(stamps(&buf, "m").await.is_empty());
+}
+
 /// Shards are independent: sealing one shard's epoch leaves another's alone,
 /// and a shard that was not sealed (0) is never touched.
 #[tokio::test]
@@ -319,4 +343,117 @@ async fn whole_buffer_views_span_all_map_shards() {
     assert_eq!(buf.label_values("user_id").await.len(), 64);
     assert_eq!(buf.take_metrics().await.len(), 64);
     assert_eq!(buf.stats().await.0, 0);
+}
+
+/// Evict part of block A, accept block B, then retire A. Retiring "the oldest
+/// n rows" would take B's rows; retiring A's sequences must leave B whole.
+#[tokio::test]
+async fn retiring_a_block_after_partial_eviction_keeps_the_next_blocks_rows() {
+    let buf = MemoryBuffer::with_limits(4, 0, BufferOverflowPolicy::DropOldest);
+    let a = buf
+        .push_logs(&[test_log(1, "a1"), test_log(2, "a2"), test_log(3, "a3")])
+        .await
+        .unwrap();
+    // B takes the buffer to 6 rows against a cap of 4: A's two oldest go.
+    let b = buf
+        .push_logs(&[test_log(4, "b1"), test_log(5, "b2"), test_log(6, "b3")])
+        .await
+        .unwrap();
+    let live: Vec<_> = buf
+        .scan_logs(0, i64::MAX)
+        .await
+        .into_iter()
+        .map(|l| l.body)
+        .collect();
+    assert_eq!(live, vec!["a3", "b1", "b2", "b3"]);
+    assert_eq!(a, (0, 3));
+    assert_eq!(b, (3, 6));
+
+    buf.drop_flushed_logs(a.0, a.1).await;
+    let live: Vec<_> = buf
+        .scan_logs(0, i64::MAX)
+        .await
+        .into_iter()
+        .map(|l| l.body)
+        .collect();
+    assert_eq!(live, vec!["b1", "b2", "b3"], "only A's surviving row left");
+    let (_, logs, _) = buf.stats().await;
+    assert_eq!(logs, 3);
+}
+
+/// Equal timestamps and late arrivals are valid rows: identity is the
+/// sequence, never the timestamp.
+#[tokio::test]
+async fn equal_and_late_timestamps_retire_by_sequence() {
+    let buf = MemoryBuffer::new();
+    let a = buf
+        .push_spans(&[test_span(1, 100, 200), test_span(2, 100, 200)])
+        .await
+        .unwrap();
+    // B is older than A by timestamp, and one row ties with A.
+    let b = buf
+        .push_spans(&[test_span(3, 50, 60), test_span(4, 100, 200)])
+        .await
+        .unwrap();
+    buf.drop_flushed_spans(a.0, a.1).await;
+    let ids: Vec<u8> = buf
+        .scan_spans(0, i64::MAX)
+        .await
+        .into_iter()
+        .map(|s| s.span_id[0])
+        .collect();
+    assert_eq!(ids, vec![3, 4]);
+    // Retiring a range twice, or a range that is already gone, is harmless.
+    buf.drop_flushed_spans(a.0, a.1).await;
+    assert_eq!(buf.stats().await.2, 2);
+    buf.drop_flushed_spans(b.0, b.1).await;
+    assert_eq!(buf.stats().await.2, 0);
+}
+
+/// `RejectNew` at the cap buffers nothing and reports it, so a writer never
+/// claims sequences for rows the buffer refused.
+#[tokio::test]
+async fn a_rejected_batch_gets_no_sequence() {
+    let buf = MemoryBuffer::with_limits(2, 0, BufferOverflowPolicy::RejectNew);
+    assert!(buf
+        .push_logs(&[test_log(1, "a"), test_log(2, "b")])
+        .await
+        .is_some());
+    assert!(buf.push_logs(&[test_log(3, "c")]).await.is_none());
+    buf.drop_flushed_logs(0, 2).await;
+    assert_eq!(buf.stats().await.1, 0);
+    assert!(buf.push_logs(&[test_log(4, "d")]).await.is_some());
+}
+
+/// Many head evictions move the deque's start around its storage. Order, the
+/// retire-by-sequence of a block that is partly evicted, and a full drain must
+/// all still see the rows oldest first.
+#[tokio::test]
+async fn head_eviction_keeps_order_through_wraparound_and_retirement() {
+    let buf = MemoryBuffer::with_limits(5, 0, BufferOverflowPolicy::DropOldest);
+    let mut ranges = Vec::new();
+    for i in 0..40i64 {
+        ranges.push(
+            buf.push_logs(&[test_log(i, &format!("r{i}")), test_log(i, &format!("s{i}"))])
+                .await
+                .unwrap(),
+        );
+    }
+    let bodies = |rows: Vec<LogRecord>| rows.into_iter().map(|l| l.body).collect::<Vec<_>>();
+    // Five rows survive: s37 is the newest pair's second row, so the oldest is r37... check exact set.
+    let live = bodies(buf.scan_logs(0, i64::MAX).await);
+    assert_eq!(live, ["s37", "r38", "s38", "r39", "s39"]);
+
+    // The block holding pair 38 and pair 20 (long evicted): only pair 38's rows go.
+    buf.drop_flushed_logs(ranges[38].0, ranges[38].1).await;
+    buf.drop_flushed_logs(ranges[20].0, ranges[20].1).await;
+    let live = bodies(buf.scan_logs(0, i64::MAX).await);
+    assert_eq!(live, ["s37", "r39", "s39"]);
+    assert_eq!(buf.stats().await.1, 3);
+
+    // A later push lands behind the survivors and a full drain returns all in order.
+    buf.push_logs(&[test_log(40, "r40")]).await.unwrap();
+    let drained = bodies(buf.take_logs().await);
+    assert_eq!(drained, ["s37", "r39", "s39", "r40"]);
+    assert_eq!(buf.stats().await.1, 0);
 }

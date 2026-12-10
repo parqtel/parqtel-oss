@@ -109,6 +109,7 @@ async fn the_request_carries_the_newest_block_timestamp() {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     });
 
     assert_eq!(exec.remote_watermark_ns(RemoteSignal::Metrics).await, 7000);
@@ -275,5 +276,6 @@ fn block(
         label_values: Default::default(),
         signal_type,
         wal_range: None,
+        services: None,
     }
 }

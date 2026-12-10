@@ -4,7 +4,6 @@ use super::functions::{date_component, map_values, math_fn, quantile_from_bucket
 use super::range_fn::range_fn_args;
 use super::Evaluator;
 use crate::ast::*;
-use crate::matcher::evaluate_matchers;
 use parqtel_core::{Error, LabelSet, Result};
 use std::collections::BTreeMap;
 
@@ -29,8 +28,9 @@ impl<'a> Evaluator<'a> {
         let lookback = ctx.range_ns.max(self.lookback_ns);
         let mut found = Vec::new();
         let shifted = ctx.ts_ns - ctx.offset_ns;
+        let kept = self.kept_series(sel, name);
         for (labels, samples) in series {
-            if !evaluate_matchers(&sel.matchers, labels, name) {
+            if !Self::selects(sel, kept, labels, name) {
                 continue;
             }
             let idx = samples.partition_point(|s| s.timestamp_ns <= shifted);

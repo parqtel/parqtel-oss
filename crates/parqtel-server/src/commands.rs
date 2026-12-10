@@ -5,11 +5,27 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// The one-shot command merges with an unscoped registry and never updates the
+/// shared catalog. Against a bucket it would delete merged sources the catalog
+/// still lists, or retire a block its writer still needs for recovery. Remote
+/// compaction belongs to the compactor role, which scopes ownership and
+/// publishes retirements atomically.
+fn refuse_remote_compaction(config: &Config) -> anyhow::Result<()> {
+    if config.object_store.enabled {
+        anyhow::bail!(
+            "`parqtel compact` works on local blocks only; with object_store.enabled \
+             run a node with server.role = \"compactor\" instead"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) async fn run_compact(
     config: Config,
     idx: Arc<tokio::sync::RwLock<BlockIndex>>,
     _lidx: Arc<tokio::sync::RwLock<BlockIndex>>,
 ) -> anyhow::Result<()> {
+    refuse_remote_compaction(&config)?;
     tracing::info!("Running one-off metrics compaction; stop serving before running this command");
     let index_path = idx.read().await.sidecar_path().to_path_buf();
     let store = Arc::new(BlockIndexStore::at_path(index_path));
@@ -26,7 +42,7 @@ pub(crate) async fn run_compact(
         }
         compacted += count;
     }
-    parqtel_core::storage::persist_once(&idx, &store).await;
+    parqtel_core::storage::persist_once(&idx, &store).await?;
     println!("Compacted {compacted} metrics blocks");
     Ok(())
 }
@@ -117,5 +133,20 @@ pub(crate) fn v_to_f64(v: &parqtel_core::MetricValue) -> f64 {
         parqtel_core::MetricValue::Int(i) => *i as f64,
         parqtel_core::MetricValue::Histogram(h) => h.sum,
         parqtel_core::MetricValue::Summary(s) => s.sum,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+
+    #[test]
+    fn one_shot_compaction_is_refused_against_a_bucket() {
+        let mut config = Config::default();
+        assert!(refuse_remote_compaction(&config).is_ok());
+        config.object_store.enabled = true;
+        let error = refuse_remote_compaction(&config).unwrap_err().to_string();
+        assert!(error.contains("compactor"), "{error}");
     }
 }

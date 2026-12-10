@@ -112,6 +112,7 @@ sampling_ratio = 1.0
 max_series = 1000
 max_samples_per_series = 10000
 max_raw_samples = 5000000
+max_pipeline_rows = 250000
 timeout_secs = 30
 lookback_delta_ns = 300000000000    # 5 minutes
 footer_cache_bytes = 201326592      # 192 MiB; must be greater than 0
@@ -383,13 +384,14 @@ default 2). `parqtel compact` runs the same passes offline.
 | `wal_sync_mode` | String | `"interval"` | `none` (process-crash safe only), `interval`, or `always`. |
 | `wal_sync_interval_ms` | Integer | `1000` | fsync period in `interval` mode. |
 | `wal_max_segment_bytes` | Integer | `67108864` | WAL segment roll size. |
-| `max_inflight_flushes` | Integer | `4` | Concurrent block encodes and queue depth. Full queue encodes inline. |
+| `max_inflight_flushes` | Integer | `4` | Blocks sealed, encoding or awaiting their index receipt. Reached capacity delays the request before it is acknowledged. |
 | `rotator_shards` | Integer | `4` | Metrics writer shards. Clamped to 1–256; shards are merged into one block. |
 | `label_interner_capacity` | Integer | `1048576` | Distinct label sets interned. Set to at least twice the active series count. |
 | `buffer_max_points` | Integer | `5000000` | Maximum buffered rows across signals; `0` disables. |
 | `buffer_max_bytes` | Integer | `2147483648` | Approximate buffered bytes; `0` disables. |
 | `buffer_overflow_policy` | String | `"drop_oldest"` | `drop_oldest` or `reject_new`. Both count drops. |
 | `max_concurrent_requests` | Integer | `64` | Concurrent HTTP ingest requests. Saturation returns `429` + `Retry-After`. |
+| (fixed) span-metrics queue | 64 batches | A trace request needs a free slot in the RED queue and room in a 262,144-span budget (held until the metrics path has ingested the batch) before it is accepted. When the metrics path falls behind, HTTP returns `429` + `Retry-After: 1` and gRPC returns `UNAVAILABLE`. Nothing was written, so retry the whole request. |
 | `load_shed_retry_after_secs` | Integer | `1` | `Retry-After` value; clamped to at least 1 s. |
 | `json_timestamp_field` | String | `"timestamp"` | Generic JSON timestamp field. RFC3339 or integer s/ms/µs/ns. |
 | `json_body_field` | String | `"message"` | Generic JSON body field; absent uses the whole object. |
@@ -445,6 +447,7 @@ and traces.
 | `query.max_series` | Integer | `1000` | Maximum series returned. |
 | `query.max_samples_per_series` | Integer | `10000` | Maximum points per series in a range response. A finer `step` is widened to `ceil((end - start) / max_samples_per_series)` and the response carries a `step widened` warning. Input samples are never dropped. |
 | `query.max_raw_samples` | Integer | `5000000` | Maximum raw samples one query may read from storage, summed over every metric it names (buffered points count). A query over the budget fails with HTTP 400 instead of returning a partial result; narrow the range or the selector. Must be greater than 0. |
+| `query.max_pipeline_rows` | Integer | `250000` | Maximum rows one ParqtelQL pipeline may materialize, and spans a `correlate traces` stage may load. A pipeline over the budget fails with HTTP 400 instead of aggregating a partial set; filter right after `fetch` or narrow the range. Must be greater than 0. |
 | `query.timeout_secs` | Integer | `30` | Scan-endpoint timeout. Ingest is excluded. |
 | `query.lookback_delta_ns` | Integer | `300000000000` | Instant-query lookback (5 minutes). |
 | `query.footer_cache_bytes` | Integer | `201326592` | Process-wide LRU budget for cached block footers and indexes; must be greater than 0. |
@@ -1000,7 +1003,7 @@ pipelines:
 
 Stage types: `preprocessor`, `processor` (`regex_extract`, `add_fields`, `cast`),
 `metric_extract` (`gauge`, `counter`, `histogram`), `masker`, and `router`
-(`drop` or `route` + `destination`). Condition operators: `=`, `!=`, `>`, `>=`,
+(`drop` only; a `route` action is rejected when the pipeline is loaded). Condition operators: `=`, `!=`, `>`, `>=`,
 `<`, `<=`, `contains`, `=~`, `exists`, `in`, `between`.
 
 The shipped example is
@@ -1016,7 +1019,7 @@ they are validated and compiled before storage.
 | `server.tls` | Both `cert_path` and `key_path` set |
 | `storage` / `logs` | `data_dir` non-empty; codec in `zstd`, `snappy`, `lz4`, `none`; zstd level 1–22; `row_group_size` > 0 and ≤ `max_rows_per_block` |
 | `object_store` | Enabled requires bucket, region, prefix, `cache_bytes > 0`, `catalog_interval_secs > 0` |
-| `query` | Zero values for `footer_cache_bytes`, `max_raw_samples`, `max_scan_blocks`, `max_concurrent_scans` and `compaction_scan_slots` are rejected while the file is parsed, before `validate()` runs |
+| `query` | Zero values for `footer_cache_bytes`, `max_raw_samples`, `max_pipeline_rows`, `max_scan_blocks`, `max_concurrent_scans` and `compaction_scan_slots` are rejected while the file is parsed, before `validate()` runs |
 | `rollup` | `retention_5m_days` > 0; `retention_1h_days` ≥ `retention_5m_days`; `interval_secs` ≥ 10; `max_points_per_build` > 0 |
 | `ingest.kafka` | Enabled requires brokers, a log topic (`topic` or `logs_topic`), a non-empty group, format `json` or `otlp_proto`, and distinct signal topics |
 | `ingest.tail_sampling` | Every ratio in `[0.0, 1.0]` |

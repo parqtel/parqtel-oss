@@ -552,6 +552,7 @@ fn write_q4_block(
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     }
 }
 
@@ -623,6 +624,7 @@ async fn reference_ast(
             expr,
             &data,
             &hist_data,
+            &Default::default(),
             &Default::default(),
             exec.lookback_ns,
             (start_ns, end_ns, step_ns),
@@ -1095,4 +1097,476 @@ async fn rollup_reads_widen_a_fine_step_and_refuse_raw_only_functions() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("expired"), "{err}");
+}
+
+/// The first series' value at its last evaluation step (t = 4000).
+fn only_value(res: &QueryResult) -> Option<f64> {
+    res.series
+        .first()
+        .and_then(|s| s.samples.last())
+        .map(|s| s.value)
+}
+
+/// A selector written twice, or two selectors that overlap, must read each
+/// series once. `cpu` holds h1 = {10 @1000, 20 @2000} and h2 = {30 @3000}.
+#[tokio::test]
+async fn repeated_and_overlapping_selectors_count_each_series_once() {
+    let (exec, _dir) = setup_with_data().await;
+    let at = |q: &str| {
+        let exec = &exec;
+        let expr = crate::parser::parse_expr(q).unwrap();
+        async move { exec.execute_ast(&expr, 0, 4000, Some(1000)).await.unwrap() }
+    };
+
+    let one = at("sum(cpu)").await;
+    assert_eq!(only_value(&one), Some(50.0), "h1 latest 20 + h2 30");
+
+    let twice = at("sum(cpu) + sum(cpu)").await;
+    assert_eq!(
+        only_value(&twice),
+        Some(100.0),
+        "each sum counts the series once"
+    );
+    assert_eq!(
+        twice.points_scanned, one.points_scanned,
+        "one physical read"
+    );
+    assert_eq!(twice.total_series_count, one.total_series_count);
+
+    // Overlapping, not identical: h1 is matched by both selectors.
+    let overlap = at("sum(cpu{host=\"h1\"}) + sum(cpu)").await;
+    assert_eq!(only_value(&overlap), Some(70.0), "20 + (20 + 30)");
+    assert_eq!(overlap.total_series_count, 2, "h1 and h2, each once");
+
+    // Disjoint selectors read their own series.
+    let disjoint = at("sum(cpu{host=\"h1\"}) + sum(cpu{host=\"h2\"})").await;
+    assert_eq!(only_value(&disjoint), Some(50.0));
+    assert_eq!(disjoint.total_series_count, 2);
+
+    // Matcher order does not make a selector a different read.
+    let reordered =
+        at("sum(cpu{host=\"h1\",__name__=\"cpu\"}) + sum(cpu{__name__=\"cpu\",host=\"h1\"})").await;
+    assert_eq!(only_value(&reordered), Some(40.0));
+}
+
+/// The raw-sample budget counts physical reads. `cpu` holds 3 samples, so a
+/// budget of 3 fits one read of it however many times the expression names it,
+/// and a budget of 2 fails with the configured error rather than half-answering.
+#[tokio::test]
+async fn repeated_selector_is_charged_to_the_raw_budget_once() {
+    let (exec, _dir) = setup_with_data().await;
+    let exec = exec.with_max_raw_samples(3);
+    for q in ["sum(cpu)", "sum(cpu) + sum(cpu)"] {
+        let expr = crate::parser::parse_expr(q).unwrap();
+        assert!(
+            exec.execute_ast(&expr, 0, 4000, Some(1000)).await.is_ok(),
+            "{q}: one read of 3 samples fits a budget of 3"
+        );
+    }
+
+    let (tight, _dir) = setup_with_data().await;
+    let tight = tight.with_max_raw_samples(2);
+    let expr = crate::parser::parse_expr("sum(cpu) + sum(cpu)").unwrap();
+    let err = tight
+        .execute_ast(&expr, 0, 4000, Some(1000))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("query.max_raw_samples"), "{err}");
+}
+
+/// With `query.max_series = 1`, each selector keeps its own smallest series, and
+/// a series that only a different selector kept must not leak into it. `cpu` has
+/// two series, h1 and h2; `count(cpu{host="h1"})` matches one, `count(cpu)` two.
+#[tokio::test]
+async fn each_selector_keeps_its_own_series_under_the_cap() {
+    let (exec, _dir) = setup_with_data().await;
+    let exec = exec.with_result_limits(1, 10_000);
+    let at = |q: &str| {
+        let exec = &exec;
+        let expr = crate::parser::parse_expr(q).unwrap();
+        async move { only_value(&exec.execute_ast(&expr, 0, 4000, Some(1000)).await.unwrap()) }
+    };
+
+    let broad = at("count(cpu)").await;
+    let narrow = at("count(cpu{host=\"h1\"})").await;
+    let h2 = at("count(cpu{host=\"h2\"})").await;
+    assert_eq!(broad, Some(1.0), "the cap cuts `cpu` to its first series");
+    assert_eq!(narrow, Some(1.0));
+    assert_eq!(h2, Some(1.0));
+
+    // Together, each selector is still evaluated on its own series. Whichever of
+    // h1 and h2 the broad selector kept, one of these two narrow selectors names
+    // the other, whose series lands in the shared slot only because of it. The
+    // broad selector must still see one series (1), not both (2): 1 + 1 = 2.
+    assert_eq!(at("count(cpu) + count(cpu{host=\"h1\"})").await, Some(2.0));
+    assert_eq!(at("count(cpu) + count(cpu{host=\"h2\"})").await, Some(2.0));
+    assert_eq!(
+        at("count(cpu{host=\"h1\"}) + count(cpu{host=\"h2\"})").await,
+        Some(2.0)
+    );
+}
+
+/// Hooks are process-global: tests that install one take turns.
+static COMPACTION_RACE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn cpu_block(path: &Path, hosts: &[&str]) -> BlockMetadata {
+    let points: Vec<parqtel_core::DataPoint> = hosts
+        .iter()
+        .flat_map(|h| (1..=4).map(move |i| point(i * 1000, h, MetricValue::Double(i as f64))))
+        .collect();
+    let resource = LabelSet::default();
+    let mut sorted: Vec<&parqtel_core::DataPoint> = points.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.labels
+            .fingerprint()
+            .cmp(&b.labels.fingerprint())
+            .then(a.timestamp_ns.cmp(&b.timestamp_ns))
+    });
+    let (batch, table) = StorageModel::metric_runs_to_block(&[MetricRun {
+        name: "race_cpu",
+        kind: MetricKind::Gauge,
+        resource: &resource,
+        points: sorted,
+    }])
+    .unwrap();
+    parqtel_core::storage::write_block_file(
+        path,
+        batch,
+        "uncompressed",
+        None,
+        8,
+        None,
+        Some(FooterIndex::Series(&table)),
+    )
+    .unwrap();
+    BlockMetadata {
+        path: path.to_path_buf(),
+        start_timestamp_ns: 1000,
+        end_timestamp_ns: 4000,
+        row_count: points.len(),
+        size_bytes: 0,
+        metric_names: HashSet::from(["race_cpu".into()]),
+        label_names: HashSet::new(),
+        label_values: BTreeMap::new(),
+        signal_type: SignalType::Metrics,
+        wal_range: None,
+        services: None,
+    }
+}
+
+/// A compaction lands between a query's planning and value passes: the sources
+/// are gone and a merged block is in the index. The query must return exactly the
+/// merged rows, once, not nothing and not the sources' rows twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compaction_between_the_passes_does_not_change_the_answer() {
+    let _guard = COMPACTION_RACE.lock().await;
+    let dir = tempdir().unwrap();
+    let a_path = dir.path().join("a.parquet");
+    let b_path = dir.path().join("b.parquet");
+    let merged_path = dir.path().join("merged.parquet");
+    let a = cpu_block(&a_path, &["h1"]);
+    let b = cpu_block(&b_path, &["h2"]);
+
+    let mut index = BlockIndex::new(dir.path());
+    index.add(a);
+    index.add(b);
+    let index = Arc::new(RwLock::new(index));
+    let exec = QueryExecutor::new(
+        index.clone(),
+        Arc::new(RwLock::new(BlockIndex::new(&dir.path().join("logs")))),
+        dir.path().join("traces"),
+    );
+
+    // The compaction: written once, retired sources, merged block indexed. It runs
+    // the first time the hook is reached; a rescan must not trigger it again.
+    let merged = cpu_block(&merged_path, &["h1", "h2"]);
+    let (ra, rb, idx) = (a_path.clone(), b_path.clone(), index.clone());
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_in_hook = fired.clone();
+    parqtel_core::storage::set_between_passes(Some(Box::new(move |planned| {
+        // Only this test's blocks, and only once: a rescan must not retire them
+        // again, and a scan from another test must be left alone.
+        if !planned.contains(&ra) || fired_in_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        std::fs::remove_file(&ra).unwrap();
+        std::fs::remove_file(&rb).unwrap();
+        // The hook runs on a runtime worker, which must not block on the async
+        // lock; a plain thread can.
+        let (idx, ra, rb, merged) = (idx.clone(), ra.clone(), rb.clone(), merged.clone());
+        std::thread::spawn(move || {
+            idx.blocking_write().replace(&[ra, rb], Some(merged));
+        })
+        .join()
+        .unwrap();
+    })));
+
+    let expr = crate::parser::parse_expr("count(race_cpu)").unwrap();
+    let res = exec.execute_ast(&expr, 0, 5000, Some(1000)).await;
+    parqtel_core::storage::set_between_passes(None);
+    let res = res.unwrap();
+
+    assert!(
+        fired.load(std::sync::atomic::Ordering::SeqCst),
+        "the race ran"
+    );
+    assert_eq!(
+        res.total_series_count, 2,
+        "h1 and h2, from the merged block"
+    );
+    assert_eq!(res.points_scanned, 8, "4 samples each, read once");
+    assert_eq!(
+        res.series[0].samples.last().map(|s| s.value),
+        Some(2.0),
+        "two series present at the last step"
+    );
+}
+
+/// The legacy plan path has its own scan and its own retry. Same race, same
+/// answer: the merged block's rows, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compaction_between_the_passes_does_not_change_a_plan_query() {
+    let _guard = COMPACTION_RACE.lock().await;
+    let dir = tempdir().unwrap();
+    let a_path = dir.path().join("pa.parquet");
+    let b_path = dir.path().join("pb.parquet");
+    let merged_path = dir.path().join("pmerged.parquet");
+    let a = cpu_block(&a_path, &["h1"]);
+    let b = cpu_block(&b_path, &["h2"]);
+
+    let mut index = BlockIndex::new(dir.path());
+    index.add(a);
+    index.add(b);
+    let index = Arc::new(RwLock::new(index));
+    let exec = QueryExecutor::new(
+        index.clone(),
+        Arc::new(RwLock::new(BlockIndex::new(&dir.path().join("logs")))),
+        dir.path().join("traces"),
+    );
+    let merged = cpu_block(&merged_path, &["h1", "h2"]);
+    let (ra, rb, idx) = (a_path.clone(), b_path.clone(), index.clone());
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_in_hook = fired.clone();
+    parqtel_core::storage::set_between_passes(Some(Box::new(move |planned| {
+        if !planned.contains(&ra) || fired_in_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        std::fs::remove_file(&ra).unwrap();
+        std::fs::remove_file(&rb).unwrap();
+        let (idx, ra, rb, merged) = (idx.clone(), ra.clone(), rb.clone(), merged.clone());
+        std::thread::spawn(move || {
+            idx.blocking_write().replace(&[ra, rb], Some(merged));
+        })
+        .join()
+        .unwrap();
+    })));
+
+    let plan = QueryPlan::new(
+        "race_cpu".into(),
+        vec![],
+        0,
+        5000,
+        None,
+        10,
+        100,
+        None,
+        None,
+    )
+    .unwrap();
+    let res = exec.execute(plan).await;
+    parqtel_core::storage::set_between_passes(None);
+    let res = res.unwrap();
+
+    assert!(
+        fired.load(std::sync::atomic::Ordering::SeqCst),
+        "the race ran"
+    );
+    assert_eq!(
+        res.total_series_count, 2,
+        "h1 and h2, from the merged block"
+    );
+    assert_eq!(res.points_scanned, 8, "4 samples each, read once");
+}
+
+/// Three blocks (two with a series table, one without) and a buffer holding more
+/// of host `a` plus a host only the buffer knows. `host` is the only label, so a
+/// matcher on it picks series sets that overlap and are disjoint at will.
+async fn overlap_executor(max_series: usize) -> (QueryExecutor, tempfile::TempDir) {
+    let at = |ts, host, value| point(ts, host, MetricValue::Double(value));
+    q4_executor(
+        vec![
+            (
+                true,
+                vec![
+                    at(100_000_000_000, "a", 1.0),
+                    at(100_000_000_000, "b", 2.0),
+                    at(100_000_000_000, "c", 3.0),
+                ],
+            ),
+            (
+                false,
+                vec![
+                    at(200_000_000_000, "a", 4.0),
+                    at(200_000_000_000, "b", 5.0),
+                    at(200_000_000_000, "d", 6.0),
+                ],
+            ),
+            (
+                true,
+                vec![
+                    at(300_000_000_000, "a", 7.0),
+                    at(300_000_000_000, "c", 8.0),
+                    at(300_000_000_000, "d", 9.0),
+                ],
+            ),
+        ],
+        vec![
+            at(200_000_000_000, "a", 12.0),
+            at(400_000_000_000, "a", 10.0),
+            at(400_000_000_000, "e", 11.0),
+        ],
+        max_series,
+    )
+    .await
+}
+
+fn by_time(res: &QueryResult) -> BTreeMap<i64, f64> {
+    res.series
+        .iter()
+        .flat_map(|s| s.samples.iter())
+        .map(|s| (s.timestamp_ns, s.value))
+        .collect()
+}
+
+async fn run_q4(exec: &QueryExecutor, q: &str) -> QueryResult {
+    let expr = crate::parser::parse_expr(q).unwrap();
+    exec.execute_ast(&expr, 0, 500_000_000_000, Some(100_000_000_000))
+        .await
+        .unwrap()
+}
+
+/// Selectors of one metric share a read. For overlapping, disjoint and nested
+/// selectors, over indexed and unindexed blocks and the buffer, with an offset,
+/// `f(A) + g(B)` equals the two evaluated alone and added, while reading fewer
+/// rows than the two reads together.
+#[tokio::test]
+async fn overlapping_selectors_share_one_read_and_keep_their_own_answers() {
+    let (exec, _dir) = overlap_executor(1000).await;
+    let pairs = [
+        // overlap on b
+        (
+            "sum(q4_metric{host=~\"a|b\"})",
+            "sum(q4_metric{host=~\"b|c\"})",
+        ),
+        // disjoint
+        ("sum(q4_metric{host=\"a\"})", "sum(q4_metric{host=\"d\"})"),
+        // one contains the other
+        ("sum(q4_metric{host=\"a\"})", "sum(q4_metric)"),
+        // a series only the buffer holds, and a matcher no series satisfies
+        (
+            "sum(q4_metric{host=\"e\"})",
+            "sum(q4_metric{host=\"nope\"})",
+        ),
+        // not-equal and absent-label semantics
+        (
+            "sum(q4_metric{host!=\"a\"})",
+            "sum(q4_metric{nolabel=\"\"})",
+        ),
+        // an offset on one side
+        (
+            "sum(sum_over_time(q4_metric{host=~\"a|b\"}[150s] offset 100s))",
+            "sum(q4_metric{host=~\"b|c\"})",
+        ),
+    ];
+    for (left, right) in pairs {
+        let a = run_q4(&exec, left).await;
+        let b = run_q4(&exec, right).await;
+        let both = run_q4(&exec, &format!("{left} + {right}")).await;
+
+        let (ta, tb) = (by_time(&a), by_time(&b));
+        let want: BTreeMap<i64, f64> = ta
+            .iter()
+            .filter_map(|(t, x)| tb.get(t).map(|y| (*t, x + y)))
+            .collect();
+        assert_eq!(by_time(&both), want, "{left}  +  {right}");
+        assert!(
+            both.points_scanned <= a.points_scanned + b.points_scanned,
+            "{left} + {right}: {} rows together, {} + {} alone",
+            both.points_scanned,
+            a.points_scanned,
+            b.points_scanned
+        );
+    }
+
+    // The rows are read once: a query that names the same metric through three
+    // selectors reads what the broadest one reads on its own.
+    let broad = run_q4(&exec, "sum(q4_metric)").await;
+    let three = run_q4(
+        &exec,
+        "sum(q4_metric) + sum(q4_metric{host=\"a\"}) + sum(q4_metric{host=~\"b|c\"})",
+    )
+    .await;
+    assert_eq!(three.points_scanned, broad.points_scanned, "rows read");
+    assert_eq!(
+        three.scanned_blocks, broad.scanned_blocks,
+        "each block is opened once, not once per selector"
+    );
+    assert!(broad.scanned_blocks >= 3, "the fixture has three blocks");
+    assert_eq!(three.total_series_count, broad.total_series_count);
+    assert_eq!(three.volume_summary, broad.volume_summary, "volume");
+}
+
+/// Every selector keeps its own `query.max_series` smallest series; the union is
+/// shared. The answer must equal each selector evaluated alone under the cap.
+#[tokio::test]
+async fn each_overlapping_selector_keeps_its_own_cap() {
+    let (exec, _dir) = overlap_executor(2).await;
+    for (left, right) in [
+        ("count(q4_metric)", "count(q4_metric{host=~\"b|c|d\"})"),
+        ("count(q4_metric{host=~\"a|b\"})", "count(q4_metric)"),
+        (
+            "count(q4_metric{host=~\"c|d|e\"})",
+            "count(q4_metric{host=~\"a|b|c\"})",
+        ),
+    ] {
+        let a = run_q4(&exec, left).await;
+        let b = run_q4(&exec, right).await;
+        let both = run_q4(&exec, &format!("{left} + {right}")).await;
+        let (ta, tb) = (by_time(&a), by_time(&b));
+        let want: BTreeMap<i64, f64> = ta
+            .iter()
+            .filter_map(|(t, x)| tb.get(t).map(|y| (*t, x + y)))
+            .collect();
+        assert_eq!(by_time(&both), want, "{left}  +  {right}");
+    }
+}
+
+/// The raw-sample budget counts the rows read once. Whatever budget one broad
+/// selector needs is enough for it plus selectors it contains, and one fewer fails
+/// with the configured error.
+#[tokio::test]
+async fn nested_selectors_fit_the_budget_of_the_broadest() {
+    let run = |q: &'static str, budget: usize| async move {
+        let (exec, _dir) = overlap_executor(1000).await;
+        let exec = exec.with_max_raw_samples(budget);
+        let expr = crate::parser::parse_expr(q).unwrap();
+        exec.execute_ast(&expr, 0, 500_000_000_000, Some(100_000_000_000))
+            .await
+    };
+    let mut needed = None;
+    for budget in 1..64usize {
+        if run("sum(q4_metric)", budget).await.is_ok() {
+            needed = Some(budget);
+            break;
+        }
+    }
+    let needed = needed.expect("some budget fits one read of the metric");
+    let nested = "sum(q4_metric) + sum(q4_metric{host=\"a\"}) + sum(q4_metric{host=~\"b|c\"})";
+    assert!(
+        run(nested, needed).await.is_ok(),
+        "three selectors fit the budget one read of the metric needs ({needed})"
+    );
+    let err = run(nested, needed - 1).await.unwrap_err().to_string();
+    assert!(err.contains("query.max_raw_samples"), "{err}");
 }

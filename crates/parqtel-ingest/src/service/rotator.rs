@@ -1,7 +1,7 @@
 //! Sharded metric writer: concurrent ingest into per-shard writers, merged into
 //! one block per flush.
 
-use super::common::{record_block_written, shard_for, unix_millis};
+use super::common::{record_block_written, shard_for, unix_millis, INDEX_DURABILITY_TIMEOUT};
 use super::flush::{run_flush_job, FlushJob, FlushOrder};
 use crate::writer::{BlockMetadata, BlockWriter};
 use parqtel_core::storage::PendingIndex;
@@ -57,6 +57,14 @@ pub struct BlockRotator {
     pub(super) flush_tx: std::sync::Mutex<Option<mpsc::Sender<FlushJob>>>,
     /// Handle to the worker, awaited on shutdown so nothing is left in flight.
     pub(super) worker: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Capacity for flush jobs that are sealed, encoding, or awaiting a receipt.
+    ///
+    /// One bound, taken **before** a shard is swapped and released only once the
+    /// job's index receipt lands. Counting the seal, the encode and the receipt
+    /// against the same limit is what keeps held rows bounded: bounding the queue
+    /// and the encodes separately allowed `max_inflight_flushes` queued on top of
+    /// `max_inflight_flushes` encoding, and the inline fallback escaped both.
+    pub(super) flush_permits: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// Buffer to drain once a flush is **durable**.
     ///
     /// The rotator owns this rather than the service because with a background
@@ -116,6 +124,7 @@ impl BlockRotator {
             flush_lock: tokio::sync::Mutex::new(()),
             flush_tx: std::sync::Mutex::new(None),
             worker: std::sync::Mutex::new(None),
+            flush_permits: std::sync::Mutex::new(None),
             buffer: std::sync::Mutex::new(None),
             buffered: AtomicUsize::new(0),
             max_duration_ms: config.block_duration_secs.saturating_mul(1000),
@@ -194,12 +203,15 @@ impl BlockRotator {
         // Shared with the workers so a *completed* background flush is what
         // resets the rotation clock; the field cannot be reassigned via `&self`.
         let last_flush = Arc::clone(&self.last_flush_unix_ms);
-        let permits = Arc::new(tokio::sync::Semaphore::new(max_in_flight));
+        // The limit is published here rather than kept inside the worker: the
+        // flush path reserves capacity before it swaps a shard, and the job
+        // carries its permit until the receipt lands.
+        *self.flush_permits.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::new(tokio::sync::Semaphore::new(max_in_flight)));
 
         let handle = tokio::spawn(async move {
-            // One task **per job**, bounded by the semaphore, rather than a
-            // sequential loop: a single loop would encode one block at a time,
-            // which is exactly the serialisation the worker exists to remove.
+            // One task **per job**. The job's own permit bounds how many run, so a
+            // single loop would only add serialisation.
             let mut inflight = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
@@ -214,29 +226,22 @@ impl BlockRotator {
                         let wal = wal.clone();
                         let metadata_tx = metadata_tx.clone();
                         let buffer = buffer.clone();
-                        let permits = Arc::clone(&permits);
                         let last_flush = Arc::clone(&last_flush);
                         inflight.spawn(async move {
-                            // Bound the encodes themselves; the channel bound
-                            // only limits how many are queued.
-                            if let Ok(_permit) =
-                                Arc::clone(&permits).acquire_owned().await
+                            let rows = job.row_count;
+                            if let Err(e) =
+                                run_flush_job(job, &metadata_tx, wal.as_ref(), &buffer).await
                             {
-                                let rows = job.row_count;
-                                if let Err(e) =
-                                    run_flush_job(job, &metadata_tx, wal.as_ref(), &buffer).await
-                                {
-                                    // The rows are still in the WAL, so an
-                                    // encode failure is recoverable rather than
-                                    // data loss. Log loudly and keep going.
-                                    tracing::error!(
-                                        signal = "metrics",
-                                        rows,
-                                        "background flush failed: {e}"
-                                    );
-                                }
-                                last_flush.store(unix_millis(), Ordering::Relaxed);
+                                // The rows are still in the WAL, so an encode
+                                // failure is recoverable rather than data loss.
+                                // Log loudly and keep going.
+                                tracing::error!(
+                                    signal = "metrics",
+                                    rows,
+                                    "background flush failed: {e}"
+                                );
                             }
+                            last_flush.store(unix_millis(), Ordering::Relaxed);
                         });
                     }
                 }
@@ -275,6 +280,19 @@ impl BlockRotator {
             Some(w) => w.lock().await.size_bytes(),
             None => 0,
         }
+    }
+
+    /// As [`Self::publish`], returning the receipt the index task answers after
+    /// it added the block.
+    fn publish_tracked(
+        &self,
+        meta: BlockMetadata,
+        contention: Option<&ContentionMetrics>,
+    ) -> tokio::sync::oneshot::Receiver<parqtel_core::storage::IndexReceipt> {
+        record_block_written(&meta, contention, SignalType::Metrics);
+        let (pending, receipt) = PendingIndex::tracked(meta);
+        let _ = self.metadata_tx.send(pending);
+        receipt
     }
 
     pub(super) fn publish(&self, meta: BlockMetadata, contention: Option<&ContentionMetrics>) {
@@ -375,27 +393,53 @@ impl BlockRotator {
             if let (Some(wal), Some(record)) = (&self.wal, &wal_record) {
                 wal.lock().await.append_encoded(record)?;
             }
-            let epoch = shard.epoch();
+            // Each chunk of the request is tagged with the epoch the writer
+            // will hold it in, so a block closed below owns exactly its chunks.
+            // The buffer is fed before the writer: a block is published only
+            // after its rows are already visible here.
+            let first_epoch = shard.epoch();
             if let (Some(buffer), Some(points)) = (&buffer, &buffered) {
-                buffer
-                    .push_metrics_tagged(&metric.name, points, idx as u16, epoch)
-                    .await;
+                let mut at = 0;
+                for (len, epoch) in shard.split_plan(points.len()) {
+                    buffer
+                        .push_metrics_tagged(&metric.name, &points[at..at + len], idx as u16, epoch)
+                        .await;
+                    at += len;
+                }
             }
             // A single shard may be near its own capacity; let the writer
             // close a block rather than reject the points.
-            for meta in shard.push(metric)? {
+            let mut retire = Vec::new();
+            for (n, meta) in shard.push(metric)?.into_iter().enumerate() {
                 closed += meta.row_count;
                 flushed = true;
-                self.publish(meta, contention.as_deref());
-            }
-            if closed > 0 {
-                // The writer closed blocks by itself, so everything it held up
-                // to its previous epoch is durable.
-                if let Some(buffer) = &buffer {
-                    let mut sealed = vec![0u64; self.shards.len()];
-                    sealed[idx] = shard.epoch().saturating_sub(1);
-                    buffer.drop_sealed_metrics(&sealed).await;
+                match &buffer {
+                    // The rows leave the buffer once the index holds the block,
+                    // or a query between the two would see neither.
+                    Some(_) => {
+                        let receipt = self.publish_tracked(meta, contention.as_deref());
+                        retire.push((first_epoch + n as u64, receipt));
+                    }
+                    None => self.publish(meta, contention.as_deref()),
                 }
+            }
+            if let (Some(buffer), false) = (buffer.clone(), retire.is_empty()) {
+                // In block order: answering a later block first must not retire
+                // an earlier block's rows before the index holds it.
+                tokio::spawn(async move {
+                    for (epoch, receipt) in retire {
+                        // Any answer means the index added the block. A timeout
+                        // or a dropped receipt says nothing, so those rows stay
+                        // visible: a later flush of this shard retires them.
+                        if let Ok(Ok(_)) =
+                            tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, receipt).await
+                        {
+                            // Only this block's epoch: an earlier epoch may be a
+                            // background flush that is still encoding.
+                            buffer.drop_epoch_metrics(idx as u16, epoch).await;
+                        }
+                    }
+                });
             }
             // Adjust the counter while still holding the shard lock: a flush
             // subtracts a shard's rows and swaps the writer under the same
@@ -466,6 +510,23 @@ impl BlockRotator {
 
     /// Flush body, with the flush lock already held.
     async fn flush_locked(&self, contention: Option<Arc<ContentionMetrics>>) -> Result<()> {
+        // Capacity is reserved here, before a single shard is swapped: a count
+        // that is only checked after the rows have left the writers would let the
+        // sealed jobs pile up unbounded. Waiting is the backpressure — the caller
+        // has not been acknowledged yet, because its rows are only logged after
+        // this returns.
+        // Cloned out of the mutex first: the guard is not `Send`, and awaiting
+        // while it is alive would make this future unspawnable.
+        let permits = self
+            .flush_permits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let permit = match permits {
+            // A closed semaphore is unreachable: this rotator owns it for life.
+            Some(permits) => permits.acquire_owned().await.ok(),
+            None => None,
+        };
         let mut writers = Vec::with_capacity(self.shards.len());
         let mut sealed = vec![0u64; self.shards.len()];
         let mut row_count = 0usize;
@@ -532,6 +593,7 @@ impl BlockRotator {
             covered,
             row_count,
             contention,
+            permit,
         };
 
         // Clone the sender out and drop the guard before any await: holding a
@@ -551,16 +613,13 @@ impl BlockRotator {
             return run_flush_job(job, &self.metadata_tx, self.wal.as_ref(), &buffer).await;
         };
 
-        match tx.try_send(job) {
-            // Queued: the caller is acknowledged now. The rows are already in the
-            // WAL, so nothing is lost if this process dies before the encode
-            // lands.
+        // This job holds a permit, so at most `max_inflight_flushes - 1` others
+        // exist and a channel of that capacity always has room. Waiting is still
+        // the right shape: it cannot spin, and it keeps the queue a queue rather
+        // than a second, larger bound.
+        match tx.send(job).await {
             Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(job)) => {
-                tracing::warn!("flush queue full; encoding inline (backpressure)");
-                run_flush_job(job, &self.metadata_tx, self.wal.as_ref(), &buffer).await
-            }
-            Err(mpsc::error::TrySendError::Closed(job)) => {
+            Err(mpsc::error::SendError(job)) => {
                 // Worker gone (shutdown). Encode inline rather than drop.
                 tracing::warn!("flush worker is gone; encoding inline");
                 run_flush_job(job, &self.metadata_tx, self.wal.as_ref(), &buffer).await

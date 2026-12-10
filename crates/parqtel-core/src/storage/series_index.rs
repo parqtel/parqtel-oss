@@ -430,6 +430,25 @@ impl SeriesTable {
         self.label_ids.get(start..end)
     }
 
+    /// Distinct values of label `name` across every series, as a scan reports
+    /// them (resource `service.name` merged in). `None` when the table is
+    /// malformed, so a caller never mistakes a bad table for "no values".
+    pub fn distinct_label_values(&self, name: &str) -> Option<std::collections::BTreeSet<String>> {
+        let mut values = std::collections::BTreeSet::new();
+        let Some(name_id) = self.string_id(name) else {
+            // No series carries the label (the name was never interned).
+            return Some(values);
+        };
+        for series in 0..self.series_count() {
+            for pair in self.label_ids(series)?.as_chunks::<2>().0 {
+                if pair[0] == name_id {
+                    values.insert(self.string(pair[1])?.to_string());
+                }
+            }
+        }
+        Some(values)
+    }
+
     /// Total label pairs across all series.
     pub fn label_pair_count(&self) -> usize {
         self.label_ids.len() / 2

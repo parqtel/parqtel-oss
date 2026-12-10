@@ -51,6 +51,7 @@ fn filtered_scan_block(dir: &std::path::Path, rows: usize) -> BlockMetadata {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     }
 }
 
@@ -68,6 +69,7 @@ async fn test_scanner_missing_file() {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     };
     let results = Scanner::scan(vec![b1], "m1".into(), 0, 300, None)
         .await
@@ -188,6 +190,7 @@ async fn test_scanner_reads_real_metrics() {
         label_values: Default::default(),
         signal_type: SignalType::Metrics,
         wal_range: None,
+        services: None,
     };
     let points = Scanner::scan(vec![meta], "cpu".into(), 0, 3000, None)
         .await

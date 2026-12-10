@@ -71,46 +71,40 @@ pub async fn stats(State(state): State<AppState>, Query(params): Query<StatsPara
         state.inner.query_executor.memory_buffer().stats().await;
     let dataset = match params.dataset.as_deref() {
         Some(dataset) => {
-            let index = state.inner.index.read().await;
-            let blocks: Vec<_> = index
-                .blocks
-                .iter()
-                .filter(|block| {
-                    block
-                        .label_values
-                        .get("service.name")
-                        .is_some_and(|values| values.contains(dataset))
-                })
-                .collect();
-            let rows: usize = blocks.iter().map(|block| block.row_count).sum();
-            let bytes: u64 = blocks.iter().map(|block| block.size_bytes).sum();
-            let mut metrics = std::collections::BTreeSet::new();
-            for block in &blocks {
-                metrics.extend(block.metric_names.iter().cloned());
-            }
-            let newest = blocks
-                .iter()
-                .map(|block| block.end_timestamp_ns)
-                .max()
-                .unwrap_or(0);
-            let lag_secs = if newest == 0 {
-                0
-            } else {
-                ((chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) - newest) / 1_000_000_000)
-                    .max(0)
-            };
+            let result = state.inner.index.read().await.dataset_stats(dataset);
             let sidecar_bytes = std::fs::metadata(cfg.storage.data_dir.join("index.json"))
                 .map(|metadata| metadata.len())
                 .unwrap_or(0);
-            Some(serde_json::json!({
-                "name": dataset,
-                "blocks": blocks.len(),
-                "rows": rows,
-                "bytes": bytes,
-                "metrics": metrics.len(),
-                "sidecar_bytes_global": sidecar_bytes,
-                "compaction_lag_secs": lag_secs,
-            }))
+            Some(match result {
+                Ok(stats) => {
+                    let lag_secs = if stats.newest_timestamp_ns == 0 {
+                        0
+                    } else {
+                        ((chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+                            - stats.newest_timestamp_ns)
+                            / 1_000_000_000)
+                            .max(0)
+                    };
+                    serde_json::json!({
+                        "name": dataset,
+                        "available": true,
+                        "blocks": stats.blocks,
+                        "rows": stats.rows,
+                        "bytes": stats.bytes,
+                        "metrics": stats.metrics.len(),
+                        "sidecar_bytes_global": sidecar_bytes,
+                        "compaction_lag_secs": lag_secs,
+                    })
+                }
+                // Some blocks do not say which services they hold, so any count
+                // would be low. Report that, not a number.
+                Err(unknown_blocks) => serde_json::json!({
+                    "name": dataset,
+                    "available": false,
+                    "unknown_blocks": unknown_blocks,
+                    "sidecar_bytes_global": sidecar_bytes,
+                }),
+            })
         }
         None => None,
     };
@@ -153,6 +147,7 @@ pub async fn stats(State(state): State<AppState>, Query(params): Query<StatsPara
                     "max_series": cfg.query.max_series,
                     "max_samples_per_series": cfg.query.max_samples_per_series,
                     "max_raw_samples": cfg.query.max_raw_samples,
+                    "max_pipeline_rows": cfg.query.max_pipeline_rows,
                     "timeout_secs": cfg.query.timeout_secs,
                     "footer_cache_bytes": cfg.query.footer_cache_bytes,
                 },

@@ -260,13 +260,21 @@ fn map_error(e: parqtel_core::Error) -> Response {
         parqtel_core::Error::Validation(_) | parqtel_core::Error::InvalidOtlp(_) => {
             StatusCode::BAD_REQUEST
         }
+        parqtel_core::Error::Overloaded(_) => StatusCode::TOO_MANY_REQUESTS,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (
+    let mut response = (
         status,
         Json(json!({"status": "error", "error": e.to_string()})),
     )
-        .into_response()
+        .into_response();
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("1"),
+        );
+    }
+    response
 }
 
 /// OTLP content negotiation for `/v1/metrics`: protobuf when the request is
@@ -483,6 +491,22 @@ pub(crate) fn parse_generic_json(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn overload_maps_to_429_with_retry_after() {
+        let response = map_error(parqtel_core::Error::Overloaded("full".into()));
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .unwrap(),
+            "1"
+        );
+        let bad = map_error(parqtel_core::Error::Validation("bad".into()));
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        assert!(bad.headers().get(axum::http::header::RETRY_AFTER).is_none());
+    }
 
     #[test]
     fn timestamp_units_are_detected() {

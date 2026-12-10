@@ -807,6 +807,7 @@ mod tests {
             label_values: Default::default(),
             signal_type: SignalType::Metrics,
             wal_range: None,
+            services: None,
         };
         let before = parqtel_core::Scanner::scan_metrics_snapshot();
         parqtel_core::Scanner::scan(

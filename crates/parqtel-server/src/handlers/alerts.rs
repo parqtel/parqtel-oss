@@ -2,7 +2,7 @@ use crate::auth::Actor;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     Extension, Json,
 };
 use serde::Serialize;
@@ -59,6 +59,33 @@ pub async fn get_alert(State(state): State<AppState>, Path(id): Path<String>) ->
     }
 }
 
+fn not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({"error": "alert not found"})),
+    )
+        .into_response()
+}
+
+fn invalid_transition() -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({"error": "invalid state transition"})),
+    )
+        .into_response()
+}
+
+/// The change could not be made durable, so it was not made: reporting success
+/// would promise an operator something a restart would undo.
+fn store_failure(error: parqtel_alert::StoreError) -> Response {
+    tracing::error!(%error, "alert change not persisted");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({"error": "alert change could not be saved"})),
+    )
+        .into_response()
+}
+
 /// POST /api/v1/alerts/:id/acknowledge
 pub async fn acknowledge_alert(
     State(state): State<AppState>,
@@ -72,43 +99,47 @@ pub async fn acknowledge_alert(
         )
             .into_response();
     };
-    let Some(mut instance) = state.inner.alert_store.get_by_id(ulid).await else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "alert not found"})),
-        )
-            .into_response();
-    };
     let by = body
         .get("by")
         .and_then(|v| v.as_str())
         .unwrap_or("anonymous")
         .to_string();
-    if let Some((new_state, transition)) = AlertStateMachine::transition(
-        instance.state,
-        TransitionEvent::Acknowledged { by: by.clone() },
-    ) {
-        instance.state = new_state;
-        instance.acknowledged_by = Some(by.clone());
-        instance.updated_at = chrono::Utc::now();
-        instance.transition_log.push(transition);
-        state.inner.alert_store.save(&instance).await;
-        if let Some(dispatcher) = state.inner.alert_dispatcher.as_ref() {
-            dispatcher.sync_alert_state(&instance, false).await;
+    // The transition is applied to the alert as it is now, not to a copy read
+    // earlier, so a change the evaluator made in between is not overwritten.
+    let outcome = state
+        .inner
+        .alert_store
+        .update(ulid, |instance| {
+            let (new_state, transition) = AlertStateMachine::transition(
+                instance.state,
+                TransitionEvent::Acknowledged { by: by.clone() },
+            )
+            .ok_or(())?;
+            instance.state = new_state;
+            instance.acknowledged_by = Some(by.clone());
+            instance.updated_at = chrono::Utc::now();
+            instance.transition_log.push(transition);
+            Ok::<_, ()>(())
+        })
+        .await;
+    match outcome {
+        Err(e) => store_failure(e),
+        Ok(parqtel_alert::Update::NotFound) => not_found(),
+        Ok(parqtel_alert::Update::Rejected(())) => {
+            tracing::debug!(alert_id = %ulid.to_string(), "alert acknowledge: invalid state transition");
+            invalid_transition()
         }
-        tracing::info!(
-            alert_id = %ulid.to_string(),
-            acknowledged_by = %by,
-            "alert acknowledged"
-        );
-        ok_json(instance).into_response()
-    } else {
-        tracing::debug!(alert_id = %ulid.to_string(), "alert acknowledge: invalid state transition");
-        (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"error": "invalid state transition"})),
-        )
-            .into_response()
+        Ok(parqtel_alert::Update::Applied { instance, .. }) => {
+            if let Some(dispatcher) = state.inner.alert_dispatcher.as_ref() {
+                dispatcher.sync_alert_state(&instance, false).await;
+            }
+            tracing::info!(
+                alert_id = %ulid.to_string(),
+                acknowledged_by = %by,
+                "alert acknowledged"
+            );
+            ok_json(instance).into_response()
+        }
     }
 }
 
@@ -124,31 +155,30 @@ pub async fn resolve_alert(
         )
             .into_response();
     };
-    let Some(mut instance) = state.inner.alert_store.get_by_id(ulid).await else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "alert not found"})),
-        )
-            .into_response();
-    };
-    if let Some((new_state, transition)) =
-        AlertStateMachine::transition(instance.state, TransitionEvent::ConditionCleared)
-    {
-        instance.state = new_state;
-        instance.resolved_at = Some(chrono::Utc::now());
-        instance.updated_at = chrono::Utc::now();
-        instance.transition_log.push(transition);
-        state.inner.alert_store.save(&instance).await;
-        if let Some(dispatcher) = state.inner.alert_dispatcher.as_ref() {
-            dispatcher.sync_alert_state(&instance, true).await;
+    let outcome = state
+        .inner
+        .alert_store
+        .update(ulid, |instance| {
+            let (new_state, transition) =
+                AlertStateMachine::transition(instance.state, TransitionEvent::ConditionCleared)
+                    .ok_or(())?;
+            instance.state = new_state;
+            instance.resolved_at = Some(chrono::Utc::now());
+            instance.updated_at = chrono::Utc::now();
+            instance.transition_log.push(transition);
+            Ok::<_, ()>(())
+        })
+        .await;
+    match outcome {
+        Err(e) => store_failure(e),
+        Ok(parqtel_alert::Update::NotFound) => not_found(),
+        Ok(parqtel_alert::Update::Rejected(())) => invalid_transition(),
+        Ok(parqtel_alert::Update::Applied { instance, .. }) => {
+            if let Some(dispatcher) = state.inner.alert_dispatcher.as_ref() {
+                dispatcher.sync_alert_state(&instance, true).await;
+            }
+            ok_json(instance).into_response()
         }
-        ok_json(instance).into_response()
-    } else {
-        (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"error": "invalid state transition"})),
-        )
-            .into_response()
     }
 }
 
@@ -165,39 +195,42 @@ pub async fn mark_alert_noise(
         )
             .into_response();
     };
-    let Some(mut instance) = state.inner.alert_store.get_by_id(ulid).await else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "alert not found"})),
-        )
-            .into_response();
-    };
-    let Some((new_state, transition)) =
-        AlertStateMachine::transition(instance.state, TransitionEvent::MarkedNoise)
-    else {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"error": "invalid state transition"})),
-        )
-            .into_response();
-    };
-    instance.state = new_state;
-    instance.noise_score = 1.0;
-    instance.updated_at = chrono::Utc::now();
-    instance.transition_log.push(transition);
-    state.inner.alert_store.save(&instance).await;
-    if let Some(dispatcher) = state.inner.alert_dispatcher.as_ref() {
-        dispatcher.sync_alert_state(&instance, false).await;
-        dispatcher.metrics().inc_suppressed_noise();
+    let outcome = state
+        .inner
+        .alert_store
+        .update(ulid, |instance| {
+            let (new_state, transition) =
+                AlertStateMachine::transition(instance.state, TransitionEvent::MarkedNoise)
+                    .ok_or(())?;
+            instance.state = new_state;
+            instance.noise_score = 1.0;
+            instance.updated_at = chrono::Utc::now();
+            instance.transition_log.push(transition);
+            Ok::<_, ()>(new_state)
+        })
+        .await;
+    match outcome {
+        Err(e) => store_failure(e),
+        Ok(parqtel_alert::Update::NotFound) => not_found(),
+        Ok(parqtel_alert::Update::Rejected(())) => invalid_transition(),
+        Ok(parqtel_alert::Update::Applied {
+            instance,
+            value: new_state,
+        }) => {
+            if let Some(dispatcher) = state.inner.alert_dispatcher.as_ref() {
+                dispatcher.sync_alert_state(&instance, false).await;
+                dispatcher.metrics().inc_suppressed_noise();
+            }
+            state.inner.audit.record(
+                actor_name(&actor),
+                "alerts.noise",
+                &ulid.to_string(),
+                None,
+                Some(serde_json::json!({"state": new_state})),
+            );
+            ok_json(instance).into_response()
+        }
     }
-    state.inner.audit.record(
-        actor_name(&actor),
-        "alerts.noise",
-        &ulid.to_string(),
-        None,
-        Some(serde_json::json!({"state": new_state})),
-    );
-    ok_json(instance).into_response()
 }
 
 /// POST /api/v1/alerts/:id/signal — undo a noise flag and restore firing.
@@ -213,38 +246,41 @@ pub async fn mark_alert_signal(
         )
             .into_response();
     };
-    let Some(mut instance) = state.inner.alert_store.get_by_id(ulid).await else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "alert not found"})),
-        )
-            .into_response();
-    };
-    let Some((new_state, transition)) =
-        AlertStateMachine::transition(instance.state, TransitionEvent::NoiseScoreDropped)
-    else {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"error": "invalid state transition"})),
-        )
-            .into_response();
-    };
-    instance.state = new_state;
-    instance.noise_score = 0.0;
-    instance.updated_at = chrono::Utc::now();
-    instance.transition_log.push(transition);
-    state.inner.alert_store.save(&instance).await;
-    if let Some(dispatcher) = state.inner.alert_dispatcher.as_ref() {
-        dispatcher.sync_alert_state(&instance, false).await;
+    let outcome = state
+        .inner
+        .alert_store
+        .update(ulid, |instance| {
+            let (new_state, transition) =
+                AlertStateMachine::transition(instance.state, TransitionEvent::NoiseScoreDropped)
+                    .ok_or(())?;
+            instance.state = new_state;
+            instance.noise_score = 0.0;
+            instance.updated_at = chrono::Utc::now();
+            instance.transition_log.push(transition);
+            Ok::<_, ()>(new_state)
+        })
+        .await;
+    match outcome {
+        Err(e) => store_failure(e),
+        Ok(parqtel_alert::Update::NotFound) => not_found(),
+        Ok(parqtel_alert::Update::Rejected(())) => invalid_transition(),
+        Ok(parqtel_alert::Update::Applied {
+            instance,
+            value: new_state,
+        }) => {
+            if let Some(dispatcher) = state.inner.alert_dispatcher.as_ref() {
+                dispatcher.sync_alert_state(&instance, false).await;
+            }
+            state.inner.audit.record(
+                actor_name(&actor),
+                "alerts.signal",
+                &ulid.to_string(),
+                None,
+                Some(serde_json::json!({"state": new_state})),
+            );
+            ok_json(instance).into_response()
+        }
     }
-    state.inner.audit.record(
-        actor_name(&actor),
-        "alerts.signal",
-        &ulid.to_string(),
-        None,
-        Some(serde_json::json!({"state": new_state})),
-    );
-    ok_json(instance).into_response()
 }
 
 /// GET /api/v1/rules
@@ -692,7 +728,8 @@ mod tests {
 
                 rca: None,
             })
-            .await;
+            .await
+            .unwrap();
 
         let resp = test_route(
             State(state.clone()),
@@ -1015,7 +1052,7 @@ mod alert_evidence_api_tests {
         let state = AppState::default_for_tests_with_config(Config::default()).await;
         let alert = sample_alert(parqtel_alert::AlertState::Firing);
         let id = alert.id;
-        state.inner.alert_store.save(&alert).await;
+        state.inner.alert_store.save(&alert).await.unwrap();
 
         let response = mark_alert_noise(State(state.clone()), Path(id.to_string()), None)
             .await
@@ -1034,12 +1071,117 @@ mod alert_evidence_api_tests {
         assert_eq!(saved.noise_score, 0.0);
     }
 
+    /// The evaluator writes while the ACK handler is in flight. Both futures are
+    /// polled on one thread, so the evaluator runs at the first point the
+    /// handler gives up control. The handler applies the ACK to the alert under
+    /// the store's lock with no such point, so the evaluator's value and the
+    /// ACK are both present afterwards. A handler that read a copy, awaited and
+    /// saved it back would restore the old value.
+    #[tokio::test]
+    async fn an_ack_keeps_a_value_the_evaluator_writes_meanwhile() {
+        let state = AppState::default_for_tests_with_config(Config::default()).await;
+        let alert = sample_alert(parqtel_alert::AlertState::Firing);
+        let (id, fingerprint) = (alert.id, alert.fingerprint);
+        state.inner.alert_store.save(&alert).await.unwrap();
+
+        let ack = acknowledge_alert(
+            State(state.clone()),
+            Path(id.to_string()),
+            Json(serde_json::json!({"by": "ops"})),
+        );
+        let evaluate = state.inner.alert_store.apply(fingerprint, |existing| {
+            let mut next = existing.unwrap().clone();
+            next.value = Some(42.0);
+            (Some(next), ())
+        });
+        let (response, ()) = tokio::join!(ack, evaluate);
+        assert_eq!(response.into_response().status(), StatusCode::OK);
+
+        let saved = state.inner.alert_store.get_by_id(id).await.unwrap();
+        assert_eq!(saved.state, parqtel_alert::AlertState::Acknowledged);
+        assert_eq!(saved.acknowledged_by.as_deref(), Some("ops"));
+        assert_eq!(saved.value, Some(42.0), "the evaluator's value was lost");
+    }
+
+    /// An evaluator step that runs after the ACK sees it and keeps it.
+    #[tokio::test]
+    async fn an_evaluator_step_after_an_ack_keeps_the_ack() {
+        let state = AppState::default_for_tests_with_config(Config::default()).await;
+        let alert = sample_alert(parqtel_alert::AlertState::Firing);
+        let (id, fingerprint) = (alert.id, alert.fingerprint);
+        state.inner.alert_store.save(&alert).await.unwrap();
+        let response = acknowledge_alert(
+            State(state.clone()),
+            Path(id.to_string()),
+            Json(serde_json::json!({"by": "ops"})),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        state
+            .inner
+            .alert_store
+            .apply(fingerprint, |existing| {
+                let seen = existing.unwrap();
+                assert_eq!(seen.state, parqtel_alert::AlertState::Acknowledged);
+                let mut next = seen.clone();
+                next.value = Some(43.0);
+                (Some(next), ())
+            })
+            .await;
+        let saved = state.inner.alert_store.get_by_id(id).await.unwrap();
+        assert_eq!(saved.acknowledged_by.as_deref(), Some("ops"));
+        assert_eq!(saved.value, Some(43.0));
+    }
+
+    /// An ACK is reported as done only once the file holds it. With the write
+    /// failing, the operator gets an error and the alert stays unacknowledged,
+    /// so a restart cannot undo something the API said happened.
+    #[tokio::test]
+    async fn an_ack_that_cannot_be_saved_is_not_acknowledged() {
+        let state = AppState::default_for_tests_with_config(Config::default()).await;
+        let alert = sample_alert(parqtel_alert::AlertState::Firing);
+        let id = alert.id;
+        state.inner.alert_store.save(&alert).await.unwrap();
+
+        let blocker = state.inner.config.storage.data_dir.join("alerts.json.tmp");
+        std::fs::create_dir_all(&blocker).unwrap();
+        let response = acknowledge_alert(
+            State(state.clone()),
+            Path(id.to_string()),
+            Json(serde_json::json!({"by": "ops"})),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let saved = state.inner.alert_store.get_by_id(id).await.unwrap();
+        assert_eq!(saved.state, parqtel_alert::AlertState::Firing);
+        assert!(saved.acknowledged_by.is_none());
+
+        std::fs::remove_dir_all(&blocker).unwrap();
+        let response = acknowledge_alert(
+            State(state.clone()),
+            Path(id.to_string()),
+            Json(serde_json::json!({"by": "ops"})),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let on_disk =
+            std::fs::read_to_string(state.inner.config.storage.data_dir.join("alerts.json"))
+                .unwrap();
+        assert!(
+            on_disk.contains("\"acknowledged\""),
+            "the file holds the ACK"
+        );
+    }
+
     #[tokio::test]
     async fn evidence_json_and_svg_are_served() {
         let state = AppState::default_for_tests_with_config(Config::default()).await;
         let alert = sample_alert(parqtel_alert::AlertState::Firing);
         let id = alert.id;
-        state.inner.alert_store.save(&alert).await;
+        state.inner.alert_store.save(&alert).await.unwrap();
 
         let response = get_alert_evidence(State(state.clone()), Path(id.to_string()))
             .await

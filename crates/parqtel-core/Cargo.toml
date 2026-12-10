@@ -31,5 +31,10 @@ zstd = { workspace = true }
 object_store = { workspace = true }
 regex = { workspace = true }
 
+[features]
+# Seams that let another crate's tests change files between a scan's passes.
+# Never enabled in a release build.
+test-hooks = []
+
 [lints]
 workspace = true

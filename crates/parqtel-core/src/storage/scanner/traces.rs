@@ -15,6 +15,15 @@ use parquet::arrow::arrow_reader::{
 };
 use parquet::file::metadata::PageIndexPolicy;
 
+/// What phase one of a trace block scan found: the open block and the file rows
+/// (timestamp, row) inside the window.
+struct TracePhaseOne {
+    file: std::fs::File,
+    metadata: std::sync::Arc<parquet::file::metadata::ParquetMetaData>,
+    options: ArrowReaderOptions,
+    selected: Vec<(i64, u64)>,
+}
+
 /// Coalesces sorted file-row indices into ascending, non-overlapping ranges.
 fn row_ranges(rows: &[(i64, u64)]) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = Vec::new();
@@ -102,18 +111,26 @@ impl Scanner {
         Ok(all_spans)
     }
 
-    fn scan_trace_block(
+    /// Phase one of a block scan: finds the file rows whose start time is in the
+    /// window (and whose trace id matches, when given), reading only those two
+    /// columns.
+    ///
+    /// `stop_at` ends the pass once that many rows were taken, in file order. A
+    /// caller that must judge every candidate, or needs the newest rows, passes
+    /// `None`: stopping early would cap candidates before they are tested.
+    /// `None` back means the block is missing or holds nothing in range.
+    fn trace_phase_one(
         meta: &BlockMetadata,
         start_ns: i64,
         end_ns: i64,
-        limit: usize,
+        stop_at: Option<usize>,
         trace_id_filter: Option<[u8; 16]>,
-    ) -> Result<Vec<Span>> {
+    ) -> Result<Option<TracePhaseOne>> {
         let file = match crate::storage::block_store::open(&meta.path) {
             Ok(f) => f,
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 tracing::warn!("Trace block file not found, skipping: {:?}", meta.path);
-                return Ok(Vec::new());
+                return Ok(None);
             }
             Err(e) => return Err(e),
         };
@@ -129,7 +146,7 @@ impl Scanner {
 
         // Row groups and pages that can hold a row in the window.
         let groups = match row_groups_in_range(&metadata, "start_time_ns", start_ns, end_ns) {
-            Some(groups) if groups.is_empty() => return Ok(Vec::new()),
+            Some(groups) if groups.is_empty() => return Ok(None),
             Some(groups) => Some(groups),
             None => None,
         };
@@ -137,7 +154,7 @@ impl Scanner {
             page_ranges_in_time(&metadata, "start_time_ns", start_ns, end_ns, groups)
         });
         if matches!(&page_ranges, Some(ranges) if ranges.is_empty()) {
-            return Ok(Vec::new());
+            return Ok(None);
         }
 
         // File-row ranges the reader will yield, used to turn a batch row back
@@ -244,17 +261,47 @@ impl Scanner {
                     }
                 }
                 selected.push((start_time_ns, file_row));
-                if trace_id_filter.is_none() && selected.len() >= limit {
+                if stop_at.is_some_and(|n| selected.len() >= n) {
                     break;
                 }
             }
-            if trace_id_filter.is_none() && selected.len() >= limit {
+            if stop_at.is_some_and(|n| selected.len() >= n) {
                 break;
             }
         }
         if selected.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
+        Ok(Some(TracePhaseOne {
+            file,
+            metadata,
+            options,
+            selected,
+        }))
+    }
+
+    fn scan_trace_block(
+        meta: &BlockMetadata,
+        start_ns: i64,
+        end_ns: i64,
+        limit: usize,
+        trace_id_filter: Option<[u8; 16]>,
+    ) -> Result<Vec<Span>> {
+        let Some(TracePhaseOne {
+            file,
+            metadata,
+            options,
+            mut selected,
+        }) = Self::trace_phase_one(
+            meta,
+            start_ns,
+            end_ns,
+            trace_id_filter.is_none().then_some(limit),
+            trace_id_filter,
+        )?
+        else {
+            return Ok(Vec::new());
+        };
         if trace_id_filter.is_some() && selected.len() > limit {
             selected.sort_by_key(|(ts, row)| (std::cmp::Reverse(*ts), *row));
             selected.truncate(limit);
@@ -262,12 +309,27 @@ impl Scanner {
         selected.sort_by_key(|(_, row)| *row);
         let selected_ranges = row_ranges(&selected);
 
-        // Phase two: all columns, but only the rows phase one selected.
+        let mut spans = Self::decode_trace_rows(meta, file, metadata, options, &selected_ranges)?;
+        spans.sort_by_key(|s| s.start_time_ns);
+        if trace_id_filter.is_some() && spans.len() > limit {
+            spans.truncate(limit);
+        }
+        Ok(spans)
+    }
+
+    /// Phase two: decodes every column of exactly the rows in `ranges`.
+    fn decode_trace_rows(
+        meta: &BlockMetadata,
+        file: std::fs::File,
+        metadata: std::sync::Arc<parquet::file::metadata::ParquetMetaData>,
+        options: ArrowReaderOptions,
+        selected_ranges: &[(u64, u64)],
+    ) -> Result<Vec<Span>> {
         let arrow_meta = ArrowReaderMetadata::try_new(metadata, options)
             .map_err(|e| Error::Parquet(e.to_string()))?;
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, arrow_meta);
         let builder = if !selected_ranges.is_empty() {
-            restrict_to_ranges(builder, &selected_ranges)
+            restrict_to_ranges(builder, selected_ranges)
         } else {
             builder
         };
@@ -278,7 +340,7 @@ impl Scanner {
             let record_batch = match record_batch {
                 Ok(c) => c,
                 Err(e) => {
-                    tracing::warn!("Error reading chunk from {:?}: {} — skipping", meta.path, e);
+                    tracing::warn!("Error reading chunk from {:?}: {} - skipping", meta.path, e);
                     continue;
                 }
             };
@@ -291,10 +353,226 @@ impl Scanner {
                 }
             }
         }
-        spans.sort_by_key(|s| s.start_time_ns);
-        if trace_id_filter.is_some() && spans.len() > limit {
-            spans.truncate(limit);
-        }
         Ok(spans)
     }
+
+    /// Searches spans, applying `keep` to every candidate **before** any limit.
+    ///
+    /// Each block's in-window rows are located first from timestamps alone, and
+    /// the blocks are then read newest-first by their own newest in-window start.
+    /// A block is decoded in chunks, newest rows first, and only matches are
+    /// kept, as the `want` newest (start time, then trace id and span id as a
+    /// deterministic tie-break).
+    ///
+    /// Once `want` matches are held, a block whose newest in-window start is older
+    /// than the `want`-th best cannot change the answer, so it and every block
+    /// after it are skipped: a common match stops early, a rare one reads on.
+    /// That bound comes from the rows themselves, not from block metadata, whose
+    /// end time is the *end* of a span and says nothing about the newest *start*.
+    ///
+    /// `examine_cap` bounds the spans decoded across all blocks. Hitting it, a
+    /// block that fails to read, or a panic leaves `complete = false`; the result
+    /// is then the newest matches among what was read. Blocks skipped because
+    /// they cannot hold a newer match do not make the scan incomplete.
+    pub async fn search_traces<F>(
+        blocks: Vec<BlockMetadata>,
+        start_ns: i64,
+        end_ns: i64,
+        trace_id_filter: Option<[u8; 16]>,
+        want: usize,
+        examine_cap: usize,
+        keep: std::sync::Arc<F>,
+    ) -> Result<TraceSearch>
+    where
+        F: Fn(&Span) -> bool + Send + Sync + 'static,
+    {
+        const CHUNK_ROWS: usize = 4096;
+        if want == 0 {
+            return Ok(TraceSearch {
+                complete: true,
+                ..Default::default()
+            });
+        }
+        // Plan: phase one of every block, concurrently, bounded by scan slots.
+        let planned = stream::iter(blocks)
+            .map(|block| async move {
+                let permit = acquire_scan_slot().await?;
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    record_scan_block(&block.path);
+                    let plan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Self::trace_phase_one(&block, start_ns, end_ns, None, trace_id_filter)
+                    }));
+                    (block, plan)
+                })
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))
+            })
+            .buffered(scan_slot_limit())
+            .collect::<Vec<_>>()
+            .await;
+
+        let mut out = TraceSearch {
+            complete: true,
+            ..Default::default()
+        };
+        let mut plans: Vec<(BlockMetadata, TracePhaseOne, i64)> = Vec::new();
+        for result in planned {
+            match result? {
+                (block, Ok(Ok(Some(mut plan)))) => {
+                    // Newest rows first, ties on file row, so a block decodes its
+                    // best candidates first and the examine cap spends its budget
+                    // where a debug session looks first.
+                    plan.selected
+                        .sort_by_key(|(ts, row)| (std::cmp::Reverse(*ts), *row));
+                    let newest = plan.selected[0].0;
+                    plans.push((block, plan, newest));
+                }
+                (_, Ok(Ok(None))) => {}
+                (block, Ok(Err(error))) => {
+                    tracing::warn!("trace block {:?} unreadable: {error}", block.path);
+                    out.complete = false;
+                }
+                (block, Err(_)) => {
+                    tracing::error!("Panic scanning trace block: {:?} - skipping", block.path);
+                    out.complete = false;
+                }
+            }
+        }
+        // Newest block first. Equal newest starts keep their given order.
+        plans.sort_by_key(|(_, _, newest)| std::cmp::Reverse(*newest));
+
+        let mut best: Vec<Span> = Vec::new();
+        let mut budget = examine_cap;
+        for (block, plan, newest) in plans {
+            // The want-th best match so far is newer than anything this block
+            // (and, being sorted, every later one) can offer.
+            if best.len() >= want && best[want - 1].start_time_ns > newest {
+                break;
+            }
+            if budget == 0 {
+                out.complete = false;
+                break;
+            }
+            let keep = std::sync::Arc::clone(&keep);
+            let spend = budget;
+            let permit = acquire_scan_slot().await?;
+            let found = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Self::search_planned_block(&block, plan, want, CHUNK_ROWS, spend, &*keep)
+                }))
+            })
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))?;
+            match found {
+                Ok(Ok(found)) => {
+                    budget -= found.examined;
+                    out.examined += found.examined;
+                    out.matched += found.matched;
+                    best.extend(found.best);
+                    newest_first(&mut best);
+                    best.truncate(want);
+                    if found.exhausted {
+                        out.complete = false;
+                    }
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!("trace block unreadable during search: {error}");
+                    out.complete = false;
+                }
+                Err(_) => {
+                    tracing::error!("Panic searching a trace block - skipping");
+                    out.complete = false;
+                }
+            }
+        }
+        out.spans = best;
+        record_scan_output(0, out.spans.len());
+        Ok(out)
+    }
+
+    /// Decodes one planned block's candidates, newest first, in chunks, spending
+    /// at most `budget` rows. `exhausted` is set when in-window rows were left
+    /// undecoded.
+    fn search_planned_block(
+        meta: &BlockMetadata,
+        plan: TracePhaseOne,
+        want: usize,
+        chunk_rows: usize,
+        budget: usize,
+        keep: &dyn Fn(&Span) -> bool,
+    ) -> Result<BlockSearch> {
+        let TracePhaseOne {
+            file,
+            metadata,
+            options,
+            selected,
+        } = plan;
+        let mut found = BlockSearch::default();
+        for chunk in selected.chunks(chunk_rows.max(1)) {
+            // Once want matches are held, rows older than the want-th cannot
+            // improve the answer; the block is sorted, so none after do either.
+            if found.best.len() >= want && found.best[want - 1].start_time_ns > chunk[0].0 {
+                return Ok(found);
+            }
+            let take = chunk.len().min(budget - found.examined);
+            if take == 0 {
+                break;
+            }
+            let mut rows: Vec<(i64, u64)> = chunk[..take].to_vec();
+            rows.sort_by_key(|(_, row)| *row);
+            let spans = Self::decode_trace_rows(
+                meta,
+                file.try_clone().map_err(Error::Io)?,
+                metadata.clone(),
+                options.clone(),
+                &row_ranges(&rows),
+            )?;
+            found.examined += take;
+            for span in spans.into_iter().filter(|s| keep(s)) {
+                found.matched += 1;
+                found.best.push(span);
+            }
+            newest_first(&mut found.best);
+            found.best.truncate(want);
+        }
+        found.exhausted = found.examined < selected.len();
+        Ok(found)
+    }
+}
+
+/// Orders spans newest first; equal start times fall back to trace and span id so
+/// the same input always keeps the same spans.
+fn newest_first(spans: &mut [Span]) {
+    spans.sort_by(|a, b| {
+        b.start_time_ns
+            .cmp(&a.start_time_ns)
+            .then_with(|| a.trace_id.cmp(&b.trace_id))
+            .then_with(|| a.span_id.cmp(&b.span_id))
+    });
+}
+
+/// One block's contribution to a trace search.
+#[derive(Debug, Default)]
+struct BlockSearch {
+    best: Vec<Span>,
+    examined: usize,
+    matched: usize,
+    /// In-window rows were left undecoded (budget) or the block was not read at
+    /// all (panic).
+    exhausted: bool,
+}
+
+/// Result of [`Scanner::search_traces`].
+#[derive(Debug, Default)]
+pub struct TraceSearch {
+    /// The newest `want` matching spans, newest first.
+    pub spans: Vec<Span>,
+    /// Spans decoded and tested.
+    pub examined: usize,
+    /// Spans that matched among those examined. Exact only when `complete`.
+    pub matched: usize,
+    /// False when `examine_cap` ended the scan before every block was read.
+    pub complete: bool,
 }

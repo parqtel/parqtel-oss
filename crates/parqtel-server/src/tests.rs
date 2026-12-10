@@ -178,6 +178,70 @@ async fn setup_test_state_with_role(role: parqtel_core::config::NodeRole) -> App
 
 /// Builds the state for an explicit configuration, so a test can configure
 /// internals (the buffer token) before the router is built.
+/// Like `setup_test_state_from`, but returns the startup error instead of
+/// panicking, so a test can assert that a configuration is refused.
+#[cfg(test)]
+async fn try_setup_test_state_from(config: Config) -> anyhow::Result<AppState> {
+    // Production resolves the block store before anything else touches it, so
+    // an unreachable bucket refuses startup here too instead of silently
+    // serving local disk.
+    let object_catalog = crate::state::resolve_block_store(&config, |_| Ok(()))?;
+    let dir = config.storage.data_dir.clone();
+    let (tx, _) = mpsc::unbounded_channel();
+    let (ltx, _) = mpsc::unbounded_channel();
+    let (ttx, _) = mpsc::unbounded_channel();
+    let index = Arc::new(tokio::sync::RwLock::new(BlockIndex::new(&dir)));
+    let log_index = Arc::new(tokio::sync::RwLock::new(BlockIndex::new(&dir.join("logs"))));
+    let ui_content = Vec::new();
+    AppState::new(
+        IngestionService::new(config.storage.clone(), tx),
+        LogIngestionService::new(config.logs.clone(), ltx),
+        TraceIngestionService::new(config.storage.clone(), ttx),
+        parqtel_pipeline::rule::registry::RuleRegistry::new(),
+        QueryExecutor::new(
+            index.clone(),
+            log_index,
+            config.storage.data_dir.join("traces"),
+        ),
+        index,
+        config,
+        ui_content,
+        String::new(),
+        Arc::new(parqtel_core::ContentionMetrics::new()),
+        std::array::from_fn(|_| {
+            Arc::new(parqtel_core::BlockIndexStore::at_path(
+                dir.join("index.json"),
+            ))
+        }),
+        object_catalog,
+    )
+    .await
+}
+
+/// An enabled remote backend that cannot be reached must refuse startup. A
+/// silent fall back to local disk would serve scoped ownership over the wrong
+/// store. The endpoint is a closed local port, so the read probe fails fast.
+#[tokio::test(flavor = "multi_thread")]
+async fn unreachable_object_store_refuses_startup_without_local_fallback() {
+    let mut config = temp_config();
+    config.object_store.enabled = true;
+    config.object_store.bucket = "parqtel-unreachable".into();
+    config.object_store.region = "us-east-1".into();
+    config.object_store.endpoint = Some("http://127.0.0.1:1".into());
+    config.object_store.access_key = Some("unused".into());
+    config.object_store.secret_key = Some("unused".into());
+    let result = try_setup_test_state_from(config).await;
+    let err = match result {
+        Ok(_) => panic!("startup must fail when the enabled object store is unreachable"),
+        Err(e) => e,
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("object store read check failed"),
+        "the read probe must refuse startup, got: {msg}"
+    );
+}
+
 #[cfg(test)]
 async fn setup_test_state_from(config: Config) -> AppState {
     // Kept for the life of the test process: the ingestion services write blocks
@@ -218,6 +282,7 @@ async fn setup_test_state_from(config: Config) -> AppState {
                 dir.join("index.json"),
             ))
         }),
+        None,
     )
     .await
     .expect("the test configuration builds an app state");
@@ -309,6 +374,7 @@ async fn internal_buffer_endpoint_requires_the_token_and_respects_the_watermark(
             label_values: Default::default(),
             signal_type: parqtel_core::models::storage::SignalType::Metrics,
             wal_range: None,
+            services: None,
         });
     let app = build_router(state);
 
@@ -413,6 +479,7 @@ fn write_cpu_block(
         label_values: Default::default(),
         signal_type: parqtel_core::SignalType::Metrics,
         wal_range: None,
+        services: None,
     }
 }
 
@@ -700,6 +767,7 @@ async fn trace_index_is_persisted_like_every_other_signal() {
         label_values: Default::default(),
         signal_type: parqtel_core::SignalType::Traces,
         wal_range: None,
+        services: None,
     });
 
     // persist_blocking does filesystem I/O, so it belongs off the runtime thread.
@@ -1637,7 +1705,7 @@ async fn test_span_metrics_red_bridge_end_to_end() {
     // The test-state trace service has no span-metrics sink wired (it's built
     // by main.rs in production), so drive the bridge directly through the
     // public channel surface the same way main.rs does.
-    let (span_metrics_tx, mut rx) = mpsc::unbounded_channel();
+    let (span_metrics_tx, mut rx) = mpsc::channel(8);
     // Rebuild a trace service with the sink to exercise process_traces.
     let (ttx, _trx) = mpsc::unbounded_channel();
     let config = temp_config();
@@ -1691,7 +1759,7 @@ async fn test_span_metrics_red_bridge_end_to_end() {
         .expect("trace ingest");
 
     // The RED bridge must have emitted metrics on the channel.
-    let derived = rx.recv().await.expect("span metrics emitted");
+    let derived = rx.recv().await.expect("span metrics emitted").metrics;
     let names: Vec<&str> = derived.iter().map(|m| m.name.as_str()).collect();
     assert!(names.contains(&"traces_service_requests_total"));
     assert!(names.contains(&"traces_service_errors_total"));
@@ -1733,7 +1801,7 @@ async fn test_tail_sampling_keeps_red_full_fidelity() {
         sampling_ratio: 0.0,
         per_service: std::collections::HashMap::new(),
     };
-    let (span_metrics_tx, mut rx) = mpsc::unbounded_channel();
+    let (span_metrics_tx, mut rx) = mpsc::channel(8);
     let (ttx, _trx) = mpsc::unbounded_channel();
     let config = temp_config();
     let trace_service = TraceIngestionService::new(config.storage.clone(), ttx)
@@ -1782,7 +1850,11 @@ async fn test_tail_sampling_keeps_red_full_fidelity() {
         .expect("ingest");
 
     // RED metrics MUST be emitted despite 100% trace dropping.
-    let derived = rx.recv().await.expect("RED metrics from full span set");
+    let derived = rx
+        .recv()
+        .await
+        .expect("RED metrics from full span set")
+        .metrics;
     let reqs = derived
         .iter()
         .find(|m| m.name == "traces_service_requests_total")
@@ -2686,4 +2758,87 @@ async fn test_ingest_rates_endpoint_reflects_ingest() {
     // Gap for logs is 0 (just ingested); metrics likewise.
     assert_eq!(d["logs"]["gap_secs"], 0);
     assert_eq!(d["metrics"]["gap_secs"], 0);
+}
+
+fn dataset_block(
+    dir: &std::path::Path,
+    name: &str,
+    services: Option<&[&str]>,
+    rows: usize,
+) -> parqtel_core::models::storage::BlockMetadata {
+    parqtel_core::models::storage::BlockMetadata {
+        path: dir.join(name),
+        start_timestamp_ns: 1,
+        end_timestamp_ns: 2,
+        row_count: rows,
+        size_bytes: rows as u64 * 10,
+        metric_names: ["m".to_string()].into(),
+        label_names: Default::default(),
+        label_values: Default::default(),
+        signal_type: parqtel_core::models::storage::SignalType::Metrics,
+        wal_range: None,
+        services: services.map(|s| s.iter().map(|v| v.to_string()).collect()),
+    }
+}
+
+async fn dataset_stats_body(app: &axum::Router, dataset: &str) -> Value {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/stats?dataset={dataset}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    serde_json::from_slice::<Value>(&bytes).unwrap()["data"]["dataset"].clone()
+}
+
+/// `/api/v1/stats?dataset=` counts the blocks that hold the service, not every
+/// block, and says so plainly when a block does not know its services.
+#[tokio::test(flavor = "current_thread")]
+async fn dataset_stats_count_the_service_and_report_unknown_blocks() {
+    let state = setup_test_state().await;
+    let dir = state.inner.config.storage.data_dir.clone();
+    {
+        let mut index = state.inner.index.write().await;
+        index.add(dataset_block(&dir, "a.parquet", Some(&["api"]), 5));
+        index.add(dataset_block(&dir, "b.parquet", Some(&["api", "web"]), 7));
+        index.add(dataset_block(&dir, "c.parquet", Some(&["web"]), 11));
+    }
+    let app = build_router(state.clone());
+
+    let api = dataset_stats_body(&app, "api").await;
+    assert_eq!(api["available"], true);
+    assert_eq!(
+        (api["blocks"].as_u64(), api["rows"].as_u64()),
+        (Some(2), Some(12))
+    );
+    let web = dataset_stats_body(&app, "web").await;
+    assert_eq!(
+        (web["blocks"].as_u64(), web["rows"].as_u64()),
+        (Some(2), Some(18))
+    );
+    let none = dataset_stats_body(&app, "db").await;
+    assert_eq!(
+        (none["available"].clone(), none["blocks"].as_u64()),
+        (true.into(), Some(0))
+    );
+
+    state
+        .inner
+        .index
+        .write()
+        .await
+        .add(dataset_block(&dir, "old.parquet", None, 3));
+    let unknown = dataset_stats_body(&app, "api").await;
+    assert_eq!(unknown["available"], false);
+    assert_eq!(unknown["unknown_blocks"], 1);
+    assert!(
+        unknown.get("rows").is_none(),
+        "no count when it would be low"
+    );
 }

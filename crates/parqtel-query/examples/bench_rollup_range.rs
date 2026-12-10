@@ -158,6 +158,7 @@ async fn fixture(dir: &Path) -> Result<(), Box<dyn Error>> {
             label_values: BTreeMap::new(),
             signal_type: SignalType::Metrics,
             wal_range: None,
+            services: None,
         });
         block_start += BLOCK_NS;
     }

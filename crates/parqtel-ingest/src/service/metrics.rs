@@ -1,7 +1,9 @@
 //! Metric ingest: decode an OTLP metric request, buffer its points and hand
 //! them to the sharded rotator; also derives the RED series for server spans.
 
-use super::common::{check_json_body_size, decode_offloading, IngestionStats};
+use super::common::{
+    check_json_body_size, decode_offloading, IngestionStats, INDEX_DURABILITY_TIMEOUT,
+};
 use super::rotator::BlockRotator;
 use crate::decode::OtlpDecoder;
 use crate::otel::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -23,6 +25,10 @@ pub struct IngestionService {
     memory_buffer: Option<MemoryBuffer>,
     contention: Option<Arc<ContentionMetrics>>,
     series_limiter: Arc<SeriesLimiter>,
+    /// Block layout and index channel for startup recovery; the same values the
+    /// rotator was built with, kept here so recovery never reaches into it.
+    recovery_config: BlockConfig,
+    recovery_index_tx: mpsc::UnboundedSender<PendingIndex>,
 }
 
 /// The points of `metric` as the memory buffer should hold them: each carrying
@@ -81,6 +87,8 @@ impl IngestionService {
         shards: usize,
         wal: Option<WalWriter>,
     ) -> Self {
+        let recovery_config = config.clone();
+        let recovery_index_tx = metadata_tx.clone();
         let mut rotator = BlockRotator::with_shards(config, metadata_tx, shards);
         if let Some(wal) = wal {
             rotator = rotator.with_wal(wal);
@@ -91,6 +99,34 @@ impl IngestionService {
             memory_buffer: None,
             contention: None,
             series_limiter: Arc::new(SeriesLimiter::new(0)),
+            recovery_config,
+            recovery_index_tx,
+        }
+    }
+
+    /// Writes one recovered metrics frame as one block and waits for its index
+    /// receipt. Startup recovery only; see [`recover_span`] on the log service
+    /// for the contract: nothing is appended to the WAL, and the caller may
+    /// advance the checkpoint only on [`IndexReceipt::Durable`].
+    pub async fn recover_frame(
+        &self,
+        metrics: Vec<Metric>,
+        covers: (u64, u64),
+    ) -> Result<parqtel_core::storage::IndexReceipt> {
+        let meta =
+            crate::writer::write_recovered_metrics(self.recovery_config.clone(), metrics, covers)?;
+        let (pending, receipt) = parqtel_core::storage::PendingIndex::tracked(meta);
+        self.recovery_index_tx
+            .send(pending)
+            .map_err(|_| Error::Internal("metrics index task is not running".into()))?;
+        match tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, receipt).await {
+            Ok(Ok(receipt)) => Ok(receipt),
+            Ok(Err(_)) => Err(Error::Internal(
+                "metrics index task dropped the recovered block before it was persisted".into(),
+            )),
+            Err(_) => Err(Error::Internal(
+                "timed out waiting for the recovered metrics block to become durable".into(),
+            )),
         }
     }
 
@@ -174,6 +210,24 @@ impl IngestionService {
     /// RED bridge, which derives metrics from trace spans).
     pub async fn ingest_metrics(&self, metrics: Vec<Metric>) -> Result<u64> {
         self.stats.total_batches.fetch_add(1, Ordering::Relaxed);
+        self.process_metrics(metrics).await
+    }
+
+    /// As [`Self::ingest_metrics`], but a batch that the series cap would only
+    /// partly admit is refused whole, before anything is written.
+    ///
+    /// For callers whose progress advances on success, such as the recording
+    /// rules: `Ok` means every point was accepted. A failure after admission
+    /// (a WAL append, say) can still leave the earlier metrics of the batch
+    /// stored, so a retry may store them again; this is at-least-once.
+    pub async fn ingest_metrics_all_or_nothing(&self, metrics: Vec<Metric>) -> Result<u64> {
+        self.stats.total_batches.fetch_add(1, Ordering::Relaxed);
+        if let Err(rejected) = self.series_limiter.admit_all(&metrics) {
+            self.stats.failed_batches.fetch_add(1, Ordering::Relaxed);
+            return Err(Error::Overloaded(format!(
+                "series cap reached: {rejected} points not admitted, batch refused"
+            )));
+        }
         self.process_metrics(metrics).await
     }
 

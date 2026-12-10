@@ -9,7 +9,6 @@ use parqtel_core::{LabelSet, Metric};
 use parqtel_pipeline::ruler::evaluator::{MetricSink, QueryExecutor};
 use parqtel_pipeline::Error;
 use parqtel_query::{parse_query, QueryPlan};
-use tokio::sync::mpsc;
 
 use crate::state::AppState;
 
@@ -109,23 +108,31 @@ fn last_samples(result: parqtel_query::QueryResult) -> Vec<(LabelSet, f64)> {
         .collect()
 }
 
-/// Forwards recording-rule results to the metrics ingestion service through a
-/// bounded channel, keeping the ruler task off that service's lock.
-pub struct ChannelMetricSink {
-    tx: mpsc::Sender<Vec<Metric>>,
+/// Writes recording-rule results through the metrics ingestion service.
+///
+/// `Ok` means ingest accepted the whole batch, which is what the scheduler's
+/// progress depends on. A queue in front of ingest would turn `Ok` into "queued"
+/// and let progress advance past output that is later lost, so there is none:
+/// the ruler task waits for ingest, and that wait is its backpressure.
+pub struct IngestMetricSink {
+    state: AppState,
 }
 
-impl ChannelMetricSink {
-    pub fn new(tx: mpsc::Sender<Vec<Metric>>) -> Self {
-        Self { tx }
+impl IngestMetricSink {
+    pub fn new(state: AppState) -> Self {
+        Self { state }
     }
 }
 
 #[async_trait]
-impl MetricSink for ChannelMetricSink {
+impl MetricSink for IngestMetricSink {
     async fn write_metrics(&self, metrics: Vec<Metric>) -> parqtel_pipeline::Result<()> {
-        self.tx
-            .try_send(metrics)
-            .map_err(|e| Error::Storage(format!("metric sink queue unavailable: {e}")))
+        self.state
+            .inner
+            .ingestion_service
+            .ingest_metrics_all_or_nothing(metrics)
+            .await
+            .map(|_| ())
+            .map_err(|e| Error::Storage(e.to_string()))
     }
 }

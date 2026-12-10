@@ -329,3 +329,19 @@ async fn topology_lists_services_with_optional_filter() {
     assert_eq!(out["service_count"], 1);
     assert_eq!(out["services"][0], "api");
 }
+
+/// The MCP tool returns the server's `dataset` object untouched, so an
+/// unavailable count reaches the caller as unavailable, never as zero.
+#[tokio::test]
+async fn storage_stats_forwards_an_unavailable_dataset() {
+    let stats = json!({"dataset": {
+        "name": "api", "available": false, "unknown_blocks": 4
+    }});
+    let base = spawn_stub(json!([]), json!([]), stats.clone()).await;
+    let client = ParqtelClient::new(&base).unwrap();
+    let out = handle_get_storage_stats(&client, &json!({"dataset": "api"}))
+        .await
+        .unwrap();
+    assert_eq!(out, stats);
+    assert!(out["dataset"].get("blocks").is_none());
+}

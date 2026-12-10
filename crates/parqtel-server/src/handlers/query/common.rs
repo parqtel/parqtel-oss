@@ -91,6 +91,7 @@ pub(crate) fn map_error(e: parqtel_core::Error) -> Response {
     let status = match &e {
         parqtel_core::Error::Validation(_) => StatusCode::BAD_REQUEST,
         parqtel_core::Error::InvalidOtlp(_) => StatusCode::BAD_REQUEST,
+        parqtel_core::Error::SourceChanged(_) => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
 

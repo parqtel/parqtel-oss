@@ -128,6 +128,25 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.storage.data_dir)?;
     std::fs::create_dir_all(&config.logs.data_dir)?;
 
+    // Resolve the configured backend once, before any index is loaded,
+    // reconciled or dispatched on. An enabled but unreachable or unreadable
+    // object store fails here for every command, including the read-only ones,
+    // instead of quietly serving whatever happens to be on local disk.
+    // Roles that publish into the shared catalog must be able to write it:
+    // prove that now rather than on the first flush.
+    let publishes = config.server.role.runs_catalog_publish()
+        && matches!(cli.command, None | Some(Commands::Serve));
+    let object_catalog = state::resolve_block_store(&config, |catalog| {
+        if !publishes {
+            return Ok(());
+        }
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current()
+                .block_on(catalog.check_publish(&config.server.resolved_node_id()))
+        })
+        .map_err(|e| anyhow::anyhow!("object store publish check failed: {e}"))
+    })?;
+
     // The store is built while the index is still held directly, so the
     // sidecar path is defined in exactly one place (BlockIndex::new).
     let mut index = BlockIndex::new(&config.storage.data_dir);
@@ -167,6 +186,7 @@ async fn main() -> anyhow::Result<()> {
                 log_index,
                 log_index_store,
                 telemetry_guard,
+                object_catalog,
             )
             .await?
         }

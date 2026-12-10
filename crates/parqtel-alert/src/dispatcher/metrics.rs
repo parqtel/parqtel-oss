@@ -26,6 +26,7 @@ pub struct RoutingMetrics {
     inner: Mutex<MetricsInner>,
     active_groups: AtomicUsize,
     dropped_notifications: AtomicU64,
+    deferred_notifications: AtomicU64,
     evicted_groups: AtomicU64,
     rejected_groups: AtomicU64,
     suppressed_noise: AtomicU64,
@@ -75,6 +76,16 @@ impl RoutingMetrics {
 
     pub fn inc_dropped_notification(&self) {
         self.dropped_notifications.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A due batch whose receiver queue was full; it stays pending and is
+    /// offered again on the next tick, so it is delayed, not lost.
+    pub fn inc_deferred_notification(&self) {
+        self.deferred_notifications.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn deferred_notifications(&self) -> u64 {
+        self.deferred_notifications.load(Ordering::Relaxed)
     }
 
     pub fn inc_evicted_group(&self) {
@@ -164,6 +175,12 @@ impl RoutingMetrics {
         out.push_str(&format!(
             "parqtel_alert_dropped_notifications_total {}\n",
             self.dropped_notifications.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP parqtel_alert_deferred_notifications_total Due notification batches held back because the receiver queue was full.\n");
+        out.push_str("# TYPE parqtel_alert_deferred_notifications_total counter\n");
+        out.push_str(&format!(
+            "parqtel_alert_deferred_notifications_total {}\n",
+            self.deferred_notifications.load(Ordering::Relaxed)
         ));
         out.push_str("# HELP parqtel_alert_evicted_groups_total Groups evicted to respect max_active_groups.\n");
         out.push_str("# TYPE parqtel_alert_evicted_groups_total counter\n");

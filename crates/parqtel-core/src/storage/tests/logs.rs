@@ -17,6 +17,7 @@ async fn test_scanner_logs_missing_file() {
         label_values: Default::default(),
         signal_type: SignalType::Logs,
         wal_range: None,
+        services: None,
     };
     let results = Scanner::scan_logs(vec![b1], 0, 300).await.unwrap();
     assert!(results.is_empty());
@@ -62,6 +63,7 @@ async fn test_log_prefilter_does_not_change_scan_results() {
         label_values: Default::default(),
         signal_type: SignalType::Logs,
         wal_range: None,
+        services: None,
     };
 
     // The row filter is the full predicate: severity, body, and a label test
@@ -171,6 +173,7 @@ async fn test_exact_log_prefilter_matches_row_by_row_scan() {
         label_values: Default::default(),
         signal_type: SignalType::Logs,
         wal_range: None,
+        services: None,
     };
     let filter: LogRowFilter = Arc::new(|l: &LogRecord| {
         l.severity_number >= 13 && l.body.to_ascii_lowercase().contains("timeout")
@@ -270,6 +273,7 @@ async fn test_log_skip_index_does_not_change_scan_results() {
         label_values: Default::default(),
         signal_type: SignalType::Logs,
         wal_range: None,
+        services: None,
     };
 
     let plain_path = dir.path().join("plain.parquet");
@@ -443,6 +447,7 @@ async fn test_scanner_reads_real_logs() {
         label_values: Default::default(),
         signal_type: SignalType::Logs,
         wal_range: None,
+        services: None,
     };
     let logs = Scanner::scan_logs(vec![meta], 0, 2000).await.unwrap();
     assert_eq!(logs.len(), 1);
