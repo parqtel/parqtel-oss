@@ -131,7 +131,8 @@ Run it with `--no-push`, move the release commit to a branch, delete the local
 tag, and open the pull request. After it merges, create the annotated tag on
 the merged commit on `main` and push only that tag. Until then the changelog
 freshness check sees a `chore(release): vX.Y.Z` commit without its tag and
-leaves the generated block alone instead of failing.
+renders the generated block from that commit, so a commit made after it still
+makes the block stale.
 
 The tag push starts `release.yml`, which re-runs **clippy and the full test
 suite on the tagged commit** before anything is published. A tag can point at
