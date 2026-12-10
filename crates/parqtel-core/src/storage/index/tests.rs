@@ -299,18 +299,18 @@ fn full_field_keeps_newest_values() {
     assert!(values.contains("z-fresh"), "newest value present");
 }
 
-/// A crash between the payload and the label-value file leaves the label file
-/// torn. The blocks are the authority, so startup must still load every block;
-/// the label dictionary is a rebuildable cache and may come back empty.
+/// A cut during `write_label_values` leaves the previous, complete label file in
+/// place, with a stray temp file beside it. The writer renames the temp into
+/// place, so the final file is never torn. Startup must load every block and
+/// the last complete dictionary, and ignore the stray temp file.
 #[test]
-fn torn_label_sidecar_keeps_every_block() {
+fn label_sidecar_cut_mid_write_keeps_blocks_and_the_last_complete_dictionary() {
     let dir = tempfile::tempdir().unwrap();
     let mut idx = BlockIndex::new(dir.path());
-    idx.add(meta(
-        dir.path().join("a.parquet"),
-        100,
-        200,
-        SignalType::Metrics,
+    idx.add(with_values(
+        meta(dir.path().join("a.parquet"), 100, 200, SignalType::Metrics),
+        "job",
+        &["api"],
     ));
     idx.add(meta(
         dir.path().join("b.parquet"),
@@ -324,18 +324,20 @@ fn torn_label_sidecar_keeps_every_block() {
         .write_label_values(&idx.serialize_label_values().unwrap())
         .unwrap();
 
-    // The crash: the label file is cut short mid-write.
-    fs::write(idx.label_values_path(), b"{\"name\": [\"a\", ").unwrap();
+    // A second save is cut before its rename: the temp file is partial, and the
+    // final file still holds the complete dictionary written above.
+    let tmp = idx.label_values_path().with_extension("tmp");
+    fs::write(&tmp, b"{\"job\": [\"ap").unwrap();
 
     let mut restored = BlockIndex::new(dir.path());
     restored.load().unwrap();
     assert_eq!(
         restored.total_blocks(),
         2,
-        "a torn label file loses no block"
+        "a cut label save loses no block"
     );
-    assert!(
-        restored.label_values("name").is_none(),
-        "an unreadable label cache comes back empty, not half-parsed"
-    );
+    let job = restored
+        .label_values("job")
+        .expect("the last complete dictionary must survive the cut");
+    assert!(job.contains("api"), "the saved value must load back");
 }
