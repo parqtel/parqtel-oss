@@ -186,6 +186,43 @@ impl ObjectCatalog {
         self
     }
 
+    /// Proves this process can publish: reads the manifest, then writes it back
+    /// unchanged under the version just read.
+    ///
+    /// A bucket that allows reads but not writes, or one without conditional
+    /// puts, would otherwise fail on the first flush, after the node reported
+    /// itself healthy. The write changes nothing but the generation counter, so
+    /// it is safe against concurrent writers: a lost race is retried like any
+    /// other publish.
+    pub async fn check_publish(&self) -> Result<()> {
+        for attempt in 0..self.retries {
+            let (mut manifest, mode) = match self.read().await? {
+                Some((manifest, version)) => (manifest, PutMode::Update(version)),
+                None => (CatalogManifest::default(), PutMode::Create),
+            };
+            manifest.generation = manifest.generation.saturating_add(1);
+            let body = serde_json::to_vec(&manifest).map_err(Error::Serde)?;
+            let options = PutOptions {
+                mode,
+                ..Default::default()
+            };
+            match self.store.put_opts(&self.key, body.into(), options).await {
+                Ok(_) => return Ok(()),
+                Err(object_store::Error::Precondition { .. })
+                | Err(object_store::Error::AlreadyExists { .. }) => {
+                    if attempt + 1 < self.retries {
+                        tokio::time::sleep(backoff_delay(attempt)).await;
+                    }
+                }
+                Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
+            }
+        }
+        Err(Error::Validation(format!(
+            "catalog publish check lost {} CAS races",
+            self.retries
+        )))
+    }
+
     /// Reads the current manifest and its CAS version.
     pub async fn read(&self) -> Result<Option<(CatalogManifest, UpdateVersion)>> {
         let result = match self.store.get(&self.key).await {
@@ -544,6 +581,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publish_check_writes_without_changing_the_blocks() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let catalog = ObjectCatalog::new(store, "p");
+        // An absent manifest is created.
+        catalog.check_publish().await.unwrap();
+        let (first, _) = catalog.read().await.unwrap().unwrap();
+        assert!(first.blocks.is_empty());
+
+        let mut kept = block("a.parquet", 1);
+        kept.writer = Some("node-a".into());
+        catalog
+            .add_blocks(vec![kept.clone()], Some("node-a".into()))
+            .await
+            .unwrap();
+        let (before, _) = catalog.read().await.unwrap().unwrap();
+        catalog.check_publish().await.unwrap();
+        let (after, _) = catalog.read().await.unwrap().unwrap();
+        assert_eq!(after.blocks, before.blocks);
+        assert!(after.generation > before.generation);
+    }
+
+    /// A store that refuses writes must fail the check, so a read-only bucket
+    /// stops a publishing node at boot instead of at its first flush.
+    #[tokio::test]
+    async fn publish_check_fails_on_a_store_that_refuses_writes() {
+        let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let denied = Arc::new(DeniedStore { inner });
+        let catalog = ObjectCatalog::new(denied, "p");
+        let error = catalog.check_publish().await.unwrap_err();
+        assert!(error.to_string().contains("denied"), "{error}");
+    }
+
+    #[tokio::test]
     async fn a_writer_retires_only_its_own_blocks() {
         let store = Arc::new(object_store::memory::InMemory::new());
         let a = ObjectCatalog::new(store.clone(), "p");
@@ -735,6 +805,86 @@ mod tests {
             opts: object_store::PutMultipartOptions,
         ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+    /// Reads work; every write is refused, as a read-only credential would.
+    #[derive(Debug)]
+    struct DeniedStore {
+        inner: Arc<dyn ObjectStore>,
+    }
+
+    impl std::fmt::Display for DeniedStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "denied({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for DeniedStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            _payload: object_store::PutPayload,
+            _opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            Err(object_store::Error::PermissionDenied {
+                path: location.to_string(),
+                source: "denied: read-only credential".into(),
+            })
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            _opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            Err(object_store::Error::PermissionDenied {
+                path: location.to_string(),
+                source: "denied: read-only credential".into(),
+            })
         }
 
         async fn get_opts(

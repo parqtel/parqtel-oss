@@ -51,8 +51,13 @@ pub struct AppStateInner {
 /// durable, and a local-only block in a remote deployment is not durable. A
 /// store resolved later would leave recovery reading the local filesystem while
 /// the authoritative copy lived in the bucket.
+///
+/// `publish_check` runs on the catalog of an enabled remote deployment before
+/// the store is installed. Roles that publish pass a probe, so a read-only
+/// credential stops startup instead of the first flush.
 pub(crate) fn resolve_block_store(
     config: &Config,
+    publish_check: impl FnOnce(&parqtel_core::storage::ObjectCatalog) -> anyhow::Result<()>,
 ) -> anyhow::Result<Option<Arc<parqtel_core::storage::ObjectCatalog>>> {
     let data_dir = config.storage.data_dir.clone();
     // The server owns block I/O for the process. Absolute block paths are
@@ -85,7 +90,9 @@ pub(crate) fn resolve_block_store(
         store
             .list(std::path::Path::new(""))
             .map_err(|e| anyhow::anyhow!("object store read check failed: {e}"))?;
-        object_catalog = Some(Arc::new(store.catalog(&config.object_store.prefix)));
+        let catalog = store.catalog(&config.object_store.prefix);
+        publish_check(&catalog)?;
+        object_catalog = Some(Arc::new(catalog));
         Arc::new(store)
     } else {
         Arc::new(parqtel_core::storage::LocalBlockStore::new(data_dir))

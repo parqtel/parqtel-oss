@@ -185,7 +185,7 @@ async fn try_setup_test_state_from(config: Config) -> anyhow::Result<AppState> {
     // Production resolves the block store before anything else touches it, so
     // an unreachable bucket refuses startup here too instead of silently
     // serving local disk.
-    let object_catalog = crate::state::resolve_block_store(&config)?;
+    let object_catalog = crate::state::resolve_block_store(&config, |_| Ok(()))?;
     let dir = config.storage.data_dir.clone();
     let (tx, _) = mpsc::unbounded_channel();
     let (ltx, _) = mpsc::unbounded_channel();
