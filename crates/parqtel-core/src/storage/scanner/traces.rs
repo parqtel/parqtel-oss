@@ -381,10 +381,22 @@ impl Scanner {
         if want == 0 {
             return Ok(TraceSearch::default());
         }
+        // One budget for the whole search: every block claims the rows it will
+        // decode from it first, so concurrent blocks cannot each spend a full cap.
+        let budget = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(examine_cap));
         let tasks = stream::iter(blocks)
             .map(|block| {
                 let keep = std::sync::Arc::clone(&keep);
+                let budget = std::sync::Arc::clone(&budget);
                 async move {
+                    // Nothing left to spend: leave the block unopened. Whether it
+                    // held a match is unknown, so it counts as unread.
+                    if budget.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                        return Ok(BlockSearch {
+                            exhausted: true,
+                            ..Default::default()
+                        });
+                    }
                     let permit = acquire_scan_slot().await?;
                     tokio::task::spawn_blocking(move || {
                         let _permit = permit;
@@ -397,7 +409,7 @@ impl Scanner {
                                 trace_id_filter,
                                 want,
                                 CHUNK_ROWS,
-                                examine_cap,
+                                &budget,
                                 &*keep,
                             )
                         }))
@@ -406,7 +418,12 @@ impl Scanner {
                                 "Panic scanning trace block: {:?} - skipping",
                                 block.path
                             );
-                            Ok(BlockSearch::default())
+                            // A block that panicked was not read: say so rather
+                            // than let the search count it as scanned.
+                            Ok(BlockSearch {
+                                exhausted: true,
+                                ..Default::default()
+                            })
                         })
                     })
                     .await
@@ -428,9 +445,10 @@ impl Scanner {
             best.extend(block.best);
             newest_first(&mut best);
             best.truncate(want);
-            if out.examined >= examine_cap {
+            if block.exhausted {
+                // Rows in range were left undecoded, by the shared budget or a
+                // failure. What remains unread can hold a match.
                 out.complete = false;
-                break;
             }
         }
         out.spans = best;
@@ -446,9 +464,10 @@ impl Scanner {
         trace_id_filter: Option<[u8; 16]>,
         want: usize,
         chunk_rows: usize,
-        examine_cap: usize,
+        budget: &std::sync::atomic::AtomicUsize,
         keep: &dyn Fn(&Span) -> bool,
     ) -> Result<BlockSearch> {
+        use std::sync::atomic::Ordering;
         let Some(TracePhaseOne {
             file,
             metadata,
@@ -463,10 +482,15 @@ impl Scanner {
         selected.sort_by_key(|(ts, row)| (std::cmp::Reverse(*ts), *row));
         let mut found = BlockSearch::default();
         for chunk in selected.chunks(chunk_rows.max(1)) {
-            if found.examined >= examine_cap {
+            // Claim rows from the shared budget before decoding them.
+            let take = budget
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                    Some(left.saturating_sub(chunk.len()))
+                })
+                .map_or(0, |left| left.min(chunk.len()));
+            if take == 0 {
                 break;
             }
-            let take = chunk.len().min(examine_cap - found.examined);
             let mut rows: Vec<(i64, u64)> = chunk[..take].to_vec();
             rows.sort_by_key(|(_, row)| *row);
             let ranges = row_ranges(&rows);
@@ -485,6 +509,8 @@ impl Scanner {
             newest_first(&mut found.best);
             found.best.truncate(want);
         }
+        // Rows in the window that were never decoded: the budget ended first.
+        found.exhausted = found.examined < selected.len();
         Ok(found)
     }
 }
@@ -506,6 +532,9 @@ struct BlockSearch {
     best: Vec<Span>,
     examined: usize,
     matched: usize,
+    /// In-window rows were left undecoded (budget) or the block was not read at
+    /// all (panic).
+    exhausted: bool,
 }
 
 /// Result of [`Scanner::search_traces`].
