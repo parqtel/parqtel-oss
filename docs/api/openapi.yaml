@@ -3423,7 +3423,7 @@ paths:
                         description: Exact span rows stored in the time range (from block metadata).
                       spans_matched:
                         type: integer
-                        description: Matches found. Exact for the range only when `scan_complete` is true; otherwise a lower bound over the spans read.
+                        description: Matches found among the spans read. A lower bound on the matches in the range, never an exact count (older blocks are not read once the newest `limit + 1` matches are known).
                       truncated:
                         type: boolean
                         description: More matches exist than the `limit` returned.

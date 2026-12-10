@@ -358,13 +358,22 @@ impl Scanner {
 
     /// Searches spans, applying `keep` to every candidate **before** any limit.
     ///
-    /// Each block's in-window rows are decoded in chunks of `chunk_rows` and
-    /// tested; only matches are retained, as the `want` newest (start time, then
-    /// trace id and span id as a deterministic tie-break). `examine_cap` bounds
-    /// the spans decoded across all blocks. Hitting it stops the scan and reports
-    /// `complete = false`; the result is then a correct answer over the blocks
-    /// examined so far, not over the whole range. `keep` runs on the blocking
-    /// pool, so it must be cheap and must not block.
+    /// Each block's in-window rows are located first from timestamps alone, and
+    /// the blocks are then read newest-first by their own newest in-window start.
+    /// A block is decoded in chunks, newest rows first, and only matches are
+    /// kept, as the `want` newest (start time, then trace id and span id as a
+    /// deterministic tie-break).
+    ///
+    /// Once `want` matches are held, a block whose newest in-window start is older
+    /// than the `want`-th best cannot change the answer, so it and every block
+    /// after it are skipped: a common match stops early, a rare one reads on.
+    /// That bound comes from the rows themselves, not from block metadata, whose
+    /// end time is the *end* of a span and says nothing about the newest *start*.
+    ///
+    /// `examine_cap` bounds the spans decoded across all blocks. Hitting it, a
+    /// block that fails to read, or a panic leaves `complete = false`; the result
+    /// is then the newest matches among what was read. Blocks skipped because
+    /// they cannot hold a newer match do not make the scan incomplete.
     pub async fn search_traces<F>(
         blocks: Vec<BlockMetadata>,
         start_ns: i64,
@@ -379,76 +388,103 @@ impl Scanner {
     {
         const CHUNK_ROWS: usize = 4096;
         if want == 0 {
-            return Ok(TraceSearch::default());
+            return Ok(TraceSearch {
+                complete: true,
+                ..Default::default()
+            });
         }
-        // One budget for the whole search: every block claims the rows it will
-        // decode from it first, so concurrent blocks cannot each spend a full cap.
-        let budget = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(examine_cap));
-        let tasks = stream::iter(blocks)
-            .map(|block| {
-                let keep = std::sync::Arc::clone(&keep);
-                let budget = std::sync::Arc::clone(&budget);
-                async move {
-                    // Nothing left to spend: leave the block unopened. Whether it
-                    // held a match is unknown, so it counts as unread.
-                    if budget.load(std::sync::atomic::Ordering::Acquire) == 0 {
-                        return Ok(BlockSearch {
-                            exhausted: true,
-                            ..Default::default()
-                        });
-                    }
-                    let permit = acquire_scan_slot().await?;
-                    tokio::task::spawn_blocking(move || {
-                        let _permit = permit;
-                        record_scan_block(&block.path);
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            Self::search_trace_block(
-                                &block,
-                                start_ns,
-                                end_ns,
-                                trace_id_filter,
-                                want,
-                                CHUNK_ROWS,
-                                &budget,
-                                &*keep,
-                            )
-                        }))
-                        .unwrap_or_else(|_| {
-                            tracing::error!(
-                                "Panic scanning trace block: {:?} - skipping",
-                                block.path
-                            );
-                            // A block that panicked was not read: say so rather
-                            // than let the search count it as scanned.
-                            Ok(BlockSearch {
-                                exhausted: true,
-                                ..Default::default()
-                            })
-                        })
-                    })
-                    .await
-                    .map_err(|e| Error::Internal(e.to_string()))?
-                }
+        // Plan: phase one of every block, concurrently, bounded by scan slots.
+        let planned = stream::iter(blocks)
+            .map(|block| async move {
+                let permit = acquire_scan_slot().await?;
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    record_scan_block(&block.path);
+                    let plan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Self::trace_phase_one(&block, start_ns, end_ns, None, trace_id_filter)
+                    }));
+                    (block, plan)
+                })
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))
             })
-            .buffered(scan_slot_limit());
-        tokio::pin!(tasks);
+            .buffered(scan_slot_limit())
+            .collect::<Vec<_>>()
+            .await;
 
         let mut out = TraceSearch {
             complete: true,
             ..Default::default()
         };
+        let mut plans: Vec<(BlockMetadata, TracePhaseOne, i64)> = Vec::new();
+        for result in planned {
+            match result? {
+                (block, Ok(Ok(Some(mut plan)))) => {
+                    // Newest rows first, ties on file row, so a block decodes its
+                    // best candidates first and the examine cap spends its budget
+                    // where a debug session looks first.
+                    plan.selected
+                        .sort_by_key(|(ts, row)| (std::cmp::Reverse(*ts), *row));
+                    let newest = plan.selected[0].0;
+                    plans.push((block, plan, newest));
+                }
+                (_, Ok(Ok(None))) => {}
+                (block, Ok(Err(error))) => {
+                    tracing::warn!("trace block {:?} unreadable: {error}", block.path);
+                    out.complete = false;
+                }
+                (block, Err(_)) => {
+                    tracing::error!("Panic scanning trace block: {:?} - skipping", block.path);
+                    out.complete = false;
+                }
+            }
+        }
+        // Newest block first. Equal newest starts keep their given order.
+        plans.sort_by_key(|(_, _, newest)| std::cmp::Reverse(*newest));
+
         let mut best: Vec<Span> = Vec::new();
-        while let Some(result) = tasks.next().await {
-            let block = result?;
-            out.examined += block.examined;
-            out.matched += block.matched;
-            best.extend(block.best);
-            newest_first(&mut best);
-            best.truncate(want);
-            if block.exhausted {
-                // Rows in range were left undecoded, by the shared budget or a
-                // failure. What remains unread can hold a match.
+        let mut budget = examine_cap;
+        for (block, plan, newest) in plans {
+            // The want-th best match so far is newer than anything this block
+            // (and, being sorted, every later one) can offer.
+            if best.len() >= want && best[want - 1].start_time_ns > newest {
+                break;
+            }
+            if budget == 0 {
                 out.complete = false;
+                break;
+            }
+            let keep = std::sync::Arc::clone(&keep);
+            let spend = budget;
+            let permit = acquire_scan_slot().await?;
+            let found = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Self::search_planned_block(&block, plan, want, CHUNK_ROWS, spend, &*keep)
+                }))
+            })
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))?;
+            match found {
+                Ok(Ok(found)) => {
+                    budget -= found.examined;
+                    out.examined += found.examined;
+                    out.matched += found.matched;
+                    best.extend(found.best);
+                    newest_first(&mut best);
+                    best.truncate(want);
+                    if found.exhausted {
+                        out.complete = false;
+                    }
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!("trace block unreadable during search: {error}");
+                    out.complete = false;
+                }
+                Err(_) => {
+                    tracing::error!("Panic searching a trace block - skipping");
+                    out.complete = false;
+                }
             }
         }
         out.spans = best;
@@ -456,50 +492,42 @@ impl Scanner {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn search_trace_block(
+    /// Decodes one planned block's candidates, newest first, in chunks, spending
+    /// at most `budget` rows. `exhausted` is set when in-window rows were left
+    /// undecoded.
+    fn search_planned_block(
         meta: &BlockMetadata,
-        start_ns: i64,
-        end_ns: i64,
-        trace_id_filter: Option<[u8; 16]>,
+        plan: TracePhaseOne,
         want: usize,
         chunk_rows: usize,
-        budget: &std::sync::atomic::AtomicUsize,
+        budget: usize,
         keep: &dyn Fn(&Span) -> bool,
     ) -> Result<BlockSearch> {
-        use std::sync::atomic::Ordering;
-        let Some(TracePhaseOne {
+        let TracePhaseOne {
             file,
             metadata,
             options,
-            mut selected,
-        }) = Self::trace_phase_one(meta, start_ns, end_ns, None, trace_id_filter)?
-        else {
-            return Ok(BlockSearch::default());
-        };
-        // Newest rows first, so the examine cap spends its budget where a debug
-        // session looks first. Ties break on file row for determinism.
-        selected.sort_by_key(|(ts, row)| (std::cmp::Reverse(*ts), *row));
+            selected,
+        } = plan;
         let mut found = BlockSearch::default();
         for chunk in selected.chunks(chunk_rows.max(1)) {
-            // Claim rows from the shared budget before decoding them.
-            let take = budget
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
-                    Some(left.saturating_sub(chunk.len()))
-                })
-                .map_or(0, |left| left.min(chunk.len()));
+            // Once want matches are held, rows older than the want-th cannot
+            // improve the answer; the block is sorted, so none after do either.
+            if found.best.len() >= want && found.best[want - 1].start_time_ns > chunk[0].0 {
+                return Ok(found);
+            }
+            let take = chunk.len().min(budget - found.examined);
             if take == 0 {
                 break;
             }
             let mut rows: Vec<(i64, u64)> = chunk[..take].to_vec();
             rows.sort_by_key(|(_, row)| *row);
-            let ranges = row_ranges(&rows);
             let spans = Self::decode_trace_rows(
                 meta,
                 file.try_clone().map_err(Error::Io)?,
                 metadata.clone(),
                 options.clone(),
-                &ranges,
+                &row_ranges(&rows),
             )?;
             found.examined += take;
             for span in spans.into_iter().filter(|s| keep(s)) {
@@ -509,7 +537,6 @@ impl Scanner {
             newest_first(&mut found.best);
             found.best.truncate(want);
         }
-        // Rows in the window that were never decoded: the budget ended first.
         found.exhausted = found.examined < selected.len();
         Ok(found)
     }

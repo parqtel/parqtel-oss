@@ -152,3 +152,111 @@ async fn trace_search_reports_a_panicking_block_as_incomplete() {
     assert!(!res.complete, "one block never produced a result");
     assert_eq!(res.matched, 10, "the readable block still answered");
 }
+
+/// With `want` matches in hand, blocks that cannot hold anything newer are not
+/// decoded: twenty blocks, a limit of ten and a predicate that always matches
+/// decode one block's worth, not all twenty.
+#[tokio::test]
+async fn trace_search_stops_once_want_matches_are_newer_than_the_rest() {
+    let dir = tempdir().unwrap();
+    let blocks: Vec<_> = (0..20)
+        .map(|b| {
+            trace_block(
+                dir.path(),
+                &format!("b{b}.parquet"),
+                (b * 100 + 1)..=(b * 100 + 50),
+            )
+        })
+        .collect();
+    let keep = std::sync::Arc::new(|_: &Span| true);
+
+    let res = Scanner::search_traces(blocks, 0, i64::MAX, None, 10, 1_000_000, keep)
+        .await
+        .unwrap();
+    assert_eq!(res.spans.len(), 10);
+    assert_eq!(
+        res.spans[0].start_time_ns, 1_950,
+        "the newest block's newest span"
+    );
+    assert!(res.complete, "skipped blocks could not hold a newer match");
+    assert_eq!(res.examined, 50, "only the newest block was decoded");
+}
+
+/// A block's recorded end time is the end of its last-starting span, not its
+/// newest start. A long-running span in an older block can end later than a newer
+/// block's spans; ordering and skipping must follow the rows' own start times.
+#[tokio::test]
+async fn trace_search_orders_blocks_by_start_not_by_recorded_end() {
+    let dir = tempdir().unwrap();
+    // `old`: starts 1..=10, but its metadata claims it ends far later.
+    let mut old = trace_block(dir.path(), "old.parquet", 1..=10);
+    old.end_timestamp_ns = 1_000_000;
+    // `new`: starts 100..=110.
+    let new = trace_block(dir.path(), "new.parquet", 100..=110);
+    let keep = std::sync::Arc::new(|_: &Span| true);
+
+    let res = Scanner::search_traces(vec![old, new], 0, i64::MAX, None, 3, 1_000, keep)
+        .await
+        .unwrap();
+    let starts: Vec<i64> = res.spans.iter().map(|s| s.start_time_ns).collect();
+    assert_eq!(starts, vec![110, 109, 108]);
+    assert!(res.complete);
+    assert_eq!(
+        res.examined, 11,
+        "the older block was skipped on its rows' starts"
+    );
+}
+
+/// A cap that exactly equals the rows in range reads all of them: complete.
+#[tokio::test]
+async fn trace_search_cap_equal_to_the_range_is_complete() {
+    let dir = tempdir().unwrap();
+    let blocks = vec![
+        trace_block(dir.path(), "a.parquet", 1..=30),
+        trace_block(dir.path(), "b.parquet", 31..=60),
+    ];
+    let keep = std::sync::Arc::new(|s: &Span| s.start_time_ns % 7 == 0);
+    let exact = Scanner::search_traces(blocks.clone(), 0, i64::MAX, None, 1_000, 60, keep.clone())
+        .await
+        .unwrap();
+    assert!(exact.complete, "60 rows, cap 60");
+    assert_eq!(exact.examined, 60);
+    assert_eq!(exact.matched, 8, "7, 14, ... 56");
+
+    let one_short = Scanner::search_traces(blocks, 0, i64::MAX, None, 1_000, 59, keep)
+        .await
+        .unwrap();
+    assert!(!one_short.complete, "one row was never decoded");
+}
+
+/// A block bigger than one decode chunk stops mid-block once its newest rows
+/// already hold the answer: 10,000 spans, ten wanted, one 4,096-row chunk read.
+#[tokio::test]
+async fn trace_search_stops_inside_a_block_after_the_first_chunk() {
+    let dir = tempdir().unwrap();
+    let block = trace_block(dir.path(), "big.parquet", 1..=10_000);
+    let keep = std::sync::Arc::new(|_: &Span| true);
+    let res = Scanner::search_traces(vec![block], 0, i64::MAX, None, 10, 1_000_000, keep)
+        .await
+        .unwrap();
+    assert_eq!(res.spans.len(), 10);
+    assert_eq!(res.spans[0].start_time_ns, 10_000);
+    assert!(res.complete);
+    assert_eq!(res.examined, 4_096, "the second chunk was never decoded");
+}
+
+/// A block that cannot be read is not a block with no matches: the search says
+/// it left something unread, and the readable blocks still answer.
+#[tokio::test]
+async fn trace_search_reports_an_unreadable_block_as_incomplete() {
+    let dir = tempdir().unwrap();
+    let ok = trace_block(dir.path(), "ok.parquet", 1..=10);
+    let bad = trace_block(dir.path(), "bad.parquet", 11..=20);
+    std::fs::write(&bad.path, b"this is not parquet").unwrap();
+    let keep = std::sync::Arc::new(|_: &Span| true);
+    let res = Scanner::search_traces(vec![ok, bad], 0, i64::MAX, None, 1_000, 1_000, keep)
+        .await
+        .unwrap();
+    assert!(!res.complete, "one block could not be read");
+    assert_eq!(res.matched, 10);
+}

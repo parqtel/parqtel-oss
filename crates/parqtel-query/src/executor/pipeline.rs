@@ -79,13 +79,23 @@ impl QueryExecutor {
 
     /// Spans for a pipeline: every span in range, or an error. A pipeline that
     /// aggregates over a partial set would report numbers that look complete.
+    ///
+    /// `filter` is the leading pipeline filter. It judges the span's row form, the
+    /// same row `fetch traces` builds, and runs on every span while scanning, so
+    /// only matches count against the row budget: a selective filter over a busy
+    /// window does not fail a budget it never reaches.
     pub(super) async fn pipeline_spans(
         &self,
         start_ns: i64,
         end_ns: i64,
+        filter: Option<std::sync::Arc<PreparedRowPredicate>>,
     ) -> Result<Vec<parqtel_core::Span>> {
+        let keep = move |span: &parqtel_core::Span| match &filter {
+            Some(f) => f.matches(&super::traces::span_row(span)),
+            None => true,
+        };
         let found = self
-            .query_traces_filtered_counted(start_ns, end_ns, None, self.max_pipeline_rows, None)
+            .search_spans(start_ns, end_ns, None, self.max_pipeline_rows, keep)
             .await?;
         if found.truncated || !found.scan_complete {
             return Err(Error::Validation(format!(
@@ -110,7 +120,7 @@ impl QueryExecutor {
     ) -> Result<Vec<Row>> {
         match corr_signal {
             "traces" => {
-                let spans = self.pipeline_spans(start_ns, end_ns).await?;
+                let spans = self.pipeline_spans(start_ns, end_ns, None).await?;
                 let mut by_trace: std::collections::HashMap<String, Vec<&parqtel_core::Span>> =
                     std::collections::HashMap::new();
                 for s in &spans {
@@ -231,7 +241,7 @@ impl QueryExecutor {
 
     /// Bounds the row-by-row comparisons one `correlate` stage makes.
     pub(super) fn check_correlate_work(&self, rows: usize, candidates: usize) -> Result<()> {
-        if rows.saturating_mul(candidates) > Self::MAX_CORRELATE_WORK {
+        if rows.saturating_mul(candidates) > self.max_correlate_work {
             return Err(Error::Validation(format!(
                 "correlate would compare {rows} rows with {candidates} candidates; \
                  narrow the time range or filter before it"
@@ -308,6 +318,9 @@ impl QueryExecutor {
         names.dedup();
         let filter = first_filter.as_ref().map(PreparedRowPredicate::new);
         let mut rows = Vec::new();
+        // Raw points read across every metric name, charged to the same budget a
+        // PromQL query uses: the points are decoded before the filter sees them.
+        let mut read = 0usize;
         for name in names {
             let blocks = {
                 let idx = self.index.read().await;
@@ -323,6 +336,14 @@ impl QueryExecutor {
             };
             points.extend(self.buffer.scan_metrics(&name, start_ns, end_ns).await);
             points.extend(self.remote_points_for(&name, start_ns, end_ns, None).await);
+            read = read.saturating_add(points.len());
+            if read > self.max_raw_samples {
+                return Err(Error::Validation(format!(
+                    "pipeline reads more than {} raw samples (query.max_raw_samples); \
+                     narrow the time range",
+                    self.max_raw_samples
+                )));
+            }
             for p in points {
                 let mut fields = std::collections::BTreeMap::new();
                 fields.insert("timestamp_ns".to_string(), json!(p.timestamp_ns));

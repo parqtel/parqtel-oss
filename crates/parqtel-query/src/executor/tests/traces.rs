@@ -207,3 +207,41 @@ async fn trace_id_lookup_returns_only_that_trace() {
         "only the two rows of that trace decoded"
     );
 }
+
+/// A span on this node and on a writer, from a retried export, is one span: it
+/// is returned once and counted once.
+#[tokio::test]
+async fn a_retried_export_is_counted_once() {
+    let dir = tempdir().unwrap();
+    let exec = executor(Vec::new(), dir.path());
+    exec.memory_buffer().push_spans(&[span(30, 5, "svc")]).await;
+    let exec = exec.with_remote_buffer(Arc::new(TraceRemote(vec![
+        span(30, 5, "svc"),
+        span(31, 6, "svc"),
+    ])));
+    let q = search("service=svc");
+    let res = exec
+        .query_traces_filtered_counted(0, i64::MAX, None, 10, Some(&q))
+        .await
+        .unwrap();
+    assert_eq!(res.spans.len(), 2);
+    assert_eq!(res.spans_matched, 2, "the duplicate is not counted twice");
+}
+
+/// A block that cannot be read leaves the scan incomplete, whatever the limit.
+#[tokio::test]
+async fn an_unreadable_block_makes_the_search_incomplete() {
+    let dir = tempdir().unwrap();
+    let good = block(dir.path(), "good.parquet", &[span(10, 1, "svc")]);
+    let bad = block(dir.path(), "bad.parquet", &[span(20, 2, "svc")]);
+    std::fs::write(&bad.path, b"not parquet").unwrap();
+    let exec = executor(vec![good, bad], dir.path());
+    let q = search("service=svc");
+    let res = exec
+        .query_traces_filtered_counted(0, i64::MAX, None, 100, Some(&q))
+        .await
+        .unwrap();
+    assert!(!res.scan_complete);
+    assert!(!res.truncated, "one readable match, limit 100");
+    assert_eq!(res.spans.len(), 1);
+}

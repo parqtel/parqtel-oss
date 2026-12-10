@@ -87,8 +87,10 @@ pub struct TraceQueryResult {
     /// Total span rows stored in the time range (exact, from block
     /// metadata — never capped by the scan limit).
     pub total_spans_in_range: usize,
-    /// Matches found. An exact count of the range only when `scan_complete`;
-    /// otherwise a lower bound over what was read.
+    /// Matches found among the spans read: a lower bound on the matches in the
+    /// range, never an exact count. The scan stops reading older blocks once the
+    /// newest `limit + 1` matches are known, and `scan_complete` being false means
+    /// a cap or an unreadable block cut it short.
     pub spans_matched: usize,
     /// Whether the returned span set was truncated to `limit`: more matches
     /// exist than were returned.

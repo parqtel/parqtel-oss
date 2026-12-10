@@ -13,52 +13,17 @@ impl QueryExecutor {
         end_ns: i64,
         first_filter: &Option<crate::logql::Predicate>,
     ) -> Result<Vec<Row>> {
-        use serde_json::json;
         // Every span in range, or an error: a pipeline that aggregates over a
         // silently partial set would report numbers that look complete.
-        let spans = self.pipeline_spans(start_ns, end_ns).await?;
         let filter = first_filter
             .as_ref()
             .map(crate::pipeline_exec::PreparedRowPredicate::new);
+        let spans = self
+            .pipeline_spans(start_ns, end_ns, filter.map(std::sync::Arc::new))
+            .await?;
         let mut rows = Vec::with_capacity(spans.len());
         for s in spans {
-            let mut fields = std::collections::BTreeMap::new();
-            fields.insert("timestamp_ns".to_string(), json!(s.start_time_ns));
-            fields.insert("name".to_string(), json!(s.name));
-            fields.insert("trace_id".to_string(), json!(hex::encode(s.trace_id)));
-            fields.insert(
-                "duration_ms".to_string(),
-                json!(s.duration_ns() as f64 / 1_000_000.0),
-            );
-            fields.insert(
-                "status".to_string(),
-                json!(match s.status.code {
-                    2 => "ERROR",
-                    1 => "OK",
-                    _ => "UNSET",
-                }),
-            );
-            fields.insert(
-                "kind".to_string(),
-                json!(match s.kind {
-                    1 => "internal",
-                    2 => "server",
-                    3 => "client",
-                    4 => "producer",
-                    5 => "consumer",
-                    _ => "unspecified",
-                }),
-            );
-            for (k, v) in s.attributes.iter() {
-                fields.insert(k.to_string(), json!(v));
-            }
-            if let Some(svc) = s.attributes.get("service.name") {
-                fields.insert("service".to_string(), json!(svc));
-            }
-            let row = Row { fields };
-            if filter.as_ref().is_none_or(|f| f.matches(&row)) {
-                rows.push(row);
-            }
+            rows.push(span_row(&s));
         }
         Ok(rows)
     }
@@ -102,6 +67,25 @@ impl QueryExecutor {
         limit: usize,
         filter: Option<&crate::logql::SearchQuery>,
     ) -> Result<crate::models::TraceQueryResult> {
+        let prepared = std::sync::Arc::new(filter.map(crate::logql::PreparedSpanQuery::new));
+        let keep = move |span: &parqtel_core::Span| match prepared.as_ref() {
+            Some(p) => p.matches(span),
+            None => true,
+        };
+        self.search_spans(start_ns, end_ns, trace_id_filter, limit, keep)
+            .await
+    }
+
+    /// The trace search over any span predicate: it runs on every candidate span
+    /// on disk, in the live buffer and from remote writers, before the limit.
+    pub(super) async fn search_spans(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        trace_id_filter: Option<&str>,
+        limit: usize,
+        keep: impl Fn(&parqtel_core::Span) -> bool + Clone + Send + Sync + 'static,
+    ) -> Result<crate::models::TraceQueryResult> {
         let start_time = Instant::now();
         // Cap blocks scanned to bound I/O — most recent blocks first for
         // relevance. 256 covers a week of hourly blocks or a day of
@@ -135,18 +119,9 @@ impl QueryExecutor {
             None => None,
         };
 
-        // The span predicate runs on every candidate while scanning, before any
-        // limit. It is prepared once, so clause regexes compile once, not per
-        // span. A trace-id lookup is the same idea at row level: the scanner
-        // prunes on it before decoding.
-        let prepared = std::sync::Arc::new(filter.map(crate::logql::PreparedSpanQuery::new));
-        let keep = {
-            let prepared = std::sync::Arc::clone(&prepared);
-            move |span: &parqtel_core::Span| match prepared.as_ref() {
-                Some(p) => p.matches(span),
-                None => true,
-            }
-        };
+        // The predicate runs on every candidate while scanning, before any limit.
+        // A trace-id lookup is the same idea at row level: the scanner prunes on
+        // it before decoding.
         blocks.reverse();
         let dropped_blocks = blocks.len().saturating_sub(MAX_BLOCKS);
         blocks.truncate(MAX_BLOCKS);
@@ -176,7 +151,12 @@ impl QueryExecutor {
         // drained once a flush is indexed. Remote rows are another node's unflushed
         // spans. Both pass the same trace-id and span predicate as disk rows.
         let mut spans = disk.spans;
-        let mut matched = disk.matched;
+        // Live spans are de-duplicated against each other and the disk result by
+        // (trace, span) before they are counted: a span on this node and on a
+        // writer, from a retried export, is one span.
+        let mut seen: std::collections::HashSet<_> =
+            spans.iter().map(|s| (s.trace_id, s.span_id)).collect();
+        let mut live_matched = 0usize;
         for span in self
             .buffer
             .scan_spans(start_ns, end_ns)
@@ -187,8 +167,10 @@ impl QueryExecutor {
             if trace_id.is_some_and(|id| span.trace_id != id) || !keep(&span) {
                 continue;
             }
-            matched += 1;
-            spans.push(span);
+            if seen.insert((span.trace_id, span.span_id)) {
+                live_matched += 1;
+                spans.push(span);
+            }
         }
         // Newest first; equal start times fall back to trace and span id, so the
         // same data always keeps the same spans.
@@ -198,16 +180,17 @@ impl QueryExecutor {
                 .then_with(|| a.trace_id.cmp(&b.trace_id))
                 .then_with(|| a.span_id.cmp(&b.span_id))
         });
-        // The same span can be on this node and a writer when an export is retried.
-        let mut seen = std::collections::HashSet::new();
-        spans.retain(|s| seen.insert((s.trace_id, s.span_id)));
 
         // Incomplete means the scan did not read everything in range: blocks were
-        // cut by the block cap or the examine cap. That is independent of whether
-        // more matches than `limit` exist.
+        // cut by the block cap, a block could not be read, or the examine cap
+        // ended it. That is independent of whether more matches than `limit` exist.
         let complete = disk.complete && dropped_blocks == 0;
         let truncated = spans.len() > limit;
-        let spans_matched = spans.len().max(if complete { matched } else { 0 });
+        // Blocks that cannot hold a newer match than the `limit + 1` already in
+        // hand are skipped, so the disk count is the matches among the spans read.
+        // It is exact only when every candidate was read, which an early stop does
+        // not do. What is safe to say: at least this many matched.
+        let spans_matched = disk.matched + live_matched;
         spans.truncate(limit);
 
         Ok(crate::models::TraceQueryResult {
@@ -220,6 +203,45 @@ impl QueryExecutor {
             spans_examined: disk.examined,
         })
     }
+}
+
+/// A span as a pipeline row, with the fields ParqtelQL names.
+pub(super) fn span_row(s: &parqtel_core::Span) -> Row {
+    use serde_json::json;
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert("timestamp_ns".to_string(), json!(s.start_time_ns));
+    fields.insert("name".to_string(), json!(s.name));
+    fields.insert("trace_id".to_string(), json!(hex::encode(s.trace_id)));
+    fields.insert(
+        "duration_ms".to_string(),
+        json!(s.duration_ns() as f64 / 1_000_000.0),
+    );
+    fields.insert(
+        "status".to_string(),
+        json!(match s.status.code {
+            2 => "ERROR",
+            1 => "OK",
+            _ => "UNSET",
+        }),
+    );
+    fields.insert(
+        "kind".to_string(),
+        json!(match s.kind {
+            1 => "internal",
+            2 => "server",
+            3 => "client",
+            4 => "producer",
+            5 => "consumer",
+            _ => "unspecified",
+        }),
+    );
+    for (k, v) in s.attributes.iter() {
+        fields.insert(k.to_string(), json!(v));
+    }
+    if let Some(svc) = s.attributes.get("service.name") {
+        fields.insert("service".to_string(), json!(svc));
+    }
+    Row { fields }
 }
 
 fn parse_trace_id(value: &str) -> Option<[u8; 16]> {
