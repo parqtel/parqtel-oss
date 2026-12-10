@@ -149,6 +149,57 @@ struct Slot {
 
 type MetricMaps = Vec<RwLock<HashMap<String, Slot>>>;
 
+/// Rows of one signal in arrival order, each with a sequence number that never
+/// repeats.
+///
+/// A block retires the rows it was written from by sequence, not by "the
+/// oldest `n`": eviction may already have removed part of the block's rows, and
+/// counting from the head would then take the next block's rows instead.
+struct Ordered<T> {
+    rows: Vec<T>,
+    /// Sequence number of each row; strictly increasing.
+    seqs: Vec<u64>,
+    next: u64,
+}
+
+impl<T: Clone> Ordered<T> {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            rows: Vec::with_capacity(capacity),
+            seqs: Vec::with_capacity(capacity),
+            next: 0,
+        }
+    }
+
+    /// Appends `rows` and returns the sequence range `[from, to)` they got.
+    fn extend(&mut self, rows: &[T]) -> (u64, u64) {
+        let from = self.next;
+        self.next += rows.len() as u64;
+        self.rows.extend_from_slice(rows);
+        self.seqs.extend(from..self.next);
+        (from, self.next)
+    }
+
+    /// Removes the `n` oldest rows (eviction).
+    fn drain_front(&mut self, n: usize) -> Vec<T> {
+        self.seqs.drain(..n);
+        self.rows.drain(..n).collect()
+    }
+
+    /// Removes the rows whose sequence lies in `[from, to)` and are still here.
+    fn drain_seqs(&mut self, from: u64, to: u64) -> Vec<T> {
+        let start = self.seqs.partition_point(|&s| s < from);
+        let end = self.seqs.partition_point(|&s| s < to);
+        self.seqs.drain(start..end);
+        self.rows.drain(start..end).collect()
+    }
+
+    fn take(&mut self) -> Vec<T> {
+        self.seqs.clear();
+        std::mem::take(&mut self.rows)
+    }
+}
+
 /// Thread-safe in-memory buffer indexed by metric name for fast lookups.
 ///
 /// # Epochs
@@ -163,8 +214,8 @@ type MetricMaps = Vec<RwLock<HashMap<String, Slot>>>;
 #[derive(Clone)]
 pub struct MemoryBuffer {
     metrics: Arc<MetricMaps>,
-    logs: Arc<RwLock<Vec<LogRecord>>>,
-    spans: Arc<RwLock<Vec<Span>>>,
+    logs: Arc<RwLock<Ordered<LogRecord>>>,
+    spans: Arc<RwLock<Ordered<Span>>>,
     limits: Arc<BufferLimits>,
     usage: Arc<BufferUsage>,
 }
@@ -220,8 +271,8 @@ impl MemoryBuffer {
                     .map(|_| RwLock::new(HashMap::with_capacity(16)))
                     .collect(),
             ),
-            logs: Arc::new(RwLock::new(Vec::with_capacity(5_000))),
-            spans: Arc::new(RwLock::new(Vec::with_capacity(5_000))),
+            logs: Arc::new(RwLock::new(Ordered::with_capacity(5_000))),
+            spans: Arc::new(RwLock::new(Ordered::with_capacity(5_000))),
             limits: Arc::new(BufferLimits {
                 max_points,
                 max_bytes,
@@ -421,9 +472,13 @@ impl MemoryBuffer {
     }
 
     /// Push log records into the buffer.
-    pub async fn push_logs(&self, logs: &[LogRecord]) {
+    ///
+    /// Returns the sequence range `[from, to)` the rows were stored under, or
+    /// `None` when nothing was buffered (an empty batch, or `RejectNew` at the
+    /// cap). The writer keeps the range to retire exactly these rows later.
+    pub async fn push_logs(&self, logs: &[LogRecord]) -> Option<(u64, u64)> {
         if logs.is_empty() {
-            return;
+            return None;
         }
         let batch_bytes: usize = logs.iter().map(log_row_bytes).sum();
         if self.limits.policy == BufferOverflowPolicy::RejectNew
@@ -436,12 +491,13 @@ impl MemoryBuffer {
         {
             self.usage.reject_new(1, logs.len());
             tracing::warn!(rows = logs.len(), "buffer full; rejected log batch");
-            return;
+            return None;
         }
         tracing::debug!(logs = logs.len(), "buffered logs");
-        self.logs.write().await.extend_from_slice(logs);
+        let range = self.logs.write().await.extend(logs);
         self.usage.add(1, logs.len(), batch_bytes);
         self.evict_logs().await;
+        Some(range)
     }
 
     async fn evict_logs(&self) {
@@ -473,11 +529,11 @@ impl MemoryBuffer {
                 let n = excess_points
                     .max(excess_bytes / avg)
                     .max(usize::from(excess_bytes > 0))
-                    .min(buf.len());
+                    .min(buf.rows.len());
                 if n == 0 {
                     return;
                 }
-                buf.drain(..n).collect()
+                buf.drain_front(n)
             };
             let bytes: usize = dropped.iter().map(log_row_bytes).sum();
             self.usage.remove(1, dropped.len(), bytes);
@@ -486,10 +542,11 @@ impl MemoryBuffer {
         }
     }
 
-    /// Push spans into the buffer (queryable immediately, pre-flush).
-    pub async fn push_spans(&self, spans: &[Span]) {
+    /// Push spans into the buffer (queryable immediately, pre-flush). Returns
+    /// the sequence range stored, as [`Self::push_logs`] does.
+    pub async fn push_spans(&self, spans: &[Span]) -> Option<(u64, u64)> {
         if spans.is_empty() {
-            return;
+            return None;
         }
         let batch_bytes: usize = spans.iter().map(span_row_bytes).sum();
         if self.limits.policy == BufferOverflowPolicy::RejectNew
@@ -502,12 +559,13 @@ impl MemoryBuffer {
         {
             self.usage.reject_new(2, spans.len());
             tracing::warn!(rows = spans.len(), "buffer full; rejected span batch");
-            return;
+            return None;
         }
         tracing::debug!(spans = spans.len(), "buffered spans");
-        self.spans.write().await.extend_from_slice(spans);
+        let range = self.spans.write().await.extend(spans);
         self.usage.add(2, spans.len(), batch_bytes);
         self.evict_spans().await;
+        Some(range)
     }
 
     async fn evict_spans(&self) {
@@ -539,11 +597,11 @@ impl MemoryBuffer {
                 let n = excess_points
                     .max(excess_bytes / avg)
                     .max(usize::from(excess_bytes > 0))
-                    .min(buf.len());
+                    .min(buf.rows.len());
                 if n == 0 {
                     return;
                 }
-                buf.drain(..n).collect()
+                buf.drain_front(n)
             };
             let bytes: usize = dropped.iter().map(span_row_bytes).sum();
             self.usage.remove(2, dropped.len(), bytes);
@@ -556,7 +614,8 @@ impl MemoryBuffer {
     /// A span matches if its interval [start, end] overlaps the query window.
     pub async fn scan_spans(&self, start_ns: i64, end_ns: i64) -> Vec<Span> {
         let buf = self.spans.read().await;
-        buf.iter()
+        buf.rows
+            .iter()
             .filter(|s| s.start_time_ns <= end_ns && s.end_time_ns >= start_ns)
             .cloned()
             .collect()
@@ -646,7 +705,8 @@ impl MemoryBuffer {
     /// Query logs from the buffer matching the given time range.
     pub async fn scan_logs(&self, start_ns: i64, end_ns: i64) -> Vec<LogRecord> {
         let buf = self.logs.read().await;
-        buf.iter()
+        buf.rows
+            .iter()
             .filter(|l| l.timestamp_ns >= start_ns && l.timestamp_ns <= end_ns)
             .cloned()
             .collect()
@@ -659,7 +719,8 @@ impl MemoryBuffer {
         F: Fn(&LogRecord) -> bool,
     {
         let buf = self.logs.read().await;
-        buf.iter()
+        buf.rows
+            .iter()
             .filter(|l| l.timestamp_ns >= start_ns && l.timestamp_ns <= end_ns && keep(l))
             .cloned()
             .collect()
@@ -722,10 +783,7 @@ impl MemoryBuffer {
     /// Empties the log buffer and hands the value back for the caller to hand
     /// to [`Self::offload_drop`].
     pub async fn take_logs(&self) -> Vec<LogRecord> {
-        let drained = {
-            let mut buf = self.logs.write().await;
-            std::mem::take(&mut *buf)
-        };
+        let drained = { self.logs.write().await.take() };
         let bytes: usize = drained.iter().map(log_row_bytes).sum();
         self.usage.remove(1, drained.len(), bytes);
         tracing::debug!(
@@ -739,10 +797,7 @@ impl MemoryBuffer {
     /// Empties the span buffer and hands the value back for the caller to hand
     /// to [`Self::offload_drop`].
     pub async fn take_spans(&self) -> Vec<Span> {
-        let drained = {
-            let mut buf = self.spans.write().await;
-            std::mem::take(&mut *buf)
-        };
+        let drained = { self.spans.write().await.take() };
         let bytes: usize = drained.iter().map(span_row_bytes).sum();
         self.usage.remove(2, drained.len(), bytes);
         tracing::debug!(
@@ -753,26 +808,19 @@ impl MemoryBuffer {
         drained
     }
 
-    /// Removes the oldest `n` buffered log records: the ones a flushed block
-    /// holds, when buffer order and writer order are the same.
-    pub async fn drop_flushed_logs(&self, n: usize) {
-        let dropped: Vec<LogRecord> = {
-            let mut buf = self.logs.write().await;
-            let n = n.min(buf.len());
-            buf.drain(..n).collect()
-        };
+    /// Removes the buffered log rows whose sequence lies in `[from, to)`: the
+    /// rows a flushed block was written from. Rows that eviction already
+    /// removed are skipped, and rows of later blocks are never touched.
+    pub async fn drop_flushed_logs(&self, from: u64, to: u64) {
+        let dropped = self.logs.write().await.drain_seqs(from, to);
         let bytes: usize = dropped.iter().map(log_row_bytes).sum();
         self.usage.remove(1, dropped.len(), bytes);
         Self::offload_drop(dropped).await;
     }
 
-    /// Removes the oldest `n` buffered spans (see [`Self::drop_flushed_logs`]).
-    pub async fn drop_flushed_spans(&self, n: usize) {
-        let dropped: Vec<Span> = {
-            let mut buf = self.spans.write().await;
-            let n = n.min(buf.len());
-            buf.drain(..n).collect()
-        };
+    /// As [`Self::drop_flushed_logs`], for spans.
+    pub async fn drop_flushed_spans(&self, from: u64, to: u64) {
+        let dropped = self.spans.write().await.drain_seqs(from, to);
         let bytes: usize = dropped.iter().map(span_row_bytes).sum();
         self.usage.remove(2, dropped.len(), bytes);
         Self::offload_drop(dropped).await;
@@ -828,8 +876,8 @@ impl MemoryBuffer {
                 .map(|s| s.points.len())
                 .sum::<usize>();
         }
-        let l = self.logs.read().await.len();
-        let s = self.spans.read().await.len();
+        let l = self.logs.read().await.rows.len();
+        let s = self.spans.read().await.rows.len();
         (m, l, s)
     }
 

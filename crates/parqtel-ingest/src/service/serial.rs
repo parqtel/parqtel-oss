@@ -30,15 +30,14 @@ pub trait RowWriter: Send + 'static {
     fn set_wal_range(&mut self, range: Option<(u64, u64)>);
     fn max_rows(config: &Self::Config) -> usize;
     fn block_duration(config: &Self::Config) -> Duration;
-    /// Adds rows to the memory buffer, in writer order.
-    fn feed_buffer<'a>(
-        buffer: &'a MemoryBuffer,
-        rows: &'a [Self::Row],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
-    /// Removes the oldest `n` rows from the memory buffer.
+    /// Adds rows to the memory buffer, in writer order. Returns the sequence
+    /// range they were stored under, or `None` when the buffer took none.
+    fn feed_buffer<'a>(buffer: &'a MemoryBuffer, rows: &'a [Self::Row]) -> BufferFeed<'a>;
+    /// Removes the buffered rows whose sequence lies in `[from, to)`.
     fn drop_flushed<'a>(
         buffer: &'a MemoryBuffer,
-        n: usize,
+        from: u64,
+        to: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
 }
 
@@ -69,17 +68,15 @@ impl RowWriter for LogWriter {
     fn block_duration(config: &Self::Config) -> Duration {
         Duration::from_secs(config.block_duration_secs)
     }
-    fn feed_buffer<'a>(
-        buffer: &'a MemoryBuffer,
-        rows: &'a [Self::Row],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    fn feed_buffer<'a>(buffer: &'a MemoryBuffer, rows: &'a [Self::Row]) -> BufferFeed<'a> {
         Box::pin(buffer.push_logs(rows))
     }
     fn drop_flushed<'a>(
         buffer: &'a MemoryBuffer,
-        n: usize,
+        from: u64,
+        to: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-        Box::pin(buffer.drop_flushed_logs(n))
+        Box::pin(buffer.drop_flushed_logs(from, to))
     }
 }
 
@@ -110,17 +107,66 @@ impl RowWriter for TraceWriter {
     fn block_duration(config: &Self::Config) -> Duration {
         Duration::from_secs(config.block_duration_secs)
     }
-    fn feed_buffer<'a>(
-        buffer: &'a MemoryBuffer,
-        rows: &'a [Self::Row],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    fn feed_buffer<'a>(buffer: &'a MemoryBuffer, rows: &'a [Self::Row]) -> BufferFeed<'a> {
         Box::pin(buffer.push_spans(rows))
     }
     fn drop_flushed<'a>(
         buffer: &'a MemoryBuffer,
-        n: usize,
+        from: u64,
+        to: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-        Box::pin(buffer.drop_flushed_spans(n))
+        Box::pin(buffer.drop_flushed_spans(from, to))
+    }
+}
+
+/// The pending sequence range a buffer feed resolves to.
+type BufferFeed<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<(u64, u64)>> + Send + 'a>>;
+
+/// The buffer sequences of the rows a writer holds, in writer order.
+///
+/// One entry per accepted batch: how many rows it put into the writer, and the
+/// sequence of its first buffered row, or `None` when the buffer took none (a
+/// `RejectNew` rejection). A block retires exactly the sequences of the rows it
+/// was written from, so rows the buffer evicted, or never took, are skipped
+/// and the next block's rows are never touched.
+#[derive(Default)]
+struct OwnedRows {
+    batches: std::collections::VecDeque<(usize, Option<u64>)>,
+}
+
+impl OwnedRows {
+    fn push(&mut self, rows: usize, first_seq: Option<u64>) {
+        if rows > 0 {
+            self.batches.push_back((rows, first_seq));
+        }
+    }
+
+    /// Removes the first `n` writer rows and returns their sequence ranges.
+    fn take(&mut self, mut n: usize) -> Vec<(u64, u64)> {
+        let mut ranges = Vec::new();
+        while n > 0 {
+            let Some((len, first)) = self.batches.front_mut() else {
+                break;
+            };
+            let used = n.min(*len);
+            if let Some(from) = *first {
+                ranges.push((from, from + used as u64));
+                *first = Some(from + used as u64);
+            }
+            *len -= used;
+            n -= used;
+            if *len == 0 {
+                self.batches.pop_front();
+            }
+        }
+        ranges
+    }
+
+    /// Removes every row.
+    fn take_all(&mut self) -> Vec<(u64, u64)> {
+        let n = self.batches.iter().map(|(len, _)| len).sum();
+        self.take(n)
     }
 }
 
@@ -160,6 +206,8 @@ pub struct SerialRotator<W: RowWriter> {
     /// Held by the one flush task in flight.
     gate: Arc<Mutex<()>>,
     buffer: Option<MemoryBuffer>,
+    /// Buffer sequences of the rows now in `writer`.
+    owned: OwnedRows,
 }
 
 /// Handles automatic rotation and flushing of log blocks.
@@ -181,6 +229,7 @@ impl<W: RowWriter> SerialRotator<W> {
             wal_cursor: WalPosition::START,
             gate: Arc::new(Mutex::new(())),
             buffer: None,
+            owned: OwnedRows::default(),
         }
     }
 
@@ -264,15 +313,19 @@ impl<W: RowWriter> SerialRotator<W> {
         if let (Some(wal), Some(records)) = (&self.wal, &wal_records) {
             self.covered = wal.lock().await.append_encoded(records)?;
         }
-        if let Some(buffer) = &self.buffer {
-            W::feed_buffer(buffer, &rows).await;
-        }
+        let accepted = rows.len();
+        let first_seq = match &self.buffer {
+            Some(buffer) => W::feed_buffer(buffer, &rows).await.map(|(from, _)| from),
+            None => None,
+        };
+        self.owned.push(accepted, first_seq);
         for row in rows {
             if let Some(meta) = self.writer.push_row(row)? {
-                // The writer closed a full block by itself. Those are the oldest
-                // rows in the buffer too.
+                // The writer closed a full block by itself; it owns the first
+                // `row_count` rows the writer held.
+                let ranges = self.owned.take(meta.row_count);
                 if let Some(buffer) = &self.buffer {
-                    W::drop_flushed(buffer, meta.row_count).await;
+                    drop_ranges::<W>(buffer, &ranges).await;
                 }
                 self.publish(meta, contention.map(|c| c.as_ref()));
                 flushed = true;
@@ -319,6 +372,7 @@ impl<W: RowWriter> SerialRotator<W> {
         }
         let permit = Arc::clone(&self.gate).lock_owned().await;
         let rows = self.writer.rows();
+        let owned = self.owned.take_all();
         // Snapshot before the writer is taken: the block will contain exactly the
         // rows whose WAL positions are at or below this.
         let covered = std::mem::replace(&mut self.covered, WalPosition::START);
@@ -335,31 +389,58 @@ impl<W: RowWriter> SerialRotator<W> {
         let contention = contention.cloned();
         tokio::spawn(async move {
             let _permit = permit;
-            serial_flush::<W>(writer, covered, rows, metadata_tx, wal, buffer, contention).await;
+            serial_flush::<W>(FlushJob {
+                writer,
+                covered,
+                row_count: rows,
+                owned,
+                metadata_tx,
+                wal,
+                buffer,
+                contention,
+            })
+            .await;
         });
     }
 }
 
-/// Encodes one block, publishes it, commits its WAL range and then removes its
-/// rows from the memory buffer - in that order. See [`SerialRotator`].
-async fn serial_flush<W: RowWriter>(
-    mut writer: W,
+/// Everything one detached flush needs.
+struct FlushJob<W> {
+    writer: W,
     covered: WalPosition,
     row_count: usize,
+    /// Buffer sequences of the rows the block holds.
+    owned: Vec<(u64, u64)>,
     metadata_tx: mpsc::UnboundedSender<PendingIndex>,
     wal: Option<Arc<Mutex<WalWriter>>>,
     buffer: Option<MemoryBuffer>,
     contention: Option<Arc<ContentionMetrics>>,
-) {
+}
+
+/// Encodes one block, publishes it, commits its WAL range and then removes its
+/// rows from the memory buffer - in that order. See [`SerialRotator`].
+async fn serial_flush<W: RowWriter>(job: FlushJob<W>) {
+    let FlushJob {
+        mut writer,
+        covered,
+        row_count,
+        owned,
+        metadata_tx,
+        wal,
+        buffer,
+        contention,
+    } = job;
     let started = std::time::Instant::now();
     let flush_guard = contention.as_ref().map(|c| c.flush_started(W::SIGNAL));
     let encoded = tokio::task::spawn_blocking(move || writer.write_block()).await;
     let metadata = match encoded {
         Ok(Ok(meta)) => meta,
         Ok(Err(e)) => {
-            // The rows are still in the WAL, so this is recoverable by a replay.
+            // The rows are in the WAL, so a replay recovers them. No block holds
+            // them, so they stay in the buffer: retiring them would hide
+            // accepted rows from queries until the next restart.
             tracing::error!(rows = row_count, "{} block flush failed: {e}", W::NAME);
-            return drop_from_buffer::<W>(&buffer, row_count).await;
+            return;
         }
         Err(e) => {
             tracing::error!(
@@ -367,7 +448,7 @@ async fn serial_flush<W: RowWriter>(
                 "{} block flush task panicked: {e}",
                 W::NAME
             );
-            return drop_from_buffer::<W>(&buffer, row_count).await;
+            return;
         }
     };
     if let Some(guard) = flush_guard {
@@ -411,7 +492,11 @@ async fn serial_flush<W: RowWriter>(
             ),
         }
     }
-    drop_from_buffer::<W>(&buffer, row_count).await;
+    // The block is in the in-memory index whatever the receipt said, so its
+    // rows leave the buffer; otherwise queries would see each of them twice.
+    if let Some(buffer) = &buffer {
+        drop_ranges::<W>(buffer, &owned).await;
+    }
     tracing::debug!(
         signal = W::NAME,
         rows = row_count,
@@ -420,8 +505,37 @@ async fn serial_flush<W: RowWriter>(
     );
 }
 
-async fn drop_from_buffer<W: RowWriter>(buffer: &Option<MemoryBuffer>, rows: usize) {
-    if let Some(buffer) = buffer {
-        W::drop_flushed(buffer, rows).await;
+/// Retires the buffered rows of each sequence range.
+async fn drop_ranges<W: RowWriter>(buffer: &MemoryBuffer, ranges: &[(u64, u64)]) {
+    for &(from, to) in ranges {
+        W::drop_flushed(buffer, from, to).await;
+    }
+}
+
+#[cfg(test)]
+mod owned_rows_tests {
+    use super::OwnedRows;
+
+    /// A block owns the first `n` writer rows, whichever batches they came
+    /// from, and a batch the buffer refused contributes no sequence.
+    #[test]
+    fn a_block_owns_exactly_its_rows_across_batches() {
+        let mut owned = OwnedRows::default();
+        owned.push(3, Some(10));
+        owned.push(2, None);
+        owned.push(4, Some(20));
+        assert_eq!(owned.take(4), vec![(10, 13)]);
+        assert_eq!(owned.take(3), vec![(20, 22)]);
+        assert_eq!(owned.take_all(), vec![(22, 24)]);
+        assert!(owned.take_all().is_empty());
+    }
+
+    /// A batch split across two blocks hands each its own sub-range.
+    #[test]
+    fn a_batch_split_across_blocks_is_cut_at_the_boundary() {
+        let mut owned = OwnedRows::default();
+        owned.push(5, Some(100));
+        assert_eq!(owned.take(2), vec![(100, 102)]);
+        assert_eq!(owned.take_all(), vec![(102, 105)]);
     }
 }

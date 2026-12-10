@@ -571,3 +571,103 @@ async fn test_red_memory_budget_is_held_until_the_batch_is_dropped() {
     svc.ingest_spans(vec![test_span(999_999)]).await.unwrap();
     assert_eq!(buffer.scan_spans(0, i64::MAX).await.len(), held + 1);
 }
+
+/// Through the whole write path: a buffer so small that it evicts part of the
+/// first block's spans before that block is durable. Completing the first block
+/// must retire only its own surviving rows, and the second block's rows must
+/// stay queryable.
+#[tokio::test]
+async fn test_a_block_completing_after_eviction_keeps_the_next_blocks_spans() {
+    let dir = tempdir().unwrap();
+    let buffer = parqtel_core::MemoryBuffer::with_limits(
+        5,
+        0,
+        parqtel_core::config::BufferOverflowPolicy::DropOldest,
+    );
+    let (tx, rx) = mpsc::unbounded_channel::<PendingIndex>();
+    let _index = spawn_index_task(rx);
+    let svc = TraceIngestionService::with_wal(
+        BlockConfig {
+            data_dir: dir.path().to_path_buf(),
+            max_rows_per_block: 100_000,
+            block_duration_secs: 3600,
+            ..Default::default()
+        },
+        tx,
+        Some(
+            WalWriter::open(
+                dir.path(),
+                "traces",
+                WalSyncMode::None,
+                Duration::from_secs(1),
+            )
+            .unwrap(),
+        ),
+    )
+    .with_memory_buffer(buffer.clone());
+
+    // Block A: spans 1..=4. Sealed, then block B's spans arrive and push the
+    // buffer past its cap, evicting two of A's rows.
+    svc.ingest_spans((1..=4).map(test_span).collect())
+        .await
+        .unwrap();
+    {
+        let mut rotator = svc.rotator.lock().await;
+        rotator.start_flush(None).await;
+    }
+    svc.ingest_spans((100..103).map(test_span).collect())
+        .await
+        .unwrap();
+    svc.rotator.lock().await.wait_idle().await;
+
+    let mut left: Vec<i64> = buffer
+        .scan_spans(0, i64::MAX)
+        .await
+        .into_iter()
+        .map(|s| s.start_time_ns)
+        .collect();
+    left.sort();
+    assert_eq!(left, vec![100, 101, 102], "B stays whole; A is retired");
+}
+
+/// A block that fails to encode is not in any index, so its rows are the only
+/// copy a query can see. They must stay buffered.
+#[tokio::test]
+async fn test_a_failed_encode_keeps_its_rows_visible() {
+    let dir = tempdir().unwrap();
+    let buffer = parqtel_core::MemoryBuffer::new();
+    let (tx, rx) = mpsc::unbounded_channel::<PendingIndex>();
+    let _index = spawn_index_task(rx);
+    // A data dir that is a regular file cannot become a directory, so the
+    // block write fails.
+    let missing = dir.path().join("not-a-directory");
+    std::fs::write(&missing, b"x").unwrap();
+    let svc = TraceIngestionService::with_wal(
+        BlockConfig {
+            data_dir: missing,
+            max_rows_per_block: 100_000,
+            block_duration_secs: 3600,
+            ..Default::default()
+        },
+        tx,
+        Some(
+            WalWriter::open(
+                dir.path(),
+                "traces",
+                WalSyncMode::None,
+                Duration::from_secs(1),
+            )
+            .unwrap(),
+        ),
+    )
+    .with_memory_buffer(buffer.clone());
+    svc.ingest_spans((1..=3).map(test_span).collect())
+        .await
+        .unwrap();
+    {
+        let mut rotator = svc.rotator.lock().await;
+        rotator.start_flush(None).await;
+    }
+    svc.rotator.lock().await.wait_idle().await;
+    assert_eq!(buffer.scan_spans(0, i64::MAX).await.len(), 3);
+}

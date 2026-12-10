@@ -320,3 +320,83 @@ async fn whole_buffer_views_span_all_map_shards() {
     assert_eq!(buf.take_metrics().await.len(), 64);
     assert_eq!(buf.stats().await.0, 0);
 }
+
+/// Evict part of block A, accept block B, then retire A. Retiring "the oldest
+/// n rows" would take B's rows; retiring A's sequences must leave B whole.
+#[tokio::test]
+async fn retiring_a_block_after_partial_eviction_keeps_the_next_blocks_rows() {
+    let buf = MemoryBuffer::with_limits(4, 0, BufferOverflowPolicy::DropOldest);
+    let a = buf
+        .push_logs(&[test_log(1, "a1"), test_log(2, "a2"), test_log(3, "a3")])
+        .await
+        .unwrap();
+    // B takes the buffer to 6 rows against a cap of 4: A's two oldest go.
+    let b = buf
+        .push_logs(&[test_log(4, "b1"), test_log(5, "b2"), test_log(6, "b3")])
+        .await
+        .unwrap();
+    let live: Vec<_> = buf
+        .scan_logs(0, i64::MAX)
+        .await
+        .into_iter()
+        .map(|l| l.body)
+        .collect();
+    assert_eq!(live, vec!["a3", "b1", "b2", "b3"]);
+    assert_eq!(a, (0, 3));
+    assert_eq!(b, (3, 6));
+
+    buf.drop_flushed_logs(a.0, a.1).await;
+    let live: Vec<_> = buf
+        .scan_logs(0, i64::MAX)
+        .await
+        .into_iter()
+        .map(|l| l.body)
+        .collect();
+    assert_eq!(live, vec!["b1", "b2", "b3"], "only A's surviving row left");
+    let (_, logs, _) = buf.stats().await;
+    assert_eq!(logs, 3);
+}
+
+/// Equal timestamps and late arrivals are valid rows: identity is the
+/// sequence, never the timestamp.
+#[tokio::test]
+async fn equal_and_late_timestamps_retire_by_sequence() {
+    let buf = MemoryBuffer::new();
+    let a = buf
+        .push_spans(&[test_span(1, 100, 200), test_span(2, 100, 200)])
+        .await
+        .unwrap();
+    // B is older than A by timestamp, and one row ties with A.
+    let b = buf
+        .push_spans(&[test_span(3, 50, 60), test_span(4, 100, 200)])
+        .await
+        .unwrap();
+    buf.drop_flushed_spans(a.0, a.1).await;
+    let ids: Vec<u8> = buf
+        .scan_spans(0, i64::MAX)
+        .await
+        .into_iter()
+        .map(|s| s.span_id[0])
+        .collect();
+    assert_eq!(ids, vec![3, 4]);
+    // Retiring a range twice, or a range that is already gone, is harmless.
+    buf.drop_flushed_spans(a.0, a.1).await;
+    assert_eq!(buf.stats().await.2, 2);
+    buf.drop_flushed_spans(b.0, b.1).await;
+    assert_eq!(buf.stats().await.2, 0);
+}
+
+/// `RejectNew` at the cap buffers nothing and reports it, so a writer never
+/// claims sequences for rows the buffer refused.
+#[tokio::test]
+async fn a_rejected_batch_gets_no_sequence() {
+    let buf = MemoryBuffer::with_limits(2, 0, BufferOverflowPolicy::RejectNew);
+    assert!(buf
+        .push_logs(&[test_log(1, "a"), test_log(2, "b")])
+        .await
+        .is_some());
+    assert!(buf.push_logs(&[test_log(3, "c")]).await.is_none());
+    buf.drop_flushed_logs(0, 2).await;
+    assert_eq!(buf.stats().await.1, 0);
+    assert!(buf.push_logs(&[test_log(4, "d")]).await.is_some());
+}
