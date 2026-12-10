@@ -532,3 +532,18 @@ async fn test_closed_red_consumer_does_not_fail_ingest() {
     svc.ingest_spans(vec![test_span(1)]).await.unwrap();
     assert_eq!(buffer.scan_spans(0, i64::MAX).await.len(), 1);
 }
+
+/// A saturated RED queue must not hold shutdown: the final flush never waits
+/// on the metrics path, and the accepted spans end up in a block.
+#[tokio::test]
+async fn test_shutdown_completes_with_a_saturated_red_queue() {
+    let dir = tempdir().unwrap();
+    let (svc, _red, _buffer) = red_service(dir.path(), 1, Default::default());
+    svc.ingest_spans(vec![test_span(1)]).await.unwrap();
+    assert!(svc.ingest_spans(vec![test_span(2)]).await.is_err());
+    tokio::time::timeout(Duration::from_secs(10), svc.shutdown())
+        .await
+        .expect("shutdown must not wait for the RED consumer")
+        .unwrap();
+    assert!(block_file_count(dir.path()) >= 1);
+}

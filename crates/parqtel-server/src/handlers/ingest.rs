@@ -493,6 +493,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overload_maps_to_429_with_retry_after() {
+        let response = map_error(parqtel_core::Error::Overloaded("full".into()));
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .unwrap(),
+            "1"
+        );
+        let bad = map_error(parqtel_core::Error::Validation("bad".into()));
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        assert!(bad.headers().get(axum::http::header::RETRY_AFTER).is_none());
+    }
+
+    #[test]
     fn timestamp_units_are_detected() {
         let seconds = parse_json_timestamp(&serde_json::json!(1_700_000_000)).unwrap();
         assert_eq!(seconds, 1_700_000_000 * 1_000_000_000);
