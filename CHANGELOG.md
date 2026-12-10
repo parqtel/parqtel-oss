@@ -15,6 +15,7 @@ build cannot reach a registry or the release page.
 #### Features
 
 - read retained metric rollups (#108)
+- name blocks with no WAL range instead of guessing coverage
 
 #### Bug Fixes
 
@@ -28,6 +29,42 @@ build cannot reach a registry or the release page.
 - reject ambiguous rollup overlap and document window edges
 - build rollup tiers from the first day 1h retention keeps
 - count the sample at a rollup window end once
+- serve rollup history correctly past raw retention (#109)
+- recover logs, metrics and traces from original WAL frames
+- fail closed on an unreachable object store (8a)
+- atomic store install and prefix-correct read probe (8a)
+- a block that never reached the bucket is not adopted
+- one signal's corrupt WAL no longer costs the others
+- resolve the storage backend before anything reads an index
+- bound sealed, encoding and receipt-pending flushes together
+- trust only blocks the catalog proves this node published
+- bound the span-metrics queue and reserve before accepting traces
+- redeliver Kafka trace batches rejected as overloaded
+- hold RED memory until the metrics path has ingested it
+- find every block that overlaps a window, not just those ending late
+- retire the log and span rows a block owns, not the oldest n
+- keep rows of an inline-closed block queryable until it is indexed
+- list a block in the catalog before its WAL may move past it
+- retire nothing until the first manifest snapshot
+- refuse one-shot compaction against a bucket; document writer receipts
+- prove a publishing role can write the catalog before serving
+- probe publish rights on a scratch key, never the manifest
+- apply transitions atomically and persist one generation at a time
+- read every source through the backend, not by local path
+- retire the metric rows a closed block owns, once the index holds it
+- refuse a route stage instead of accepting it and dropping the logs
+- advance a rule group only when ingest accepted all of its output
+- reserve a receiver's queue slot before marking its batch notified
+- fill a cold cache entry once, from a stream, through its own temp file
+- a selector named twice no longer counts its series twice
+- retire only answered blocks' exact epochs; abort a stuck ruler
+- trace search tests every span before it limits the result
+- a trace search says so when it left spans unread
+- run ParqtelQL stages in the order written, within a row budget
+- trace search stops early again; filters reach the span scan; ms=9 matches
+- identify a planned block by length alone; tests leave other scans alone
+- count a dataset's blocks from per-block service membership
+- recover a block's services from its series table on adoption
 
 #### Performance
 
@@ -37,6 +74,11 @@ build cannot reach a registry or the release page.
 - bound range steps and fail over-budget scans instead of truncating (#100)
 - build durable 5m and 1h numeric rollup tiers (#101)
 - answer range queries older than raw retention from rollups (#102)
+- a limited metric scan no longer holds a descriptor per planned block
+- publish no longer rewrites a manifest it would leave unchanged
+- one overview refresh in flight; share alert and label reads
+- evict log and span rows from the head without moving the rest
+- read all selectors of one metric in a single scan
 
 #### Refactoring
 
