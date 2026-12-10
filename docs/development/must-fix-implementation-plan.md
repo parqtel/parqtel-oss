@@ -203,9 +203,9 @@ Commits: `ac4399f` (item 1 core replay and island skip), `42f0fb7` (item 2 barri
 - 8a (startup): enabled object store fails startup on build error or read-probe error; no local fallback; atomic install (remote fatal, local tolerant of an existing store).
 
 ### Open: item 1 crash gates (integration owner's gate)
-- Crash injection at upload and at sidecar save.
-- Oversized legacy frame with bounded decode staging.
-- Missing segment at startup.
+- Crash injection at upload and at sidecar save: covered by `d1b8e2e`.
+- Missing segment at startup: a gap between two existing segments halts replay (`a_missing_middle_segment_halts_replay`).
+- Oversized legacy frame with bounded decode staging: not done. `FrameCursor` allocates one frame's payload after checking it fits the segment limit, so staging is bounded by the segment size, not by a frame cap. A frame cap is a format decision.
 
 ### Item 2 status (updated after 6fcf1fc)
 - Production audit: one index task (`tasks.rs:389`) serves logs, metrics and traces; `Durable` only after `persist_once`. Done.
