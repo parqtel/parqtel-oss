@@ -298,3 +298,44 @@ fn full_field_keeps_newest_values() {
     assert_eq!(values.len(), 10_000, "bounded");
     assert!(values.contains("z-fresh"), "newest value present");
 }
+
+/// A crash between the payload and the label-value file leaves the label file
+/// torn. The blocks are the authority, so startup must still load every block;
+/// the label dictionary is a rebuildable cache and may come back empty.
+#[test]
+fn torn_label_sidecar_keeps_every_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut idx = BlockIndex::new(dir.path());
+    idx.add(meta(
+        dir.path().join("a.parquet"),
+        100,
+        200,
+        SignalType::Metrics,
+    ));
+    idx.add(meta(
+        dir.path().join("b.parquet"),
+        200,
+        300,
+        SignalType::Metrics,
+    ));
+    let store = BlockIndexStore::new(&idx);
+    store.write_payload(&idx.serialize().unwrap()).unwrap();
+    store
+        .write_label_values(&idx.serialize_label_values().unwrap())
+        .unwrap();
+
+    // The crash: the label file is cut short mid-write.
+    fs::write(idx.label_values_path(), b"{\"name\": [\"a\", ").unwrap();
+
+    let mut restored = BlockIndex::new(dir.path());
+    restored.load().unwrap();
+    assert_eq!(
+        restored.total_blocks(),
+        2,
+        "a torn label file loses no block"
+    );
+    assert!(
+        restored.label_values("name").is_none(),
+        "an unreadable label cache comes back empty, not half-parsed"
+    );
+}

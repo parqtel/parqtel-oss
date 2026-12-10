@@ -551,6 +551,50 @@ mod object_tests {
         );
     }
 
+    /// Crash after the remote upload but before the index or catalog records
+    /// the block. The object stays in the store. The retry after restart must
+    /// adopt that object as success and keep its original bytes, not fail and
+    /// not write a second copy.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn publish_retry_after_a_crash_adopts_the_uploaded_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let src = dir.path().join("block.parquet");
+        File::create(&src).unwrap().write_all(b"uploaded").unwrap();
+
+        // Before the crash: the upload lands and the process dies.
+        let before = ObjectBlockStore::new(
+            store.clone(),
+            "blocks",
+            dir.path().join("cache-before"),
+            8,
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        before.publish(&src).unwrap();
+        drop(before);
+
+        // After restart: a fresh store over the same object store, retrying the
+        // publish for the block the crashed process never recorded.
+        let after = ObjectBlockStore::new(
+            store,
+            "blocks",
+            dir.path().join("cache-after"),
+            8,
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        after
+            .publish(&src)
+            .expect("retry must adopt the uploaded object as success");
+
+        fs::remove_file(&src).unwrap();
+        let mut opened = after.open(&src).unwrap();
+        let mut got = String::new();
+        opened.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "uploaded", "the retry keeps the first upload's bytes");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn publish_never_overwrites_an_existing_block() {
         let dir = tempfile::tempdir().unwrap();
