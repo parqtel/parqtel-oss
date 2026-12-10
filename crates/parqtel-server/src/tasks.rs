@@ -348,8 +348,10 @@ pub(crate) fn spawn_catalog_sync_task(
                 .await;
             }
 
-            // A reader must not claim blocks: the manifest's writer lease is
-            // what tells the owner its blocks are still live.
+            // A reader must not claim blocks: a publish names its node as the
+            // writer, and a publisher withdraws only entries tagged with its own
+            // name. A block's liveness is its `writer` tag and that writer's
+            // committed WAL position, not the manifest's `writer_lease`.
             if publish_local && (!plan.publish.is_empty() || !plan.retire.is_empty()) {
                 let blocks: Vec<parqtel_core::storage::CatalogBlock> = plan
                     .publish

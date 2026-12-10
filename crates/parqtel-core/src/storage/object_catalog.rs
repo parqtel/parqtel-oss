@@ -144,6 +144,10 @@ pub struct CatalogManifest {
     #[serde(default)]
     pub writer_commits: BTreeMap<String, BTreeMap<String, u64>>,
     pub generation: u64,
+    /// The writer whose publish last changed the block list. Informational: it is
+    /// not a lease and nothing fences on it (see ADR 0001). Which writer owns a
+    /// block is each block's `writer`, and how far a writer has committed is
+    /// `writer_commits`. A publish that changes nothing does not rewrite it.
     #[serde(default)]
     pub writer_lease: Option<String>,
     pub blocks: Vec<CatalogBlock>,
@@ -1042,6 +1046,29 @@ mod tests {
             .map(|b| b.key)
             .collect();
         assert_eq!(keys, ["mine", "theirs"]);
+    }
+
+    /// What one idle tick costs the shared bucket, counted the way the sync task
+    /// makes it: it reads the manifest to learn which blocks peers own, then
+    /// publishes. With nothing to change the publish writes nothing, so the tick is
+    /// two manifest reads and no write. The second read is `update`'s own, taken
+    /// for the CAS version; folding the two into one is possible but would change
+    /// `update`'s signature for every caller, so it is left as a measured cost.
+    #[tokio::test]
+    async fn an_idle_sync_tick_costs_two_reads_and_no_write() {
+        let store = CountingStore::new();
+        let catalog = ObjectCatalog::new(store.clone(), "p");
+        let set = || vec![block("a", 1), block("b", 2)];
+        catalog.publish(set(), Some("n".into())).await.unwrap();
+
+        let (gets_before, puts_before) = store.counts();
+        for _ in 0..10 {
+            let _seen = catalog.read().await.unwrap();
+            catalog.publish(set(), Some("n".into())).await.unwrap();
+        }
+        let (gets, puts) = store.counts();
+        assert_eq!(puts - puts_before, 0, "no manifest write on an idle tick");
+        assert_eq!(gets - gets_before, 20, "two reads per tick");
     }
 
     /// A manifest that does not exist yet is created, even by a publish with no
