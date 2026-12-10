@@ -1059,7 +1059,7 @@ paths:
             metric blocks, rows, bytes, metric count, global sidecar bytes, and
             compaction lag, with `available: true`. A block that does not record
             which services it holds (indexed by an older version, or adopted
-            from its file footer) makes any count unreliable, so the object is
+            from a file with no series table) makes any count unreliable, so the object is
             then `{name, available: false, unknown_blocks, sidecar_bytes_global}`
             with no counts. It clears as compaction rewrites those blocks. A
             service with no blocks returns `available: true` and zero counts.

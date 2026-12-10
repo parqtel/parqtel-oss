@@ -110,7 +110,7 @@ Search spans with a ParqtelQL predicate (sent to `/v1/traces/search` as `q`). Re
 ### `get_storage_stats`
 Storage, buffer, and config snapshot. Pass `dataset=<service.name>` for matching
 blocks/rows/bytes, metric count, sidecar bytes, and compaction lag. When some
-blocks do not record their services (older versions, footer-adopted), the
+blocks do not record their services (written by older versions), the
 `dataset` object is `available: false` with `unknown_blocks` and no counts.
 
 | Parameter | Type | Required | Description |

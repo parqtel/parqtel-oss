@@ -249,7 +249,8 @@ impl BlockIndex {
     /// Totals for the blocks that hold rows of `service`.
     ///
     /// `Err(n)` when `n` blocks have unknown membership (indexed before the
-    /// field existed, adopted from a footer, or past the per-field cap): a count
+    /// field existed, adopted from a footer with no series table, or past the
+    /// per-field cap): a count
     /// that skipped them would look exact and be low, so none is reported. It
     /// clears as compaction and retention replace those blocks.
     pub fn dataset_stats(&self, service: &str) -> std::result::Result<DatasetStats, usize> {
@@ -549,7 +550,7 @@ fn read_block_metadata(path: &Path, signal: SignalType) -> Result<Option<BlockMe
         metric_names: HashSet::new(),
         label_names: HashSet::new(),
         label_values: Default::default(),
-        // The footer does not name the services in the block.
+        // Filled from the series table below when the footer has one.
         services: None,
         signal_type: signal,
         // A block adopted without an index entry still says what it covers.
@@ -609,6 +610,27 @@ fn read_block_metadata(path: &Path, signal: SignalType) -> Result<Option<BlockMe
             meta.start_timestamp_ns = start;
             meta.end_timestamp_ns = end;
         }
+    }
+
+    // A metric block's series table lists every series' labels with the resource's
+    // `service.name` merged in, so it names the services exactly. Without one
+    // (a block written before series tables) the services stay unknown.
+    if signal == SignalType::Metrics {
+        let table = md
+            .file_metadata()
+            .key_value_metadata()
+            .and_then(|kv| {
+                kv.iter()
+                    .find(|e| e.key == super::series_index::SERIES_INDEX_FOOTER_KEY)
+                    .and_then(|e| e.value.as_deref())
+            })
+            .and_then(|value| super::series_index::SeriesTable::from_footer_value(value).ok());
+        meta.services = table
+            .and_then(|table| table.distinct_label_values("service.name"))
+            .and_then(|values| {
+                let labelled = BTreeMap::from([("service.name".to_string(), values)]);
+                BlockMetadata::services_from_label_values(&labelled)
+            });
     }
 
     // `metric_names` is deliberately left **empty**. The metric_name column's

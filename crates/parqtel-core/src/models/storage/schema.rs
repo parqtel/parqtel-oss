@@ -29,8 +29,8 @@ pub struct BlockMetadata {
     pub wal_range: Option<(u64, u64)>,
     /// The `service.name` values with rows in this block. `None` means unknown,
     /// which is what a block indexed before this field existed, a block adopted
-    /// from its footer, and a block whose service set hit the per-field cap all
-    /// carry; it is never read as "no services". `Some` and empty means the block
+    /// from a footer with no series table, and a block whose service set hit the
+    /// per-field cap all carry; it is never read as "no services". `Some` and empty means the block
     /// holds no rows of its own to attribute (a rollup summarises other blocks).
     /// Tracked for metric blocks only. Unlike `label_values`, the index keeps it
     /// per block: it is one short set, and dataset statistics need to know which
