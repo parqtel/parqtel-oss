@@ -12,6 +12,11 @@ build cannot reach a registry or the release page.
 ## [Unreleased]
 
 <!-- changelog:auto-start -->
+_No unreleased changes._
+<!-- changelog:auto-end -->
+
+## [0.5.1] - 2026-12-10
+
 #### Features
 
 - read retained metric rollups (#108)
@@ -86,7 +91,6 @@ build cannot reach a registry or the release page.
 #### Refactoring
 
 - let rollup retention share the builder clock
-<!-- changelog:auto-end -->
 
 ## [0.5.0] - 2026-11-28
 
@@ -792,8 +796,9 @@ each. They are recorded deliberately rather than left to be discovered.
 
 - Initial internal release.
 
-[Unreleased]: https://github.com/parqtel/parqtel-oss/compare/v0.5.0...HEAD
-[0.5.0]: https://github.com/parqtel/parqtel-oss/compare/v0.5.0...v0.5.0
+[Unreleased]: https://github.com/parqtel/parqtel-oss/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/parqtel/parqtel-oss/compare/v0.5.1...v0.5.1
+[0.5.1]: https://github.com/parqtel/parqtel-oss/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/parqtel/parqtel-oss/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/parqtel/parqtel-oss/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/parqtel/parqtel-oss/compare/v0.3.0...v0.3.1
