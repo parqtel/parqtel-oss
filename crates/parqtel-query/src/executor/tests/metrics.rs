@@ -991,6 +991,94 @@ fn assert_same(got: &QueryResult, want: &QueryResult) {
     }
 }
 
+/// Several selectors of one rollup-served metric share one read and still
+/// answer what the raw data answers: `f(A) + g(B)` over expired history, with
+/// overlapping, nested and disjoint selectors.
+#[tokio::test]
+async fn overlapping_selectors_over_rollup_history_match_the_raw_answer() {
+    let (rolled, truth, base, _dir) = rollup_pair().await;
+    let (five, _) = rolled.rollups.as_ref().unwrap();
+    let mut five = five.write().await;
+    let expired: Vec<_> = five
+        .blocks
+        .iter()
+        .filter(|b| b.start_timestamp_ns < base + 24 * HOUR_NS)
+        .map(|b| b.path.clone())
+        .collect();
+    for path in expired {
+        five.remove(&path);
+    }
+    drop(five);
+    let (start, end) = (base + 6 * HOUR_NS, base + 60 * HOUR_NS);
+    for query in [
+        "sum(rate(q4_metric{host=~\"a|b\"}[1h])) + sum(rate(q4_metric{host=\"a\"}[1h]))",
+        "sum(rate(q4_metric[1h])) + sum(rate(q4_metric{host=\"b\"}[1h]))",
+        "sum(avg_over_time(q4_metric{host=\"a\"}[1h])) + sum(max_over_time(q4_metric{host=\"b\"}[1h]))",
+        "sum(increase(q4_metric{host!=\"a\"}[1h])) + sum(increase(q4_metric{host=~\"a|b\"}[1h]))",
+        // Counting series shows which hosts each selector sees: a selector that
+        // also received the other host's rolled series would count two.
+        "count(max_over_time(q4_metric{host=\"a\"}[1h])) + count(max_over_time(q4_metric{host=~\"a|b\"}[1h]))",
+        "count(max_over_time(q4_metric{host=\"b\"}[1h])) * count(max_over_time(q4_metric{host=\"a\"}[1h]))",
+        // Unaggregated: each side keeps its labels, so a leaked series from the
+        // other selector changes which series match.
+        "max_over_time(q4_metric{host=\"a\"}[1h]) + on(host) max_over_time(q4_metric{host=~\"a|b\"}[1h])",
+    ] {
+        let expr = crate::parser::parse_expr(query).unwrap();
+        let got = rolled
+            .execute_ast(&expr, start, end, Some(HOUR_NS))
+            .await
+            .unwrap();
+        let want = truth
+            .execute_ast(&expr, start, end, Some(HOUR_NS))
+            .await
+            .unwrap();
+        assert!(
+            got.warnings.iter().any(|w| w.contains("1h+5m rollups")),
+            "{query}: {:?}",
+            got.warnings
+        );
+        assert_same(&got, &want);
+    }
+}
+
+/// With a series cap of one, each selector of a rollup-served metric keeps its
+/// own smallest series, as the same query over raw data does. Both hosts also
+/// exist in the raw tail, so this does not pin the rolled series' own selector
+/// attribution; that would need a host present only in rolled history.
+#[tokio::test]
+async fn each_selector_over_rollup_history_keeps_its_own_capped_series() {
+    let (rolled, truth, base, _dir) = rollup_pair().await;
+    let (five, _) = rolled.rollups.as_ref().unwrap();
+    let mut five = five.write().await;
+    let expired: Vec<_> = five
+        .blocks
+        .iter()
+        .filter(|b| b.start_timestamp_ns < base + 24 * HOUR_NS)
+        .map(|b| b.path.clone())
+        .collect();
+    for path in expired {
+        five.remove(&path);
+    }
+    drop(five);
+    let rolled = rolled.with_result_limits(1, usize::MAX);
+    let truth = truth.with_result_limits(1, usize::MAX);
+    let (start, end) = (base + 6 * HOUR_NS, base + 60 * HOUR_NS);
+    // `a` and `b` are the only hosts. The selector `host="b"` must keep `b`
+    // even though `a` sorts first in the other selector's union.
+    let query = "sum(max_over_time(q4_metric{host=\"b\"}[1h])) + sum(max_over_time(q4_metric{host=~\"a|b\"}[1h]))";
+    let expr = crate::parser::parse_expr(query).unwrap();
+    let got = rolled
+        .execute_ast(&expr, start, end, Some(HOUR_NS))
+        .await
+        .unwrap();
+    let want = truth
+        .execute_ast(&expr, start, end, Some(HOUR_NS))
+        .await
+        .unwrap();
+    assert!(got.warnings.iter().any(|w| w.contains("1h+5m rollups")));
+    assert_same(&got, &want);
+}
+
 #[tokio::test]
 async fn range_functions_over_expired_history_match_the_raw_answer() {
     let (rolled, truth, base, _dir) = rollup_pair().await;
