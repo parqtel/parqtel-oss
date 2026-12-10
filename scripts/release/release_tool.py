@@ -435,15 +435,21 @@ def normalize_block(block: str) -> str:
     return "\n".join(lines).strip()
 
 
-def render_block() -> str:
+def render_block(since: str | None = None) -> str:
+    """Render the generated block for commits since the newest tag.
+
+    `since` is the release commit of a version that is merged but not tagged yet.
+    Only commits after it count as unreleased, so the range stands in for the
+    tag that does not exist.
+    """
     command = [
         *git_cliff(),
         "--config",
         str(ROOT / "cliff.toml"),
-        "--unreleased",
         "--strip",
         "header",
     ]
+    command += [f"{since}..HEAD"] if since else ["--unreleased"]
     result = subprocess.run(
         command,
         cwd=ROOT,
@@ -475,6 +481,7 @@ def changelog_update(dry_run: bool = False) -> None:
     # shallow checkout — the whole history shows up as unreleased and the
     # block looks stale for no reason. Say so instead of writing that block.
     released = release_versions(text)
+    pending: str | None = None  # release commit of a merged, untagged version
     if released:
         newest = f"v{released[0]['version']}"
         tag_exists = subprocess.run(
@@ -485,11 +492,32 @@ def changelog_update(dry_run: bool = False) -> None:
             stderr=subprocess.DEVNULL,
         ).returncode == 0
         if not tag_exists:
-            raise ReleaseError(
-                f"tag {newest} is missing locally; run `git fetch --tags` "
-                "(without it every commit looks unreleased)"
-            )
-    block = render_block()
+            # The release commit `chore(release): vX.Y.Z` is merged before its tag
+            # exists: the tag goes on the merged commit, and pushing it earlier
+            # would publish from an unmerged one. Render from that commit so only
+            # commits after it count as unreleased. A block that no longer matches
+            # then fails as stale, whether or not the tag has been created yet.
+            release_commit = subprocess.run(
+                [
+                    "git",
+                    "log",
+                    "-1",
+                    "--format=%H",
+                    "--fixed-strings",
+                    f"--grep=chore(release): {newest}",
+                ],
+                cwd=ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            if not release_commit:
+                raise ReleaseError(
+                    f"tag {newest} is missing locally; run `git fetch --tags` "
+                    "(without it every commit looks unreleased)"
+                )
+            pending = release_commit
+    block = render_block(pending)
     new_text = replace_block(text, block)
     if new_text == text:
         print("CHANGELOG.md: generated block is already current")
