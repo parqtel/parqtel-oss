@@ -65,6 +65,8 @@ build cannot reach a registry or the release page.
 - identify a planned block by length alone; tests leave other scans alone
 - count a dataset's blocks from per-block service membership
 - recover a block's services from its series table on adoption
+- halt replay when a WAL segment is missing between two that exist
+- check for a missing WAL segment only from the checkpoint's segment up
 
 #### Performance
 
