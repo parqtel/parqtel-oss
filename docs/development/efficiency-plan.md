@@ -164,7 +164,7 @@ merge by indexed-label fingerprint would misorder runs.
 5. **Bound work.** Run metrics compaction every 5 minutes by default. Limit each
    pass to one legacy normalization, 16M total rows, 2 L1 merges and 2 reserved
    scan slots. Defer compaction when scan budget is busy.
-6. `parqtel compact` runs repeated bounded L1 passes. Stop service first; command
+6. `parqtel compact` runs repeated bounded L1 passes on local blocks only (it refuses when `object_store.enabled`; use the compactor role there). Stop service first; command
    is offline maintenance.
 
 Expected: closed 5-minute queries touch one L1 block, plus unclosed tail blocks.

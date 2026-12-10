@@ -206,6 +206,23 @@ sharding:
     maxReplicas: 10
 ```
 
+A writer lists each block in the catalog before it commits its WAL past that
+block, and publishes its WAL commit position in the manifest
+(`writer_commits`). Compaction and retention leave a block alone until its
+writer's published commit covers it, and a compactor retires nothing until it
+has read the manifest once. This is what lets a writer that crashed between
+upload and the next catalog tick restart cleanly: a block past its checkpoint
+with no catalog entry was never published, so its WAL frames replay. Two
+consequences:
+
+- A flush on a remote writer waits for one catalog write. If the catalog is
+  unreachable the flush reports a failed receipt and the WAL stays uncommitted,
+  so rows replay on restart instead of being lost.
+- Roll writers, readers and the compactor together. A node from before this
+  change drops `writer_commits` when it rewrites the manifest. Blocks then look
+  unsettled, which is safe but pauses compaction until a current writer
+  republishes its position on its next tick.
+
 The writers keep the newest seconds in memory, so a reader cannot see them from
 the bucket. The chart gives the readers `query.writer_endpoints` (one URL per
 writer pod, from the headless Service) and every pod gets
