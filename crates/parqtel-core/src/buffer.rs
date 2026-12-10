@@ -8,7 +8,7 @@ use crate::models::logs::LogRecord;
 use crate::models::metrics::DataPoint;
 use crate::models::storage::SignalType;
 use crate::models::traces::Span;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -155,18 +155,23 @@ type MetricMaps = Vec<RwLock<HashMap<String, Slot>>>;
 /// A block retires the rows it was written from by sequence, not by "the
 /// oldest `n`": eviction may already have removed part of the block's rows, and
 /// counting from the head would then take the next block's rows instead.
+///
+/// Both columns are deques: eviction takes rows from the head, and a `Vec`
+/// would move every retained row down to fill the gap, a copy proportional to
+/// the buffer (about 16 MB for 100,000 log rows) under the write lock on every
+/// full-buffer push. A deque moves nothing.
 struct Ordered<T> {
-    rows: Vec<T>,
+    rows: VecDeque<T>,
     /// Sequence number of each row; strictly increasing.
-    seqs: Vec<u64>,
+    seqs: VecDeque<u64>,
     next: u64,
 }
 
 impl<T: Clone> Ordered<T> {
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            rows: Vec::with_capacity(capacity),
-            seqs: Vec::with_capacity(capacity),
+            rows: VecDeque::with_capacity(capacity),
+            seqs: VecDeque::with_capacity(capacity),
             next: 0,
         }
     }
@@ -175,7 +180,7 @@ impl<T: Clone> Ordered<T> {
     fn extend(&mut self, rows: &[T]) -> (u64, u64) {
         let from = self.next;
         self.next += rows.len() as u64;
-        self.rows.extend_from_slice(rows);
+        self.rows.extend(rows.iter().cloned());
         self.seqs.extend(from..self.next);
         (from, self.next)
     }
@@ -196,7 +201,7 @@ impl<T: Clone> Ordered<T> {
 
     fn take(&mut self) -> Vec<T> {
         self.seqs.clear();
-        std::mem::take(&mut self.rows)
+        Vec::from(std::mem::take(&mut self.rows))
     }
 }
 

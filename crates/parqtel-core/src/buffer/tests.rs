@@ -424,3 +424,36 @@ async fn a_rejected_batch_gets_no_sequence() {
     assert_eq!(buf.stats().await.1, 0);
     assert!(buf.push_logs(&[test_log(4, "d")]).await.is_some());
 }
+
+/// Many head evictions move the deque's start around its storage. Order, the
+/// retire-by-sequence of a block that is partly evicted, and a full drain must
+/// all still see the rows oldest first.
+#[tokio::test]
+async fn head_eviction_keeps_order_through_wraparound_and_retirement() {
+    let buf = MemoryBuffer::with_limits(5, 0, BufferOverflowPolicy::DropOldest);
+    let mut ranges = Vec::new();
+    for i in 0..40i64 {
+        ranges.push(
+            buf.push_logs(&[test_log(i, &format!("r{i}")), test_log(i, &format!("s{i}"))])
+                .await
+                .unwrap(),
+        );
+    }
+    let bodies = |rows: Vec<LogRecord>| rows.into_iter().map(|l| l.body).collect::<Vec<_>>();
+    // Five rows survive: s37 is the newest pair's second row, so the oldest is r37... check exact set.
+    let live = bodies(buf.scan_logs(0, i64::MAX).await);
+    assert_eq!(live, ["s37", "r38", "s38", "r39", "s39"]);
+
+    // The block holding pair 38 and pair 20 (long evicted): only pair 38's rows go.
+    buf.drop_flushed_logs(ranges[38].0, ranges[38].1).await;
+    buf.drop_flushed_logs(ranges[20].0, ranges[20].1).await;
+    let live = bodies(buf.scan_logs(0, i64::MAX).await);
+    assert_eq!(live, ["s37", "r39", "s39"]);
+    assert_eq!(buf.stats().await.1, 3);
+
+    // A later push lands behind the survivors and a full drain returns all in order.
+    buf.push_logs(&[test_log(40, "r40")]).await.unwrap();
+    let drained = bodies(buf.take_logs().await);
+    assert_eq!(drained, ["s37", "r39", "s39", "r40"]);
+    assert_eq!(buf.stats().await.1, 0);
+}
