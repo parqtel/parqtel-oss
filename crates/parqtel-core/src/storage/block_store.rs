@@ -7,9 +7,18 @@
 
 use crate::error::{Error, Result};
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
+use std::collections::HashMap;
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+/// Prefix of a download in progress inside the cache directory. Eviction never
+/// treats such a file as a cache entry.
+const FILL_PREFIX: &str = ".fill-";
+/// A download that has not finished in this long was left by a crash.
+const STALE_FILL: Duration = Duration::from_secs(60 * 60);
 
 /// Metadata a store can answer without opening the block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,6 +231,9 @@ pub struct ObjectBlockStore {
     cache_dir: PathBuf,
     cache_bytes: u64,
     handle: tokio::runtime::Handle,
+    /// One gate per cache entry being filled, so concurrent opens of the same
+    /// cold key share one download.
+    fills: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl ObjectBlockStore {
@@ -239,6 +251,7 @@ impl ObjectBlockStore {
             cache_dir,
             cache_bytes,
             handle,
+            fills: Mutex::new(HashMap::new()),
         })
     }
 
@@ -315,6 +328,15 @@ impl ObjectBlockStore {
                 continue;
             }
             let used = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            // A download in progress is not a cache entry: removing it would
+            // fail the fill that owns it. Only one a crash abandoned goes.
+            if entry.file_name().to_string_lossy().starts_with(FILL_PREFIX) {
+                let abandoned = used.elapsed().is_ok_and(|age| age > STALE_FILL);
+                if abandoned {
+                    let _ = fs::remove_file(entry.path());
+                }
+                continue;
+            }
             entries.push((entry.path(), meta.len(), used));
         }
         let mut total: u64 = entries.iter().map(|(_, size, _)| *size).sum();
@@ -339,16 +361,32 @@ impl ObjectBlockStore {
     }
 }
 
-impl BlockStore for ObjectBlockStore {
-    fn open(&self, key: &Path) -> Result<File> {
-        let cached = self.cache_path(key);
-        if cached.exists() {
-            return File::open(cached).map_err(Error::Io);
-        }
+/// Opens a cache entry; `None` when it is not there or is not a regular file.
+fn open_cached(cached: &Path) -> Result<Option<File>> {
+    match File::open(cached) {
+        Ok(file) if file.metadata().is_ok_and(|m| m.is_file()) => Ok(Some(file)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+impl ObjectBlockStore {
+    /// Downloads `key` into the cache and returns a read handle on it.
+    ///
+    /// The object streams into a temporary file of its own, which is checked
+    /// against the size the store reported, synced, and only then renamed into
+    /// place, so a reader never sees a partial entry. The handle is opened
+    /// before the rename: an eviction that removes the entry afterwards cannot
+    /// take the file away from the caller.
+    ///
+    /// A failure here is a failure to fill the cache, never a missing block, so
+    /// every error other than a genuinely absent object is `ErrorKind::Other`.
+    async fn fill(&self, key: &Path, cached: &Path) -> Result<File> {
+        use futures::StreamExt;
         let object_key = self.key(key);
-        let fetched = self.block_on(async { self.store.get(&object_key).await?.bytes().await })?;
-        let bytes = match fetched {
-            Ok(bytes) => bytes,
+        let got = match self.store.get(&object_key).await {
+            Ok(got) => got,
             Err(object_store::Error::NotFound { .. }) => {
                 return Err(Error::Io(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
@@ -357,11 +395,85 @@ impl BlockStore for ObjectBlockStore {
             }
             Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
         };
-        let tmp = cached.with_extension("tmp");
-        fs::write(&tmp, &bytes)?;
-        fs::rename(tmp, &cached)?;
-        self.evict(&cached);
-        File::open(cached).map_err(Error::Io)
+        let expected = got.meta.size;
+        let tmp = self.cache_dir.join(format!(
+            "{FILL_PREFIX}{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let failed = |stage: &str, e: &dyn std::fmt::Display| {
+            Error::Io(std::io::Error::other(format!(
+                "cache fill of {object_key} failed at {stage}: {e}"
+            )))
+        };
+
+        let written = async {
+            let mut file = File::create(&tmp).map_err(|e| failed("create", &e))?;
+            let mut stream = got.into_stream();
+            let mut total = 0u64;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| failed("read", &e))?;
+                file.write_all(&chunk).map_err(|e| failed("write", &e))?;
+                total += chunk.len() as u64;
+            }
+            if total != expected {
+                return Err(failed(
+                    "length check",
+                    &format!("got {total} of {expected} bytes"),
+                ));
+            }
+            file.sync_all().map_err(|e| failed("sync", &e))?;
+            let reader = File::open(&tmp).map_err(|e| failed("reopen", &e))?;
+            fs::rename(&tmp, cached).map_err(|e| failed("publish", &e))?;
+            Ok(reader)
+        }
+        .await;
+        match written {
+            Ok(reader) => {
+                self.evict(cached);
+                Ok(reader)
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
+    }
+}
+
+impl BlockStore for ObjectBlockStore {
+    fn open(&self, key: &Path) -> Result<File> {
+        let cached = self.cache_path(key);
+        // Opening is the check: a separate `exists()` could be overtaken by an
+        // eviction, and a vanished entry must mean "fetch it", not "missing".
+        if let Some(file) = open_cached(&cached)? {
+            return Ok(file);
+        }
+        let gate = Arc::clone(
+            self.fills
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(cached.clone())
+                .or_default(),
+        );
+        let filled = self.block_on(async {
+            // Callers of one cold key take turns; the first downloads and the
+            // rest find the finished entry.
+            let _turn = gate.lock().await;
+            if let Some(file) = open_cached(&cached)? {
+                return Ok(file);
+            }
+            self.fill(key, &cached).await
+        })?;
+        drop(gate);
+        let mut fills = self.fills.lock().unwrap_or_else(|e| e.into_inner());
+        if fills
+            .get(&cached)
+            .is_some_and(|g| Arc::strong_count(g) == 1)
+        {
+            fills.remove(&cached);
+        }
+        drop(fills);
+        filled
     }
 
     fn delete(&self, key: &Path) -> Result<bool> {
@@ -620,5 +732,327 @@ mod object_tests {
         let mut got = String::new();
         opened.read_to_string(&mut got).unwrap();
         assert_eq!(got, "first", "second upload must not overwrite the block");
+    }
+
+    /// Delegates to an in-memory store, counting `get`s and optionally holding
+    /// each one open or cutting its body short.
+    #[derive(Debug)]
+    struct ProbeStore {
+        inner: Arc<object_store::memory::InMemory>,
+        gets: std::sync::atomic::AtomicUsize,
+        delay: Duration,
+        /// Deliver only this many bytes, then end the stream cleanly.
+        truncate_to: Option<usize>,
+        /// Deliver this many bytes, then fail the stream.
+        fail_after: Option<usize>,
+    }
+
+    impl ProbeStore {
+        fn new(delay: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(object_store::memory::InMemory::new()),
+                gets: std::sync::atomic::AtomicUsize::new(0),
+                delay,
+                truncate_to: None,
+                fail_after: None,
+            })
+        }
+
+        fn gets(&self) -> usize {
+            self.gets.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl std::fmt::Display for ProbeStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "probe({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for ProbeStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            let mut got = self.inner.get_opts(location, options).await?;
+            if self.truncate_to.is_none() && self.fail_after.is_none() {
+                return Ok(got);
+            }
+            let body = got.bytes_for_test().await?;
+            let chunks: Vec<object_store::Result<bytes::Bytes>> =
+                match (self.truncate_to, self.fail_after) {
+                    (Some(n), _) => vec![Ok(body.slice(..n))],
+                    (_, Some(n)) => vec![
+                        Ok(body.slice(..n)),
+                        Err(object_store::Error::Generic {
+                            store: "probe",
+                            source: "connection reset".into(),
+                        }),
+                    ],
+                    _ => unreachable!(),
+                };
+            got.payload =
+                object_store::GetResultPayload::Stream(Box::pin(futures::stream::iter(chunks)));
+            Ok(got)
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    trait BodyForTest {
+        async fn bytes_for_test(&mut self) -> object_store::Result<bytes::Bytes>;
+    }
+
+    impl BodyForTest for object_store::GetResult {
+        /// Reads the whole body and leaves a one-shot stream of it behind.
+        async fn bytes_for_test(&mut self) -> object_store::Result<bytes::Bytes> {
+            use futures::StreamExt;
+            let payload = std::mem::replace(
+                &mut self.payload,
+                object_store::GetResultPayload::Stream(Box::pin(futures::stream::empty())),
+            );
+            let mut stream = object_store::GetResult {
+                payload,
+                meta: self.meta.clone(),
+                range: self.range.clone(),
+                attributes: self.attributes.clone(),
+                extensions: self.extensions.clone(),
+            }
+            .into_stream();
+            let mut out = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                out.extend_from_slice(&chunk?);
+            }
+            Ok(bytes::Bytes::from(out))
+        }
+    }
+
+    fn payload() -> Vec<u8> {
+        (0..64 * 1024u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// Stages `payload()` under `blocks/block.parquet` in `probe` and returns the
+    /// store over a cache directory plus the key it serves.
+    fn cold_store(
+        probe: Arc<ProbeStore>,
+        dir: &std::path::Path,
+    ) -> (Arc<ObjectBlockStore>, PathBuf) {
+        let src = dir.join("block.parquet");
+        fs::write(&src, payload()).unwrap();
+        let writer = ObjectBlockStore::new(
+            probe.inner.clone(),
+            "blocks",
+            dir.join("writer-cache"),
+            u64::MAX / 4,
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        writer.publish(&src).unwrap();
+        fs::remove_file(&src).unwrap();
+        let reader = Arc::new(
+            ObjectBlockStore::new(
+                probe,
+                "blocks",
+                dir.join("cache"),
+                u64::MAX / 4,
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap(),
+        );
+        (reader, src)
+    }
+
+    fn cache_files(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir.join("cache"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Many readers of one cold key: one download, and every reader gets the
+    /// whole object. Before, each fetched it into the same temporary path and
+    /// the loser of the rename saw a missing block.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_opens_of_one_cold_key_share_one_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = ProbeStore::new(Duration::from_millis(100));
+        let (store, key) = cold_store(probe.clone(), dir.path());
+
+        let readers: Vec<_> = (0..16)
+            .map(|_| {
+                let (store, key) = (store.clone(), key.clone());
+                tokio::task::spawn_blocking(move || {
+                    let mut got = Vec::new();
+                    store.open(&key).unwrap().read_to_end(&mut got).unwrap();
+                    got
+                })
+            })
+            .collect();
+        for reader in readers {
+            assert_eq!(
+                reader.await.unwrap(),
+                payload(),
+                "every caller reads every byte"
+            );
+        }
+        assert_eq!(probe.gets(), 1, "one download for sixteen callers");
+        assert_eq!(
+            cache_files(dir.path()),
+            ["block.parquet"],
+            "no temporary left behind"
+        );
+    }
+
+    /// A body cut short, or a stream that fails, is an error to the caller and
+    /// leaves nothing a later open could mistake for the block.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_partial_download_is_an_error_not_a_cache_hit() {
+        for (truncate_to, fail_after) in [(Some(1000), None), (None, Some(1000))] {
+            let dir = tempfile::tempdir().unwrap();
+            let probe = Arc::new(ProbeStore {
+                inner: Arc::new(object_store::memory::InMemory::new()),
+                gets: std::sync::atomic::AtomicUsize::new(0),
+                delay: Duration::ZERO,
+                truncate_to,
+                fail_after,
+            });
+            let (store, key) = cold_store(probe.clone(), dir.path());
+
+            let err = store.open(&key).unwrap_err();
+            let Error::Io(io) = &err else {
+                unreachable!("{err}")
+            };
+            assert_ne!(
+                io.kind(),
+                std::io::ErrorKind::NotFound,
+                "a failed fill is not a missing block: {err}"
+            );
+            assert!(
+                cache_files(dir.path()).is_empty(),
+                "no partial entry: {:?}",
+                cache_files(dir.path())
+            );
+
+            // The next open starts over and gets the same answer, not a stale file.
+            assert!(store.open(&key).is_err());
+            assert_eq!(probe.gets(), 2);
+        }
+    }
+
+    /// A download a crash left behind is neither served nor allowed to stop the
+    /// next open from filling the entry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_abandoned_partial_file_is_never_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = ProbeStore::new(Duration::ZERO);
+        let (store, key) = cold_store(probe.clone(), dir.path());
+        fs::write(
+            dir.path().join("cache").join(".fill-dead.tmp"),
+            b"half a blo",
+        )
+        .unwrap();
+
+        let mut got = Vec::new();
+        store.open(&key).unwrap().read_to_end(&mut got).unwrap();
+        assert_eq!(got, payload());
+        assert_eq!(probe.gets(), 1);
+    }
+
+    /// Losing the final rename is reported as a fill failure and cleans up, and
+    /// a retry can succeed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_rename_is_an_error_and_leaves_no_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = ProbeStore::new(Duration::ZERO);
+        let (store, key) = cold_store(probe.clone(), dir.path());
+        // A non-empty directory at the entry's path makes the rename fail.
+        let entry = dir.path().join("cache").join("block.parquet");
+        fs::create_dir_all(entry.join("blocker")).unwrap();
+
+        let err = store.open(&key).unwrap_err();
+        let Error::Io(io) = &err else {
+            unreachable!("{err}")
+        };
+        assert_ne!(io.kind(), std::io::ErrorKind::NotFound, "{err}");
+        assert!(err.to_string().contains("publish"), "{err}");
+        let leftovers: Vec<_> = cache_files(dir.path())
+            .into_iter()
+            .filter(|n| n.starts_with(".fill-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        fs::remove_dir_all(&entry).unwrap();
+        let mut got = Vec::new();
+        store.open(&key).unwrap().read_to_end(&mut got).unwrap();
+        assert_eq!(got, payload(), "a retry fills the entry");
+    }
+
+    /// An object that is not in the bucket is still reported as missing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_absent_object_is_still_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = cold_store(ProbeStore::new(Duration::ZERO), dir.path());
+        let err = store.open(Path::new("nope.parquet")).unwrap_err();
+        let Error::Io(io) = &err else {
+            unreachable!("{err}")
+        };
+        assert_eq!(io.kind(), std::io::ErrorKind::NotFound);
     }
 }
