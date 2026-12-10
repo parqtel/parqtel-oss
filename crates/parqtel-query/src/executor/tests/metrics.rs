@@ -1388,3 +1388,185 @@ async fn a_compaction_between_the_passes_does_not_change_a_plan_query() {
     );
     assert_eq!(res.points_scanned, 8, "4 samples each, read once");
 }
+
+/// Three blocks (two with a series table, one without) and a buffer holding more
+/// of host `a` plus a host only the buffer knows. `host` is the only label, so a
+/// matcher on it picks series sets that overlap and are disjoint at will.
+async fn overlap_executor(max_series: usize) -> (QueryExecutor, tempfile::TempDir) {
+    let at = |ts, host, value| point(ts, host, MetricValue::Double(value));
+    q4_executor(
+        vec![
+            (
+                true,
+                vec![
+                    at(100_000_000_000, "a", 1.0),
+                    at(100_000_000_000, "b", 2.0),
+                    at(100_000_000_000, "c", 3.0),
+                ],
+            ),
+            (
+                false,
+                vec![
+                    at(200_000_000_000, "a", 4.0),
+                    at(200_000_000_000, "b", 5.0),
+                    at(200_000_000_000, "d", 6.0),
+                ],
+            ),
+            (
+                true,
+                vec![
+                    at(300_000_000_000, "a", 7.0),
+                    at(300_000_000_000, "c", 8.0),
+                    at(300_000_000_000, "d", 9.0),
+                ],
+            ),
+        ],
+        vec![
+            at(200_000_000_000, "a", 12.0),
+            at(400_000_000_000, "a", 10.0),
+            at(400_000_000_000, "e", 11.0),
+        ],
+        max_series,
+    )
+    .await
+}
+
+fn by_time(res: &QueryResult) -> BTreeMap<i64, f64> {
+    res.series
+        .iter()
+        .flat_map(|s| s.samples.iter())
+        .map(|s| (s.timestamp_ns, s.value))
+        .collect()
+}
+
+async fn run_q4(exec: &QueryExecutor, q: &str) -> QueryResult {
+    let expr = crate::parser::parse_expr(q).unwrap();
+    exec.execute_ast(&expr, 0, 500_000_000_000, Some(100_000_000_000))
+        .await
+        .unwrap()
+}
+
+/// Selectors of one metric share a read. For overlapping, disjoint and nested
+/// selectors, over indexed and unindexed blocks and the buffer, with an offset,
+/// `f(A) + g(B)` equals the two evaluated alone and added, while reading fewer
+/// rows than the two reads together.
+#[tokio::test]
+async fn overlapping_selectors_share_one_read_and_keep_their_own_answers() {
+    let (exec, _dir) = overlap_executor(1000).await;
+    let pairs = [
+        // overlap on b
+        (
+            "sum(q4_metric{host=~\"a|b\"})",
+            "sum(q4_metric{host=~\"b|c\"})",
+        ),
+        // disjoint
+        ("sum(q4_metric{host=\"a\"})", "sum(q4_metric{host=\"d\"})"),
+        // one contains the other
+        ("sum(q4_metric{host=\"a\"})", "sum(q4_metric)"),
+        // a series only the buffer holds, and a matcher no series satisfies
+        (
+            "sum(q4_metric{host=\"e\"})",
+            "sum(q4_metric{host=\"nope\"})",
+        ),
+        // not-equal and absent-label semantics
+        (
+            "sum(q4_metric{host!=\"a\"})",
+            "sum(q4_metric{nolabel=\"\"})",
+        ),
+        // an offset on one side
+        (
+            "sum(sum_over_time(q4_metric{host=~\"a|b\"}[150s] offset 100s))",
+            "sum(q4_metric{host=~\"b|c\"})",
+        ),
+    ];
+    for (left, right) in pairs {
+        let a = run_q4(&exec, left).await;
+        let b = run_q4(&exec, right).await;
+        let both = run_q4(&exec, &format!("{left} + {right}")).await;
+
+        let (ta, tb) = (by_time(&a), by_time(&b));
+        let want: BTreeMap<i64, f64> = ta
+            .iter()
+            .filter_map(|(t, x)| tb.get(t).map(|y| (*t, x + y)))
+            .collect();
+        assert_eq!(by_time(&both), want, "{left}  +  {right}");
+        assert!(
+            both.points_scanned <= a.points_scanned + b.points_scanned,
+            "{left} + {right}: {} rows together, {} + {} alone",
+            both.points_scanned,
+            a.points_scanned,
+            b.points_scanned
+        );
+    }
+
+    // The rows are read once: a query that names the same metric through three
+    // selectors reads what the broadest one reads on its own.
+    let broad = run_q4(&exec, "sum(q4_metric)").await;
+    let three = run_q4(
+        &exec,
+        "sum(q4_metric) + sum(q4_metric{host=\"a\"}) + sum(q4_metric{host=~\"b|c\"})",
+    )
+    .await;
+    assert_eq!(three.points_scanned, broad.points_scanned, "rows read");
+    assert_eq!(
+        three.scanned_blocks, broad.scanned_blocks,
+        "each block is opened once, not once per selector"
+    );
+    assert!(broad.scanned_blocks >= 3, "the fixture has three blocks");
+    assert_eq!(three.total_series_count, broad.total_series_count);
+    assert_eq!(three.volume_summary, broad.volume_summary, "volume");
+}
+
+/// Every selector keeps its own `query.max_series` smallest series; the union is
+/// shared. The answer must equal each selector evaluated alone under the cap.
+#[tokio::test]
+async fn each_overlapping_selector_keeps_its_own_cap() {
+    let (exec, _dir) = overlap_executor(2).await;
+    for (left, right) in [
+        ("count(q4_metric)", "count(q4_metric{host=~\"b|c|d\"})"),
+        ("count(q4_metric{host=~\"a|b\"})", "count(q4_metric)"),
+        (
+            "count(q4_metric{host=~\"c|d|e\"})",
+            "count(q4_metric{host=~\"a|b|c\"})",
+        ),
+    ] {
+        let a = run_q4(&exec, left).await;
+        let b = run_q4(&exec, right).await;
+        let both = run_q4(&exec, &format!("{left} + {right}")).await;
+        let (ta, tb) = (by_time(&a), by_time(&b));
+        let want: BTreeMap<i64, f64> = ta
+            .iter()
+            .filter_map(|(t, x)| tb.get(t).map(|y| (*t, x + y)))
+            .collect();
+        assert_eq!(by_time(&both), want, "{left}  +  {right}");
+    }
+}
+
+/// The raw-sample budget counts the rows read once. Whatever budget one broad
+/// selector needs is enough for it plus selectors it contains, and one fewer fails
+/// with the configured error.
+#[tokio::test]
+async fn nested_selectors_fit_the_budget_of_the_broadest() {
+    let run = |q: &'static str, budget: usize| async move {
+        let (exec, _dir) = overlap_executor(1000).await;
+        let exec = exec.with_max_raw_samples(budget);
+        let expr = crate::parser::parse_expr(q).unwrap();
+        exec.execute_ast(&expr, 0, 500_000_000_000, Some(100_000_000_000))
+            .await
+    };
+    let mut needed = None;
+    for budget in 1..64usize {
+        if run("sum(q4_metric)", budget).await.is_ok() {
+            needed = Some(budget);
+            break;
+        }
+    }
+    let needed = needed.expect("some budget fits one read of the metric");
+    let nested = "sum(q4_metric) + sum(q4_metric{host=\"a\"}) + sum(q4_metric{host=~\"b|c\"})";
+    assert!(
+        run(nested, needed).await.is_ok(),
+        "three selectors fit the budget one read of the metric needs ({needed})"
+    );
+    let err = run(nested, needed - 1).await.unwrap_err().to_string();
+    assert!(err.contains("query.max_raw_samples"), "{err}");
+}

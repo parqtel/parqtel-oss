@@ -2,7 +2,8 @@
 
 use super::series::{
     apply_post_processing, build_limited_series_data, collect_metric_refs,
-    evaluate_steps_to_series, max_range_ns, metric_usage, series_filter, series_selector, v_to_f64,
+    evaluate_steps_to_series, max_range_ns, metric_usage, series_filter, series_selector,
+    union_series_filter, v_to_f64,
 };
 use super::QueryExecutor;
 use crate::matcher::{selector_key, SelectorMembers};
@@ -48,6 +49,17 @@ impl QueryExecutor {
         // evaluation time.
         let mut members = SelectorMembers::new();
         refs.retain(|(name, matchers)| seen_selectors.insert(selector_key(name, matchers)));
+        // The distinct selectors of one metric share a physical read, up to what one
+        // scan can tell apart. Metrics keep the order they first appear in.
+        let mut groups: Vec<(String, Vec<Vec<crate::matcher::LabelMatcher>>)> = Vec::new();
+        for (name, matchers) in std::mem::take(&mut refs) {
+            match groups.iter_mut().find(|(n, selectors)| {
+                *n == name && selectors.len() < parqtel_core::storage::scanner::MAX_SCAN_SELECTORS
+            }) {
+                Some((_, selectors)) => selectors.push(matchers),
+                None => groups.push((name, vec![matchers])),
+            }
+        }
         // Selector-free expressions (time(), pi(), vector(1), minute(), …)
         // are still valid instant queries — evaluate them against an empty
         // SeriesData instead of short-circuiting to an empty result.
@@ -75,16 +87,24 @@ impl QueryExecutor {
         // legacy plan path does.
         let window_ns = (end_ns - start_ns) / 60;
         let mut volume_summary = vec![0u64; 60];
-        if !refs.is_empty() {
+        if !groups.is_empty() {
             // Extend the scan range so range selectors reaching before `start`
             // still see samples (window lookback).
             let max_range = max_range_ns(expr);
             let scan_start = start_ns.saturating_sub(max_range.max(60_000_000_000));
-            for (name, matchers) in &refs {
-                // Label matchers are evaluated once per distinct series inside
-                // the scan, so rows of series that cannot match never become
-                // points. The service matcher additionally prunes row groups.
-                let filter = series_filter(matchers, name);
+            for (name, selector_matchers) in &groups {
+                // One read serves every selector of this metric. Buffered and remote
+                // rows are narrowed by what any of them accepts; each selector's own
+                // matchers still decide what it sees when it is evaluated.
+                let filters: Vec<_> = selector_matchers
+                    .iter()
+                    .map(|matchers| series_filter(matchers, name))
+                    .collect();
+                let filter = union_series_filter(&filters);
+                let selectors: Vec<_> = selector_matchers
+                    .iter()
+                    .map(|matchers| series_selector(matchers, name))
+                    .collect();
                 // Time before the oldest raw block comes from rollups, if any.
                 let plan = self
                     .plan_rollup(
@@ -127,12 +147,12 @@ impl QueryExecutor {
                         .await;
                     let added = Self::merge_remote_points(&mut buffered, remote);
                     buffered_rows += added as u64;
-                    match Scanner::scan_filtered_limited(
+                    match Scanner::scan_selectors_limited(
                         blocks,
                         name.clone(),
                         scan_start,
                         end_ns,
-                        series_selector(matchers, name),
+                        selectors.clone(),
                         self.max_series,
                         start_ns,
                         window_ns,
@@ -156,7 +176,16 @@ impl QueryExecutor {
 
                 // Grouping and value conversion run on the blocking pool.
                 let (total, volume) = (scan.total_series, scan.volume);
-                let matched = scan.matched_fingerprints;
+                // What each selector matched, ascending: its own cap is its smallest
+                // `max_series` of these.
+                let mut per_selector: Vec<Vec<u64>> = if scan.selectors.is_empty() {
+                    vec![scan.matched_fingerprints]
+                } else {
+                    scan.selectors
+                        .into_iter()
+                        .map(|s| s.matched_fingerprints)
+                        .collect()
+                };
                 let built = tokio::task::spawn_blocking(move || {
                     build_limited_series_data(scan.points, total, volume)
                 })
@@ -166,22 +195,38 @@ impl QueryExecutor {
                 })?;
                 let mut numeric = built.numeric;
                 let mut metric_total = built.total_series;
-                // This selector's own cap: the smallest fingerprints it matched.
-                let mut kept_fps: Option<std::collections::HashSet<u64>> = (metric_total
-                    > self.max_series)
-                    .then(|| matched.iter().take(self.max_series).copied().collect());
                 let mut buckets: Option<(i64, Vec<Vec<crate::ast::RolledBucket>>)> = None;
                 if let Some(plan) = plan {
-                    // One series limit over raw and rolled series together, by
-                    // the same ascending-fingerprint rule the scan applies.
-                    let mut fps = matched;
-                    fps.extend(plan.series.iter().map(|(l, _)| l.fingerprint()));
-                    fps.sort_unstable();
-                    fps.dedup();
-                    metric_total = fps.len();
-                    let keep: std::collections::HashSet<u64> =
-                        fps.into_iter().take(self.max_series).collect();
-                    kept_fps = (metric_total > self.max_series).then(|| keep.clone());
+                    // Rolled series join each selector's own matches, and the series
+                    // limit applies to raw and rolled together by the same
+                    // ascending-fingerprint rule the scan uses.
+                    let mut rolled_masks: std::collections::HashMap<u64, u64> = Default::default();
+                    for (labels, _) in &plan.series {
+                        let mut mask = 0u64;
+                        for (i, matchers) in selector_matchers.iter().enumerate() {
+                            if crate::matcher::evaluate_matchers(matchers, labels, name) {
+                                mask |= 1 << i;
+                            }
+                        }
+                        *rolled_masks.entry(labels.fingerprint()).or_default() |= mask;
+                    }
+                    let mut union_fps = std::collections::HashSet::new();
+                    for (i, fps) in per_selector.iter_mut().enumerate() {
+                        fps.extend(
+                            rolled_masks
+                                .iter()
+                                .filter(|(_, mask)| **mask & (1 << i) != 0)
+                                .map(|(fp, _)| *fp),
+                        );
+                        fps.sort_unstable();
+                        fps.dedup();
+                        union_fps.extend(fps.iter().copied());
+                    }
+                    metric_total = union_fps.len();
+                    let keep: std::collections::HashSet<u64> = per_selector
+                        .iter()
+                        .flat_map(|fps| fps.iter().take(self.max_series).copied())
+                        .collect();
                     numeric.retain(|(l, _)| keep.contains(&l.fingerprint()));
                     let mut by_fp: std::collections::HashMap<u64, Vec<crate::ast::RolledBucket>> =
                         Default::default();
@@ -215,15 +260,23 @@ impl QueryExecutor {
                     }
                     buckets = Some((plan.seam, aligned));
                 }
-                if let Some(kept) = kept_fps {
-                    members.insert(selector_key(name, matchers), kept);
+                // A selector cut to `max_series` keeps its smallest fingerprints.
+                // The slot holds the union of every selector's series, so each cut
+                // selector is narrowed back to its own at evaluation time.
+                for (matchers, fps) in selector_matchers.iter().zip(&per_selector) {
+                    if fps.len() > self.max_series {
+                        members.insert(
+                            selector_key(name, matchers),
+                            fps.iter().take(self.max_series).copied().collect(),
+                        );
+                    }
                 }
                 for (acc, b) in volume_summary.iter_mut().zip(built.volume) {
                     *acc += b;
                 }
-                // Distinct selectors of one metric can match the same series.
-                // The slot holds each series once; every selector picks its own
-                // members out of it by its matchers when it is evaluated.
+                // More than `MAX_SCAN_SELECTORS` distinct selectors of one metric
+                // take more than one read, and two reads can match the same series.
+                // The slot holds each series once.
                 let slot = data.entry(name.clone()).or_default();
                 let known: std::collections::HashSet<u64> =
                     slot.iter().map(|(l, _)| l.fingerprint()).collect();
