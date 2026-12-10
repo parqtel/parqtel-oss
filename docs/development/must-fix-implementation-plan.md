@@ -223,5 +223,15 @@ Commits: `ac4399f` (item 1 core replay and island skip), `42f0fb7` (item 2 barri
 - Publish check is not implemented. Read probe only (`list` on the configured prefix).
 - Fail-closed test takes about 1.6 s against the closed local port.
 
-### Not started
-Items 3, 4, 5, 8b, 9, Wave C (A to D), Wave D (6, 7, 10 to 14), final gate.
+### Status of the remaining items
+Items 3, 4, 5, 8b, 9, Wave C (A to D) and Wave D (6, 6b, 7, 10 to 14) are implemented and committed on this branch, each with focused tests and mutants that fail them. The "Open" lists above for items 1, 2 and 8a still stand.
+
+Measured results worth keeping:
+- Item 11: an idle catalog publish issues no manifest PUT and leaves the generation alone; with 2,000 blocks it costs 16.2 ms against 27.7 ms. An idle sync tick is two manifest reads and no write. The writer lease is not part of the comparison, so two writers on one manifest also stop writing.
+- Item 12: `/api/v1/stats?dataset=` counts from per-block service membership. A block that does not record its services (written before the field) makes the answer `available: false` with `unknown_blocks`; it clears as compaction rewrites those blocks.
+- Item 13: with a held stats response and five visibility events, refreshes fall from 5 to 2, alert reads from 10 to 2, and peak concurrent stats requests from 2 to 1. A hidden tab makes no requests over 36 s.
+- Item 14: evicting a batch of 100 rows from a 100,000-row log buffer takes 1.9 us instead of 635 us; at 1,000,000 rows, 3.0 us instead of 11.3 ms. Allocations are unchanged. Metric slots still drain a `Vec` prefix.
+- Item 6b: all selectors of one metric share one scan; each keeps its own `query.max_series`. Not tested with more than one selector: rollup-served metrics, remote rows, native histograms under a cap.
+- Peak descriptors for a 200-block limited scan: 17 above a baseline of 10.
+
+Not run for the final gate: the object-store request counts at low and high concurrency, p95 ingest latency end to end, and the Docker smoke test.
