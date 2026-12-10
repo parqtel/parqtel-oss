@@ -154,9 +154,15 @@ pub(crate) fn spawn_catalog_sync_task(
             let manifest_known = remote.is_some();
             // Blocks past their writer's published commit are not retirable by
             // anyone, whichever node reads the manifest.
-            if let Some(manifest) = &remote {
-                ownership.set_unsettled(parqtel_core::storage::unsettled_keys(manifest));
-            }
+            // An absent manifest is a valid snapshot: nothing is listed, so
+            // nothing is unsettled. A failed read `continue`d above and never
+            // seeds the registry.
+            ownership.set_unsettled(
+                remote
+                    .as_ref()
+                    .map(parqtel_core::storage::unsettled_keys)
+                    .unwrap_or_default(),
+            );
             // This writer's real WAL checkpoint, published only after it moved.
             // A compactor reads it to learn which of our blocks it may retire.
             if let (true, Some(dirs), Some(node)) = (publish_local, &wal_dirs, &node_id) {

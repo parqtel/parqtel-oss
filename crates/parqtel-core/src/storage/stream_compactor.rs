@@ -2268,6 +2268,7 @@ mod tests {
         let index = Arc::new(RwLock::new(built));
 
         let ownership = OwnershipRegistry::scoped();
+        ownership.set_unsettled(Default::default());
         let owned = [names[0].clone(), names[1].clone()];
         for name in &names {
             let writer = if owned.contains(name) { "me" } else { "other" };
@@ -2460,14 +2461,11 @@ mod tests {
 
         // The compactor sees the whole catalog but no local WAL, so it merges
         // the cross-writer pair with WalCheck::Published.
-        let completed = compact_metrics_levels_once_scoped(
-            &index,
-            &store,
-            &config,
-            &OwnershipRegistry::compactor(),
-        )
-        .await
-        .unwrap();
+        let ownership = OwnershipRegistry::compactor();
+        ownership.set_unsettled(Default::default());
+        let completed = compact_metrics_levels_once_scoped(&index, &store, &config, &ownership)
+            .await
+            .unwrap();
         assert_eq!(completed, 1, "only the cross-writer L0 pair merges");
 
         let l1 = {
@@ -2575,7 +2573,9 @@ mod tests {
             idx.add(expired.clone());
             idx.add(fresh.clone());
         }
-        RetentionPolicy::enforce_scoped(&index, &store, 7, &OwnershipRegistry::compactor(), None)
+        let ownership = OwnershipRegistry::compactor();
+        ownership.set_unsettled(Default::default());
+        RetentionPolicy::enforce_scoped(&index, &store, 7, &ownership, None)
             .await
             .unwrap();
         assert!(!expired.path.exists(), "the expired block file is deleted");

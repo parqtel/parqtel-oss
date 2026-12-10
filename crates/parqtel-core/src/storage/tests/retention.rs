@@ -180,6 +180,7 @@ async fn test_scoped_retention_keeps_foreign_blocks() {
     }
 
     let ownership = OwnershipRegistry::scoped();
+    ownership.set_unsettled(HashSet::new());
     ownership.adopt("foreign.parquet", Some("writer-b"), "writer-a");
     ownership.adopt("own.parquet", Some("writer-a"), "writer-a");
 
