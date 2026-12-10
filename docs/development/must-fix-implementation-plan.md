@@ -213,18 +213,13 @@ Commits: `ac4399f` (item 1 core replay and island skip), `42f0fb7` (item 2 barri
 - Positive control: a durable receipt commits through the same fixture, so the negatives are not vacuous.
 - Open: the receipt tests assume `shutdown` drains the flush. The positive control confirms this for the durable path only.
 
-### Open: item 2 audit (superseded by the status above)
-- Barrier tests pin the receipt contract. Not audited: the production log and trace index tasks for an unconditional ack.
-- Barrier tests for failed and closed receipts need a positive control and a mutation check (a receipt arm that commits must fail them). `shutdown` does not wait for the detached flush task, so the assert can pass vacuously.
-- Checkpoint-failure test should pin the observable behavior: second flush with the directory cleared commits both positions, and buffer rows are released after the failed commit.
-
-### Open: 8a
-- Catalog and ownership come from the same resolved config, and read-only roles never get publish rights. Not audited.
-- Publish check: done in `a9909ec` and `82645a4` (a scratch-key write and delete, never the manifest).
-- Fail-closed test takes about 1.6 s against the closed local port.
+### Item 8a status (audited)
+- Catalog and ownership come from one `resolve_block_store` call (`state.rs:58`). Only `All`, `Writer` and `Compactor` run the publish probe (`main.rs:137`, `runs_catalog_publish`), and only for `serve`. A `Reader` never probes and never gets a receipt catalog (`server.rs:128`). The role table test (`config/server.rs`) pins `runs_catalog_publish` per role.
+- Publish check: `a9909ec` and `82645a4` (a scratch-key write and delete, never the manifest).
+- Not covered by a test: that a `Reader` skips the probe. The gate is a condition in `main.rs`, outside the unit-test seam.
 
 ### Status of the remaining items
-Items 3, 4, 5, 8b, 9, Wave C (A to D) and Wave D (6, 6b, 7, 10 to 14) are implemented and committed on this branch, each with focused tests and mutants that fail them. The "Open" lists above for items 1, 2 and 8a still stand.
+Items 3, 4, 5, 8b, 9, Wave C (A to D) and Wave D (6, 6b, 7, 10 to 14) are implemented and committed on this branch, each with focused tests and mutants that fail them. The open points are the oversized-frame cap (item 1) and the `shutdown`-drains-the-flush assumption (item 2).
 
 Measured results worth keeping:
 - Item 11: an idle catalog publish issues no manifest PUT and leaves the generation alone; with 2,000 blocks it costs 16.2 ms against 27.7 ms. An idle sync tick is two manifest reads and no write. The writer lease is not part of the comparison, so two writers on one manifest also stop writing.
