@@ -761,15 +761,19 @@ pub(crate) async fn run_server(
     if let Some(task) = pipeline_metrics_task {
         task.abort();
     }
-    if let Some((scheduler, shutdown_tx, task)) = ruler_runtime {
+    if let Some((scheduler, shutdown_tx, mut task)) = ruler_runtime {
         let _ = shutdown_tx.send(true);
         // The scheduler finishes the evaluation it is in before it stops, so its
         // output is accepted (or refused) before progress is written. Aborting
         // first would save a timestamp for output that was never stored.
-        if tokio::time::timeout(std::time::Duration::from_secs(30), task)
+        if tokio::time::timeout(std::time::Duration::from_secs(30), &mut task)
             .await
             .is_err()
         {
+            // Progress only advances after the sink accepted a group, so
+            // aborting mid-evaluation is safe. The task holds app state, so it
+            // must not outlive this point either way.
+            task.abort();
             tracing::warn!("ruler did not stop in time; saving the progress it recorded");
         }
         if let Err(e) = scheduler.save_state().await {

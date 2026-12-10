@@ -424,15 +424,20 @@ impl BlockRotator {
                 }
             }
             if let (Some(buffer), false) = (buffer.clone(), retire.is_empty()) {
-                let shards = self.shards.len();
                 // In block order: answering a later block first must not retire
                 // an earlier block's rows before the index holds it.
                 tokio::spawn(async move {
-                    for (sealed_epoch, receipt) in retire {
-                        let _ = tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, receipt).await;
-                        let mut sealed = vec![0u64; shards];
-                        sealed[idx] = sealed_epoch;
-                        buffer.drop_sealed_metrics(&sealed).await;
+                    for (epoch, receipt) in retire {
+                        // Any answer means the index added the block. A timeout
+                        // or a dropped receipt says nothing, so those rows stay
+                        // visible: a later flush of this shard retires them.
+                        if let Ok(Ok(_)) =
+                            tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, receipt).await
+                        {
+                            // Only this block's epoch: an earlier epoch may be a
+                            // background flush that is still encoding.
+                            buffer.drop_epoch_metrics(idx as u16, epoch).await;
+                        }
                     }
                 });
             }

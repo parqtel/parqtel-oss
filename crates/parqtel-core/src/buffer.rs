@@ -471,6 +471,57 @@ impl MemoryBuffer {
         Self::offload_drop(freed).await;
     }
 
+    /// Removes only the points writer `shard` buffered in exactly `epoch`.
+    ///
+    /// [`Self::drop_sealed_metrics`] removes every epoch up to a bound, which is
+    /// right for a flush that owns everything before it. A block the writer
+    /// closes by itself owns one epoch, and a background flush of an earlier
+    /// epoch may still be encoding: taking "everything up to" would remove that
+    /// flush's rows before its block is indexed.
+    pub async fn drop_epoch_metrics(&self, shard: u16, epoch: u64) {
+        let mut freed: Vec<Vec<DataPoint>> = Vec::new();
+        for map in self.metrics.iter() {
+            let mut map = map.write().await;
+            map.retain(|_, slot| {
+                let runs: Vec<(usize, usize, usize)> = slot
+                    .marks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.shard == shard && m.epoch == epoch)
+                    .map(|(i, m)| {
+                        let end = slot.marks.get(i + 1).map_or(slot.points.len(), |n| n.start);
+                        (i, m.start, end)
+                    })
+                    .collect();
+                if runs.is_empty() {
+                    return true;
+                }
+                // Back to front, so earlier ranges keep their positions.
+                for (mark, start, end) in runs.into_iter().rev() {
+                    let removed: Vec<DataPoint> = slot.points.drain(start..end).collect();
+                    let bytes: usize = removed.iter().map(metric_point_bytes).sum();
+                    self.usage.remove(0, removed.len(), bytes);
+                    slot.marks.remove(mark);
+                    for later in &mut slot.marks[mark..] {
+                        later.start -= end - start;
+                    }
+                    freed.push(removed);
+                }
+                if slot.series.len() > slot.points.len().max(16) {
+                    slot.series.clear();
+                    slot.series_seen.clear();
+                    for dp in &slot.points {
+                        if slot.series_seen.insert(dp.labels.addr()) {
+                            slot.series.push(dp.labels.clone());
+                        }
+                    }
+                }
+                !slot.points.is_empty()
+            });
+        }
+        Self::offload_drop(freed).await;
+    }
+
     /// Push log records into the buffer.
     ///
     /// Returns the sequence range `[from, to)` the rows were stored under, or

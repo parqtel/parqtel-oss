@@ -536,6 +536,39 @@ mod tests {
             .is_empty());
     }
 
+    /// A resolved group that is due but refused must survive the garbage
+    /// collection in the same pass: it is still dirty, so its resolved notice has
+    /// not gone out. Once admitted it is sent once and the group can then expire.
+    #[tokio::test]
+    async fn test_a_refused_resolved_group_is_not_collected_before_its_notice() {
+        tokio::time::pause();
+        let mut mgr = GroupManager::new(100, Duration::from_secs(10));
+        let route = sample_route("ops", &["service"], false);
+        let firing = sample_alert(10, AlertState::Firing, &[("service", "api")]);
+        let (key, _) = compute_group_key(&route, &firing);
+        mgr.ingest(route.clone(), firing, Instant::now());
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert_eq!(mgr.collect_due_batches(Instant::now()).len(), 1);
+
+        let resolved = sample_alert(10, AlertState::Resolved, &[("service", "api")]);
+        mgr.sync_alert(&resolved, true, Instant::now());
+        // Far past both group_interval and resolve_retention.
+        tokio::time::advance(Duration::from_secs(600)).await;
+
+        assert!(mgr
+            .collect_due_batches_with(Instant::now(), |_| None::<()>)
+            .is_empty());
+        let group = mgr.get(&key).expect("a refused group is not collected");
+        assert!(group.dirty, "the resolved notice is still owed");
+
+        let sent = mgr.collect_due_batches_with(Instant::now(), |_| Some(()));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.reason, "resolved");
+        assert!(mgr
+            .collect_due_batches_with(Instant::now(), |_| Some(()))
+            .is_empty());
+    }
+
     /// One refused route does not hold back a group for another route.
     #[tokio::test]
     async fn test_refusing_one_receiver_does_not_hold_back_another() {

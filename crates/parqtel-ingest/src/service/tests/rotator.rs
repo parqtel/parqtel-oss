@@ -761,3 +761,56 @@ async fn wait_for_buffer_rows(
     }
     have
 }
+
+/// A receipt that never answers says nothing about the block, so its rows stay
+/// visible. A later block's answer retires only that block's rows, not an
+/// earlier epoch whose own flush may still be encoding.
+#[tokio::test]
+async fn test_unanswered_inline_block_keeps_its_rows_and_later_answers_stay_exact() {
+    let dir = tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel::<PendingIndex>();
+    let buffer = parqtel_core::MemoryBuffer::new();
+    let rotator = BlockRotator::new(tiny_metrics_config(dir.path()), tx);
+    rotator.set_buffer(Some(buffer.clone()));
+
+    let points = gauge_points(25);
+    rotator
+        .push_buffered(
+            Metric {
+                name: "big".into(),
+                kind: parqtel_core::MetricKind::Gauge,
+                data_points: points.clone(),
+                ..Default::default()
+            },
+            Some(points),
+            None,
+        )
+        .await
+        .unwrap();
+    let first = rx.try_recv().unwrap();
+    let second = rx.try_recv().unwrap();
+
+    // The first block's receipt is dropped without an answer; the second answers.
+    drop(first.durable);
+    second
+        .durable
+        .unwrap()
+        .send(IndexReceipt::Durable {
+            generation: 1,
+            path: second.meta.path.clone(),
+            wal_range: None,
+        })
+        .unwrap();
+
+    // Second block's 10 rows leave; the first block's 10 stay with the open 5.
+    let left = wait_for_buffer_rows(&buffer, "big", 15).await;
+    assert_eq!(left, 15);
+    let ts: Vec<i64> = buffer
+        .scan_metrics("big", 0, i64::MAX)
+        .await
+        .iter()
+        .map(|p| p.timestamp_ns)
+        .collect();
+    let want: Vec<i64> = (1000..1010).chain(1020..1025).collect();
+    assert_eq!(ts, want, "an unanswered block's rows and the tail stay");
+}

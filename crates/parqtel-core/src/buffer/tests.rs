@@ -197,6 +197,30 @@ async fn drop_sealed_keeps_points_from_later_epochs() {
     assert_eq!(buf.stats().await.0, 0);
 }
 
+/// An exact-epoch drop takes one epoch out of the middle and leaves both the
+/// older epoch (a flush still encoding) and the newer one in place.
+#[tokio::test]
+async fn drop_epoch_removes_only_that_epoch() {
+    let buf = MemoryBuffer::new();
+    buf.push_metrics_tagged("m", &[pt(1), pt(2)], 0, 1).await;
+    buf.push_metrics_tagged("m", &[pt(3), pt(4)], 0, 2).await;
+    buf.push_metrics_tagged("m", &[pt(5)], 0, 3).await;
+
+    buf.drop_epoch_metrics(0, 2).await;
+    assert_eq!(stamps(&buf, "m").await, vec![1, 2, 5]);
+    assert_eq!(buf.stats().await.0, 3, "usage follows the removed points");
+
+    // Marks stayed consistent: a bounded drop of epoch 1 now takes exactly 1, 2.
+    buf.drop_sealed_metrics(&[1]).await;
+    assert_eq!(stamps(&buf, "m").await, vec![5]);
+
+    // Another shard's epoch of the same number is not touched.
+    buf.push_metrics_tagged("n", &[pt(7)], 1, 3).await;
+    buf.drop_epoch_metrics(0, 3).await;
+    assert_eq!(stamps(&buf, "n").await, vec![7]);
+    assert!(stamps(&buf, "m").await.is_empty());
+}
+
 /// Shards are independent: sealing one shard's epoch leaves another's alone,
 /// and a shard that was not sealed (0) is never touched.
 #[tokio::test]
