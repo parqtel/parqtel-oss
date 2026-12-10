@@ -1071,6 +1071,69 @@ mod alert_evidence_api_tests {
         assert_eq!(saved.noise_score, 0.0);
     }
 
+    /// The evaluator writes while the ACK handler is in flight. Both futures are
+    /// polled on one thread, so the evaluator runs at the first point the
+    /// handler gives up control. The handler applies the ACK to the alert under
+    /// the store's lock with no such point, so the evaluator's value and the
+    /// ACK are both present afterwards. A handler that read a copy, awaited and
+    /// saved it back would restore the old value.
+    #[tokio::test]
+    async fn an_ack_keeps_a_value_the_evaluator_writes_meanwhile() {
+        let state = AppState::default_for_tests_with_config(Config::default()).await;
+        let alert = sample_alert(parqtel_alert::AlertState::Firing);
+        let (id, fingerprint) = (alert.id, alert.fingerprint);
+        state.inner.alert_store.save(&alert).await.unwrap();
+
+        let ack = acknowledge_alert(
+            State(state.clone()),
+            Path(id.to_string()),
+            Json(serde_json::json!({"by": "ops"})),
+        );
+        let evaluate = state.inner.alert_store.apply(fingerprint, |existing| {
+            let mut next = existing.unwrap().clone();
+            next.value = Some(42.0);
+            (Some(next), ())
+        });
+        let (response, ()) = tokio::join!(ack, evaluate);
+        assert_eq!(response.into_response().status(), StatusCode::OK);
+
+        let saved = state.inner.alert_store.get_by_id(id).await.unwrap();
+        assert_eq!(saved.state, parqtel_alert::AlertState::Acknowledged);
+        assert_eq!(saved.acknowledged_by.as_deref(), Some("ops"));
+        assert_eq!(saved.value, Some(42.0), "the evaluator's value was lost");
+    }
+
+    /// An evaluator step that runs after the ACK sees it and keeps it.
+    #[tokio::test]
+    async fn an_evaluator_step_after_an_ack_keeps_the_ack() {
+        let state = AppState::default_for_tests_with_config(Config::default()).await;
+        let alert = sample_alert(parqtel_alert::AlertState::Firing);
+        let (id, fingerprint) = (alert.id, alert.fingerprint);
+        state.inner.alert_store.save(&alert).await.unwrap();
+        let response = acknowledge_alert(
+            State(state.clone()),
+            Path(id.to_string()),
+            Json(serde_json::json!({"by": "ops"})),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        state
+            .inner
+            .alert_store
+            .apply(fingerprint, |existing| {
+                let seen = existing.unwrap();
+                assert_eq!(seen.state, parqtel_alert::AlertState::Acknowledged);
+                let mut next = seen.clone();
+                next.value = Some(43.0);
+                (Some(next), ())
+            })
+            .await;
+        let saved = state.inner.alert_store.get_by_id(id).await.unwrap();
+        assert_eq!(saved.acknowledged_by.as_deref(), Some("ops"));
+        assert_eq!(saved.value, Some(43.0));
+    }
+
     /// An ACK is reported as done only once the file holds it. With the write
     /// failing, the operator gets an error and the alert stays unacknowledged,
     /// so a restart cannot undo something the API said happened.

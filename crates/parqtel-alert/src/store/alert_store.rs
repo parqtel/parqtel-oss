@@ -726,4 +726,38 @@ mod tests {
                 .unwrap();
         assert_eq!(on_disk.len(), 32, "no save was lost to an older snapshot");
     }
+
+    /// What the evaluator stages through `apply` is not on disk until `flush`,
+    /// and is after it: this is the write the shutdown path makes for a tick the
+    /// server aborted before its own flush.
+    #[tokio::test]
+    async fn staged_evaluator_changes_reach_disk_on_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AlertStore::new(Some(dir.path().to_path_buf())).await;
+        let instance = sample_instance("r1");
+        store.save(&instance).await.unwrap();
+
+        store
+            .apply(instance.fingerprint, |existing| {
+                let mut next = existing.unwrap().clone();
+                next.notification_sent = true;
+                next.value = Some(7.0);
+                (Some(next), ())
+            })
+            .await;
+        // Not flushed: a restart now would lose it.
+        let before = AlertStore::new(Some(dir.path().to_path_buf())).await;
+        let seen = before.get_by_id(instance.id).await.unwrap();
+        assert!(!seen.notification_sent);
+        assert_eq!(seen.value, Some(95.0));
+
+        store.flush().await.unwrap();
+        let after = AlertStore::new(Some(dir.path().to_path_buf())).await;
+        let seen = after.get_by_id(instance.id).await.unwrap();
+        assert!(
+            seen.notification_sent,
+            "notification_sent must survive a restart"
+        );
+        assert_eq!(seen.value, Some(7.0));
+    }
 }
