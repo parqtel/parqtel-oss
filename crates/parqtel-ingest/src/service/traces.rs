@@ -17,7 +17,18 @@ use parqtel_core::{
 use prost::Message;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
+
+/// Spans whose derived RED batches may be queued or in ingestion at once. A
+/// server span yields at most three points, so this bounds the held points.
+pub(super) const RED_SPAN_BUDGET: usize = 262_144;
+
+/// A derived RED batch. The memory budget it holds is released when the batch
+/// is dropped, so the consumer keeps it until `ingest_metrics` has returned.
+pub struct RedBatch {
+    pub metrics: Vec<Metric>,
+    _budget: OwnedSemaphorePermit,
+}
 
 /// Public service for ingesting OTLP traces.
 pub struct TraceIngestionService {
@@ -27,7 +38,10 @@ pub struct TraceIngestionService {
     memory_buffer: Option<MemoryBuffer>,
     /// When set, span-metrics RED derivation sends metric batches here
     /// (consumed by a task that feeds the metrics ingestion service).
-    span_metrics_tx: Option<mpsc::Sender<Vec<Metric>>>,
+    span_metrics_tx: Option<mpsc::Sender<RedBatch>>,
+    /// Spans whose RED batches are queued or being ingested. Bounds memory,
+    /// which the slot count alone does not: one request can derive a huge batch.
+    red_budget: Arc<Semaphore>,
     /// Tail-sampling policy; default (keep-all) short-circuits to zero cost.
     tail_sampling: TailSamplingConfig,
     contention: Option<Arc<ContentionMetrics>>,
@@ -61,6 +75,7 @@ impl TraceIngestionService {
             stats: Arc::new(IngestionStats::default()),
             memory_buffer: None,
             span_metrics_tx: None,
+            red_budget: Arc::new(Semaphore::new(RED_SPAN_BUDGET)),
             tail_sampling: TailSamplingConfig::default(),
             contention: None,
             recovery_config,
@@ -91,10 +106,11 @@ impl TraceIngestionService {
     /// (`traces_service_{requests,errors,duration_ms}_total`) are sent to
     /// this channel for ingestion as normal metrics.
     ///
-    /// The channel bounds the batches in flight. A slot is reserved before a
-    /// request is derived or accepted, and a full channel rejects the request
+    /// The channel bounds the batches in flight and a span budget bounds their
+    /// memory. Both are reserved before a request is derived or accepted, and a
+    /// full channel or an exhausted budget rejects the request
     /// with a retryable [`Error::Overloaded`] before anything is written.
-    pub fn with_span_metrics(mut self, tx: mpsc::Sender<Vec<Metric>>) -> Self {
+    pub fn with_span_metrics(mut self, tx: mpsc::Sender<RedBatch>) -> Self {
         self.span_metrics_tx = Some(tx);
         self
     }
@@ -185,8 +201,16 @@ impl TraceIngestionService {
         let red = match self.span_metrics_tx {
             Some(ref tx) => match tx.try_reserve() {
                 Ok(permit) => {
+                    // A request larger than the whole budget is charged the
+                    // budget, so it can still pass when nothing else is held.
+                    let weight = spans.len().clamp(1, RED_SPAN_BUDGET) as u32;
+                    let Ok(budget) = self.red_budget.clone().try_acquire_many_owned(weight) else {
+                        return Err(Error::Overloaded(
+                            "span-metrics memory budget is exhausted; retry shortly".into(),
+                        ));
+                    };
                     let derived = crate::span_metrics::derive_span_metrics(&spans);
-                    Some((permit, derived))
+                    Some((permit, derived, budget))
                 }
                 Err(mpsc::error::TrySendError::Full(())) => {
                     return Err(Error::Overloaded(
@@ -225,9 +249,9 @@ impl TraceIngestionService {
             .push_batch(spans, wal_records, contention.as_ref())
             .await?;
         // Accepted: only now does the reserved slot carry the derived batch.
-        if let Some((permit, derived)) = red {
-            if !derived.is_empty() {
-                permit.send(derived);
+        if let Some((permit, metrics, _budget)) = red {
+            if !metrics.is_empty() {
+                permit.send(RedBatch { metrics, _budget });
             }
         }
         if rotator.check_and_flush(contention.as_ref()).await? {

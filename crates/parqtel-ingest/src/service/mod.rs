@@ -19,7 +19,7 @@ pub use logs::LogIngestionService;
 pub use metrics::IngestionService;
 pub use rotator::BlockRotator;
 pub use serial::{LogRotator, RowWriter, SerialRotator, TraceRotator};
-pub use traces::TraceIngestionService;
+pub use traces::{RedBatch, TraceIngestionService};
 
 #[cfg(test)]
 mod tests;

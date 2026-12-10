@@ -246,7 +246,7 @@ pub(crate) async fn run_server(
     // traces_service_{requests,errors,duration_ms} metrics and feeds them
     // back through the normal metrics path.
     let (span_metrics_tx, span_metrics_rx) =
-        mpsc::channel::<Vec<parqtel_core::Metric>>(SPAN_METRICS_QUEUE_BATCHES);
+        mpsc::channel::<parqtel_ingest::RedBatch>(SPAN_METRICS_QUEUE_BATCHES);
     // Trace blocks live under their own directory so the trace index's
     // sidecar parent is also the directory reconcile scans. Keeping them in
     // the metrics directory made a restart drop every trace entry as orphaned.

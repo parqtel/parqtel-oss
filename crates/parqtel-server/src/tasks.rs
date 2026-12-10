@@ -432,11 +432,16 @@ pub(crate) fn spawn_index_task(
 /// series) into the ordinary metrics ingestion path.
 pub(crate) fn spawn_span_metrics_consumer(
     state: AppState,
-    mut rx: mpsc::Receiver<Vec<parqtel_core::Metric>>,
+    mut rx: mpsc::Receiver<parqtel_ingest::RedBatch>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        while let Some(metrics) = rx.recv().await {
-            if let Err(e) = state.inner.ingestion_service.ingest_metrics(metrics).await {
+        while let Some(mut batch) = rx.recv().await {
+            // The batch holds its memory budget until it is dropped, so a
+            // stalled metrics path keeps the held RED bounded.
+            let metrics = std::mem::take(&mut batch.metrics);
+            let result = state.inner.ingestion_service.ingest_metrics(metrics).await;
+            drop(batch);
+            if let Err(e) = result {
                 tracing::warn!("span-metrics ingestion failed: {e}");
             }
         }

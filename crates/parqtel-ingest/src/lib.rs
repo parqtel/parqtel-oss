@@ -77,7 +77,7 @@ pub mod otel {
     }
 }
 
-pub use service::{IngestionService, LogIngestionService, TraceIngestionService};
+pub use service::{IngestionService, LogIngestionService, RedBatch, TraceIngestionService};
 pub use writer::{BlockMetadata, BlockWriter, LogWriter, TraceWriter};
 
 pub use series_limit::SeriesLimiter;

@@ -452,7 +452,7 @@ fn red_service(
     sampling: parqtel_core::TailSamplingConfig,
 ) -> (
     TraceIngestionService,
-    mpsc::Receiver<Vec<Metric>>,
+    mpsc::Receiver<RedBatch>,
     parqtel_core::MemoryBuffer,
 ) {
     let buffer = parqtel_core::MemoryBuffer::new();
@@ -520,6 +520,7 @@ async fn test_sampled_out_trace_still_contributes_red() {
         .recv()
         .await
         .expect("RED from a sampled-out trace")
+        .metrics
         .is_empty());
 }
 
@@ -546,4 +547,27 @@ async fn test_shutdown_completes_with_a_saturated_red_queue() {
         .expect("shutdown must not wait for the RED consumer")
         .unwrap();
     assert!(block_file_count(dir.path()) >= 1);
+}
+
+/// The queue has slots to spare, but the memory budget is spent: a request is
+/// rejected before acceptance until the consumer drops the held batch.
+#[tokio::test]
+async fn test_red_memory_budget_is_held_until_the_batch_is_dropped() {
+    let dir = tempdir().unwrap();
+    let (svc, mut red, buffer) = red_service(dir.path(), 8, Default::default());
+    let big: Vec<Span> = (1..=super::super::traces::RED_SPAN_BUDGET as i64)
+        .map(test_span)
+        .collect();
+    svc.ingest_spans(big).await.unwrap();
+
+    let err = svc
+        .ingest_spans(vec![test_span(999_999)])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, parqtel_core::Error::Overloaded(_)), "{err}");
+    let held = buffer.scan_spans(0, i64::MAX).await.len();
+
+    drop(red.recv().await.expect("the big batch"));
+    svc.ingest_spans(vec![test_span(999_999)]).await.unwrap();
+    assert_eq!(buffer.scan_spans(0, i64::MAX).await.len(), held + 1);
 }

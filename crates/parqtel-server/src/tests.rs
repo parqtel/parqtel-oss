@@ -1756,7 +1756,7 @@ async fn test_span_metrics_red_bridge_end_to_end() {
         .expect("trace ingest");
 
     // The RED bridge must have emitted metrics on the channel.
-    let derived = rx.recv().await.expect("span metrics emitted");
+    let derived = rx.recv().await.expect("span metrics emitted").metrics;
     let names: Vec<&str> = derived.iter().map(|m| m.name.as_str()).collect();
     assert!(names.contains(&"traces_service_requests_total"));
     assert!(names.contains(&"traces_service_errors_total"));
@@ -1847,7 +1847,11 @@ async fn test_tail_sampling_keeps_red_full_fidelity() {
         .expect("ingest");
 
     // RED metrics MUST be emitted despite 100% trace dropping.
-    let derived = rx.recv().await.expect("RED metrics from full span set");
+    let derived = rx
+        .recv()
+        .await
+        .expect("RED metrics from full span set")
+        .metrics;
     let reqs = derived
         .iter()
         .find(|m| m.name == "traces_service_requests_total")
