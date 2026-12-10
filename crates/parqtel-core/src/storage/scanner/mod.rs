@@ -542,24 +542,30 @@ impl Scanner {
 #[cfg(test)]
 mod tests;
 
-/// Test seam: runs once between a limited scan's planning and value passes.
+/// Test seam: runs between a limited scan's planning and value passes, with the
+/// paths of the blocks that scan planned.
+///
+/// The hook is process-global and every scan reaches it, so a hook must act only
+/// when the paths are its own and leave every other scan alone.
 #[cfg(any(test, feature = "test-hooks"))]
-static BETWEEN_PASSES: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>> =
-    std::sync::Mutex::new(None);
+pub type BetweenPasses = Box<dyn FnMut(&[std::path::PathBuf]) + Send>;
+
+#[cfg(any(test, feature = "test-hooks"))]
+static BETWEEN_PASSES: std::sync::Mutex<Option<BetweenPasses>> = std::sync::Mutex::new(None);
 
 /// Installs (or clears) the hook. Process-global: callers serialise themselves.
 #[cfg(any(test, feature = "test-hooks"))]
-pub fn set_between_passes(hook: Option<Box<dyn FnMut() + Send>>) {
+pub fn set_between_passes(hook: Option<BetweenPasses>) {
     *BETWEEN_PASSES.lock().unwrap_or_else(|e| e.into_inner()) = hook;
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
-fn between_passes() {
+fn between_passes(planned: &[std::path::PathBuf]) {
     if let Some(hook) = BETWEEN_PASSES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
     {
-        hook();
+        hook(planned);
     }
 }

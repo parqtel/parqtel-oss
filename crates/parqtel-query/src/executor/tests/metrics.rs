@@ -1282,8 +1282,10 @@ async fn a_compaction_between_the_passes_does_not_change_the_answer() {
     let (ra, rb, idx) = (a_path.clone(), b_path.clone(), index.clone());
     let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fired_in_hook = fired.clone();
-    parqtel_core::storage::set_between_passes(Some(Box::new(move || {
-        if fired_in_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    parqtel_core::storage::set_between_passes(Some(Box::new(move |planned| {
+        // Only this test's blocks, and only once: a rescan must not retire them
+        // again, and a scan from another test must be left alone.
+        if !planned.contains(&ra) || fired_in_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         std::fs::remove_file(&ra).unwrap();
@@ -1317,4 +1319,70 @@ async fn a_compaction_between_the_passes_does_not_change_the_answer() {
         Some(2.0),
         "two series present at the last step"
     );
+}
+
+/// The legacy plan path has its own scan and its own retry. Same race, same
+/// answer: the merged block's rows, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compaction_between_the_passes_does_not_change_a_plan_query() {
+    let _guard = COMPACTION_RACE.lock().await;
+    let dir = tempdir().unwrap();
+    let a_path = dir.path().join("pa.parquet");
+    let b_path = dir.path().join("pb.parquet");
+    let merged_path = dir.path().join("pmerged.parquet");
+    let a = cpu_block(&a_path, &["h1"]);
+    let b = cpu_block(&b_path, &["h2"]);
+
+    let mut index = BlockIndex::new(dir.path());
+    index.add(a);
+    index.add(b);
+    let index = Arc::new(RwLock::new(index));
+    let exec = QueryExecutor::new(
+        index.clone(),
+        Arc::new(RwLock::new(BlockIndex::new(&dir.path().join("logs")))),
+        dir.path().join("traces"),
+    );
+    let merged = cpu_block(&merged_path, &["h1", "h2"]);
+    let (ra, rb, idx) = (a_path.clone(), b_path.clone(), index.clone());
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_in_hook = fired.clone();
+    parqtel_core::storage::set_between_passes(Some(Box::new(move |planned| {
+        if !planned.contains(&ra) || fired_in_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        std::fs::remove_file(&ra).unwrap();
+        std::fs::remove_file(&rb).unwrap();
+        let (idx, ra, rb, merged) = (idx.clone(), ra.clone(), rb.clone(), merged.clone());
+        std::thread::spawn(move || {
+            idx.blocking_write().replace(&[ra, rb], Some(merged));
+        })
+        .join()
+        .unwrap();
+    })));
+
+    let plan = QueryPlan::new(
+        "race_cpu".into(),
+        vec![],
+        0,
+        5000,
+        None,
+        10,
+        100,
+        None,
+        None,
+    )
+    .unwrap();
+    let res = exec.execute(plan).await;
+    parqtel_core::storage::set_between_passes(None);
+    let res = res.unwrap();
+
+    assert!(
+        fired.load(std::sync::atomic::Ordering::SeqCst),
+        "the race ran"
+    );
+    assert_eq!(
+        res.total_series_count, 2,
+        "h1 and h2, from the merged block"
+    );
+    assert_eq!(res.points_scanned, 8, "4 samples each, read once");
 }

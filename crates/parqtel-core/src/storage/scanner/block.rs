@@ -186,27 +186,26 @@ impl FooterCache {
     }
 }
 
-/// What a block file looked like when it was opened: its length and
-/// modification time. A plan that outlives its open file keeps this, and reads
-/// the block again only if the file still matches.
+/// What a block file looked like when it was opened: its length. A plan that
+/// outlives its open file keeps this, and reads the block again only if the file
+/// still matches.
+///
+/// Length only, deliberately. A block's name carries a uuid and the object store
+/// writes it with `PutMode::Create`, so one path never holds different content:
+/// the signal that a block was retired is that the path is gone. The
+/// modification time is no signal of change. A reader's cache file is evicted and
+/// refilled under pressure, which gives the same bytes a new mtime; keying on it
+/// would report a block that never changed as changed, on every attempt, for a
+/// reader with a small cache. A length mismatch still catches a path that was
+/// rewritten as a different file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct BlockStamp {
     len: u64,
-    mtime_ns: i128,
 }
 
 impl BlockStamp {
     fn of(file: &File) -> Option<Self> {
-        let m = file.metadata().ok()?;
-        let mtime_ns = m
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos() as i128);
-        Some(Self {
-            len: m.len(),
-            mtime_ns,
-        })
+        file.metadata().ok().map(|m| Self { len: m.len() })
     }
 }
 

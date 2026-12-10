@@ -112,8 +112,12 @@ async fn limited_scan_descriptors_do_not_scale_with_planned_blocks() {
         3 * 200 * 3,
         "every point of every block, three times"
     );
+    // Plans hold no file, so what is open at once is bounded by the scan slots
+    // (2 here) and the few descriptors the runtime itself uses, not by the 200
+    // planned blocks. A plan that keeps its file open again reads ~200.
+    let slots = 2;
     assert!(
-        held < 60,
+        held <= 4 * slots + 16,
         "peak descriptors above baseline {held} must not scale with the 200 planned blocks"
     );
 }

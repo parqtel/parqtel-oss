@@ -531,7 +531,15 @@ impl Scanner {
         // Tests change the files here: after every plan is made and before any
         // value pass reads them.
         #[cfg(any(test, feature = "test-hooks"))]
-        super::between_passes();
+        super::between_passes(
+            &plans
+                .iter()
+                .filter_map(|plan| match plan {
+                    LimitedBlockPlan::Indexed(plan) => Some(plan.meta.path.clone()),
+                    LimitedBlockPlan::Fallback(_) => None,
+                })
+                .collect::<Vec<_>>(),
+        );
 
         let mut fingerprints = HashSet::new();
         for plan in &plans {

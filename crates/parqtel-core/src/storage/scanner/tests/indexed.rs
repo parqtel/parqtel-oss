@@ -686,16 +686,16 @@ async fn a_planned_block_that_changes_before_the_value_pass_is_reported() {
         let a = small_block(&path, &["h1", "h2"], 5);
 
         let hook_path = path.clone();
-        let hook_dir = dir.path().to_path_buf();
-        super::super::set_between_passes(Some(Box::new(move || {
-            match how {
-                "retired" => std::fs::remove_file(&hook_path).unwrap(),
-                _ => {
-                    // The same path, a different file: other series, other ids.
-                    std::fs::remove_file(&hook_path).unwrap();
-                    small_block(&hook_path, &["z1", "z2", "z3"], 7);
-                    let _ = &hook_dir;
-                }
+        // "Replaced" writes a different row count (7 rows per host, not 5), so
+        // the length always differs and the identity check does not depend on the
+        // filesystem's modification-time resolution.
+        super::super::set_between_passes(Some(Box::new(move |planned| {
+            if !planned.contains(&hook_path) {
+                return;
+            }
+            std::fs::remove_file(&hook_path).unwrap();
+            if how == "replaced" {
+                small_block(&hook_path, &["z1", "z2", "z3"], 7);
             }
         })));
         let outcome = limited(vec![a]).await;
@@ -722,7 +722,10 @@ async fn a_retired_source_is_rescanned_from_the_merged_block() {
     let merged = small_block(&merged_path, &["h1", "h2"], 5);
 
     let (ra, rb) = (a_path.clone(), b_path.clone());
-    super::super::set_between_passes(Some(Box::new(move || {
+    super::super::set_between_passes(Some(Box::new(move |planned| {
+        if !planned.contains(&ra) {
+            return;
+        }
         let _ = std::fs::remove_file(&ra);
         let _ = std::fs::remove_file(&rb);
     })));
@@ -736,4 +739,32 @@ async fn a_retired_source_is_rescanned_from_the_merged_block() {
     let again = limited(vec![merged]).await.unwrap();
     assert_eq!(again.points.len(), 10, "h1 and h2, five samples each, once");
     assert_eq!(again.total_series, 2);
+}
+
+/// A cache refill rewrites the same bytes under a new modification time. That is
+/// the same block, not a changed one: the scan must read it, not report a change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refilled_cache_file_is_the_same_block() {
+    let _guard = super::BETWEEN_PASSES_TEST.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.parquet");
+    let a = small_block(&path, &["h1", "h2"], 5);
+    let before = limited(vec![a.clone()]).await.unwrap();
+
+    let hook_path = path.clone();
+    super::super::set_between_passes(Some(Box::new(move |planned| {
+        if !planned.contains(&hook_path) {
+            return;
+        }
+        // Evict and refill: identical bytes, new inode, new modification time.
+        let bytes = std::fs::read(&hook_path).unwrap();
+        std::fs::remove_file(&hook_path).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&hook_path, bytes).unwrap();
+    })));
+    let after = limited(vec![a]).await;
+    super::super::set_between_passes(None);
+    let after = after.unwrap();
+    assert_eq!(canonical(after.points), canonical(before.points));
+    assert_eq!(after.total_series, 2);
 }
