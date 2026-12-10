@@ -1235,6 +1235,114 @@ mod tests {
         );
     }
 
+    /// Startup order as `serve` runs it: reconcile the index from disk, advance
+    /// the commit over blocks already on disk, then replay. A crash after block 1
+    /// became durable but before its commit must not write block 1 again, and
+    /// the checkpoint must reach block 1's end.
+    #[tokio::test]
+    async fn startup_advances_the_commit_over_a_block_on_disk_before_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows: Vec<LogRecord> = (1..=3)
+            .map(|i| test_log(i * 10, labels("a"), labels("r")))
+            .collect();
+        let mut config = Config::default();
+        config.logs.data_dir = dir.path().join("log-blocks");
+        config.storage.data_dir = dir.path().join("metric-blocks");
+        config.ingest.wal_enabled = false;
+        config.ingest.log_wal_enabled = true;
+        write_wal(&config.logs.data_dir, "logs", &rows);
+        let wal_dir = parqtel_core::wal::signal_dir(&config.logs.data_dir, "logs");
+        let (seq, len) = *parqtel_core::wal::segment_lengths(&wal_dir)
+            .unwrap()
+            .last()
+            .unwrap();
+        let frames: Vec<_> = {
+            let mut cursor = parqtel_core::wal::FrameCursor::open(
+                &wal_dir,
+                seq,
+                len,
+                parqtel_core::wal::WalPosition::START,
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            while let Some(f) = cursor.next_frame().unwrap() {
+                out.push(f);
+            }
+            out
+        };
+
+        // Crash state: block 1 is durable on disk and in the sidecar, but the
+        // commit was never written, so it still reads START.
+        let (log_tx, log_index) = real_log_index(&config.logs.data_dir);
+        let logs = LogIngestionService::new(config.logs.clone(), log_tx);
+        let f1 = (frames[0].start.0, frames[0].end.0);
+        assert!(matches!(
+            logs.recover_span(vec![rows[0].clone()], f1).await.unwrap(),
+            parqtel_core::storage::IndexReceipt::Durable { .. }
+        ));
+        assert_eq!(
+            parqtel_core::wal::read_commit(&config.logs.data_dir, "logs"),
+            parqtel_core::wal::WalPosition::START,
+        );
+
+        // Startup, in the order `main.rs` and `server.rs` run it.
+        {
+            let mut index = log_index.write().await;
+            let store = BlockIndexStore::new(&index);
+            reconcile_and_persist(&mut index, &store, parqtel_core::SignalType::Logs, "logs");
+            parqtel_core::storage::advance_wal_commit(&config.logs.data_dir, "logs", &index);
+        }
+        assert_eq!(
+            parqtel_core::wal::read_commit(&config.logs.data_dir, "logs"),
+            parqtel_core::wal::WalPosition(f1.1),
+            "the checkpoint advances to block 1's end before replay"
+        );
+
+        let (mt, _m) = tokio::sync::mpsc::unbounded_channel();
+        let metrics = IngestionService::new(config.storage.clone(), mt);
+        let (tt, _t) = tokio::sync::mpsc::unbounded_channel();
+        let traces = TraceIngestionService::new(config.storage.clone(), tt);
+        let durable = DurableSpans {
+            logs: DurableSpans::from_index(&*log_index.read().await),
+            ..Default::default()
+        };
+        let outcomes = replay_all_wals(&config, &metrics, &logs, &traces, &durable)
+            .await
+            .unwrap();
+        let logs_outcome = outcomes.iter().find(|(n, _)| *n == "logs").unwrap().1;
+        assert_eq!(logs_outcome.records, 2, "blocks 2 and 3 are replayed");
+        // Frames 2 and 3 are contiguous and uncovered, so they share one block.
+        // Block 1 keeps its own span and nothing is written over it.
+        let mut spans: Vec<(u64, u64)> = log_index
+            .read()
+            .await
+            .blocks
+            .iter()
+            .filter_map(|b| b.wal_range)
+            .collect();
+        spans.sort();
+        assert_eq!(
+            spans,
+            vec![f1, (frames[1].start.0, frames[2].end.0)],
+            "block 1 keeps its span and frames 2-3 form one new block"
+        );
+        assert_eq!(
+            parqtel_core::wal::read_commit(&config.logs.data_dir, "logs"),
+            parqtel_core::wal::WalPosition(frames[2].end.0),
+            "the checkpoint reaches the last replayed frame"
+        );
+
+        // A second restart with no new writes adds nothing.
+        let outcomes = replay_all_wals(&config, &metrics, &logs, &traces, &durable)
+            .await
+            .unwrap();
+        let logs_outcome = outcomes.iter().find(|(n, _)| *n == "logs").unwrap().1;
+        assert_eq!(
+            logs_outcome.records, 0,
+            "a restart with no new writes replays nothing"
+        );
+    }
+
     /// Metrics: the production entry skips a durable island. Frame 2 is already
     /// in a durable block; the checkpoint sits behind a gap. `replay_all_wals`
     /// with the adopted spans must write frames 1 and 3 and not frame 2.
