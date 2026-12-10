@@ -1,7 +1,7 @@
 //! The `serve` subcommand: wires the ingestion services, indexes, query executor
 //! and background tasks together, serves HTTP and gRPC, and shuts down in order.
 
-use crate::recovery::{open_wal, reconcile_and_persist, replay_all_wals};
+use crate::recovery::{open_wal, reconcile_and_persist};
 use crate::router::build_router;
 use crate::state::AppState;
 use crate::tasks::{
@@ -461,46 +461,21 @@ pub(crate) async fn run_server(
     };
 
     // Replay before the listener binds, so nothing is served until recovered
-    // telemetry is back in the write path, and through exactly the entry points
-    // live exporters use.
-    // Blocks already on disk may cover WAL ranges whose commit never happened
-    // (a crash between the two); skip those instead of writing them twice.
-    // Roles without ingest never opened a WAL, so there is nothing to replay.
-    let wal_replay = if role.runs_ingest() {
-        if config.ingest.wal_enabled {
-            let data_dir = &config.storage.data_dir;
-            parqtel_core::storage::advance_wal_commit(data_dir, "metrics", &*index.read().await);
-            parqtel_core::storage::advance_wal_commit(
-                data_dir,
-                "traces",
-                &*trace_index.read().await,
-            );
-        }
-        if config.ingest.log_wal_enabled {
-            parqtel_core::storage::advance_wal_commit(
-                &config.logs.data_dir,
-                "logs",
-                &*log_index.read().await,
-            );
-        }
-        // The spans each index already holds: blocks the sidecar knows about are
-        // durable, so replay must not write their frames again.
-        let durable = crate::recovery::DurableSpans {
-            logs: crate::recovery::DurableSpans::from_index(&*log_index.read().await),
-            metrics: crate::recovery::DurableSpans::from_index(&*index.read().await),
-            traces: crate::recovery::DurableSpans::from_index(&*trace_index.read().await),
-        };
-        replay_all_wals(
-            &config,
-            &ingestion_service,
-            &log_ingestion_service,
-            &trace_ingestion_service,
-            &durable,
-        )
-        .await?
-    } else {
-        Vec::new()
-    };
+    // telemetry is back in the write path. The order lives in `recover_wal`,
+    // which the startup restart test drives with the same indexes.
+    let wal_replay = crate::recovery::recover_wal(
+        role,
+        &config,
+        &crate::recovery::RecoveryTargets {
+            metrics_index: &index,
+            trace_index: &trace_index,
+            log_index: &log_index,
+            metrics: &ingestion_service,
+            logs: &log_ingestion_service,
+            traces: &trace_ingestion_service,
+        },
+    )
+    .await?;
 
     let state = AppState::new(
         ingestion_service,

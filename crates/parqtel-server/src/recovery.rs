@@ -61,6 +61,60 @@ pub(crate) fn reconcile_and_persist(
     }
 }
 
+/// Startup recovery, in the order `serve` requires: advance each WAL commit over
+/// blocks already on disk, then replay the uncovered frames through the live
+/// ingest entry points. Roles without ingest never opened a WAL, so there is
+/// nothing to replay.
+/// The three signal indexes and their ingest services, as `serve` builds them.
+pub(crate) struct RecoveryTargets<'a> {
+    pub metrics_index: &'a tokio::sync::RwLock<BlockIndex>,
+    pub trace_index: &'a tokio::sync::RwLock<BlockIndex>,
+    pub log_index: &'a tokio::sync::RwLock<BlockIndex>,
+    pub metrics: &'a IngestionService,
+    pub logs: &'a LogIngestionService,
+    pub traces: &'a TraceIngestionService,
+}
+
+pub(crate) async fn recover_wal(
+    role: parqtel_core::config::NodeRole,
+    config: &Config,
+    targets: &RecoveryTargets<'_>,
+) -> anyhow::Result<Vec<(&'static str, WalReplayOutcome)>> {
+    let RecoveryTargets {
+        metrics_index: index,
+        trace_index,
+        log_index,
+        metrics,
+        logs,
+        traces,
+    } = *targets;
+    if !role.runs_ingest() {
+        return Ok(Vec::new());
+    }
+    // Blocks already on disk may cover WAL ranges whose commit never happened
+    // (a crash between the two); skip those instead of writing them twice.
+    if config.ingest.wal_enabled {
+        let data_dir = &config.storage.data_dir;
+        parqtel_core::storage::advance_wal_commit(data_dir, "metrics", &*index.read().await);
+        parqtel_core::storage::advance_wal_commit(data_dir, "traces", &*trace_index.read().await);
+    }
+    if config.ingest.log_wal_enabled {
+        parqtel_core::storage::advance_wal_commit(
+            &config.logs.data_dir,
+            "logs",
+            &*log_index.read().await,
+        );
+    }
+    // The spans each index already holds: blocks the sidecar knows about are
+    // durable, so replay must not write their frames again.
+    let durable = DurableSpans {
+        logs: DurableSpans::from_index(&*log_index.read().await),
+        metrics: DurableSpans::from_index(&*index.read().await),
+        traces: DurableSpans::from_index(&*trace_index.read().await),
+    };
+    replay_all_wals(config, metrics, logs, traces, &durable).await
+}
+
 /// What a WAL replay did, for the startup log and `/api/v1/stats`.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct WalReplayOutcome {
@@ -1285,32 +1339,37 @@ mod tests {
             parqtel_core::wal::WalPosition::START,
         );
 
-        // Startup, in the order `main.rs` and `server.rs` run it.
+        // Startup: reconcile the index from disk, then the production recovery
+        // entry, which advances the commit before it replays.
         {
             let mut index = log_index.write().await;
             let store = BlockIndexStore::new(&index);
             reconcile_and_persist(&mut index, &store, parqtel_core::SignalType::Logs, "logs");
-            parqtel_core::storage::advance_wal_commit(&config.logs.data_dir, "logs", &index);
         }
-        assert_eq!(
-            parqtel_core::wal::read_commit(&config.logs.data_dir, "logs"),
-            parqtel_core::wal::WalPosition(f1.1),
-            "the checkpoint advances to block 1's end before replay"
-        );
-
         let (mt, _m) = tokio::sync::mpsc::unbounded_channel();
         let metrics = IngestionService::new(config.storage.clone(), mt);
         let (tt, _t) = tokio::sync::mpsc::unbounded_channel();
         let traces = TraceIngestionService::new(config.storage.clone(), tt);
-        let durable = DurableSpans {
-            logs: DurableSpans::from_index(&*log_index.read().await),
-            ..Default::default()
-        };
-        let outcomes = replay_all_wals(&config, &metrics, &logs, &traces, &durable)
-            .await
-            .unwrap();
+        let metric_index = tokio::sync::RwLock::new(BlockIndex::new(&config.storage.data_dir));
+        let trace_index = tokio::sync::RwLock::new(BlockIndex::new(&config.storage.data_dir));
+
+        let outcomes = recover_wal(
+            parqtel_core::config::NodeRole::All,
+            &config,
+            &RecoveryTargets {
+                metrics_index: &metric_index,
+                trace_index: &trace_index,
+                log_index: &log_index,
+                metrics: &metrics,
+                logs: &logs,
+                traces: &traces,
+            },
+        )
+        .await
+        .unwrap();
         let logs_outcome = outcomes.iter().find(|(n, _)| *n == "logs").unwrap().1;
         assert_eq!(logs_outcome.records, 2, "blocks 2 and 3 are replayed");
+
         // Frames 2 and 3 are contiguous and uncovered, so they share one block.
         // Block 1 keeps its own span and nothing is written over it.
         let mut spans: Vec<(u64, u64)> = log_index
@@ -1333,13 +1392,118 @@ mod tests {
         );
 
         // A second restart with no new writes adds nothing.
-        let outcomes = replay_all_wals(&config, &metrics, &logs, &traces, &durable)
-            .await
-            .unwrap();
+        let outcomes = recover_wal(
+            parqtel_core::config::NodeRole::All,
+            &config,
+            &RecoveryTargets {
+                metrics_index: &metric_index,
+                trace_index: &trace_index,
+                log_index: &log_index,
+                metrics: &metrics,
+                logs: &logs,
+                traces: &traces,
+            },
+        )
+        .await
+        .unwrap();
         let logs_outcome = outcomes.iter().find(|(n, _)| *n == "logs").unwrap().1;
         assert_eq!(
             logs_outcome.records, 0,
             "a restart with no new writes replays nothing"
+        );
+    }
+
+    /// Restart with a WAL whose every frame is already durable on disk: the
+    /// sidecar knows all of them, but the commit still reads START. Replay has
+    /// nothing to write, so only the startup advance can move the checkpoint.
+    /// It must reach the WAL end, or the next restart rereads the whole WAL.
+    #[tokio::test]
+    async fn fully_durable_wal_reaches_its_end_through_startup_advance() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows: Vec<LogRecord> = (1..=3)
+            .map(|i| test_log(i * 10, labels("a"), labels("r")))
+            .collect();
+        let mut config = Config::default();
+        config.logs.data_dir = dir.path().join("log-blocks");
+        config.storage.data_dir = dir.path().join("metric-blocks");
+        config.ingest.wal_enabled = false;
+        config.ingest.log_wal_enabled = true;
+        write_wal(&config.logs.data_dir, "logs", &rows);
+        let wal_dir = parqtel_core::wal::signal_dir(&config.logs.data_dir, "logs");
+        let (seq, len) = *parqtel_core::wal::segment_lengths(&wal_dir)
+            .unwrap()
+            .last()
+            .unwrap();
+        let frames: Vec<_> = {
+            let mut cursor = parqtel_core::wal::FrameCursor::open(
+                &wal_dir,
+                seq,
+                len,
+                parqtel_core::wal::WalPosition::START,
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            while let Some(f) = cursor.next_frame().unwrap() {
+                out.push(f);
+            }
+            out
+        };
+        let wal_end = frames.last().unwrap().end;
+
+        // Every frame becomes a durable block, then the process dies before any
+        // commit is written.
+        let (log_tx, _log_index) = real_log_index(&config.logs.data_dir);
+        let logs = LogIngestionService::new(config.logs.clone(), log_tx);
+        for (row, frame) in rows.iter().zip(&frames) {
+            assert!(matches!(
+                logs.recover_span(vec![row.clone()], (frame.start.0, frame.end.0))
+                    .await
+                    .unwrap(),
+                parqtel_core::storage::IndexReceipt::Durable { .. }
+            ));
+        }
+        assert_eq!(
+            parqtel_core::wal::read_commit(&config.logs.data_dir, "logs"),
+            parqtel_core::wal::WalPosition::START,
+            "the crash leaves the commit at START"
+        );
+
+        // Restart: a fresh index reopened from the sidecar, then production recovery.
+        let restarted = {
+            let mut idx = parqtel_core::BlockIndex::new(&config.logs.data_dir);
+            idx.load().unwrap();
+            tokio::sync::RwLock::new(idx)
+        };
+        let (mt, _m) = tokio::sync::mpsc::unbounded_channel();
+        let metrics = IngestionService::new(config.storage.clone(), mt);
+        let (tt, _t) = tokio::sync::mpsc::unbounded_channel();
+        let traces = TraceIngestionService::new(config.storage.clone(), tt);
+        let metric_index = tokio::sync::RwLock::new(BlockIndex::new(&config.storage.data_dir));
+        let trace_index = tokio::sync::RwLock::new(BlockIndex::new(&config.storage.data_dir));
+
+        let outcomes = recover_wal(
+            parqtel_core::config::NodeRole::All,
+            &config,
+            &RecoveryTargets {
+                metrics_index: &metric_index,
+                trace_index: &trace_index,
+                log_index: &restarted,
+                metrics: &metrics,
+                logs: &logs,
+                traces: &traces,
+            },
+        )
+        .await
+        .unwrap();
+        let logs_outcome = outcomes.iter().find(|(n, _)| *n == "logs").unwrap().1;
+        assert_eq!(
+            logs_outcome.records, 0,
+            "every frame is durable; nothing is written"
+        );
+        assert_eq!(
+            parqtel_core::wal::read_commit(&config.logs.data_dir, "logs"),
+            parqtel_core::wal::WalPosition(wal_end.0),
+            "the startup advance reaches the WAL end"
         );
     }
 
