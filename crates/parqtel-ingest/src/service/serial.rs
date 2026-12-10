@@ -263,6 +263,20 @@ impl<W: RowWriter> SerialRotator<W> {
         let _ = self.metadata_tx.send(PendingIndex::untracked(meta));
     }
 
+    /// As [`Self::publish`], returning the receipt. The index task answers it
+    /// after it added the block, so an answer, whatever it says, means queries
+    /// can read the block.
+    fn publish_tracked(
+        &self,
+        meta: BlockMetadata,
+        contention: Option<&ContentionMetrics>,
+    ) -> tokio::sync::oneshot::Receiver<IndexReceipt> {
+        record_block_written(&meta, contention, W::SIGNAL);
+        let (pending, receipt) = PendingIndex::tracked(meta);
+        let _ = self.metadata_tx.send(pending);
+        receipt
+    }
+
     /// Pushes one row, closing the block first when it is full.
     ///
     /// Returns `true` if a block was closed.
@@ -324,10 +338,18 @@ impl<W: RowWriter> SerialRotator<W> {
                 // The writer closed a full block by itself; it owns the first
                 // `row_count` rows the writer held.
                 let ranges = self.owned.take(meta.row_count);
-                if let Some(buffer) = &self.buffer {
-                    drop_ranges::<W>(buffer, &ranges).await;
+                match self.buffer.clone() {
+                    // The rows leave the buffer only once the index holds the
+                    // block, or a query between the two would see neither.
+                    Some(buffer) => {
+                        let receipt = self.publish_tracked(meta, contention.map(|c| c.as_ref()));
+                        tokio::spawn(async move {
+                            let _ = tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, receipt).await;
+                            drop_ranges::<W>(&buffer, &ranges).await;
+                        });
+                    }
+                    None => self.publish(meta, contention.map(|c| c.as_ref())),
                 }
-                self.publish(meta, contention.map(|c| c.as_ref()));
                 flushed = true;
             }
         }

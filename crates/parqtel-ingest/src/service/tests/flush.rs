@@ -671,3 +671,62 @@ async fn test_a_failed_encode_keeps_its_rows_visible() {
     svc.rotator.lock().await.wait_idle().await;
     assert_eq!(buffer.scan_spans(0, i64::MAX).await.len(), 3);
 }
+
+/// A request larger than a block closes blocks inline. Until the index holds a
+/// closed block, its rows must stay in the buffer: retiring them first leaves a
+/// window where a query sees them nowhere.
+#[tokio::test]
+async fn test_inline_closed_blocks_leave_the_buffer_only_once_indexed() {
+    let dir = tempdir().unwrap();
+    let buffer = parqtel_core::MemoryBuffer::new();
+    // No index task: the test holds the receipts.
+    let (tx, mut rx) = mpsc::unbounded_channel::<PendingIndex>();
+    let svc = TraceIngestionService::new(
+        BlockConfig {
+            data_dir: dir.path().to_path_buf(),
+            max_rows_per_block: 2,
+            block_duration_secs: 3600,
+            ..Default::default()
+        },
+        tx,
+    )
+    .with_memory_buffer(buffer.clone());
+
+    svc.ingest_spans((1..=5).map(test_span).collect())
+        .await
+        .unwrap();
+    let mut pending = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        pending.push(p);
+    }
+    assert_eq!(pending.len(), 2, "two full blocks closed inline");
+    assert_eq!(
+        buffer.scan_spans(0, i64::MAX).await.len(),
+        5,
+        "nothing is retired before the index answers"
+    );
+
+    // The index adds the first block and answers; only its rows leave.
+    let first = pending.remove(0);
+    let ack = first.durable.unwrap();
+    let _ = ack.send(parqtel_core::storage::IndexReceipt::Durable {
+        generation: 1,
+        path: first.meta.path.clone(),
+        wal_range: None,
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while buffer.scan_spans(0, i64::MAX).await.len() != 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the answered block's rows were retired");
+    let mut left: Vec<i64> = buffer
+        .scan_spans(0, i64::MAX)
+        .await
+        .into_iter()
+        .map(|s| s.start_time_ns)
+        .collect();
+    left.sort();
+    assert_eq!(left, vec![3, 4, 5]);
+}
