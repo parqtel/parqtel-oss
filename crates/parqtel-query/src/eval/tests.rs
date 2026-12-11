@@ -1793,10 +1793,9 @@ fn stale_marker_is_excluded_from_range_windows() {
     );
 }
 
-/// The eight registry entries with no evaluator arm yet: `integral` (functions.go:3059),
-/// `ts_of_*_over_time` (:3072-3075), `max_of` (:3061), `min_of` (:3064), `histogram_quantiles`
-/// (:3050). `start_timestamp` has an arm (empty result, see calls.rs). The test fails if a listed
-/// name gains an arm, so this list stays accurate.
+/// Registry entries that have no evaluator arm yet, each with its Prometheus function-table citation
+/// in functions.go. The dispatch test fails if a listed name gains an arm, so the list shrinks as
+/// arms land and never needs a count here.
 const KNOWN_MISSING: &[&str] = &[
     "integral",
     // Prometheus function-table entries (functions.go:3061, :3064): real call functions, parsed as
