@@ -1116,6 +1116,107 @@ async fn test_malformed_function_arity_is_bad_data_on_every_route() {
     }
 }
 
+async fn query_lang(
+    app: &axum::Router,
+    uri: &str,
+    header: Option<&str>,
+) -> (StatusCode, Option<String>, Value) {
+    let mut req = Request::builder().uri(uri);
+    if let Some(h) = header {
+        req = req.header("x-parqtel-query-language", h);
+    }
+    let res = app
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let lang = res
+        .headers()
+        .get("x-parqtel-query-language")
+        .map(|v| v.to_str().unwrap().to_string());
+    let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    (status, lang, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test]
+async fn test_query_language_selection_and_strict_rejection() {
+    let app = setup_test_app().await;
+    let range = "start=0&end=100&step=10s";
+    let ld = urlencoding::encode(r#"label_del(up, "a", "b")"#).into_owned();
+
+    // Default is ParQL; param, header and alias each select PromQL or ParQL.
+    let ok: [(String, Option<&str>, &str); 6] = [
+        ("/api/v1/query?query=up".into(), None, "parql"),
+        ("/api/v1/query?query=up&lang=promql".into(), None, "promql"),
+        ("/api/v1/query?query=up".into(), Some("promql"), "promql"),
+        ("/promql/api/v1/query?query=up".into(), None, "promql"),
+        ("/parql/api/v1/query?query=up".into(), None, "parql"),
+        (
+            format!("/promql/api/v1/query_range?query=up&{range}"),
+            None,
+            "promql",
+        ),
+    ];
+    for (uri, header, want) in ok {
+        let (status, lang, body) = query_lang(&app, &uri, header).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(lang.as_deref(), Some(want), "{uri}");
+    }
+
+    // Conflicts and unknown names are bad_data. Error responses report the route's language
+    // (the pin, or ParQL), because the request selected none.
+    let bad: [(String, Option<&str>, &str); 4] = [
+        (
+            "/promql/api/v1/query?query=up&lang=parql".into(),
+            None,
+            "promql",
+        ),
+        (
+            format!("/parql/api/v1/query_range?lang=promql&query=up&{range}"),
+            None,
+            "parql",
+        ),
+        ("/api/v1/query?query=up&lang=sql".into(), None, "parql"),
+        (
+            "/api/v1/query?query=up&lang=promql".into(),
+            Some("parql"),
+            "parql",
+        ),
+    ];
+    for (uri, header, want) in bad {
+        let (status, lang, body) = query_lang(&app, &uri, header).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["errorType"], "bad_data", "{uri}: {body}");
+        assert_eq!(lang.as_deref(), Some(want), "{uri}");
+    }
+
+    // PromQL rejects ParQL-only syntax on every path, legacy or AST, and the route still reports promql.
+    let strict: [(String, Option<&str>); 4] = [
+        (format!("/api/v1/query?query={ld}&lang=promql"), None),
+        (format!("/promql/api/v1/query?query={ld}"), None),
+        (format!("/api/v1/query?query={ld}"), Some("promql")),
+        (
+            format!("/promql/api/v1/query_range?query={ld}&{range}"),
+            None,
+        ),
+    ];
+    for (uri, header) in strict {
+        let (status, lang, body) = query_lang(&app, &uri, header).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["errorType"], "bad_data", "{uri}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("ParQL extension"),
+            "{uri}: {body}"
+        );
+        assert_eq!(lang.as_deref(), Some("promql"), "{uri}");
+    }
+    // The same expression is accepted by the default ParQL route.
+    let (status, lang, body) = query_lang(&app, &format!("/api/v1/query?query={ld}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(lang.as_deref(), Some("parql"));
+}
+
 #[tokio::test]
 async fn test_query_range_rejects_invalid_ranges() {
     let app = setup_test_app().await;

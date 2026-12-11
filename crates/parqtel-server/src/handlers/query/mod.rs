@@ -19,7 +19,10 @@ mod traces;
 
 pub use labels::{list_label_names, list_label_values, list_metric_names};
 pub use logs::{list_log_field_values, list_log_fields, query_logs, query_logs_count};
-pub use metrics::{query_instant, query_range};
+pub use metrics::{
+    query_instant, query_instant_parql, query_instant_promql, query_range, query_range_parql,
+    query_range_promql,
+};
 pub use pipeline_search::run_pipeline_search;
 pub use searches::{create_saved_search, delete_saved_search, list_saved_searches};
 pub use stream::stream_logs;

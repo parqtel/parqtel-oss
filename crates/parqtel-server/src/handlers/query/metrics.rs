@@ -1,16 +1,19 @@
 //! Prometheus-compatible instant and range query endpoints.
 
 use super::common::{
-    effective_step, map_error, parse_step_duration, truncation_warnings, with_truncation_header,
-    PrometheusData, PrometheusResponse, PrometheusResult,
+    effective_step, map_error, parse_step_duration, resolve_query_language, truncation_warnings,
+    with_query_language, with_truncation_header, PrometheusData, PrometheusResponse,
+    PrometheusResult,
 };
 use crate::state::AppState;
 use axum::{
     extract::{rejection::QueryRejection, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
+use parqtel_query::lang::QueryLanguage;
+use parqtel_query::parser::parse_expr_in;
 use parqtel_query::{parse_query, AggregationOp, QueryPlan};
 use serde::Deserialize;
 use serde_json::json;
@@ -23,6 +26,8 @@ pub struct InstantQuery {
     /// Per-request override for the instant-selector lookback, e.g. `1h`.
     /// Bounded to 30 days; absent uses `query.lookback_delta_ns`.
     pub lookback_delta: Option<String>,
+    /// `promql` or `parql`. Absent uses the route pin, then the header, then ParQL.
+    pub lang: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -31,6 +36,8 @@ pub struct RangeQuery {
     pub start: f64,
     pub end: f64,
     pub step: String,
+    /// `promql` or `parql`. Absent uses the route pin, then the header, then ParQL.
+    pub lang: Option<String>,
 }
 
 /// Renders a QueryResult as a Prometheus instant-vector response.
@@ -110,25 +117,57 @@ fn render_range_result(
     with_truncation_header(response, truncated)
 }
 
-/// Handler for GET /api/v1/query (Instant).
-/// Handler for GET /api/v1/query (instant).
+/// Handler for GET /api/v1/query (instant). ParQL unless `lang` or the header says otherwise.
 pub async fn query_instant(
     State(state): State<AppState>,
+    headers: HeaderMap,
     params: Result<Query<InstantQuery>, QueryRejection>,
 ) -> Response {
+    instant_in(state, None, &headers, params).await
+}
+
+/// Handler for GET /promql/api/v1/query. Rejects `lang` or header values naming ParQL.
+pub async fn query_instant_promql(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    params: Result<Query<InstantQuery>, QueryRejection>,
+) -> Response {
+    instant_in(state, Some(QueryLanguage::PromQl), &headers, params).await
+}
+
+/// Handler for GET /parql/api/v1/query. Rejects `lang` or header values naming PromQL.
+pub async fn query_instant_parql(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    params: Result<Query<InstantQuery>, QueryRejection>,
+) -> Response {
+    instant_in(state, Some(QueryLanguage::ParQl), &headers, params).await
+}
+
+async fn instant_in(
+    state: AppState,
+    pinned: Option<QueryLanguage>,
+    headers: &HeaderMap,
+    params: Result<Query<InstantQuery>, QueryRejection>,
+) -> Response {
+    let lang_param = params.as_ref().ok().and_then(|Query(p)| p.lang.as_deref());
+    let lang = match resolve_query_language(pinned, lang_param, headers) {
+        Ok(lang) => lang,
+        Err(e) => return with_query_language(map_error(e), pinned.unwrap_or_default()),
+    };
     let Query(params) = match params {
         Ok(q) => q,
         Err(e) => {
             tracing::debug!(error = %e, "query_instant: invalid params");
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"status": "error", "error": e.to_string()})),
-            )
-                .into_response();
+            let e = parqtel_core::Error::Validation(e.body_text());
+            return with_query_language(map_error(e), lang);
         }
     };
+    with_query_language(instant_query(state, lang, params).await, lang)
+}
 
-    tracing::debug!(query = %params.query, time = params.time, "query_instant received");
+async fn instant_query(state: AppState, lang: QueryLanguage, params: InstantQuery) -> Response {
+    tracing::debug!(query = %params.query, time = params.time, ?lang, "query_instant received");
 
     let now = params
         .time
@@ -142,8 +181,18 @@ pub async fn query_instant(
     // `x{a="b"}[5m]` to parse_selector(), which rejects the `[5m]` with
     // "Selector missing closing brace" — so a legacy-first order would
     // return that error and never reach the AST engine that parses it fine.
+    // PromQL is validated by the strict parser before either engine is picked, so the
+    // legacy parser never sees a query the strict grammar rejects. ParQL keeps its
+    // existing parse, which runs only on the AST branch.
+    let strict_expr = match lang {
+        QueryLanguage::PromQl => match parse_expr_in(&params.query, lang) {
+            Ok(e) => Some(e),
+            Err(e) => return map_error(e),
+        },
+        QueryLanguage::ParQl => None,
+    };
     if parqtel_query::needs_ast(&params.query) {
-        let expr = match parqtel_query::parser::parse_expr(&params.query) {
+        let expr = match strict_expr.map_or_else(|| parse_expr_in(&params.query, lang), Ok) {
             Ok(e) => e,
             Err(e) => return map_error(e),
         };
@@ -281,27 +330,61 @@ pub async fn query_instant(
     }
 }
 
-/// Handler for GET /api/v1/query_range.
+/// Handler for GET /api/v1/query_range. ParQL unless `lang` or the header says otherwise.
 pub async fn query_range(
     State(state): State<AppState>,
+    headers: HeaderMap,
     params: Result<Query<RangeQuery>, QueryRejection>,
 ) -> Response {
+    range_in(state, None, &headers, params).await
+}
+
+/// Handler for GET /promql/api/v1/query_range. Rejects `lang` or header values naming ParQL.
+pub async fn query_range_promql(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    params: Result<Query<RangeQuery>, QueryRejection>,
+) -> Response {
+    range_in(state, Some(QueryLanguage::PromQl), &headers, params).await
+}
+
+/// Handler for GET /parql/api/v1/query_range. Rejects `lang` or header values naming PromQL.
+pub async fn query_range_parql(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    params: Result<Query<RangeQuery>, QueryRejection>,
+) -> Response {
+    range_in(state, Some(QueryLanguage::ParQl), &headers, params).await
+}
+
+async fn range_in(
+    state: AppState,
+    pinned: Option<QueryLanguage>,
+    headers: &HeaderMap,
+    params: Result<Query<RangeQuery>, QueryRejection>,
+) -> Response {
+    let lang_param = params.as_ref().ok().and_then(|Query(p)| p.lang.as_deref());
+    let lang = match resolve_query_language(pinned, lang_param, headers) {
+        Ok(lang) => lang,
+        Err(e) => return with_query_language(map_error(e), pinned.unwrap_or_default()),
+    };
     let Query(params) = match params {
         Ok(q) => q,
         Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"status": "error", "error": e.to_string()})),
-            )
-                .into_response()
+            let e = parqtel_core::Error::Validation(e.body_text());
+            return with_query_language(map_error(e), lang);
         }
     };
+    with_query_language(range_query(state, lang, params).await, lang)
+}
 
+async fn range_query(state: AppState, lang: QueryLanguage, params: RangeQuery) -> Response {
     tracing::debug!(
         query = %params.query,
         start = params.start,
         end = params.end,
         step = params.step,
+        ?lang,
         "query_range received"
     );
 
@@ -347,13 +430,24 @@ pub async fn query_range(
     let retention_ns = (cfg.storage.retention_days as i64).saturating_mul(86_400_000_000_000);
     let beyond_legacy = end_ns - start_ns > 30 * 86_400_000_000_000
         || (cfg.rollup.enabled && start_ns < now_ns.saturating_sub(retention_ns));
-    if parqtel_query::needs_ast(&params.query)
-        || (beyond_legacy && parqtel_query::parser::parse_expr(&params.query).is_ok())
-    {
-        let expr = match parqtel_query::parser::parse_expr(&params.query) {
-            Ok(e) => e,
+    let strict_expr = match lang {
+        QueryLanguage::PromQl => match parse_expr_in(&params.query, lang) {
+            Ok(e) => Some(e),
             Err(e) => return map_error(e),
-        };
+        },
+        QueryLanguage::ParQl => None,
+    };
+    let needs_ast = parqtel_query::needs_ast(&params.query);
+    let ast = if needs_ast || beyond_legacy {
+        match strict_expr.map_or_else(|| parse_expr_in(&params.query, lang), Ok) {
+            Ok(e) => Some(e),
+            Err(e) if needs_ast => return map_error(e),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    if let Some(expr) = ast {
         let query_start = std::time::Instant::now();
         let result = state
             .inner

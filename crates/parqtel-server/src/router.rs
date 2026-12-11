@@ -21,6 +21,8 @@ use tower_http::{
 /// is deliberately excluded: a slow ingest is backpressure, not a query error.
 pub(crate) fn is_query_path(path: &str) -> bool {
     path.starts_with("/api/v1/query")
+        || path.starts_with("/promql/api/v1/query")
+        || path.starts_with("/parql/api/v1/query")
         || path.starts_with("/api/v1/label")
         || path == "/api/v1/labels"
         || path == "/api/v1/logs"
@@ -170,6 +172,22 @@ pub fn build_router(state: AppState) -> Router {
             // Prometheus API v1
             .route("/api/v1/query", get(handlers::query::query_instant))
             .route("/api/v1/query_range", get(handlers::query::query_range))
+            .route(
+                "/promql/api/v1/query",
+                get(handlers::query::query_instant_promql),
+            )
+            .route(
+                "/parql/api/v1/query",
+                get(handlers::query::query_instant_parql),
+            )
+            .route(
+                "/promql/api/v1/query_range",
+                get(handlers::query::query_range_promql),
+            )
+            .route(
+                "/parql/api/v1/query_range",
+                get(handlers::query::query_range_parql),
+            )
             .route("/api/v1/logs", get(handlers::query::query_logs))
             .route("/api/v1/logs/stream", get(handlers::query::stream_logs))
             .route("/api/v1/logs/tail", get(handlers::tail::tail_logs))

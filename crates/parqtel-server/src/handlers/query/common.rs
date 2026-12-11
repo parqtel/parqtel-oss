@@ -1,10 +1,11 @@
 //! Prometheus response envelope and shared query-parameter parsing.
 
 use axum::{
-    http::{HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
+use parqtel_query::lang::QueryLanguage;
 use serde::Serialize;
 use serde_json::json;
 
@@ -192,4 +193,61 @@ mod step_tests {
         assert_eq!(parse_step_duration(" 60s ").unwrap(), 60_000_000_000);
         assert_eq!(parse_step_duration(" 60 ").unwrap(), 60_000_000_000);
     }
+}
+
+/// Request and response header naming the query language (`promql` or `parql`).
+const QUERY_LANGUAGE_HEADER: &str = "x-parqtel-query-language";
+
+fn language_name(lang: QueryLanguage) -> &'static str {
+    match lang {
+        QueryLanguage::PromQl => "promql",
+        QueryLanguage::ParQl => "parql",
+    }
+}
+
+/// Effective language: route pin, then `lang` parameter, then header; every source that is
+/// present must agree. Without any of them the language is ParQL.
+pub(super) fn resolve_query_language(
+    pinned: Option<QueryLanguage>,
+    param: Option<&str>,
+    headers: &HeaderMap,
+) -> parqtel_core::Result<QueryLanguage> {
+    let header = headers
+        .get(QUERY_LANGUAGE_HEADER)
+        .map(|v| {
+            v.to_str().map_err(|_| {
+                parqtel_core::Error::Validation("query language header must be ASCII".into())
+            })
+        })
+        .transpose()?;
+    let mut chosen = pinned;
+    for raw in [param, header].into_iter().flatten() {
+        let lang = match raw {
+            "promql" => QueryLanguage::PromQl,
+            "parql" => QueryLanguage::ParQl,
+            other => {
+                return Err(parqtel_core::Error::Validation(format!(
+                    "unknown query language {other:?}; use promql or parql"
+                )))
+            }
+        };
+        if let Some(prev) = chosen.filter(|prev| *prev != lang) {
+            return Err(parqtel_core::Error::Validation(format!(
+                "conflicting query languages {} and {}; send one",
+                language_name(prev),
+                language_name(lang)
+            )));
+        }
+        chosen = Some(lang);
+    }
+    Ok(chosen.unwrap_or_default())
+}
+
+/// Reports the effective language on a response, success or error.
+pub(super) fn with_query_language(mut response: Response, lang: QueryLanguage) -> Response {
+    response.headers_mut().insert(
+        QUERY_LANGUAGE_HEADER,
+        HeaderValue::from_static(language_name(lang)),
+    );
+    response
 }
