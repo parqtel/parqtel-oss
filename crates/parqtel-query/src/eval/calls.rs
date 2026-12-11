@@ -332,39 +332,8 @@ impl<'a> Evaluator<'a> {
             }
             "histogram_quantiles" => self.eval_histogram_quantiles(call, ctx),
             "histogram_quantile" => {
-                // Dual-mode: over le-bucket series (classic) OR over native
-                // OTLP histogram selectors (explicit bounds).
-                if let Some(Expr::Selector(_)) = call.args.get(1) {
-                    if let Some(hist) = self.hist_data {
-                        if let Some(Expr::Selector(sel)) = call.args.get(1) {
-                            let q = self.eval_scalar(&call.args[0], ctx)?;
-                            // If the referenced name has native histogram
-                            // samples, prefer them; otherwise fall through
-                            // to the classic le-bucket path.
-                            let has_native = sel
-                                .metric_name
-                                .as_ref()
-                                .map(|n| hist.contains_key(n))
-                                .unwrap_or(false);
-                            if has_native {
-                                let wins = self.hist_selector_windows(sel, ctx)?;
-                                let out: Vec<(crate::ast::SharedLabels, f64)> = wins
-                                    .into_iter()
-                                    .filter_map(|(labels, h)| {
-                                        let v = h.quantile(q);
-                                        if v.is_nan() {
-                                            None
-                                        } else {
-                                            Some((labels, v))
-                                        }
-                                    })
-                                    .collect();
-                                return Ok(InstantVector { series: out });
-                            }
-                        }
-                    }
-                }
-                self.eval_histogram_quantile(call, ctx)
+                let q = self.eval_scalar(&call.args[0], ctx)?;
+                self.quantile_native_or_classic(q, &call.args[1], ctx, None)
             }
             other => Err(Error::Validation(format!(
                 "unknown function {other:?} (only the documented subset is supported)"
@@ -616,12 +585,6 @@ impl<'a> Evaluator<'a> {
         Ok(InstantVector { series: out })
     }
 
-    fn eval_histogram_quantile(&self, call: &CallExpr, ctx: EvalContext) -> Result<InstantVector> {
-        let q = self.eval_scalar(&call.args[0], ctx)?;
-        let v = self.eval(&call.args[1], ctx)?;
-        Ok(classic_quantile(v, q, None))
-    }
-
     /// `histogram_quantiles(v, label, φ…)` (functions.go:2600-2674): the classic-bucket quantile for
     /// each φ, one output series per (group, φ), with `label` set to the formatted φ.
     fn eval_histogram_quantiles(&self, call: &CallExpr, ctx: EvalContext) -> Result<InstantVector> {
@@ -633,13 +596,59 @@ impl<'a> Evaluator<'a> {
                 ))
             }
         };
-        let v = self.eval(&call.args[0], ctx)?;
         let mut out = Vec::new();
         for phi in &call.args[2..] {
             let q = self.eval_scalar(phi, ctx)?;
-            out.extend(classic_quantile(v.clone(), q, Some((&label, q))).series);
+            out.extend(
+                self.quantile_native_or_classic(q, &call.args[0], ctx, Some((&label, q)))?
+                    .series,
+            );
         }
         Ok(InstantVector { series: out })
+    }
+
+    /// The quantile of a histogram vector: native OTLP histograms first (when the selector has
+    /// native samples), otherwise the classic `le`-bucket path. With `extra`, each result also gets
+    /// `label=<formatted φ>` (histogram_quantiles).
+    fn quantile_native_or_classic(
+        &self,
+        q: f64,
+        vector: &Expr,
+        ctx: EvalContext,
+        extra: Option<(&str, f64)>,
+    ) -> Result<InstantVector> {
+        if let (Some(hist), Expr::Selector(sel)) = (self.hist_data, vector) {
+            // If the referenced name has native histogram samples, prefer them; otherwise fall
+            // through to the classic le-bucket path.
+            let has_native = sel
+                .metric_name
+                .as_ref()
+                .map(|n| hist.contains_key(n))
+                .unwrap_or(false);
+            if has_native {
+                let wins = self.hist_selector_windows(sel, ctx)?;
+                let out: Vec<(crate::ast::SharedLabels, f64)> = wins
+                    .into_iter()
+                    .filter_map(|(labels, h)| {
+                        let v = h.quantile(q);
+                        if v.is_nan() {
+                            None
+                        } else {
+                            let labels = match extra {
+                                Some((name, phi)) => crate::ast::shared_labels(
+                                    labels.with(name, &format_openmetrics_float(phi)),
+                                ),
+                                None => labels,
+                            };
+                            Some((labels, v))
+                        }
+                    })
+                    .collect();
+                return Ok(InstantVector { series: out });
+            }
+        }
+        let v = self.eval(vector, ctx)?;
+        Ok(classic_quantile(v, q, extra))
     }
 }
 
@@ -686,7 +695,19 @@ pub(super) fn format_openmetrics_float(f: f64) -> String {
     if f == f64::NEG_INFINITY {
         return "-Inf".into();
     }
-    let mut s = format!("{f}");
+    // Go's strconv 'g' with shortest digits: exponent form when exp < -4 or exp >= the digit count
+    // (or 21, when the digit count is smaller). Rust's `{:e}` gives the shortest digits and exponent.
+    let sci = format!("{f:e}");
+    let (mant, exp) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let digits = mant.bytes().filter(u8::is_ascii_digit).count() as i32;
+    let eprec = if digits < 21 { 21 } else { digits };
+    let mut s = if exp < -4 || exp >= eprec {
+        let sign = if exp < 0 { '-' } else { '+' };
+        format!("{mant}e{sign}{:02}", exp.abs())
+    } else {
+        format!("{f}")
+    };
     if !s.contains('.') && !s.contains('e') {
         s.push_str(".0");
     }

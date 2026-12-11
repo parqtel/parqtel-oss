@@ -2108,6 +2108,13 @@ fn histogram_quantiles_adds_one_series_per_phi_with_formatted_label() {
 /// and the specials use their names.
 #[test]
 fn format_openmetrics_float_matches_prometheus() {
+    assert_eq!(super::calls::format_openmetrics_float(0.5), "0.5");
+    assert_eq!(super::calls::format_openmetrics_float(2.0), "2.0");
+    assert_eq!(
+        super::calls::format_openmetrics_float(0.00001),
+        "1e-05",
+        "exp < -4 uses exponent form"
+    );
     assert_eq!(super::calls::format_openmetrics_float(1.0), "1.0");
     assert_eq!(super::calls::format_openmetrics_float(0.0), "0.0");
     assert_eq!(super::calls::format_openmetrics_float(0.9), "0.9");
@@ -2117,4 +2124,61 @@ fn format_openmetrics_float_matches_prometheus() {
         "+Inf"
     );
     assert_eq!(super::calls::format_openmetrics_float(f64::NAN), "NaN");
+}
+
+/// `histogram_quantiles` reads native OTLP histograms the way `histogram_quantile` does (the same
+/// native-first helper), so on the same native histogram both give the same value, and the
+/// histogram_quantiles result also carries the formatted phi label.
+#[test]
+fn histogram_quantiles_reads_native_histograms_like_histogram_quantile() {
+    let mk_hist = |ts: i64| crate::ast::HistSample {
+        timestamp_ns: ts,
+        count: 50,
+        sum: 150.0,
+        boundaries: vec![1.0, 5.0, 10.0],
+        counts: vec![10, 30, 10],
+    };
+    let mut hist = crate::ast::HistData::new();
+    let ls = LabelSet::try_from_iter(vec![("service".to_string(), "a".to_string())]).unwrap();
+    hist.insert(
+        "lat".into(),
+        vec![(crate::ast::shared_labels(ls), vec![mk_hist(95_000_000_000)])],
+    );
+    let mut data = SeriesData::new();
+    data.insert("lat".into(), vec![]);
+    let ev = Evaluator::new(&data).with_hist_data(&hist);
+    let ctx = EvalContext {
+        ts_ns: 95_000_000_000,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let quantile = {
+        let e = crate::parser::parse_expr("histogram_quantile(0.5, lat)").unwrap();
+        ev.eval(&e, ctx).unwrap().series[0].1
+    };
+    let e = crate::parser::parse_expr_in(
+        r#"histogram_quantiles(lat, "q", 0.5)"#,
+        crate::lang::QueryLanguage::ParQl,
+    )
+    .unwrap();
+    let v = ev.eval(&e, ctx).unwrap();
+    assert_eq!(v.series.len(), 1, "one native series for one phi");
+    assert!(
+        (v.series[0].1 - quantile).abs() < 1e-9,
+        "same value as histogram_quantile"
+    );
+    assert_eq!(v.series[0].0.get("q"), Some("0.5"));
+    // phi = 1 on the native path: the formatter gives "1.0", not "1".
+    let e = crate::parser::parse_expr_in(
+        r#"histogram_quantiles(lat, "q", 1)"#,
+        crate::lang::QueryLanguage::ParQl,
+    )
+    .unwrap();
+    let at_one = ev.eval(&e, ctx).unwrap();
+    assert_eq!(
+        at_one.series[0].0.get("q"),
+        Some("1.0"),
+        "native label uses the formatter"
+    );
 }
