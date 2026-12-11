@@ -300,6 +300,11 @@ impl<'a> Evaluator<'a> {
     }
 
     pub(super) fn eval_string(&self, expr: &Expr, _ctx: EvalContext) -> Result<String> {
+        // Grouping parens do not change a string argument: `("dst")` is `"dst"`.
+        let mut expr = expr;
+        while let Expr::Paren(inner) = expr {
+            expr = inner;
+        }
         match expr {
             Expr::Str(s) => Ok(s.clone()),
             other => Err(Error::Validation(format!(
