@@ -1,7 +1,7 @@
 //! Metric queries: PromQL ASTs and the legacy query plan.
 
 use super::series::{
-    apply_post_processing, build_limited_series_data, collect_metric_refs,
+    apply_post_processing, at_bounds, build_limited_series_data, collect_metric_refs,
     evaluate_steps_to_series, max_range_ns, metric_usage, offset_reach, series_filter,
     series_selector, union_series_filter, v_to_f64,
 };
@@ -98,8 +98,9 @@ impl QueryExecutor {
             if reach_back > 0 {
                 pad = pad.max(self.lookback_ns).saturating_add(reach_back);
             }
-            let scan_start = start_ns.saturating_sub(pad);
-            let scan_end = end_ns.saturating_add(reach_fwd);
+            let (at_lo, at_hi) = at_bounds(expr).unwrap_or((start_ns, end_ns));
+            let scan_start = start_ns.min(at_lo).saturating_sub(pad);
+            let scan_end = end_ns.max(at_hi).saturating_add(reach_fwd);
             for (name, selector_matchers) in &groups {
                 // One read serves every selector of this metric. Buffered and remote
                 // rows are narrowed by what any of them accepts; each selector's own

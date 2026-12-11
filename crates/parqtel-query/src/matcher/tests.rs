@@ -34,6 +34,10 @@ fn new_function_families_route_to_ast() {
         assert!(needs_ast(q), "AST routing expected for: {q}");
     }
     // Legacy-compatible shapes still use the plan engine.
+    // The legacy plan cannot pin a selector to a fixed time.
+    for q in ["x @ 100", "rate(x[5m] @ 100)", "sum_over_time(x[5m] @ 100)"] {
+        assert!(needs_ast(q), "AST routing expected for: {q}");
+    }
     assert!(!needs_ast("x"));
     assert!(!needs_ast(r#"x{a="b"}"#));
 }

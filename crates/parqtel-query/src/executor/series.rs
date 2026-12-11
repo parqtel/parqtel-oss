@@ -542,6 +542,26 @@ pub(super) fn offset_reach(expr: &crate::ast::Expr) -> (i64, i64) {
     }
 }
 
+/// Earliest and latest `@` time in the tree, if any. The scan must cover them
+/// even when they lie outside the query's own time range.
+pub(super) fn at_bounds(expr: &crate::ast::Expr) -> Option<(i64, i64)> {
+    use crate::ast::Expr;
+    let merge = |a: Option<(i64, i64)>, b: Option<(i64, i64)>| match (a, b) {
+        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+        (a, b) => a.or(b),
+    };
+    let own = |t: Option<i64>| t.map(|t| (t, t));
+    match expr {
+        Expr::Selector(s) => own(s.at_ns),
+        Expr::Range(r) => merge(own(r.at_ns), at_bounds(&r.expr)),
+        Expr::Paren(e) => at_bounds(e),
+        Expr::Call(c) => c.args.iter().fold(None, |acc, a| merge(acc, at_bounds(a))),
+        Expr::Aggregation(a) => merge(a.param.as_deref().and_then(at_bounds), at_bounds(&a.expr)),
+        Expr::Binary(b) => merge(at_bounds(&b.lhs), at_bounds(&b.rhs)),
+        Expr::Number(_) | Expr::Str(_) => None,
+    }
+}
+
 /// Largest [range] duration in the tree (scan lookback padding).
 pub(super) fn max_range_ns(expr: &crate::ast::Expr) -> i64 {
     use crate::ast::Expr;

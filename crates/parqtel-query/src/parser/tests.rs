@@ -227,8 +227,23 @@ fn chained_composition() {
 }
 
 #[test]
-fn rejects_at_modifier() {
-    assert!(parse_expr("x @ 100").is_err());
+fn at_modifier_pins_selector_time() {
+    let at = |q: &str| match parse_expr(q).unwrap() {
+        Expr::Selector(s) => (s.at_ns, s.offset_ns),
+        other => panic!("not a selector: {other:?}"),
+    };
+    assert_eq!(at("x @ 100"), (Some(100_000_000_000), None));
+    assert_eq!(
+        at("x @ 1.5 offset 5m"),
+        (Some(1_500_000_000), Some(300_000_000_000))
+    );
+    assert_eq!(
+        at("x offset 5m @ -10"),
+        (Some(-10_000_000_000), Some(300_000_000_000))
+    );
+    assert!(parse_expr("x @").is_err());
+    assert!(parse_expr("x @ 1 @ 2").is_err());
+    assert!(parse_expr("1 @ 2").is_err());
 }
 
 #[test]
@@ -486,7 +501,7 @@ fn parql_default_verdicts_match_pre_registry_baseline() {
         ("rate(x[5m] offset 1h)", true),
         ("x offset 5m", true),
         ("rate(x[5m] offset -1h)", false),
-        ("x @ 1700000000", false),
+        ("x @ 1700000000", true),
         ("x @ start()", false),
         ("rate(x[5m] @ end())", false),
         ("rate(x[5m:1m])", true),

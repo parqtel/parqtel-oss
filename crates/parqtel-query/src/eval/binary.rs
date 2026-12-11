@@ -5,16 +5,21 @@ use crate::ast::*;
 use parqtel_core::{Error, LabelSet, Result};
 use std::collections::BTreeMap;
 
-trait IsScalar {
-    fn lhs_is_scalar(&self) -> bool {
-        false
-    }
-    fn rhs_is_scalar(&self) -> bool {
-        false
+/// Whether `e` has PromQL type scalar: a literal, a scalar-returning call, or
+/// arithmetic over scalars. Such an operand broadcasts over the other side.
+fn is_scalar(e: &Expr) -> bool {
+    match e {
+        Expr::Number(_) => true,
+        Expr::Paren(inner) => is_scalar(inner),
+        Expr::Call(c) => matches!(c.name.as_str(), "pi" | "time" | "scalar"),
+        Expr::Binary(b) => is_scalar(&b.lhs) && is_scalar(&b.rhs),
+        _ => false,
     }
 }
 
-impl IsScalar for BinaryExpr {}
+fn scalar_of(v: &InstantVector) -> f64 {
+    v.series.first().map_or(f64::NAN, |s| s.1)
+}
 
 fn filter_cmp(b: &BinaryExpr, v: f64) -> Option<f64> {
     if b.return_bool {
@@ -108,34 +113,29 @@ impl<'a> Evaluator<'a> {
         let lhs = self.eval(&b.lhs, ctx)?;
         let rhs = self.eval(&b.rhs, ctx)?;
 
-        // Scalar op scalar / vector-scalar mixing
-        let lhs_scalar = b.lhs_is_scalar();
-        let rhs_scalar = b.rhs_is_scalar();
-        let _ = (lhs_scalar, rhs_scalar);
-
-        match (&*b.lhs, &*b.rhs) {
-            (Expr::Number(a), Expr::Number(bb)) => {
-                let v = apply_binary_op(b.op, *a, *bb, b.return_bool)?;
+        match (is_scalar(&b.lhs), is_scalar(&b.rhs)) {
+            (true, true) => {
+                let v = apply_binary_op(b.op, scalar_of(&lhs), scalar_of(&rhs), b.return_bool)?;
                 Ok(InstantVector {
                     series: vec![(crate::ast::shared_labels(LabelSet::default()), v)],
                 })
             }
-            (Expr::Number(a), _) => {
-                // scalar op vector
+            (true, false) => {
+                let a = scalar_of(&lhs);
                 let mut out = Vec::new();
                 for (labels, rv) in rhs.series {
-                    let v = apply_binary_op(b.op, *a, rv, b.return_bool)?;
+                    let v = apply_binary_op(b.op, a, rv, b.return_bool)?;
                     if let Some(v) = filter_cmp(b, v) {
                         out.push((labels, v));
                     }
                 }
                 Ok(InstantVector { series: out })
             }
-            (_, Expr::Number(bb)) => {
-                // vector op scalar
+            (false, true) => {
+                let bb = scalar_of(&rhs);
                 let mut out = Vec::new();
                 for (labels, lv) in lhs.series {
-                    let v = apply_binary_op(b.op, lv, *bb, b.return_bool)?;
+                    let v = apply_binary_op(b.op, lv, bb, b.return_bool)?;
                     if let Some(v) = filter_cmp(b, v) {
                         out.push((labels, v));
                     }
