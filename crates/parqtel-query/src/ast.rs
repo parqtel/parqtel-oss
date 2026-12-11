@@ -552,3 +552,96 @@ impl DurExpr {
         })
     }
 }
+
+impl Dur {
+    /// Resolve a `Pending` slot against the query window. A resolved slot is returned unchanged.
+    fn resolve(&self, w: DurWindow) -> parqtel_core::Result<Dur> {
+        match self {
+            Dur::Resolved { .. } => Ok(self.clone()),
+            Dur::Pending(tree) => {
+                let secs = tree.eval(w).map_err(parqtel_core::Error::Validation)?;
+                if !secs.is_finite() {
+                    return Err(parqtel_core::Error::Validation(
+                        "duration out of range".into(),
+                    ));
+                }
+                let ns = (secs * 1e9).round() as i64;
+                Ok(Dur::Resolved {
+                    ns,
+                    src: Some(tree.clone()),
+                })
+            }
+        }
+    }
+}
+
+impl Expr {
+    /// A copy of this expression with every window-dependent duration resolved against `w`.
+    /// Execution entry points call this before planning, so planner and evaluator reads see
+    /// resolved values only. An expression with no `Pending` slot comes back unchanged.
+    pub fn resolve_durations(&self, w: DurWindow) -> parqtel_core::Result<Expr> {
+        let rec = |e: &Expr| e.resolve_durations(w);
+        let opt = |d: &Option<Dur>| -> parqtel_core::Result<Option<Dur>> {
+            d.as_ref().map(|x| x.resolve(w)).transpose()
+        };
+        Ok(match self {
+            Expr::Number(_) | Expr::Str(_) => self.clone(),
+            Expr::Selector(s) => {
+                let mut s = s.clone();
+                s.offset_ns = opt(&s.offset_ns)?;
+                Expr::Selector(s)
+            }
+            Expr::Range(r) => {
+                let mut r = r.clone();
+                r.expr = Box::new(rec(&r.expr)?);
+                r.range_ns = r.range_ns.resolve(w)?;
+                r.step_ns = opt(&r.step_ns)?;
+                r.offset_ns = r.offset_ns.resolve(w)?;
+                Expr::Range(r)
+            }
+            Expr::Call(c) => {
+                let mut c = c.clone();
+                c.args = c
+                    .args
+                    .iter()
+                    .map(rec)
+                    .collect::<parqtel_core::Result<_>>()?;
+                Expr::Call(c)
+            }
+            Expr::Aggregation(a) => {
+                let mut a = a.clone();
+                a.param = a.param.as_ref().map(|p| rec(p).map(Box::new)).transpose()?;
+                a.expr = Box::new(rec(&a.expr)?);
+                Expr::Aggregation(a)
+            }
+            Expr::Binary(b) => {
+                let mut b = b.clone();
+                b.lhs = Box::new(rec(&b.lhs)?);
+                b.rhs = Box::new(rec(&b.rhs)?);
+                Expr::Binary(b)
+            }
+            Expr::Paren(e) => Expr::Paren(Box::new(rec(e)?)),
+            Expr::Unary(op, e) => Expr::Unary(*op, Box::new(rec(e)?)),
+        })
+    }
+}
+
+/// The duration window for a query: start, end and step in nanoseconds. An instant query
+/// (`end == start`, the executor's `end == start + 1` form) has step 0 and range 0, as in
+/// Prometheus. `step` is `None` when the query has no step.
+pub fn duration_window(start_ns: i64, end_ns: i64, step_ns: Option<i64>) -> DurWindow {
+    let instant = end_ns <= start_ns + 1 && step_ns.is_none();
+    if instant {
+        DurWindow {
+            start_ns,
+            end_ns: start_ns,
+            step_ns: 0,
+        }
+    } else {
+        DurWindow {
+            start_ns,
+            end_ns,
+            step_ns: step_ns.unwrap_or(0),
+        }
+    }
+}

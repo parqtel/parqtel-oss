@@ -20,10 +20,6 @@ struct Case {
 
 /// Inputs that still diverge from Prometheus, with the reason each is open.
 const KNOWN_DIVERGENT: &[(&str, &str)] = &[
-    ("foo[step()]", "AST-DURATION"),
-    ("foo[-step()]", "AST-DURATION"),
-    ("foo[(step())]", "AST-DURATION"),
-    ("foo[-(step())]", "AST-DURATION"),
     ("foo offset step()", "AST-DURATION"),
     ("foo offset -step()", "AST-DURATION"),
     ("foo offset (step())", "AST-DURATION"),
@@ -32,8 +28,6 @@ const KNOWN_DIVERGENT: &[(&str, &str)] = &[
     ("foo offset -(5)", "AST-DURATION"),
     ("foo offset (5)", "AST-DURATION"),
     ("foo offset (5m)", "AST-DURATION"),
-    ("foo[(5s)]", "AST-DURATION"),
-    ("foo[(5m):(1m)]", "AST-DURATION"),
     ("foo offset +min_of(10s, 20s)", "AST-DURATION"),
     ("foo offset -min_of(10s, 20s)", "AST-DURATION"),
     (
@@ -41,15 +35,8 @@ const KNOWN_DIVERGENT: &[(&str, &str)] = &[
         "AST-DURATION",
     ),
     ("foo[200-min_of(-step()^+step(),1)]", "AST-DURATION"),
-    (
-        "foo[200 - min_of(step() + 10s, -max_of(step() ^ 2, 3))]",
-        "AST-DURATION",
-    ),
-    ("foo[range()]", "AST-DURATION"),
-    ("foo[-range()]", "AST-DURATION"),
     ("foo offset range()", "AST-DURATION"),
     ("foo offset -range()", "AST-DURATION"),
-    ("foo[max_of(range(), 5s)]", "AST-DURATION"),
 ];
 
 /// Canonical output for an input, or the parse error text.

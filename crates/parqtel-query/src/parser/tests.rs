@@ -906,7 +906,11 @@ fn query_context_duration_functions_resolve_against_the_window() {
     assert_eq!(range_of("x[(step())+1]", win), 11_000_000_000);
     // Instant query: start == end, so step() is 0 and range() is 0.
     assert_eq!(range_of("x[range()+5s]", (7, 7, 0)), 5_000_000_000);
-    assert!(parse_expr_in("x[step()]", QueryLanguage::PromQl).is_err());
+    // Without a window the tree is kept unresolved; `resolve_durations` must run before evaluation.
+    match parse_expr_in("x[step()]", QueryLanguage::PromQl).expect("parses") {
+        Expr::Range(r) => assert!(matches!(r.range_ns, Dur::Pending(_))),
+        other => panic!("not a range: {other:?}"),
+    }
 }
 
 /// `step()` reports the requested step, even when it is longer than the range (Prometheus has
@@ -1038,4 +1042,12 @@ fn experimental_functions_are_gated_in_promql_when_disabled() {
             "{q} in ParQL"
         );
     }
+}
+
+#[test]
+fn bare_seconds_and_unit_duration_build_the_same_slot() {
+    // A lone literal is a plain duration: `[300]` and `[5m]` must be the same AST.
+    let bare = parse_expr_in("x[300]", QueryLanguage::PromQl).expect("bare");
+    let unit = parse_expr_in("x[5m]", QueryLanguage::PromQl).expect("unit");
+    assert_eq!(format!("{bare:?}"), format!("{unit:?}"));
 }

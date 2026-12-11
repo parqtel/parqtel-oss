@@ -40,6 +40,14 @@ impl QueryExecutor {
         requested_step: Option<i64>,
     ) -> Result<QueryResult> {
         let start_time = Instant::now();
+        // Window-dependent durations (`step()`, `range()`) resolve against the requested window
+        // before planning, so the planner and evaluator only see resolved values.
+        let resolved = expr.resolve_durations(crate::ast::duration_window(
+            start_ns,
+            end_ns,
+            requested_step,
+        ))?;
+        let expr = &resolved;
         // Whatever the caller asked for, a range never evaluates more than
         // `max_samples_per_series` timestamps.
         let step_ns = match step_ns {

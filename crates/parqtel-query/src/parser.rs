@@ -748,8 +748,8 @@ impl<'a> Parser<'a> {
                     let modifier = self.parse_range_modifier()?;
                     e = Expr::Range(RangeExpr {
                         expr: Box::new(e),
-                        range_ns: Dur::resolved(range_ns),
-                        step_ns: step_ns.map(Dur::resolved),
+                        range_ns,
+                        step_ns,
                         offset_ns: Dur::resolved(offset_ns),
                         at_ns: None,
                         modifier,
@@ -847,17 +847,17 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses the inside of `[...]`: `5m`, `1h:30s` (subquery), or `:30s`.
-    fn parse_bracket(&mut self) -> Result<(i64, Option<i64>)> {
+    fn parse_bracket(&mut self) -> Result<(Dur, Option<Dur>)> {
         // Empty leading (subquery with default range handled by caller):
-        let mut range_ns: Option<i64> = None;
-        let mut step_ns: Option<i64> = None;
+        let mut range_ns: Option<Dur> = None;
+        let mut step_ns: Option<Dur> = None;
         match self.tok.clone() {
             // Prometheus reads a bare number as seconds and rejects `[0]`.
             Some(Tok::Number(_) | Tok::LParen | Tok::Sub | Tok::Add)
                 if self.lang == QueryLanguage::PromQl =>
             {
-                let d = self.parse_duration_expr()?;
-                if d <= 0 {
+                let d = self.parse_duration_slot()?;
+                if matches!(d, Dur::Resolved { ns, .. } if ns <= 0) {
                     return Err(Error::Validation("duration must be greater than 0".into()));
                 }
                 range_ns = Some(d);
@@ -865,11 +865,10 @@ impl<'a> Parser<'a> {
             Some(Tok::Number(0.0)) => {
                 // `[:step]`? no — zero-range is invalid; read as duration 0
                 self.advance()?;
-                range_ns = Some(0);
+                range_ns = Some(Dur::resolved(0));
             }
             Some(Tok::Ident(_)) => {
-                let d = self.parse_duration_expr()?;
-                range_ns = Some(d);
+                range_ns = Some(self.parse_duration_slot()?);
             }
             Some(Tok::Colon) => {}
             other => {
@@ -885,7 +884,7 @@ impl<'a> Parser<'a> {
                 self.tok,
                 Some(Tok::Ident(_) | Tok::Number(_) | Tok::LParen | Tok::Sub | Tok::Add)
             ) {
-                step_ns = Some(self.parse_duration_expr()?);
+                step_ns = Some(self.parse_duration_slot()?);
             }
         }
         self.expect(&Tok::RBracket)?;
@@ -912,26 +911,18 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// The nanoseconds of a duration expression, for callers that store a plain value. Errors
-    /// when the expression depends on a query window that is not present.
-    fn parse_duration_expr(&mut self) -> Result<i64> {
-        match self.parse_duration_slot()? {
-            Dur::Resolved { ns, .. } => Ok(ns),
-            Dur::Pending(_) => Err(Error::Validation(
-                "step()/range() in a duration needs a query window".into(),
-            )),
-        }
-    }
-
     /// A duration expression: its source tree and its resolved nanoseconds. The nanoseconds
     /// come from `DurExpr::eval` against the query window. Without a window, `step()`/`range()`
     /// make the tree `Pending` and the nanoseconds are not available yet.
     fn parse_duration_slot(&mut self) -> Result<Dur> {
         let tree = self.dur_add()?;
+        // A lone literal (`[300]`, `[5m]`, `offset 5m`) is a plain duration and prints through
+        // `model.Duration`, so it keeps no source tree. Only a real expression keeps its tree.
+        let is_literal = matches!(tree, DurExpr::Num { .. });
         match self.dur_window_eval(&tree)? {
             Some(ns) => Ok(Dur::Resolved {
                 ns,
-                src: Some(tree),
+                src: if is_literal { None } else { Some(tree) },
             }),
             None => Ok(Dur::Pending(tree)),
         }
@@ -1035,6 +1026,7 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 Ok(DurExpr::Unary(DurUnary::Pos, Box::new(self.dur_pow()?)))
             }
+            // A nested bare number prints as a plain number (Prometheus NumberLiteral).
             Some(Tok::Number(n)) => {
                 self.advance()?;
                 Ok(DurExpr::Num {

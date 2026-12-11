@@ -523,4 +523,9 @@ mod tests {
         assert_eq!(canon("rate(http_requests[5m])"), "rate(http_requests[5m])");
         round_trips("histogram_quantile(0.9, rate(x_bucket[5m]))");
     }
+
+    #[test]
+    fn bare_seconds_prints_as_the_unit_duration() {
+        assert_eq!(canon("x[300]"), "x[5m]");
+    }
 }

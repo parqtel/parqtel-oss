@@ -1802,3 +1802,29 @@ async fn test_execute_ast_unary_plus_keeps_name_and_minus_drops_it() {
         assert!(ts.labels.get("__name__").is_none(), "-x must drop __name__");
     }
 }
+
+/// A window-dependent duration resolves through the executor. On an instant query `range()` is
+/// 0, so `max_of(range(), 5s)` is 5s, and the query runs with that window.
+#[tokio::test]
+async fn test_execute_ast_resolves_window_durations_on_the_instant_path() {
+    let (exec, _dir) = setup_with_data().await;
+    let expr = crate::parser::parse_expr_in(
+        "avg_over_time(cpu[max_of(range(), 5s)])",
+        crate::lang::QueryLanguage::PromQl,
+    )
+    .expect("a window-free parse keeps the duration pending");
+    // Instant query: end == start + 1, no step.
+    let resolved = expr
+        .resolve_durations(crate::ast::duration_window(4000, 4001, None))
+        .expect("resolves on the instant window");
+    let crate::ast::Expr::Call(call) = &resolved else {
+        panic!("not a call: {resolved:?}");
+    };
+    match &call.args[0] {
+        crate::ast::Expr::Range(r) => assert_eq!(r.range_ns.ns().unwrap(), 5_000_000_000),
+        other => panic!("not a range: {other:?}"),
+    }
+    exec.execute_ast(&expr, 4000, 4001, None)
+        .await
+        .expect("an unresolved window-dependent duration runs through execute_ast");
+}
