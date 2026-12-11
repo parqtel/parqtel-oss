@@ -3232,16 +3232,54 @@ async fn series_returns_label_sets_for_every_repeated_match() {
     let (status, body) = range_json(&app, uri).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "success", "{body}");
-    let hosts: Vec<&str> = body["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| s["host"].as_str().unwrap())
-        .collect();
+    let series = body["data"].as_array().unwrap();
     assert_eq!(
-        hosts.len(),
+        series.len(),
         2,
         "both repeated match[] selectors contribute: {body}"
     );
+    for item in series {
+        // Prometheus series keeps __name__ (count_over_time alone would drop it).
+        assert_eq!(item["__name__"], "cpu", "{body}");
+    }
+    let hosts: Vec<&str> = series.iter().map(|s| s["host"].as_str().unwrap()).collect();
     assert!(hosts.contains(&"a") && hosts.contains(&"b"), "{hosts:?}");
+
+    // POST takes the same parameters from a form body (Grafana sends this form).
+    let form = "match%5B%5D=cpu%7Bhost%3D%22a%22%7D&start=0&end=120";
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/series")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(form))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"].as_array().unwrap().len(), 1, "{body}");
+
+    // A match[] that is not a bare selector is rejected, not spliced into a query.
+    // Unparseable input, and a parseable expression that is not a bare selector (count(...)).
+    for bad in ["cpu%29%20or%20vector%281", "count%28cpu%29"] {
+        let uri = format!("/api/v1/series?match%5B%5D={bad}&start=0&end=120");
+        let (status, body) = range_json(&app, &uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+}
+
+/// `status/buildinfo` returns the Prometheus envelope with Parqtel's own version, and `features` an
+/// empty data object (Parqtel has no feature registry).
+#[tokio::test]
+async fn status_buildinfo_and_features_return_the_prometheus_envelope() {
+    let app = setup_test_app().await;
+    let (status, body) = range_json(&app, "/api/v1/status/buildinfo").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "success", "{body}");
+    assert_eq!(body["data"]["version"], env!("CARGO_PKG_VERSION"), "{body}");
+    let (status, body) = range_json(&app, "/api/v1/features").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "success", "{body}");
+    assert!(body["data"].as_object().unwrap().is_empty(), "{body}");
 }

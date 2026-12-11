@@ -14,6 +14,7 @@ mod logs;
 mod metrics;
 mod pipeline_search;
 mod searches;
+mod status;
 mod stream;
 mod traces;
 
@@ -25,5 +26,6 @@ pub use metrics::{
 };
 pub use pipeline_search::run_pipeline_search;
 pub use searches::{create_saved_search, delete_saved_search, list_saved_searches};
+pub use status::{features, status_buildinfo};
 pub use stream::stream_logs;
 pub use traces::{correlate, search_traces};

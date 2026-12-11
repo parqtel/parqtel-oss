@@ -202,6 +202,11 @@ pub fn build_router(state: AppState) -> Router {
             )
             .route("/api/v1/labels", get(handlers::query::list_label_names))
             .route(
+                "/api/v1/status/buildinfo",
+                get(handlers::query::status_buildinfo),
+            )
+            .route("/api/v1/features", get(handlers::query::features))
+            .route(
                 "/api/v1/series",
                 get(handlers::query::series).post(handlers::query::series),
             )

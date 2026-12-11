@@ -104,15 +104,24 @@ pub async fn list_label_values(
         .into_response()
 }
 
-/// Series that have a sample in `[start_ns, end_ns]` and match `selector`, as their label sets. Runs
-/// `count_over_time(selector[window])` through the AST engine at `end_ns`; a series with only stale
-/// markers in the window is dropped (see `stale_only_series_has_no_range_window`).
+/// Series that have a sample in `[start_ns, end_ns]` and match `selector`, as label sets with
+/// `__name__` set. The selector must parse as a bare vector selector (Prometheus parseMatchersParam
+/// rejects anything else); it is parsed before being wrapped, so no raw text is spliced into a query.
+/// Runs `count_over_time(selector[window])` through the AST engine at `end_ns`; a series with only
+/// stale markers in the window is dropped (see `stale_only_series_has_no_range_window`).
 pub(super) async fn matching_series_labels(
     state: &AppState,
     selector: &str,
     start_ns: i64,
     end_ns: i64,
 ) -> Result<Vec<parqtel_core::LabelSet>, String> {
+    let parsed =
+        parqtel_query::parser::parse_expr_in(selector, parqtel_query::lang::QueryLanguage::PromQl)
+            .map_err(|e| e.to_string())?;
+    let sel = match parsed {
+        parqtel_query::ast::Expr::Selector(s) => s,
+        _ => return Err(format!("match[] must be a vector selector: {selector}")),
+    };
     // PromQL durations are seconds (the parser truncates to whole milliseconds), not ns.
     let window_secs = (end_ns.saturating_sub(start_ns).max(1_000_000)) as f64 / 1e9;
     let wrapped = format!("count_over_time({selector}[{window_secs}s])");
@@ -125,53 +134,84 @@ pub(super) async fn matching_series_labels(
         .execute_ast(&expr, end_ns, end_ns, None)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(result.series.into_iter().map(|ts| ts.labels).collect())
-}
-
-/// Query params for the Prometheus `series` endpoint (`match[]` repeats; parsed from the raw query).
-#[derive(Deserialize, Default)]
-pub struct SeriesQuery {
-    #[serde(default)]
-    limit: Option<usize>,
-    #[serde(default)]
-    start: Option<f64>,
-    #[serde(default)]
-    end: Option<f64>,
+    // count_over_time drops __name__ (retained_name keeps it only for listed functions); Prometheus
+    // series keeps it, so restore it from the selector.
+    Ok(result
+        .series
+        .into_iter()
+        .map(|ts| {
+            let labels = ts.labels;
+            match &sel.metric_name {
+                Some(name) if labels.get("__name__").is_none() => labels.with("__name__", name),
+                _ => labels,
+            }
+        })
+        .collect())
 }
 
 /// Handler for GET and POST /api/v1/series (Prometheus `series`, web/api/v1/api.go:1599). Returns the
 /// label set of every series matching any `match[]` selector with a sample in `[start, end]`.
+/// Parameters come from the URL query and, for POST, the `application/x-www-form-urlencoded` body
+/// (Grafana sends the form body). Repeated `match[]` values are all read.
 pub async fn series(
     State(state): State<AppState>,
+    method: axum::http::Method,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-    params: Result<Query<SeriesQuery>, QueryRejection>,
+    body: axum::body::Bytes,
 ) -> Response {
-    let params = match params {
-        Ok(Query(p)) => p,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"status": "error", "errorType": "bad_data", "error": e.to_string()})),
-            )
-                .into_response()
-        }
+    let bad = |msg: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"status": "error", "errorType": "bad_data", "error": msg})),
+        )
+            .into_response()
     };
-    // serde_urlencoded keeps only the last value of a repeated key, so every match[] is read here.
-    let matchers: Vec<String> = form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
+    let mut pairs: Vec<(String, String)> =
+        form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+    if method == axum::http::Method::POST {
+        pairs.extend(form_urlencoded::parse(&body).map(|(k, v)| (k.into_owned(), v.into_owned())));
+    }
+    let matchers: Vec<String> = pairs
+        .iter()
         .filter(|(k, _)| k == "match[]")
-        .map(|(_, v)| v.into_owned())
+        .map(|(_, v)| v.clone())
         .collect();
     if matchers.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"status": "error", "errorType": "bad_data", "error": "no match[] parameter provided"})),
-        )
-            .into_response();
+        return bad("no match[] parameter provided".into());
     }
+    let find = |key: &str| {
+        pairs
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    };
+    let num = |key: &str| -> Result<Option<f64>, String> {
+        match find(key) {
+            None => Ok(None),
+            Some(v) => v
+                .parse::<f64>()
+                .map(Some)
+                .map_err(|_| format!("invalid {key}: {v}")),
+        }
+    };
+    let (start, end) = match (num("start"), num("end")) {
+        (Ok(s), Ok(e)) => (s, e),
+        (Err(e), _) | (_, Err(e)) => return bad(e),
+    };
+    let limit = match find("limit") {
+        None => None,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) => Some(n),
+            Err(_) => return bad(format!("invalid limit: {v}")),
+        },
+    };
     let now_ns = (chrono::Utc::now().timestamp() as f64 * 1e9) as i64;
-    let start_ns = params.start.map(|s| (s * 1e9) as i64).unwrap_or(0);
-    let end_ns = params.end.map(|e| (e * 1e9) as i64).unwrap_or(now_ns);
-    // One label map per distinct series; BTreeMap keeps each series' label order stable.
+    let start_ns = start.map(|s| (s * 1e9) as i64).unwrap_or(0);
+    let end_ns = end.map(|e| (e * 1e9) as i64).unwrap_or(now_ns);
+    // One label map per distinct series; BTreeSet dedupes series matched by several selectors.
     let mut seen: std::collections::BTreeSet<Vec<(String, String)>> =
         std::collections::BTreeSet::new();
     for m in &matchers {
@@ -184,16 +224,10 @@ pub async fn series(
                 pairs.sort();
                 pairs
             })),
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"status": "error", "errorType": "bad_data", "error": e})),
-                )
-                    .into_response()
-            }
+            Err(e) => return bad(e),
         }
     }
-    let limit = params.limit.filter(|&l| l > 0).unwrap_or(usize::MAX);
+    let limit = limit.filter(|&l| l > 0).unwrap_or(usize::MAX);
     let data: Vec<std::collections::BTreeMap<String, String>> = seen
         .into_iter()
         .take(limit)
