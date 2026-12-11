@@ -223,22 +223,90 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Lexes a `"` or `'` string and decodes its escapes as Prometheus does (Go
+    /// `strconv.Unquote` rules, via `lexEscape`). Unknown escapes are errors, and a decoded value
+    /// that is not valid UTF-8 (`\xff`) is an error too, since the token is a Rust `String`.
     fn lex_string(&mut self, quote: u8) -> Result<Tok> {
         self.pos += 1; // opening quote
-        let start = self.pos;
-        while let Some(c) = self.peek() {
-            if c == b'\\' {
-                self.pos += 2;
-                continue;
-            }
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let Some(c) = self.peek() else {
+                return Err(Error::Validation("unterminated string".into()));
+            };
             if c == quote {
-                let s = String::from_utf8_lossy(&self.src[start..self.pos]).into_owned();
                 self.pos += 1;
+                let s = String::from_utf8(out).map_err(|_| {
+                    Error::Validation("string escape decodes to invalid UTF-8".into())
+                })?;
                 return Ok(Tok::Str(s));
             }
+            if c != b'\\' {
+                out.push(c);
+                self.pos += 1;
+                continue;
+            }
+            self.pos += 1; // backslash
+            let Some(e) = self.peek() else {
+                return Err(Error::Validation("escape sequence not terminated".into()));
+            };
             self.pos += 1;
+            let simple = match e {
+                b'a' => Some(0x07),
+                b'b' => Some(0x08),
+                b'f' => Some(0x0c),
+                b'n' => Some(b'\n'),
+                b'r' => Some(b'\r'),
+                b't' => Some(b'\t'),
+                b'v' => Some(0x0b),
+                b'\\' => Some(b'\\'),
+                _ if e == quote => Some(quote),
+                _ => None,
+            };
+            if let Some(b) = simple {
+                out.push(b);
+                continue;
+            }
+            // Octal (3 digits, <= 255), hex (2), unicode (4 / 8). All are code points.
+            let (digits, base, max): (usize, u32, u32) = match e {
+                b'0'..=b'7' => (3, 8, 255),
+                b'x' => (2, 16, 255),
+                b'u' => (4, 16, 0x10ffff),
+                b'U' => (8, 16, 0x10ffff),
+                _ => {
+                    return Err(Error::Validation(format!(
+                        "unknown escape sequence {:?}",
+                        e as char
+                    )))
+                }
+            };
+            let mut v: u32 = if base == 8 { (e - b'0') as u32 } else { 0 };
+            let take = if base == 8 { digits - 1 } else { digits };
+            for _ in 0..take {
+                let d = match self.peek().and_then(|c| (c as char).to_digit(base)) {
+                    Some(d) => d,
+                    None => return Err(Error::Validation("escape sequence is invalid".into())),
+                };
+                v = v * base + d;
+                self.pos += 1;
+            }
+            if v > max {
+                return Err(Error::Validation(
+                    "escape sequence is invalid Unicode code point".into(),
+                ));
+            }
+            if base == 16 && (digits == 2) {
+                // `\xHH` is a byte value, not a code point.
+                out.push(v as u8);
+            } else if base == 8 {
+                out.push(v as u8);
+            } else {
+                let ch = char::from_u32(v).ok_or_else(|| {
+                    Error::Validation("escape sequence is invalid Unicode code point".into())
+                })?;
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
         }
-        Err(Error::Validation("unterminated string".into()))
     }
 
     /// Digits followed immediately by duration-unit letters (5m, 1h30m,

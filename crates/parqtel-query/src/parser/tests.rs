@@ -934,3 +934,28 @@ fn promql_rejects_unquoted_dotted_metric_name() {
         .to_string();
     assert!(err.contains("ParQL extension"), "{err}");
 }
+
+#[test]
+fn string_escapes_decode_like_prometheus() {
+    // "\\d" is the regex \d; "\d" is an unknown escape; "\"" is a quote.
+    let sel = |q: &str| match parse_expr_in(q, QueryLanguage::PromQl) {
+        Ok(Expr::Selector(s)) => Ok(s),
+        Ok(other) => panic!("not a selector: {other:?}"),
+        Err(e) => Err(e.to_string()),
+    };
+    let m = sel(r#"x{a=~"\\d+"}"#).expect("escaped backslash");
+    assert_eq!(
+        m.matchers.iter().find(|m| m.name == "a").unwrap().value,
+        r"\d+"
+    );
+    assert!(sel(r#"x{a=~"\d+"}"#)
+        .unwrap_err()
+        .contains("unknown escape"));
+    let q = sel(r#"x{a="say \"hi\""}"#).expect("escaped quote");
+    assert_eq!(
+        q.matchers.iter().find(|m| m.name == "a").unwrap().value,
+        r#"say "hi""#
+    );
+    // \xff decodes to an invalid UTF-8 byte; the token cannot hold it.
+    assert!(sel(r#"x{a="\xff"}"#).is_err());
+}
