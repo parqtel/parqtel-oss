@@ -56,7 +56,10 @@ pub(super) fn grouping_fingerprint(labels: &LabelSet, grouping: &Grouping) -> u6
         Grouping::Without(list) => {
             // `labels.iter()` is already sorted, so the order is canonical.
             for (k, v) in labels.iter() {
-                if k == "__name__" || list.iter().any(|l| l == k) {
+                if k == "__name__"
+                    || k == crate::eval::FILL_ORIGIN_LABEL
+                    || list.iter().any(|l| l == k)
+                {
                     continue;
                 }
                 k.hash(&mut h);
@@ -89,7 +92,11 @@ impl<'a> Evaluator<'a> {
             Grouping::Without(list) => LabelSet::try_from_iter(
                 labels
                     .iter()
-                    .filter(|(k, _)| *k != "__name__" && !list.iter().any(|l| l == k))
+                    .filter(|(k, _)| {
+                        *k != "__name__"
+                            && *k != crate::eval::FILL_ORIGIN_LABEL
+                            && !list.iter().any(|l| l == k)
+                    })
                     .map(|(k, v)| (k.to_string(), v.to_string())),
             )
             .unwrap_or_default(),
