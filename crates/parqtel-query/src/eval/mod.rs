@@ -45,6 +45,9 @@ pub struct Evaluator<'a> {
     /// allocations it avoids.
     pub(super) group_cache:
         std::sync::Mutex<std::collections::HashMap<u64, crate::ast::SharedLabels>>,
+    /// Query `(start, end, step)` in ns for `start()` / `end()` / `range()` / `step()`.
+    /// `None` on the instant path, where start = end = the evaluation time.
+    pub(super) window: Option<(i64, i64, i64)>,
 }
 
 impl<'a> Evaluator<'a> {
@@ -56,6 +59,7 @@ impl<'a> Evaluator<'a> {
             members: None,
             group_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             lookback_ns: 5 * 60 * 1_000_000_000,
+            window: None,
         }
     }
 
@@ -68,7 +72,14 @@ impl<'a> Evaluator<'a> {
             members: None,
             group_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             lookback_ns: lookback_ns.max(1),
+            window: None,
         }
+    }
+
+    /// Set the query window that `start()`, `end()`, `range()` and `step()` read.
+    pub fn with_window(mut self, start_ns: i64, end_ns: i64, step_ns: i64) -> Self {
+        self.window = Some((start_ns, end_ns, step_ns));
+        self
     }
 
     /// Attach rollup buckets for metrics whose older history comes from rollup

@@ -360,7 +360,8 @@ pub(super) fn evaluate_steps_to_series(
     let eval = crate::eval::Evaluator::with_lookback(data, lookback_ns)
         .with_hist_data(hist_data)
         .with_rolled(rolled)
-        .with_members(members);
+        .with_members(members)
+        .with_window(start_ns, end_ns, step);
 
     // Fold each step into the result as it is produced. Collecting every step
     // first kept one instant vector per step live until the last step

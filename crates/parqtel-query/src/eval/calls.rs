@@ -152,6 +152,26 @@ impl<'a> Evaluator<'a> {
                     ctx.ts_ns as f64 / 1e9,
                 )],
             }),
+            // Query-context scalars (Prometheus foldQueryContextFunctions). On the instant
+            // path start = end = the evaluation time and step = 0.
+            "start" | "end" | "range" | "step" => {
+                let (start, end, step) = self.window.unwrap_or((ctx.ts_ns, ctx.ts_ns, 0));
+                let val = match call.name.as_str() {
+                    "start" => start as f64 / 1e9,
+                    "end" => end as f64 / 1e9,
+                    "range" => (end - start) as f64 / 1e9,
+                    _ => {
+                        if start == end {
+                            0.0
+                        } else {
+                            step as f64 / 1e9
+                        }
+                    }
+                };
+                Ok(InstantVector {
+                    series: vec![(crate::ast::shared_labels(LabelSet::default()), val)],
+                })
+            }
             "absent" => self.eval_absent(call, ctx),
             // Date helpers: operate on the evaluation timestamp.
             "minute" | "hour" | "day_of_week" | "day_of_month" | "day_of_month_iso"
