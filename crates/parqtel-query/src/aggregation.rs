@@ -409,6 +409,7 @@ fn downsample_impl(
 
 /// Prometheus v3.16.0 extrapolatedRate for float samples (start exclusive, end inclusive).
 /// The caller supplies the reset-corrected change for counters.
+#[allow(clippy::too_many_arguments)] // mirrors Prometheus extrapolatedRate
 pub(crate) fn extrapolated_change(
     first_ts: i64,
     first_value: f64,
@@ -455,7 +456,7 @@ mod extrapolation_tests {
         assert_eq!(extrapolated_change(0, 100.0, 30*S, 4, 30.0, -11*S, 30*S, false, false), Some(35.0));
         assert_eq!(extrapolated_change(0, 100.0, 30*S, 4, 30.0, -10*S, 30*S, false, false), Some(40.0));
         // A counter starting at one cannot extrapolate below zero.
-        assert!((extrapolated_change(0, 1.0, 30*S, 4, 30.0, -5*S, 30*S, true, false).unwrap() - 31.0).abs() < 1e-12);
+        assert!(matches!(extrapolated_change(0, 1.0, 30*S, 4, 30.0, -5*S, 30*S, true, false), Some(v) if (v - 31.0).abs() < 1e-12));
         assert_eq!(extrapolated_change(0, 5.0, 0, 1, 0.0, -60*S, 0, true, true), None);
     }
 }
