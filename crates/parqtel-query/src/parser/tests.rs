@@ -227,6 +227,19 @@ fn chained_composition() {
 }
 
 #[test]
+fn at_modifier_start_and_end_are_window_relative() {
+    use crate::ast::AtTime;
+    let at = |q: &str| match crate::parser::parse_expr_in(q, QueryLanguage::PromQl).unwrap() {
+        Expr::Selector(s) => s.at_ns,
+        other => panic!("not a selector: {other:?}"),
+    };
+    assert_eq!(at("x @ start()"), Some(AtTime::Start));
+    assert_eq!(at("x @ end()"), Some(AtTime::End));
+    assert_eq!(at("x @ START()"), Some(AtTime::Start));
+    assert_eq!(at("x @ 100"), Some(AtTime::Fixed(100_000_000_000)));
+}
+
+#[test]
 fn at_modifier_pins_selector_time() {
     let at = |q: &str| match parse_expr(q).unwrap() {
         Expr::Selector(s) => (s.at_ns, s.offset_ns),

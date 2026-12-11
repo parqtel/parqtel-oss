@@ -649,8 +649,8 @@ impl<'a> Parser<'a> {
         Ok(e)
     }
 
-    /// The timestamp after `@`: a possibly signed number of seconds, in ns.
-    /// `start()` and `end()` need the query bounds and are not supported.
+    /// The time after `@`: a possibly signed number of seconds (ns when fixed), or
+    /// `start()` / `end()` (PromQL), which the evaluator resolves against the query window.
     fn parse_at_time(&mut self) -> Result<crate::ast::AtTime> {
         use crate::ast::AtTime;
         let sign = if self.tok == Some(Tok::Sub) {
