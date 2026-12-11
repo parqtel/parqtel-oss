@@ -818,3 +818,27 @@ fn bare_selector_range_modifiers_are_promql_only() {
         );
     }
 }
+
+/// Binary `fill` modifiers parse under PromQL into the fill pair; ParQL rejects them.
+#[test]
+fn binary_fill_modifiers_parse_under_promql_only() {
+    let fill_of = |q: &str| {
+        let e = parse_expr_in(q, QueryLanguage::PromQl).unwrap();
+        let Expr::Binary(b) = e else {
+            panic!("not binary: {q}")
+        };
+        b.fill
+    };
+    let f = fill_of("a + fill(0) b");
+    assert_eq!((f.lhs, f.rhs), (Some(0.0), Some(0.0)));
+    let f = fill_of("a + fill_left(5) b");
+    assert_eq!((f.lhs, f.rhs), (Some(5.0), None));
+    let f = fill_of("a + fill_right(7) b");
+    assert_eq!((f.lhs, f.rhs), (None, Some(7.0)));
+    let f = fill_of("a + fill_left(5) fill_right(7) b");
+    assert_eq!((f.lhs, f.rhs), (Some(5.0), Some(7.0)));
+    assert!(
+        parse_expr_in("a + fill(0) b", QueryLanguage::ParQl).is_err(),
+        "parql accepted fill"
+    );
+}

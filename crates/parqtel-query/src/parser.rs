@@ -424,11 +424,27 @@ impl<'a> Parser<'a> {
             // Vector matching modifiers: on/ignoring + group_left/right
             let mut matching: Option<(VectorMatch, MatchCardinality)> = None;
             let mut return_bool = false;
+            let mut fill = crate::ast::FillValues::default();
             loop {
                 match self.tok.clone() {
                     Some(Tok::Ident(k)) if k == "bool" && op.is_comparison() => {
                         self.advance()?;
                         return_bool = true;
+                    }
+                    Some(Tok::Ident(k))
+                        if matches!(k.as_str(), "fill" | "fill_left" | "fill_right")
+                            && self.lang == QueryLanguage::PromQl =>
+                    {
+                        self.advance()?;
+                        let v = self.parse_fill_value()?;
+                        match k.as_str() {
+                            "fill" => {
+                                fill.lhs = Some(v);
+                                fill.rhs = Some(v);
+                            }
+                            "fill_left" => fill.lhs = Some(v),
+                            _ => fill.rhs = Some(v),
+                        }
                     }
                     Some(Tok::Ident(k)) if k == "on" || k == "ignoring" => {
                         self.advance()?;
@@ -459,7 +475,7 @@ impl<'a> Parser<'a> {
                 rhs: Box::new(rhs),
                 matching,
                 return_bool,
-                fill: crate::ast::FillValues::default(),
+                fill,
             });
         }
         Ok(lhs)
@@ -762,6 +778,38 @@ impl<'a> Parser<'a> {
 
     fn parse_offset(&mut self) -> Result<i64> {
         Ok(self.parse_offset_opt()?.unwrap_or(0))
+    }
+
+    /// `( <number> )` after `fill`, `fill_left` or `fill_right`.
+    fn parse_fill_value(&mut self) -> Result<f64> {
+        self.expect(&Tok::LParen)?;
+        let v = match self.tok.clone() {
+            Some(Tok::Number(n)) => {
+                self.advance()?;
+                n
+            }
+            Some(Tok::Sub) => {
+                self.advance()?;
+                match self.tok.clone() {
+                    Some(Tok::Number(n)) => {
+                        self.advance()?;
+                        -n
+                    }
+                    other => {
+                        return Err(Error::Validation(format!(
+                            "expected number in fill, found {other:?}"
+                        )))
+                    }
+                }
+            }
+            other => {
+                return Err(Error::Validation(format!(
+                    "expected number in fill, found {other:?}"
+                )))
+            }
+        };
+        self.expect(&Tok::RParen)?;
+        Ok(v)
     }
 
     /// `anchored` / `smoothed` after a range, PromQL only. ParQL does not accept them.
