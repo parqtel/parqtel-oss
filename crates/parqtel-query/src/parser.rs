@@ -61,6 +61,19 @@ pub struct Lexer<'a> {
     pos: usize,
 }
 
+/// Seconds to nanoseconds, truncated to whole milliseconds as Prometheus does
+/// (`time.Duration(d*1000) * time.Millisecond`). Every duration path uses this.
+fn secs_to_ns(secs: f64) -> Result<i64> {
+    if !secs.is_finite() {
+        return Err(Error::Validation("duration out of range".into()));
+    }
+    let ns = (secs * 1000.0).trunc() * 1e6;
+    if ns > i64::MAX as f64 || ns < i64::MIN as f64 {
+        return Err(Error::Validation("duration out of range".into()));
+    }
+    Ok(ns as i64)
+}
+
 impl<'a> Lexer<'a> {
     fn new(src: &'a str) -> Self {
         Self {
@@ -722,13 +735,7 @@ impl<'a> Parser<'a> {
         if !secs.is_finite() {
             return Err(Error::Validation("duration out of range".into()));
         }
-        // Prometheus truncates to whole milliseconds: time.Duration(d*1000) * time.Millisecond.
-        let ms = (secs * 1000.0).trunc();
-        let ns = ms * 1e6;
-        if ns > i64::MAX as f64 || ns < i64::MIN as f64 {
-            return Err(Error::Validation("duration out of range".into()));
-        }
-        Ok(ns as i64)
+        secs_to_ns(secs)
     }
 
     fn dur_add(&mut self) -> Result<f64> {
@@ -915,7 +922,7 @@ impl<'a> Parser<'a> {
                 if self.lang == QueryLanguage::PromQl && self.is_query_ctx_fn(&s) =>
             {
                 let secs = self.dur_atom()?;
-                (secs * 1e9).trunc() as i64
+                secs_to_ns(secs)?
             }
             Some(Tok::Ident(s)) => {
                 self.advance()?;
