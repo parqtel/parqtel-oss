@@ -44,6 +44,10 @@ pub struct QueryConfig {
     /// language selection and `language` always applies.
     #[serde(default = "default_allow_language_override")]
     pub allow_language_override: bool,
+    /// Enables Prometheus experimental functions and range modifiers
+    /// (`anchored`, `smoothed`). Off by default, matching Prometheus.
+    #[serde(default = "default_experimental_functions")]
+    pub experimental_functions: bool,
     /// Maximum number of blocks one query scans. Blocks past this limit are
     /// dropped from the result and reported as a truncation warning.
     #[serde(
@@ -220,6 +224,7 @@ impl Default for QueryConfig {
             lookback_delta_ns: default_lookback_delta_ns(),
             language: QueryLanguageSetting::default(),
             allow_language_override: default_allow_language_override(),
+            experimental_functions: default_experimental_functions(),
             writer_endpoints: Vec::new(),
             internal_auth_token: None,
             writer_fanout_timeout_ms: default_writer_fanout_timeout_ms(),
@@ -232,6 +237,10 @@ impl Default for QueryConfig {
 
 fn default_allow_language_override() -> bool {
     true
+}
+
+fn default_experimental_functions() -> bool {
+    false
 }
 
 /// Metric query language the server uses by default. `parql` is the superset and
@@ -301,6 +310,8 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.language, QueryLanguageSetting::Parql);
         assert!(parsed.allow_language_override);
+        assert!(!defaults.experimental_functions);
+        assert!(!parsed.experimental_functions);
 
         let parsed: QueryConfig = serde_json::from_str(
             r#"{"max_series":1000,"max_samples_per_series":10000,"timeout_secs":30,"language":"promql","allow_language_override":false}"#,
