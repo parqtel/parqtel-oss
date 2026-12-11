@@ -610,3 +610,30 @@ fn promql_rejects_zero_and_negative_bare_range() {
 fn parql_default_rejects_bare_number_range_unchanged() {
     assert!(parse_expr("rate(x[300])").is_err());
 }
+
+#[test]
+fn offset_parses_onto_selector_and_range() {
+    let Expr::Selector(s) = parse_expr_in("x offset 5m", QueryLanguage::PromQl).unwrap() else {
+        panic!("selector expected");
+    };
+    assert_eq!(s.offset_ns, Some(300_000_000_000));
+    let Expr::Selector(s) = parse_expr_in("x offset -5m", QueryLanguage::PromQl).unwrap() else {
+        panic!("selector expected");
+    };
+    assert_eq!(s.offset_ns, Some(-300_000_000_000));
+    let Expr::Selector(s) = parse_expr_in("x offset 0s", QueryLanguage::PromQl).unwrap() else {
+        panic!("selector expected");
+    };
+    assert_eq!(s.offset_ns, Some(0));
+    let Expr::Range(r) = parse_expr_in("x[5m] offset -1h", QueryLanguage::PromQl).unwrap() else {
+        panic!("range expected");
+    };
+    assert_eq!(r.offset_ns, -3_600_000_000_000);
+    // ParQL keeps rejecting negative offsets.
+    assert!(parse_expr("x offset -5m").is_err());
+    // A missing duration is a parse error in both languages.
+    for lang in [QueryLanguage::PromQl, QueryLanguage::ParQl] {
+        let err = parse_expr_in("x offset", lang).unwrap_err().to_string();
+        assert!(err.contains("expected duration after offset"), "{err}");
+    }
+}

@@ -641,24 +641,38 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_offset(&mut self) -> Result<i64> {
-        if self.tok == Some(Tok::Ident("offset".into())) {
-            self.advance()?;
-            match self.tok.clone() {
-                Some(Tok::Ident(s)) => {
-                    self.advance()?;
-                    crate::matcher::parse_duration_str(&s)
-                }
-                Some(Tok::Number(n)) => {
-                    self.advance()?;
-                    Ok((n as i64) * 1_000_000_000)
-                }
-                other => Err(Error::Validation(format!(
-                    "expected duration after offset, found {other:?}"
-                ))),
-            }
-        } else {
-            Ok(0)
+        Ok(self.parse_offset_opt()?.unwrap_or(0))
+    }
+
+    /// `offset <duration>` if present. PromQL also takes a leading `-`; ParQL
+    /// keeps rejecting negative offsets.
+    fn parse_offset_opt(&mut self) -> Result<Option<i64>> {
+        if self.tok != Some(Tok::Ident("offset".into())) {
+            return Ok(None);
         }
+        self.advance()?;
+        let sign = if self.lang == QueryLanguage::PromQl && self.tok == Some(Tok::Sub) {
+            self.advance()?;
+            -1
+        } else {
+            1
+        };
+        let ns = match self.tok.clone() {
+            Some(Tok::Ident(s)) => {
+                self.advance()?;
+                crate::matcher::parse_duration_str(&s)?
+            }
+            Some(Tok::Number(n)) => {
+                self.advance()?;
+                (n as i64) * 1_000_000_000
+            }
+            other => {
+                return Err(Error::Validation(format!(
+                    "expected duration after offset, found {other:?}"
+                )))
+            }
+        };
+        Ok(Some(sign * ns))
     }
 
     fn parse_primary(&mut self) -> Result<Expr> {
@@ -731,20 +745,12 @@ impl<'a> Parser<'a> {
                     }
                     _ => (Some(name.clone()), Vec::new()),
                 };
-                let offset_ns = self.parse_offset()?;
-                let mut e = Expr::Selector(SelectorExpr {
+                let offset_ns = self.parse_offset_opt()?;
+                Ok(Expr::Selector(SelectorExpr {
                     metric_name: metric,
                     matchers,
-                });
-                if offset_ns != 0 {
-                    e = Expr::Range(RangeExpr {
-                        expr: Box::new(e),
-                        range_ns: 0,
-                        step_ns: None,
-                        offset_ns,
-                    });
-                }
-                Ok(e)
+                    offset_ns,
+                }))
             }
         }
     }

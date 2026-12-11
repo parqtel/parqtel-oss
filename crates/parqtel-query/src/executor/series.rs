@@ -517,6 +517,31 @@ pub(super) fn collect_metric_refs(
     }
 }
 
+/// How far the tree's `offset` modifiers reach back (positive) and forward
+/// (negative offsets) from the evaluation time. Over-wide is safe; it only
+/// pads the scan window.
+pub(super) fn offset_reach(expr: &crate::ast::Expr) -> (i64, i64) {
+    use crate::ast::Expr;
+    let widen = |a: (i64, i64), b: (i64, i64)| (a.0.max(b.0), a.1.max(b.1));
+    let step = |o: i64| (o.max(0), o.saturating_neg().max(0));
+    match expr {
+        Expr::Selector(s) => step(s.offset_ns.unwrap_or(0)),
+        Expr::Range(r) => {
+            let (b, f) = offset_reach(&r.expr);
+            let (ob, of) = step(r.offset_ns);
+            (b.saturating_add(ob), f.saturating_add(of))
+        }
+        Expr::Paren(e) => offset_reach(e),
+        Expr::Call(c) => c.args.iter().map(offset_reach).fold((0, 0), widen),
+        Expr::Aggregation(a) => {
+            let p = a.param.as_ref().map_or((0, 0), |p| offset_reach(p));
+            widen(p, offset_reach(&a.expr))
+        }
+        Expr::Binary(b) => widen(offset_reach(&b.lhs), offset_reach(&b.rhs)),
+        Expr::Number(_) | Expr::Str(_) => (0, 0),
+    }
+}
+
 /// Largest [range] duration in the tree (scan lookback padding).
 pub(super) fn max_range_ns(expr: &crate::ast::Expr) -> i64 {
     use crate::ast::Expr;

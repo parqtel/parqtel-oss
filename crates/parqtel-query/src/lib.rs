@@ -14,6 +14,6 @@ pub mod plan;
 pub mod remote;
 
 pub use executor::QueryExecutor;
-pub use matcher::{needs_ast, parse_query, parse_selector, LabelMatcher, MatchOp};
+pub use matcher::{needs_ast, needs_ast_in, parse_query, parse_selector, LabelMatcher, MatchOp};
 pub use models::{LogQueryResult, QueryResult, Sample, TimeSeries, TraceQueryResult};
 pub use plan::{bounded_step, AggregationOp, QueryPlan};

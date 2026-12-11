@@ -91,7 +91,15 @@ impl QueryExecutor {
             // Extend the scan range so range selectors reaching before `start`
             // still see samples (window lookback).
             let max_range = max_range_ns(expr);
-            let scan_start = start_ns.saturating_sub(max_range.max(60_000_000_000));
+            // An offset moves the data an evaluation reads, so the scan follows it:
+            // back for positive offsets, past `end_ns` for negative ones.
+            let (reach_back, reach_fwd) = offset_reach(expr);
+            let mut pad = max_range.max(60_000_000_000);
+            if reach_back > 0 {
+                pad = pad.max(self.lookback_ns).saturating_add(reach_back);
+            }
+            let scan_start = start_ns.saturating_sub(pad);
+            let scan_end = end_ns.saturating_add(reach_fwd);
             for (name, selector_matchers) in &groups {
                 // One read serves every selector of this metric. Buffered and remote
                 // rows are narrowed by what any of them accepts; each selector's own
@@ -112,7 +120,7 @@ impl QueryExecutor {
                         usages.get(name).copied().unwrap_or_default(),
                         filter.clone(),
                         scan_start,
-                        end_ns,
+                        scan_end,
                         self.max_raw_samples.saturating_sub(raw_read),
                     )
                     .await?;
@@ -135,15 +143,15 @@ impl QueryExecutor {
                 let scan = loop {
                     let blocks = {
                         let idx = self.index.read().await;
-                        idx.query(scan_start, end_ns, Some(name))
+                        idx.query(scan_start, scan_end, Some(name))
                     };
                     let (mut buffered, mut buffered_rows) = self
                         .buffer
-                        .scan_metrics_filtered(name, scan_start, end_ns, filter.as_ref())
+                        .scan_metrics_filtered(name, scan_start, scan_end, filter.as_ref())
                         .await;
                     // Reader tier: the writers still hold the unflushed seconds.
                     let remote = self
-                        .remote_points_for(name, scan_start, end_ns, filter.as_ref())
+                        .remote_points_for(name, scan_start, scan_end, filter.as_ref())
                         .await;
                     let added = Self::merge_remote_points(&mut buffered, remote);
                     buffered_rows += added as u64;
@@ -151,7 +159,7 @@ impl QueryExecutor {
                         blocks,
                         name.clone(),
                         scan_start,
-                        end_ns,
+                        scan_end,
                         selectors.clone(),
                         self.max_series,
                         start_ns,

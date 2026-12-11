@@ -503,7 +503,12 @@ pub fn parse_query(query: &str) -> Result<ParsedQuery> {
 /// ops, subqueries). Simple single-function queries keep the legacy plan
 /// path — zero behaviour change for existing dashboards.
 pub fn needs_ast(query: &str) -> bool {
-    match crate::parser::parse_expr(query) {
+    needs_ast_in(query, crate::lang::QueryLanguage::ParQl)
+}
+
+/// [`needs_ast`] for a query parsed in `lang` (PromQL accepts negative offsets).
+pub fn needs_ast_in(query: &str, lang: crate::lang::QueryLanguage) -> bool {
+    match crate::parser::parse_expr_in(query, lang) {
         Ok(expr) => ast_is_complex(&expr),
         // Parse failures fall back to the legacy parser for its
         // historically-precise error messages.
@@ -541,8 +546,10 @@ fn ast_is_complex(expr: &crate::ast::Expr) -> bool {
             // aggregation semantics for both grouping positions.
             true
         }
-        Expr::Range(r) => ast_is_complex(&r.expr),
-        Expr::Selector(_) | Expr::Number(_) | Expr::Str(_) => false,
+        Expr::Range(r) => r.offset_ns != 0 || ast_is_complex(&r.expr),
+        // The legacy plan has no time shift.
+        Expr::Selector(s) => s.offset_ns.is_some(),
+        Expr::Number(_) | Expr::Str(_) => false,
     }
 }
 
@@ -674,6 +681,13 @@ mod needs_ast_tests {
     #[test]
     fn simple_rate_is_legacy() {
         assert!(!needs_ast("rate(http_requests_total[5m])"));
+    }
+
+    #[test]
+    fn offset_selector_is_ast() {
+        assert!(needs_ast("cpu offset 5m"));
+        assert!(needs_ast("rate(cpu[5m] offset 1h)"));
+        assert!(!needs_ast("cpu"));
     }
 
     #[test]

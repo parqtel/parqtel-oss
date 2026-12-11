@@ -43,7 +43,7 @@ impl<'a> Evaluator<'a> {
                 continue;
             }
             // Instant selector: last sample within lookback ending at ts.
-            let shifted = ctx.ts_ns - ctx.offset_ns;
+            let shifted = ctx.ts_ns - ctx.offset_ns - sel.offset_ns.unwrap_or(0);
             let idx = points.partition_point(|(t, _)| *t <= shifted);
             let mut best =
                 (idx > 0 && points[idx - 1].0 >= shifted - lookback).then(|| points[idx - 1]);
@@ -111,6 +111,8 @@ impl<'a> Evaluator<'a> {
                 let step = r.step_ns.unwrap_or(60_000_000_000); // default 1m
                 let mut sub_ctx = ctx;
                 sub_ctx.subquery_step_ns = Some(step);
+                // Inner steps are already shifted by this window's offset.
+                sub_ctx.offset_ns = 0;
                 // Cache of inner instant vectors per timestamp.
                 // Keyed by fingerprint rather than by label set: an
                 // `BTreeMap<LabelSet, _>` would compare whole label sets on

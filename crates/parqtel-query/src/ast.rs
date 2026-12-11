@@ -36,6 +36,8 @@ pub enum Expr {
 pub struct SelectorExpr {
     pub metric_name: Option<String>,
     pub matchers: Vec<crate::matcher::LabelMatcher>,
+    /// `offset <d>` as written (`Some(0)` for `offset 0s`); negative looks forward.
+    pub offset_ns: Option<i64>,
 }
 
 /// Function call. Args can themselves be any expression.
@@ -89,6 +91,7 @@ pub struct RangeExpr {
     pub range_ns: i64,
     /// Subquery resolution step (None = plain range selector).
     pub step_ns: Option<i64>,
+    /// `offset <d>` after the range; negative looks forward.
     pub offset_ns: i64,
 }
 
