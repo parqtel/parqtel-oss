@@ -75,8 +75,14 @@ impl<'a> Evaluator<'a> {
         r: &RangeExpr,
         ctx: EvalContext,
     ) -> Result<RangeVector> {
-        let window_start = ctx.ts_ns - ctx.offset_ns - r.range_ns;
         let window_end = ctx.ts_ns - ctx.offset_ns;
+        // `anchored` reads back one lookback delta further, as Prometheus does.
+        let anchor = if r.modifier == Some(crate::ast::RangeModifier::Anchored) {
+            self.lookback_ns
+        } else {
+            0
+        };
+        let window_start = window_end - r.range_ns - anchor;
         let mut out = Vec::new();
         match &*r.expr {
             Expr::Selector(sel) => {

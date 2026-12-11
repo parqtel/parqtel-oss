@@ -1208,3 +1208,46 @@ fn quantile_phi_above_one_is_positive_infinity() {
         f64::INFINITY
     );
 }
+
+/// Upstream extended_vectors.test (`load 15s`, `metric 1+1x4 9+1x4`): anchored increase.
+#[test]
+fn anchored_increase_matches_upstream() {
+    let labels =
+        LabelSet::try_from_iter(vec![("__name__".to_string(), "metric".to_string())]).unwrap();
+    let values = [1.0, 2.0, 3.0, 4.0, 5.0, 9.0, 10.0, 11.0, 12.0, 13.0];
+    let points: Vec<(i64, f64)> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (i as i64 * 15_000_000_000, *v))
+        .collect();
+    let mut data = SeriesData::new();
+    data.insert(
+        "metric".into(),
+        vec![(crate::ast::shared_labels(labels), points)],
+    );
+    let at = |secs: i64, want: f64| {
+        let expr = crate::parser::parse_expr_in(
+            "increase(metric[1m] anchored)",
+            crate::lang::QueryLanguage::PromQl,
+        )
+        .unwrap();
+        let ctx = EvalContext {
+            ts_ns: secs * 1_000_000_000,
+            range_ns: 0,
+            offset_ns: 0,
+            subquery_step_ns: None,
+        };
+        let v = Evaluator::new(&data).eval(&expr, ctx).unwrap();
+        let got = v.series.first().map(|(_, x)| *x).unwrap_or(f64::NAN);
+        assert!(
+            (got - want).abs() < 1e-6,
+            "anchored increase at {secs}s = {got}, want {want}"
+        );
+    };
+    at(5, 0.0);
+    at(20, 1.0);
+    at(35, 2.0);
+    at(50, 3.0);
+    at(65, 4.0);
+    at(80, 7.0);
+}

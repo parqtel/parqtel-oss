@@ -23,12 +23,13 @@ fn apply_range_fn(
     vals: &[(i64, f64)],
     _call: &CallExpr,
     ctx: EvalContext,
+    lookback_ns: i64,
 ) -> Result<Option<f64>> {
     if vals.is_empty() {
         return Ok(None);
     }
     let result = match name {
-        "rate" => extrapolated_val(vals, _call, ctx, true, true).unwrap_or(f64::NAN),
+        "rate" => extrapolated_val(vals, _call, ctx, true, true, lookback_ns).unwrap_or(f64::NAN),
         "irate" => {
             if vals.len() < 2 {
                 return Ok(None);
@@ -45,8 +46,12 @@ fn apply_range_fn(
             }
             dv / dt
         }
-        "increase" => extrapolated_val(vals, _call, ctx, true, false).unwrap_or(f64::NAN),
-        "delta" => extrapolated_val(vals, _call, ctx, false, false).unwrap_or(f64::NAN),
+        "increase" => {
+            extrapolated_val(vals, _call, ctx, true, false, lookback_ns).unwrap_or(f64::NAN)
+        }
+        "delta" => {
+            extrapolated_val(vals, _call, ctx, false, false, lookback_ns).unwrap_or(f64::NAN)
+        }
         "idelta" => {
             // Last sample minus the one before it (counter resets
             // corrected to the current value, like rate's per-segment fix).
@@ -200,13 +205,22 @@ fn extrapolated_val(
     ctx: EvalContext,
     counter: bool,
     rate: bool,
+    lookback_ns: i64,
 ) -> Option<f64> {
-    let range = call.args.iter().find_map(|a| match a {
-        Expr::Range(r) => Some(r.range_ns),
+    let range_expr = call.args.iter().find_map(|a| match a {
+        Expr::Range(r) => Some(r),
         _ => None,
     })?;
+    let range = range_expr.range_ns;
+    let anchored = range_expr.modifier == Some(crate::ast::RangeModifier::Anchored);
     let end = ctx.ts_ns - ctx.offset_ns;
-    let start = end - range;
+    // `anchored` keeps samples back to the lookback-extended start (Prometheus), so
+    // the trim below must use that start, not the plain range start.
+    let start = if anchored {
+        end - range - lookback_ns
+    } else {
+        end - range
+    };
     let vals = &vals[vals.partition_point(|(t, _)| *t <= start)..];
     let (&(first_ts, first_value), &(last_ts, last_value)) = (vals.first()?, vals.last()?);
     let mut change = last_value - first_value;
@@ -216,6 +230,28 @@ fn extrapolated_val(
                 change += pair[0].1;
             }
         }
+    }
+    if anchored {
+        // Prometheus anchors the left boundary on the last sample at or before the
+        // plain window start, then counts the in-range samples after it (extendFloats,
+        // pickOrInterpolateLeft). No extrapolation to the window edges.
+        let plain_start = end - range;
+        let boundary = vals.partition_point(|(t, _)| *t <= plain_start);
+        let mut pts: Vec<(i64, f64)> = Vec::new();
+        if boundary > 0 {
+            pts.push(vals[boundary - 1]);
+        }
+        pts.extend_from_slice(&vals[boundary..]);
+        if pts.len() < 2 {
+            return Some(0.0);
+        }
+        let mut inc = 0.0;
+        for pair in pts.windows(2) {
+            let d = pair[1].1 - pair[0].1;
+            inc += if counter && d < 0.0 { pair[1].1 } else { d };
+        }
+        let span = (pts[pts.len() - 1].0 - pts[0].0) as f64 / 1e9;
+        return Some(if rate { inc / span } else { inc });
     }
     crate::aggregation::extrapolated_change(
         first_ts,
@@ -444,7 +480,7 @@ impl<'a> Evaluator<'a> {
         let mut out = Vec::with_capacity(windows.len());
         for (labels, samples) in windows {
             let vals: Vec<(i64, f64)> = samples.iter().map(|s| (s.timestamp_ns, s.value)).collect();
-            let val = apply_range_fn(name, &vals, call, ctx)?;
+            let val = apply_range_fn(name, &vals, call, ctx, self.lookback_ns)?;
             if let Some(v) = val {
                 out.push((labels, v));
             }
