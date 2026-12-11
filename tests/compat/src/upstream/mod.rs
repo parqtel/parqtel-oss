@@ -363,7 +363,7 @@ fn openmetrics(loads: &[Load]) -> String {
 }
 
 fn start_loaded(bin: &Path, http: &reqwest::blocking::Client, loads: &[Load]) -> Result<loader::Server> {
-    let server = loader::Server::start(bin)?;
+    let server = loader::Server::start(bin, true)?;
     loader::load(http, &server.base, &openmetrics(loads))?;
     Ok(server)
 }

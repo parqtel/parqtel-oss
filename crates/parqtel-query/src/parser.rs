@@ -428,6 +428,8 @@ pub struct Parser<'a> {
     /// Query window `(start_ns, end_ns, step_ns)` for `step()` / `range()` in durations.
     /// `None` when the caller has no query window; those atoms then error.
     query_ctx: Option<(i64, i64, i64)>,
+    /// Whether experimental functions are enabled (PromQL gates them when off).
+    experimental: bool,
 }
 
 /// Parses a full expression into an AST in the ParQL dialect (the default).
@@ -440,19 +442,40 @@ pub fn parse_expr(query: &str) -> Result<Expr> {
 /// `PromQl` fails with a Prometheus-style message for ParQL-only constructs.
 /// `ParQl` accepts every PromQL expression with the same AST.
 pub fn parse_expr_in(query: &str, lang: QueryLanguage) -> Result<Expr> {
-    parse_expr_with(query, lang, None)
+    parse_expr_with(query, lang, None, true)
+}
+
+/// Like [`parse_expr_in`] with the server's `experimental_functions` setting: when off, PromQL
+/// rejects experimental functions, as Prometheus does by default.
+pub fn parse_expr_experimental(
+    query: &str,
+    lang: QueryLanguage,
+    experimental: bool,
+) -> Result<Expr> {
+    parse_expr_with(query, lang, None, experimental)
 }
 
 /// Like [`parse_expr_in`], with the query window `(start_ns, end_ns, step_ns)` that resolves
 /// `step()` and `range()` inside duration expressions (`[step()]`, `offset (range()/2)`).
 pub fn parse_expr_ctx(query: &str, lang: QueryLanguage, window: (i64, i64, i64)) -> Result<Expr> {
-    parse_expr_with(query, lang, Some(window))
+    parse_expr_with(query, lang, Some(window), true)
+}
+
+/// Like [`parse_expr_ctx`] with the server's `experimental_functions` setting.
+pub fn parse_expr_experimental_ctx(
+    query: &str,
+    lang: QueryLanguage,
+    window: (i64, i64, i64),
+    experimental: bool,
+) -> Result<Expr> {
+    parse_expr_with(query, lang, Some(window), experimental)
 }
 
 fn parse_expr_with(
     query: &str,
     lang: QueryLanguage,
     query_ctx: Option<(i64, i64, i64)>,
+    experimental: bool,
 ) -> Result<Expr> {
     let mut p = Parser {
         lexer: Lexer::new(query),
@@ -460,6 +483,7 @@ fn parse_expr_with(
         peeked: None,
         lang,
         query_ctx,
+        experimental,
     };
     p.advance()?;
     let e = p.parse_binary(0)?;
@@ -1022,6 +1046,15 @@ impl<'a> Parser<'a> {
                 }
             )));
         }
+        if !self.experimental {
+            let k = match m {
+                RangeModifier::Anchored => "anchored",
+                RangeModifier::Smoothed => "smoothed",
+            };
+            return Err(Error::Validation(format!(
+                "range modifier {k} is experimental and must be enabled with --enable-feature=promql-experimental-functions"
+            )));
+        }
         self.advance()?;
         Ok(Some(m))
     }
@@ -1190,6 +1223,15 @@ impl<'a> Parser<'a> {
     /// Unknown names pass in ParQL, which keeps today's behavior: the evaluator
     /// reports them. PromQL errors at parse time, as Prometheus does.
     fn check_function_allowed(&self, name: &str) -> Result<()> {
+        // With experimental functions off, PromQL rejects any experimental function (Prometheus
+        // gates them by default), whatever its registry modes say.
+        if let Some(spec) = crate::lang::lookup(name) {
+            if spec.experimental && self.lang == QueryLanguage::PromQl && !self.experimental {
+                return Err(Error::Validation(format!(
+                    "{name}() is experimental and must be enabled with --enable-feature=promql-experimental-functions"
+                )));
+            }
+        }
         if self.lang.accepts_function(name) {
             return Ok(());
         }

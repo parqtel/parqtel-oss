@@ -104,13 +104,17 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn start(binary: &Path) -> Result<Self> {
+    /// Starts a server. `experimental` sets `query.experimental_functions`: upstream runs with it
+    /// on (its test engine enables experimental functions), the differential with it off (the
+    /// production default that the oracle uses).
+    pub fn start(binary: &Path, experimental: bool) -> Result<Self> {
         let tag = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos());
         let dir = TempDir(std::env::temp_dir().join(format!("parqtel-compat-server-{tag}")));
         std::fs::create_dir(&dir.0)?;
         let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let config = dir.0.join("config.toml");
-        std::fs::File::create(&config)?.write_all(b"[server]\ngrpc_bind_address = \"\"\n[storage]\nretention_days = 3650\n[auth]\nenabled = false\n")?;
+        let query = format!("[query]\nexperimental_functions = {experimental}\n");
+        std::fs::File::create(&config)?.write_all(format!("[server]\ngrpc_bind_address = \"\"\n[storage]\nretention_days = 3650\n[auth]\nenabled = false\n{query}").as_bytes())?;
         let child = Command::new(binary).arg("--config").arg(&config)
             .arg("--data-dir").arg(dir.0.join("data"))
             .arg("--bind").arg(format!("127.0.0.1:{port}"))

@@ -224,10 +224,11 @@ async fn instant_query(state: AppState, lang: QueryLanguage, params: InstantQuer
     // existing parse, which runs only on the AST branch.
     let instant_ns = (now * 1_000_000_000.0) as i64;
     let strict_expr = match lang {
-        QueryLanguage::PromQl => match parqtel_query::parser::parse_expr_ctx(
+        QueryLanguage::PromQl => match parqtel_query::parser::parse_expr_experimental_ctx(
             &params.query,
             lang,
             (instant_ns, instant_ns, 0),
+            state.inner.config.query.experimental_functions,
         ) {
             Ok(e) => Some(e),
             Err(e) => return map_error(e),
@@ -493,10 +494,11 @@ async fn range_query(state: AppState, lang: QueryLanguage, params: RangeQuery) -
     let beyond_legacy = end_ns - start_ns > 30 * 86_400_000_000_000
         || (cfg.rollup.enabled && start_ns < now_ns.saturating_sub(retention_ns));
     let strict_expr = match lang {
-        QueryLanguage::PromQl => match parqtel_query::parser::parse_expr_ctx(
+        QueryLanguage::PromQl => match parqtel_query::parser::parse_expr_experimental_ctx(
             &params.query,
             lang,
             (start_ns, end_ns, requested_step_ns),
+            state.inner.config.query.experimental_functions,
         ) {
             Ok(e) => Some(e),
             Err(e) => return map_error(e),

@@ -354,12 +354,14 @@ fn promql_rejects_parql_only_functions() {
 
 #[test]
 fn promql_gates_experimental_functions() {
-    let err = parse_expr_in("mad_over_time(x[5m])", QueryLanguage::PromQl)
+    use super::parse_expr_experimental;
+    // Off: PromQL rejects it. On: it parses. ParQL accepts it either way.
+    let err = parse_expr_experimental("mad_over_time(x[5m])", QueryLanguage::PromQl, false)
         .expect_err("gated")
         .to_string();
     assert!(err.contains("experimental"), "{err}");
-    // The ParQL dialect accepts the same call.
-    assert!(parse_expr_in("mad_over_time(x[5m])", QueryLanguage::ParQl).is_ok());
+    assert!(parse_expr_experimental("mad_over_time(x[5m])", QueryLanguage::PromQl, true).is_ok());
+    assert!(parse_expr_experimental("mad_over_time(x[5m])", QueryLanguage::ParQl, false).is_ok());
 }
 
 #[test]
@@ -994,6 +996,31 @@ fn malformed_queries_are_rejected_on_the_legacy_path() {
         assert!(
             crate::matcher::parse_query(q).is_err(),
             "legacy parser accepted malformed {q:?}"
+        );
+    }
+}
+
+/// With experimental functions off, PromQL gates every experimental function, not only the
+/// ones whose registry modes exclude PromQL. ParQL is not affected.
+#[test]
+fn experimental_functions_are_gated_in_promql_when_disabled() {
+    use super::parse_expr_experimental;
+    for q in [
+        "info(x)",
+        "double_exponential_smoothing(x[5m], 0.5, 0.2)",
+        "ts_of_max_over_time(x[5m])",
+    ] {
+        let err = parse_expr_experimental(q, QueryLanguage::PromQl, false)
+            .expect_err("gated")
+            .to_string();
+        assert!(err.contains("experimental"), "{q}: {err}");
+        assert!(
+            parse_expr_experimental(q, QueryLanguage::PromQl, true).is_ok(),
+            "{q} when enabled"
+        );
+        assert!(
+            parse_expr_experimental(q, QueryLanguage::ParQl, false).is_ok(),
+            "{q} in ParQL"
         );
     }
 }

@@ -206,7 +206,7 @@ fn run(parqtel: Option<String>, bin: Option<PathBuf>) -> Result<()> {
     let dir = gen()?;
     let version = std::fs::read_to_string(root().join("compat/PROMETHEUS_VERSION"))?.trim().to_string();
     let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(30)).build()?;
-    let server = bin.as_deref().map(loader::Server::start).transpose()?;
+    let server = bin.as_deref().map(|b| loader::Server::start(b, false)).transpose()?;
     let parqtel = server.as_ref().map(|s| s.base.clone()).or(parqtel);
     if let Some(server) = &server {
         loader::load(&http, &server.base, &fixture::generate())?;

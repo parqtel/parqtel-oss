@@ -611,7 +611,7 @@ pub static FUNCTIONS: &[FunctionSpec] = &[
         variadic: 0,
         experimental: true,
         prometheus: true,
-        modes: &[Mode::ParQl],
+        modes: &[Mode::PromQl, Mode::ParQl],
         owner: Owner::RangeFn,
         rollup: false,
         min_args: None,

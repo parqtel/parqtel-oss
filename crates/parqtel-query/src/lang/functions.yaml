@@ -73,7 +73,7 @@ functions:
   - { name: ln, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls }
   - { name: log10, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls }
   - { name: log2, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls }
-  - { name: mad_over_time, args: [Matrix], prometheus: true, experimental: true, modes: [parql], owner: range_fn }
+  - { name: mad_over_time, args: [Matrix], prometheus: true, experimental: true, modes: [promql, parql], owner: range_fn }
   - { name: max_over_time, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, rollup: true }
   - { name: min_over_time, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, rollup: true }
   - { name: minute, args: [Vector], variadic: 1, prometheus: true, modes: [promql, parql], owner: calls }
