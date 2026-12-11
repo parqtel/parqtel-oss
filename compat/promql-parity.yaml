@@ -3270,11 +3270,11 @@ rows:
     status_source: aggregation.json
     status_reason: null
     evidence:
-    - crates/parqtel-query/src/parser.rs:621-640 (offset after a selector or [range])
+    - crates/parqtel-query/src/parser.rs:690-710 (offset after a selector or [range])
     - crates/parqtel-query/src/eval/selectors.rs:85 (selector shifts by offset)
     - crates/parqtel-query/src/eval/calls.rs:60 (range offset folded into the context offset)
     - crates/parqtel-query/src/eval/range_fn.rs:219,536 (range windows use the context offset)
-    - crates/parqtel-query/src/eval/tests.rs range_inner_offset_shifts_window (max_over_time(requests[30s] offset 20s) = 7,
+    - crates/parqtel-query/src/eval/tests.rs range_inner_offset_shifts_window (max_over_time(requests[30s] offset 20s) = 7;
       fails when the inner offset is dropped at calls.rs:60)
   tests:
   - offset_edge_zero
@@ -3284,9 +3284,8 @@ rows:
     - NM2
     disagrees: []
     untested: []
-  delta: offset 0 is correct (NM2). A nonzero offset on an instant selector and on a range both shift the window; the offset
-    inside [range] is applied, not dropped. Remaining gaps are the offset-operand forms covered by the upstream duration_expression
-    statements, tracked separately.
+  delta: offset 0 is correct (NM2). A nonzero offset on an instant selector and on a range both shift the window. Remaining
+    gaps are the offset-operand forms covered by the upstream duration_expression statements, tracked separately.
   priority: P0
   priority_source: policy
   workstream: W2
@@ -3345,15 +3344,15 @@ rows:
     - crates/parqtel-query/src/executor/series.rs:669 (a bare selector's own smoothed/anchored widens the scan)
     - crates/parqtel-query/src/executor/tests/metrics.rs bare_smoothed_selector_reads_the_next_sample_from_storage (2.5 at
       15s; fails without the scan fix)
-    - 'tests/compat upstream extended_vectors.test strict run of 1767581: PASS at 59,62,65,68,145,225,247,358,366,404,407,410,416,427,455'
+    - 'tests/compat upstream extended_vectors.test strict run of 1767581: PASS at 407, 410, 416 (the scan fix''s gains) and
+      at 59,62,65,68,145,225,247,358,366,404,427,455'
   tests: []
   catalog_cases:
     agrees: []
     disagrees: []
     untested: []
-  delta: 'Parsed, interpolated and now scanned for bare selectors. Not OK: no differential query uses smoothed. Native-histogram
-    smoothed statements (484+) are skipped by the loader; the smoothed at @ statement at 446 still errors. Experimental, not
-    in the catalog (O5).'
+  delta: 'Only open upstream item: extended_vectors.test:446 (metric @ 100 smoothed errors). Native-histogram smoothed statements
+    (484+) are skipped by the loader. No differential query uses smoothed, so not OK. Experimental, not in the catalog (O5).'
   priority: P1
   priority_source: policy
   workstream: W5
