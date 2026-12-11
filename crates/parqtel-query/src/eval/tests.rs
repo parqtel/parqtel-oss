@@ -1288,3 +1288,33 @@ fn absent_drops_contradictory_equality_labels() {
     assert_eq!(labels.get("job"), None);
     assert_eq!(labels.get("foo"), Some("bar"));
 }
+
+/// Upstream extended_vectors.test: bare `metric smoothed` interpolates between samples.
+#[test]
+fn bare_smoothed_selector_matches_upstream() {
+    let labels =
+        LabelSet::try_from_iter(vec![("__name__".to_string(), "metric".to_string())]).unwrap();
+    let points: Vec<(i64, f64)> = (0..11)
+        .map(|i| (i as i64 * 10_000_000_000, 1.0 + i as f64))
+        .collect();
+    let mut data = SeriesData::new();
+    data.insert(
+        "metric".into(),
+        vec![(crate::ast::shared_labels(labels), points)],
+    );
+    let at = |secs: i64| {
+        let expr =
+            crate::parser::parse_expr_in("metric smoothed", crate::lang::QueryLanguage::PromQl)
+                .unwrap();
+        let ctx = EvalContext {
+            ts_ns: secs * 1_000_000_000,
+            range_ns: 0,
+            offset_ns: 0,
+            subquery_step_ns: None,
+        };
+        let v = Evaluator::new(&data).eval(&expr, ctx).unwrap();
+        v.series.first().map(|(_, x)| *x).unwrap_or(f64::NAN)
+    };
+    assert!((at(5) - 1.5).abs() < 1e-9, "at 5s = {}", at(5));
+    assert!((at(10) - 2.0).abs() < 1e-9, "at 10s = {}", at(10));
+}

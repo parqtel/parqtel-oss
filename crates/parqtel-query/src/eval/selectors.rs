@@ -48,6 +48,18 @@ impl<'a> Evaluator<'a> {
             let idx = points.partition_point(|(t, _)| *t <= shifted);
             let mut best =
                 (idx > 0 && points[idx - 1].0 >= shifted - lookback).then(|| points[idx - 1]);
+            // Smoothed selectors interpolate linearly between the surrounding samples
+            // at the evaluation time (Prometheus smoothed; experimental).
+            if sel.modifier == Some(crate::ast::RangeModifier::Smoothed) {
+                if let (Some(prev), Some(next)) = (best, points.get(idx)) {
+                    if prev.0 != shifted {
+                        let v = prev.1
+                            + (next.1 - prev.1) * (shifted - prev.0) as f64
+                                / (next.0 - prev.0) as f64;
+                        best = Some((shifted, v));
+                    }
+                }
+            }
             // Rolled history, consulted only before the seam: from there on raw
             // samples are the truth and a stale series stays stale. A bucket
             // keeps only its first and last sample, so before the seam the

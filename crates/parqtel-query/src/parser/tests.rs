@@ -798,3 +798,23 @@ fn promql_duration_expression_in_range() {
         assert_eq!(r.range_ns, want, "{q}");
     }
 }
+
+/// A bare selector takes `anchored` / `smoothed` after its offset, under PromQL only.
+#[test]
+fn bare_selector_range_modifiers_are_promql_only() {
+    for (q, want) in [
+        ("metric smoothed", RangeModifier::Smoothed),
+        ("metric anchored", RangeModifier::Anchored),
+        ("metric offset -100 smoothed", RangeModifier::Smoothed),
+    ] {
+        let e = parse_expr_in(q, QueryLanguage::PromQl).unwrap();
+        let Expr::Selector(s) = e else {
+            panic!("not a selector: {q}")
+        };
+        assert_eq!(s.modifier, Some(want), "{q}");
+        assert!(
+            parse_expr_in(q, QueryLanguage::ParQl).is_err(),
+            "parql accepted {q}"
+        );
+    }
+}

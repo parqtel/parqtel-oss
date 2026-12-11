@@ -40,6 +40,8 @@ pub struct SelectorExpr {
     pub offset_ns: Option<i64>,
     /// `@ <t>`: evaluate at this fixed time (ns) instead of the step time.
     pub at_ns: Option<i64>,
+    /// Experimental `anchored` / `smoothed` on a bare selector (PromQL only).
+    pub modifier: Option<RangeModifier>,
 }
 
 /// Function call. Args can themselves be any expression.

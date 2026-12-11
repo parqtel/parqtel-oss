@@ -885,11 +885,13 @@ impl<'a> Parser<'a> {
                     _ => (Some(name.clone()), Vec::new()),
                 };
                 let offset_ns = self.parse_offset_opt()?;
+                let modifier = self.parse_range_modifier()?;
                 Ok(Expr::Selector(SelectorExpr {
                     metric_name: metric,
                     matchers,
                     offset_ns,
                     at_ns: None,
+                    modifier,
                 }))
             }
         }
