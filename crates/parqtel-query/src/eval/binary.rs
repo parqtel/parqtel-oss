@@ -49,7 +49,13 @@ fn result_labels(
     lhs: &crate::ast::SharedLabels,
     _rhs: &crate::ast::SharedLabels,
 ) -> crate::ast::SharedLabels {
-    let matching = b.matching.as_ref().map(|(vm, _)| vm);
+    // Prometheus projects labels only for one-to-one matches (resultMetric); a
+    // group_left/group_right result keeps every label of its "many" side.
+    let one_to_one = matches!(
+        b.matching.as_ref().map(|(_, c)| c),
+        None | Some(MatchCardinality::OneToOne)
+    );
+    let matching = b.matching.as_ref().map(|(vm, _)| vm).filter(|_| one_to_one);
     let set = lhs.as_ref();
 
     let projects = match matching {
@@ -258,6 +264,16 @@ impl<'a> Evaluator<'a> {
                     }
                 }
                 MatchCardinality::ManyToOne(extra) => {
+                    if matches.is_none() {
+                        // `fill` / `fill_right`: an unmatched many-side series takes the
+                        // right fill value, keeping its own labels.
+                        if let Some(fill_r) = b.fill.rhs {
+                            let v = apply_binary_op(b.op, lv, fill_r, b.return_bool)?;
+                            if let Some(v) = filter_cmp(b, v) {
+                                out.push((result_labels(b, &llabels, &llabels), v));
+                            }
+                        }
+                    }
                     if let Some(matches) = matches {
                         for (rlabels, rv) in matches {
                             let v = apply_binary_op(b.op, lv, *rv, b.return_bool)?;
