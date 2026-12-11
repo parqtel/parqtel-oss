@@ -1803,10 +1803,11 @@ const KNOWN_MISSING: &[&str] = &[
     "ts_of_last_over_time",
     "ts_of_max_over_time",
     "ts_of_min_over_time",
-    // Registered as calls, evaluated only as duration atoms (parser.rs:931-957); no call arm.
+    // Prometheus function-table entries (functions.go:3061, :3064): real call functions, parsed as
+    // duration atoms too (parser.rs:931-957) but with no call arm here.
     "max_of",
     "min_of",
-    // Experimental multi-phi form (todo: W4/W5); no arm yet.
+    // Prometheus function-table entry (functions.go:3050), experimental multi-phi form.
     "histogram_quantiles",
 ];
 
@@ -1846,6 +1847,15 @@ fn every_registry_owner_dispatches_to_its_evaluator() {
     let mut now_implemented = Vec::new();
     let mut checked = 0usize;
     for f in FUNCTIONS {
+        // Routing is decided by argument shape (`range_fn_args`): a Matrix argument reaches the
+        // range path. So `owner` must agree with the shape for every entry, or the field lies.
+        let takes_matrix = f.args.contains(&crate::lang::spec::Arg::Matrix);
+        if (f.owner == crate::lang::spec::Owner::RangeFn) != takes_matrix {
+            unexpected.push(format!(
+                "{} owner {:?} disagrees with its argument shape (Matrix: {takes_matrix})",
+                f.name, f.owner
+            ));
+        }
         let q = call_from_spec(f);
         let Ok(expr) = crate::parser::parse_expr_in(&q, crate::lang::QueryLanguage::ParQl) else {
             unexpected.push(format!("{q}: parse failed"));
