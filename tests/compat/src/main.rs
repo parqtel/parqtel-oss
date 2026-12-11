@@ -243,7 +243,11 @@ fn run(parqtel: Option<String>, bin: Option<PathBuf>) -> Result<()> {
             } else if let Some(reason) = loader::unsupported(c.q).filter(|_| parqtel.is_some()) {
                 ("PASS", "SKIP", Some(reason.to_string()))
             } else if let Some(base) = &parqtel {
-                match oracle::api(&http, base, ep, &p)
+                let mut pq = p.clone();
+                if std::env::var_os("PARQTEL_COMPAT_LANG").is_some_and(|v| v == "promql") {
+                    pq.push(("lang", "promql".to_string()));
+                }
+                match oracle::api(&http, base, ep, &pq)
                     .and_then(|got| Ok(normalise::compare(&normalise::normalise(&want, c.ordered)?, &normalise::normalise(&got, c.ordered)?)))
                 {
                     Ok(Ok(())) => ("PASS", "PASS", None),
