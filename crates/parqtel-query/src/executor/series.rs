@@ -435,6 +435,24 @@ fn retained_name(expr: &crate::ast::Expr) -> Option<&str> {
         Expr::Aggregation(a) if matches!(a.op, AggregationOp::TopK | AggregationOp::BottomK) => {
             retained_name(&a.expr)
         }
+        // Filtering comparisons and set operators keep the left-hand name; arithmetic
+        // and `bool` comparisons drop it (Prometheus shouldDropMetricName).
+        Expr::Binary(b)
+            if !b.return_bool
+                && matches!(
+                    b.op,
+                    crate::ast::BinaryOp::Eq
+                        | crate::ast::BinaryOp::Ne
+                        | crate::ast::BinaryOp::Gt
+                        | crate::ast::BinaryOp::Lt
+                        | crate::ast::BinaryOp::Ge
+                        | crate::ast::BinaryOp::Le
+                        | crate::ast::BinaryOp::And
+                        | crate::ast::BinaryOp::Or
+                ) =>
+        {
+            retained_name(&b.lhs)
+        }
         // `first_over_time` / `last_over_time` keep the name of the range they read.
         Expr::Call(c) if matches!(c.name.as_str(), "first_over_time" | "last_over_time") => {
             c.args.iter().find_map(|a| match a {
