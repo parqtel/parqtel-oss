@@ -234,6 +234,16 @@ fn fn_timestamp() {
     let v = eval_query("timestamp(requests)", 90_000_000_000);
     for (_, val) in &v.series {
         assert!((val - 90.0).abs() < 1e-9, "timestamp = {val}");
+    } // Parentheses around a selector are unwrapped, as in Prometheus.
+    let v = eval_query("timestamp(((requests)))", 95_000_000_000);
+    assert_eq!(v.series.len(), 2);
+    for (_, val) in &v.series {
+        assert!((val - 90.0).abs() < 1e-9, "timestamp = {val}");
+    }
+    // A non-selector argument reports the evaluation time.
+    let v = eval_query("timestamp(requests + 0)", 95_000_000_000);
+    for (_, val) in &v.series {
+        assert!((val - 95.0).abs() < 1e-9, "timestamp = {val}");
     }
 }
 

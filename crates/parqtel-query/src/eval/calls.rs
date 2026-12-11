@@ -189,13 +189,13 @@ impl<'a> Evaluator<'a> {
                 }
             }
             "timestamp" => {
-                // Per-series timestamp of the last sample (seconds since
-                // epoch). InstantVector holds values only, so track the
-                // sample time through eval_selector via a side map: the
-                // selector evaluation stamps each series with its newest
-                // sample time in `last_seen`.
-                // A plain selector: each series' own sample time, as Prometheus returns it.
-                if let Expr::Selector(sel) = &call.args[0] {
+                // A bare selector (parentheses unwrapped) reports each series' own sample time;
+                // any other argument reports the evaluation time, as Prometheus does.
+                let mut arg = &call.args[0];
+                while let Expr::Paren(inner) = arg {
+                    arg = inner;
+                }
+                if let Expr::Selector(sel) = arg {
                     let (v, times) = self.eval_selector_timed(sel, ctx)?;
                     let series = v
                         .series
@@ -205,9 +205,7 @@ impl<'a> Evaluator<'a> {
                         .collect();
                     return Ok(InstantVector { series });
                 }
-                // shortcut: any other argument has no per-sample time here, so it reports the
-                // evaluation time; carry the sample time through InstantVector to lift this.
-                let v = self.eval(&call.args[0], ctx)?;
+                let v = self.eval(arg, ctx)?;
                 let ts_secs = ctx.ts_ns as f64 / 1e9;
                 Ok(map_values(v, |_| ts_secs))
             }
