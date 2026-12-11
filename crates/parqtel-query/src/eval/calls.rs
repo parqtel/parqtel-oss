@@ -81,6 +81,22 @@ impl<'a> Evaluator<'a> {
                 self.eval(&call.args[0], ctx)?;
                 Ok(InstantVector { series: Vec::new() })
             }
+            // max_of/min_of(a, b) (functions.go:2144-2151): Go's math.Max/Min return NaN when either
+            // input is NaN, unlike f64::max/min, so NaN propagates explicitly.
+            "max_of" | "min_of" => {
+                let a = self.eval_scalar(&call.args[0], ctx)?;
+                let b = self.eval_scalar(&call.args[1], ctx)?;
+                let r = if a.is_nan() || b.is_nan() {
+                    f64::NAN
+                } else if call.name == "max_of" {
+                    a.max(b)
+                } else {
+                    a.min(b)
+                };
+                Ok(InstantVector {
+                    series: vec![(crate::ast::shared_labels(LabelSet::default()), r)],
+                })
+            }
             "pi" => Ok(InstantVector {
                 series: vec![(
                     crate::ast::shared_labels(LabelSet::default()),

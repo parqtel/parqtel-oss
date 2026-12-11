@@ -1799,8 +1799,6 @@ fn stale_marker_is_excluded_from_range_windows() {
 const KNOWN_MISSING: &[&str] = &[
     // Prometheus function-table entries (functions.go:3061, :3064): real call functions, parsed as
     // duration atoms too (parser.rs:931-957) but with no call arm here.
-    "max_of",
-    "min_of",
     // Prometheus function-table entry (functions.go:3050), experimental multi-phi form.
     "histogram_quantiles",
 ];
@@ -2025,5 +2023,32 @@ fn integral_applies_each_quadrature_rule() {
     assert!(
         close(at("integral(g[10s], 0.5)"), 7.5),
         "non-integer strategy falls back"
+    );
+}
+
+/// `max_of`/`min_of` take two scalars and return their max or min (functions.go:2144-2151). Go's
+/// math.Max/Min propagate NaN, so a NaN operand gives NaN; Rust's f64::max would ignore it.
+#[test]
+fn max_of_min_of_return_the_extreme_and_propagate_nan() {
+    let data = SeriesData::new();
+    let ctx = EvalContext {
+        ts_ns: 0,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let at = |q: &str| {
+        let e = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::ParQl).unwrap();
+        Evaluator::new(&data).eval(&e, ctx).unwrap().series[0].1
+    };
+    assert_eq!(at("max_of(2, 7)"), 7.0);
+    assert_eq!(at("min_of(2, 7)"), 2.0);
+    assert!(
+        at("max_of(2, 0/0)").is_nan(),
+        "NaN operand gives NaN, as Go's math.Max"
+    );
+    assert!(
+        at("min_of(0/0, 2)").is_nan(),
+        "NaN operand gives NaN, as Go's math.Min"
     );
 }
