@@ -459,6 +459,7 @@ impl<'a> Parser<'a> {
                 rhs: Box::new(rhs),
                 matching,
                 return_bool,
+                fill: crate::ast::FillValues::default(),
             });
         }
         Ok(lhs)
@@ -520,6 +521,7 @@ impl<'a> Parser<'a> {
                     rhs: Box::new(inner),
                     matching: None,
                     return_bool: false,
+                    fill: crate::ast::FillValues::default(),
                 }))
             }
             Some(Tok::Add) => {

@@ -166,6 +166,16 @@ pub struct BinaryExpr {
     pub matching: Option<(VectorMatch, MatchCardinality)>,
     /// `bool` modifier: comparisons return 0/1 instead of filtering.
     pub return_bool: bool,
+    /// `fill` / `fill_left` / `fill_right` (PromQL, experimental): value substituted
+    /// for a missing left (`lhs`) or right (`rhs`) side of a vector match.
+    pub fill: FillValues,
+}
+
+/// Fill values for the left and right side of a binary vector match.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FillValues {
+    pub lhs: Option<f64>,
+    pub rhs: Option<f64>,
 }
 
 /// Shared, immutable label set for one series.
