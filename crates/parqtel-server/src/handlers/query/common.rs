@@ -75,6 +75,14 @@ pub struct PrometheusData {
     pub volume_summary: Vec<u64>,
 }
 
+/// Envelope for resultType=scalar: `result` is one `[timestamp, "value"]` pair.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrometheusScalarData {
+    pub result_type: &'static str,
+    pub result: (f64, String),
+}
+
 #[derive(Serialize)]
 pub struct PrometheusResult {
     pub metric: serde_json::Value,
