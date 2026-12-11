@@ -1349,3 +1349,30 @@ fn stepped_subquery_over_selector_matches_upstream() {
         sum("sum_over_time(metric_total[50s:5s])")
     );
 }
+
+/// first_over_time returns the earliest sample in the window; last_over_time the latest.
+#[test]
+fn first_over_time_returns_earliest_sample() {
+    let labels =
+        LabelSet::try_from_iter(vec![("__name__".to_string(), "metric_total".to_string())])
+            .unwrap();
+    let points: Vec<(i64, f64)> = vec![(0, 1.0), (10_000_000_000, 2.0), (20_000_000_000, 5.0)];
+    let mut data = SeriesData::new();
+    data.insert(
+        "metric_total".into(),
+        vec![(crate::ast::shared_labels(labels), points)],
+    );
+    let at = |q: &str| {
+        let expr = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
+        let ctx = EvalContext {
+            ts_ns: 20_000_000_000,
+            range_ns: 0,
+            offset_ns: 0,
+            subquery_step_ns: None,
+        };
+        let v = Evaluator::new(&data).eval(&expr, ctx).unwrap();
+        v.series.first().map(|(_, x)| *x).unwrap_or(f64::NAN)
+    };
+    assert_eq!(at("first_over_time(metric_total[30s])"), 1.0);
+    assert_eq!(at("last_over_time(metric_total[30s])"), 5.0);
+}

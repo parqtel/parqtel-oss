@@ -99,6 +99,7 @@ fn apply_range_fn(
             .fold(f64::NEG_INFINITY, f64::max),
         "sum_over_time" => vals.iter().map(|(_, v)| v).sum(),
         "count_over_time" => vals.len() as f64,
+        "first_over_time" => vals.first().map(|x| x.1).unwrap_or(0.0),
         "last_over_time" => vals.last().map(|x| x.1).unwrap_or(0.0),
         "present_over_time" => 1.0,
         "stddev_over_time" => {
