@@ -460,10 +460,28 @@ impl QueryExecutor {
         let mut results = Vec::new();
         for (_, (mut labels, mut points)) in series_map {
             points.sort_by_key(|(timestamp, _)| *timestamp);
-            labels = labels.merge(&LabelSet::try_from_iter(vec![(
-                "__name__",
-                plan.metric_name.clone(),
-            )])?);
+            // Selectors and label-preserving functions keep the name; value transforms do not.
+            if !matches!(
+                plan.aggregation,
+                Some(
+                    crate::plan::AggregationOp::Rate
+                        | crate::plan::AggregationOp::Irate
+                        | crate::plan::AggregationOp::Increase
+                        | crate::plan::AggregationOp::Delta
+                        | crate::plan::AggregationOp::HistogramQuantile
+                        | crate::plan::AggregationOp::Abs
+                        | crate::plan::AggregationOp::Ceil
+                        | crate::plan::AggregationOp::Floor
+                        | crate::plan::AggregationOp::Round
+                        | crate::plan::AggregationOp::ClampMin
+                        | crate::plan::AggregationOp::ClampMax
+                )
+            ) {
+                labels = labels.merge(&LabelSet::try_from_iter(vec![(
+                    "__name__",
+                    plan.metric_name.clone(),
+                )])?);
+            }
 
             let samples = if let Some(step) = plan.step_ns {
                 if let Some(op) = plan.aggregation {

@@ -297,6 +297,28 @@ async fn test_execute_with_real_data() {
     assert_eq!(res.total_series_count, 2); // h1 and h2
 }
 
+/// Prometheus drops `__name__` from `rate`/`abs` output but a bare selector
+/// (the control) keeps it. The legacy plan path used to add it to every result.
+#[tokio::test]
+async fn test_execute_drops_metric_name_for_functions_only() {
+    use crate::plan::AggregationOp;
+    let (exec, _dir) = setup_with_data().await;
+    for (op, keeps_name) in [
+        (Some(AggregationOp::Rate), false),
+        (Some(AggregationOp::Abs), false),
+        (None, true),
+    ] {
+        let plan =
+            QueryPlan::new("cpu".into(), vec![], 0, 5000, Some(5000), 10, 100, op, None).unwrap();
+        let res = exec.execute(plan).await.unwrap();
+        assert_eq!(res.series.len(), 2, "{op:?}");
+        assert!(res.series.iter().any(|ts| !ts.samples.is_empty()), "{op:?}");
+        for ts in &res.series {
+            assert_eq!(ts.labels.get("__name__").is_some(), keeps_name, "{op:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_execute_with_label_matcher() {
     let (exec, _dir) = setup_with_data().await;
