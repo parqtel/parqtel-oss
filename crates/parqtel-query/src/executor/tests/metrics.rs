@@ -1739,3 +1739,28 @@ async fn instant_range_and_step_are_zero() {
         );
     }
 }
+
+/// Upstream extended_vectors.test:404-407 (`load 10s`, `metric 1+1x10`): a bare `smoothed`
+/// selector at 15s interpolates between the stored samples at 10s (2) and 20s (3) -> 2.5.
+/// Driven through execute_ast so the executor's scan must supply the sample after the instant.
+#[tokio::test]
+async fn bare_smoothed_selector_reads_the_next_sample_from_storage() {
+    let (exec, _dir) = setup_smoothed_metric().await;
+    let expr = crate::parser::parse_expr_in("metric smoothed", crate::lang::QueryLanguage::PromQl)
+        .unwrap();
+    let res = exec
+        .execute_ast(&expr, 15_000_000_000, 15_000_000_001, None)
+        .await
+        .unwrap();
+    let values: Vec<f64> = res
+        .series
+        .iter()
+        .flat_map(|s| s.samples.iter().map(|x| x.value))
+        .collect();
+    assert_eq!(values.len(), 1, "expected one series, got {values:?}");
+    assert!(
+        (values[0] - 2.5).abs() < 1e-9,
+        "smoothed at 15s = {}, want 2.5",
+        values[0]
+    );
+}

@@ -666,7 +666,9 @@ pub(super) fn range_modifier_in(
                 || range_modifier_in(&a.expr, want)
         }
         Expr::Binary(b) => range_modifier_in(&b.lhs, want) || range_modifier_in(&b.rhs, want),
-        Expr::Number(_) | Expr::Str(_) | Expr::Selector(_) => false,
+        // A bare selector's own `anchored` / `smoothed` modifier widens its scan like a range's.
+        Expr::Selector(s) => s.modifier.is_some_and(|m| want.contains(&m)),
+        Expr::Number(_) | Expr::Str(_) => false,
     }
 }
 
