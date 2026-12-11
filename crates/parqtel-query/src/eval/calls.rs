@@ -381,28 +381,37 @@ impl<'a> Evaluator<'a> {
         let replacement = self.eval_string(&call.args[2], ctx)?;
         let src = self.eval_string(&call.args[3], ctx)?;
         let regex = self.eval_string(&call.args[4], ctx)?;
-        let re = regex::Regex::new(&regex)
+        // Anchored over the whole source value (Prometheus: ^(?s:...)$).
+        let re = regex::Regex::new(&format!("^(?s:{regex})$"))
             .map_err(|e| Error::Validation(format!("label_replace regex: {e}")))?;
+        if !valid_label_name(&dst) {
+            return Err(Error::Validation(format!(
+                "invalid destination label name in label_replace(): {dst}"
+            )));
+        }
         let mut out = Vec::with_capacity(v.series.len());
         for (labels, val) in v.series {
             let src_val = labels.get(&src).map(|s| s.to_string()).unwrap_or_default();
             if let Some(caps) = re.captures(&src_val) {
-                let mut rep = replacement.clone();
-                for (i, cap) in caps.iter().enumerate().skip(1) {
-                    if let Some(m) = cap {
-                        rep = rep.replace(&format!("${i}"), m.as_str());
-                    }
-                }
+                // Expand `$1` / `${1}` as Go's ExpandString does.
+                let mut rep = String::new();
+                caps.expand(&replacement, &mut rep);
                 // label_replace genuinely changes the labels, so this is a new
-                // series identity and must get a fresh Arc.
+                // series identity and must get a fresh Arc. An empty value is an absent label.
                 let mut new_labels = (*labels).clone();
-                new_labels = new_labels
-                    .merge(&LabelSet::try_from_iter(vec![(dst.clone(), rep)]).unwrap_or_default());
+                if rep.is_empty() {
+                    new_labels = new_labels.filtered(|k, _| k != dst.as_str());
+                } else {
+                    new_labels = new_labels.merge(
+                        &LabelSet::try_from_iter(vec![(dst.clone(), rep)]).unwrap_or_default(),
+                    );
+                }
                 out.push((crate::ast::shared_labels(new_labels), val));
             } else {
                 out.push((labels, val));
             }
         }
+        reject_same_labelset(&out)?;
         Ok(InstantVector { series: out })
     }
 
@@ -429,6 +438,7 @@ impl<'a> Evaluator<'a> {
             );
             out.push((crate::ast::shared_labels(new_labels), val));
         }
+        reject_same_labelset(&out)?;
         Ok(InstantVector { series: out })
     }
 
@@ -481,4 +491,23 @@ impl<'a> Evaluator<'a> {
         }
         Ok(InstantVector { series: out })
     }
+}
+
+/// A destination label name must be non-empty UTF-8 (Prometheus UTF8Validation).
+fn valid_label_name(name: &str) -> bool {
+    !name.is_empty()
+}
+
+/// Two output series with one labelset at the same step is the error Prometheus raises
+/// for label_replace / label_join results.
+fn reject_same_labelset(out: &[(crate::ast::SharedLabels, f64)]) -> Result<()> {
+    let mut seen = std::collections::HashSet::with_capacity(out.len());
+    for (labels, _) in out {
+        if !seen.insert(labels.fingerprint()) {
+            return Err(Error::Validation(
+                "vector cannot contain metrics with the same labelset".into(),
+            ));
+        }
+    }
+    Ok(())
 }
