@@ -1,6 +1,7 @@
 //! Prometheus endpoints that depend on a scrape or alerting model Parqtel does not have. They answer
-//! with the Prometheus error envelope (`{status, errorType, error}`) and HTTP 501, so a client gets an
-//! explicit "not supported" with the reason instead of a 404.
+//! with the Prometheus error envelope (`{status, errorType: "unavailable", error}`) and HTTP 500, the
+//! status Prometheus uses for `unavailable` (web/api/v1/api.go getDefaultErrorCode). Clients that
+//! switch on the status see the same code Prometheus sends.
 
 use axum::{
     http::StatusCode,
@@ -11,7 +12,7 @@ use serde_json::json;
 
 fn unsupported(reason: &'static str) -> Response {
     (
-        StatusCode::NOT_IMPLEMENTED,
+        StatusCode::INTERNAL_SERVER_ERROR,
         Json(json!({"status": "error", "errorType": "unavailable", "error": reason})),
     )
         .into_response()

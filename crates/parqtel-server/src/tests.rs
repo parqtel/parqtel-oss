@@ -3445,7 +3445,8 @@ async fn scrape_model_endpoints_answer_501_with_a_reason() {
         "/api/v1/status/tsdb",
     ] {
         let (status, body) = range_json(&app, uri).await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{uri}: {body}");
+        // Prometheus maps errorType `unavailable` to HTTP 500 (getDefaultErrorCode, default case).
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{uri}: {body}");
         assert_eq!(body["status"], "error", "{uri}: {body}");
         assert_eq!(body["errorType"], "unavailable", "{uri}: {body}");
         assert!(

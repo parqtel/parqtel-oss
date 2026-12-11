@@ -170,18 +170,9 @@ pub async fn list_label_values(
             }
         },
     };
-    let num = |key: &str| -> Result<Option<f64>, String> {
-        match find(key) {
-            None => Ok(None),
-            Some(v) => v
-                .parse::<f64>()
-                .map(Some)
-                .map_err(|_| format!("invalid {key}: {v}")),
-        }
-    };
-    let (start, end) = match (num("start"), num("end")) {
-        (Ok(s), Ok(e)) => (s, e),
-        (Err(e), _) | (_, Err(e)) => {
+    let (matchers, start_ns, end_ns) = match parse_match_params(&pairs) {
+        Ok(p) => p,
+        Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"status": "error", "errorType": "bad_data", "error": e})),
@@ -190,17 +181,7 @@ pub async fn list_label_values(
         }
     };
     let match_prefix = find("match");
-    // Prometheus `match[]`: values of this label across the series the selectors match. The raw query
-    // holds every repeated match[]; it is read the same way `series` reads it.
-    let matchers: Vec<String> = pairs
-        .iter()
-        .filter(|(k, _)| k == "match[]")
-        .map(|(_, v)| v.clone())
-        .collect();
     if !matchers.is_empty() {
-        let now_ns = (chrono::Utc::now().timestamp() as f64 * 1e9) as i64;
-        let start_ns = start.map(|s| (s * 1e9) as i64).unwrap_or(0);
-        let end_ns = end.map(|e| (e * 1e9) as i64).unwrap_or(now_ns);
         let mut values = std::collections::BTreeSet::new();
         for m in &matchers {
             match matching_series_labels(&state, m, start_ns, end_ns).await {

@@ -46,3 +46,17 @@ This is an enforced list, not an exemption: a case moving in or out of it is a c
 - Bare-selector range lookback: `range_stale_gap` (ParQL returns 35 points where PromQL returns 40).
 
 <!-- default-mode-fail-set: abs_error_range_arg bottomk_error_param_order ceil_error_range_arg floor_error_range_arg quantile_error_vector_phi range_stale_gap scalar_edge_multi_series_nan scalar_happy_single_series scalar_time topk_error_param_order verify_mad_over_time -->
+
+## Scrape- and alert-model API endpoints (unsupported)
+
+Parqtel does not scrape targets or run Prometheus's alert manager, so these pinned Prometheus endpoints
+are not implemented. Each answers HTTP 500 with the Prometheus error envelope
+`{"status":"error","errorType":"unavailable","error":"<reason>"}`, the status Prometheus uses for
+`unavailable` (web/api/v1/api.go getDefaultErrorCode). The reason names the missing model.
+
+- `/api/v1/targets`, `/api/v1/targets/metadata`, `/api/v1/scrape_pools`: no scrape targets.
+- `/api/v1/alertmanagers`: alerts route through Parqtel's own alert engine, not Alertmanager.
+- `/api/v1/status/walreplay`, `/api/v1/status/tsdb`: Parqtel's WAL and Parquet blocks are not the
+  Prometheus TSDB these report on.
+
+Clients that treat `unavailable` as a transient error will retry these; they should not poll them.
