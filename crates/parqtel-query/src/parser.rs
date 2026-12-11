@@ -793,9 +793,11 @@ impl<'a> Parser<'a> {
         Ok(base)
     }
 
-    /// `step` or `range` (case-insensitive) followed by `(`: a query-context duration atom.
+    /// `step`, `range`, `min_of` or `max_of` (case-insensitive) followed by `(`: a duration atom.
     fn is_query_ctx_fn(&mut self, name: &str) -> bool {
-        let named = name.eq_ignore_ascii_case("step") || name.eq_ignore_ascii_case("range");
+        let named = ["step", "range", "min_of", "max_of"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n));
         named && matches!(self.peek_next(), Ok(Some(Tok::LParen)))
     }
 
@@ -924,6 +926,9 @@ impl<'a> Parser<'a> {
         let sign = if self.lang == QueryLanguage::PromQl && self.tok == Some(Tok::Sub) {
             self.advance()?;
             -1
+        } else if self.lang == QueryLanguage::PromQl && self.tok == Some(Tok::Add) {
+            self.advance()?;
+            1
         } else {
             1
         };
