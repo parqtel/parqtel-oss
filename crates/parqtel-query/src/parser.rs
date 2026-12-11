@@ -603,6 +603,12 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 Ok((sign * n * 1e9).round() as i64)
             }
+            // Prometheus accepts a whole-unit duration here and reads it as seconds (`@ 2m` is 120).
+            Some(Tok::Ident(s)) => {
+                self.advance()?;
+                let ns = crate::matcher::parse_duration_str(&s)?;
+                Ok(sign as i64 * ns)
+            }
             other => Err(Error::Validation(format!(
                 "expected a timestamp in seconds after @, found {other:?}"
             ))),

@@ -24,6 +24,7 @@ fn apply_range_fn(
     _call: &CallExpr,
     ctx: EvalContext,
     lookback_ns: i64,
+    phi: Option<f64>,
 ) -> Result<Option<f64>> {
     if vals.is_empty() {
         return Ok(None);
@@ -70,9 +71,9 @@ fn apply_range_fn(
         }
         "quantile_over_time" => {
             // φ is the FIRST arg, range second: quantile_over_time(φ, x[5m]).
-            let q = match _call.args.first() {
-                Some(crate::ast::Expr::Number(n)) => *n,
-                _ => return Ok(None),
+            // φ is evaluated per step by the caller, so it may be any scalar expression.
+            let Some(q) = phi else {
+                return Ok(None);
             };
             if !(0.0..=1.0).contains(&q) {
                 return Ok(None);
@@ -520,7 +521,11 @@ impl<'a> Evaluator<'a> {
         let mut out = Vec::with_capacity(windows.len());
         for (labels, samples) in windows {
             let vals: Vec<(i64, f64)> = samples.iter().map(|s| (s.timestamp_ns, s.value)).collect();
-            let val = apply_range_fn(name, &vals, call, ctx, self.lookback_ns)?;
+            let phi = match (name, call.args.first()) {
+                ("quantile_over_time", Some(arg)) => Some(self.eval_scalar(arg, ctx)?),
+                _ => None,
+            };
+            let val = apply_range_fn(name, &vals, call, ctx, self.lookback_ns, phi)?;
             if let Some(v) = val {
                 out.push((labels, v));
             }
