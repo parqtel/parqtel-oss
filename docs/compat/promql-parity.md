@@ -17,8 +17,8 @@ Catalog verdicts (`compat/research/semantics-catalog.md`) are evaluator-level re
 | status | P0 | P1 | P2 | total |
 |---|---|---|---|---|
 | OK | 3 | 8 | 0 | 11 |
-| PARTIAL | 25 | 54 | 4 | 83 |
-| MISSING | 0 | 9 | 16 | 25 |
+| PARTIAL | 25 | 55 | 4 | 84 |
+| MISSING | 0 | 8 | 16 | 24 |
 | EXT | 0 | 0 | 6 | 6 |
 | VERIFY | 0 | 18 | 1 | 19 |
 | UNAUDITED | 0 | 0 | 0 | 0 |
@@ -32,7 +32,7 @@ Catalog verdicts (`compat/research/semantics-catalog.md`) are evaluator-level re
 | binary_op | 18 | 2 | 10 | 3 | 0 | 3 | 0 |
 | extension | 7 | 0 | 0 | 0 | 6 | 1 | 0 |
 | function | 91 | 6 | 59 | 15 | 0 | 11 | 0 |
-| modifier | 14 | 1 | 6 | 5 | 0 | 2 | 0 |
+| modifier | 14 | 1 | 7 | 4 | 0 | 2 | 0 |
 
 ## Top gaps (ranked)
 
@@ -195,7 +195,7 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `kw.ignoring` | modifier | stable | PARTIAL | P1 | W2 | 0 | 0/1 | Arithmetic matching ignores the listed labels. Set operators ignore ignoring() (VM12). Same missing cardinality validation as on. |
 | `kw.offset` | modifier | stable | PARTIAL | P0 | W2 | 2 | 1/0 | offset 0 is correct (NM2). Nonzero offset on an instant selector wraps it in RangeExpr, and top-level Range errors in eval_range_top (sel... |
 | `kw.on` | modifier | stable | PARTIAL | P1 | W2 | 0 | 3/10 | Matching and label projection for one-to-one work (VM7, VM8). Many-to-one without group_left is not rejected: `a * on(k) b` emits both ma... |
-| `kw.smoothed` | modifier | stable | MISSING | P1 | W5 | 0 | 0/0 | Not handled in parse_postfix_chain or the selector path. Prometheus lexes it as a keyword (lex.go:132). Experimental, not in the catalog ... |
+| `kw.smoothed` | modifier | stable | PARTIAL | P1 | W5 | 0 | 0/0 | Implemented in the parser and both evaluators. Not verified: no differential query uses it, and the upstream smoothed value statements ar... |
 | `kw.without` | modifier | stable | VERIFY | P1 | W2 | 1 | 0/1 | Same caveat as by. Grouping projection drops __name__ (aggregation.rs:59). DS3 disagrees because of duplicate-series handling in the foll... |
 | `mod.at` | modifier | stable | PARTIAL | P0 | W2 | 2 | 0/1 | @ <t>, @ start() and @ end() parse and evaluate. Still failing: scalar(arg) inside a range function pinned to @ (at_modifier:224-239, 283... |
 | `op.add` | binary_op | stable | VERIFY | P1 | W2 | 1 | 5/2 | Precedence 4, left-associative. Vector-scalar and one-to-one vector cases agree in the catalog. |

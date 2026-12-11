@@ -4,9 +4,9 @@ schema: compat/promql-parity.yaml, row schema from brief Appendix B.2
 counts:
   status:
     EXT: 6
-    MISSING: 25
+    MISSING: 24
     OK: 11
-    PARTIAL: 83
+    PARTIAL: 84
     VERIFY: 19
   priority:
     P0: 28
@@ -3332,18 +3332,22 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: MISSING
+    status: PARTIAL
     status_source: aggregation.json
     status_reason: null
     evidence:
-    - crates/parqtel-query/src/parser.rs:522-556
+    - crates/parqtel-query/src/parser.rs:1013 (parses `smoothed`, RangeModifier::Smoothed)
+    - crates/parqtel-query/src/eval/selectors.rs:89-91 (selector interpolates between samples)
+    - crates/parqtel-query/src/eval/range_fn.rs:218 (range function reads smoothed)
+    - 'tests/compat upstream extended_vectors.test: smoothed value statements are skipped (native-histogram loads); its error-message
+      statements are skipped (messages not compared)'
   tests: []
   catalog_cases:
     agrees: []
     disagrees: []
     untested: []
-  delta: Not handled in parse_postfix_chain or the selector path. Prometheus lexes it as a keyword (lex.go:132). Experimental,
-    not in the catalog (O5).
+  delta: 'Implemented in the parser and both evaluators. Not verified: no differential query uses it, and the upstream smoothed
+    value statements are skipped by the runner. Experimental, not in the catalog (O5).'
   priority: P1
   priority_source: policy
   workstream: W5

@@ -342,12 +342,15 @@
     "note": "@ <t>, @ start() and @ end() parse and evaluate. Still failing: scalar(arg) inside a range function pinned to @ (at_modifier:224-239, 283) and timestamp(metric @ t) over a fixed time (at_modifier:307-335)."
   },
   "kw.smoothed": {
-    "status": "MISSING",
+    "status": "PARTIAL",
     "evidence": [
-      "crates/parqtel-query/src/parser.rs:522-556"
+      "crates/parqtel-query/src/parser.rs:1013 (parses `smoothed`, RangeModifier::Smoothed)",
+      "crates/parqtel-query/src/eval/selectors.rs:89-91 (selector interpolates between samples)",
+      "crates/parqtel-query/src/eval/range_fn.rs:218 (range function reads smoothed)",
+      "tests/compat upstream extended_vectors.test: smoothed value statements are skipped (native-histogram loads); its error-message statements are skipped (messages not compared)"
     ],
     "catalog_cases": [],
-    "note": "Not handled in parse_postfix_chain or the selector path. Prometheus lexes it as a keyword (lex.go:132). Experimental, not in the catalog (O5)."
+    "note": "Implemented in the parser and both evaluators. Not verified: no differential query uses it, and the upstream smoothed value statements are skipped by the runner. Experimental, not in the catalog (O5)."
   },
   "kw.anchored": {
     "status": "MISSING",
