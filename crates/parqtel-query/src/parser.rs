@@ -539,12 +539,14 @@ impl<'a> Parser<'a> {
                     self.advance()?;
                     let (range_ns, step_ns) = self.parse_bracket()?;
                     let offset_ns = self.parse_offset()?;
+                    let modifier = self.parse_range_modifier()?;
                     e = Expr::Range(RangeExpr {
                         expr: Box::new(e),
                         range_ns,
                         step_ns,
                         offset_ns,
                         at_ns: None,
+                        modifier,
                     });
                 }
                 Some(Tok::Ident(k)) if k == "offset" => {
@@ -558,6 +560,7 @@ impl<'a> Parser<'a> {
                         step_ns: None,
                         offset_ns,
                         at_ns: None,
+                        modifier: None,
                     });
                 }
                 Some(Tok::At) => {
@@ -679,6 +682,26 @@ impl<'a> Parser<'a> {
 
     fn parse_offset(&mut self) -> Result<i64> {
         Ok(self.parse_offset_opt()?.unwrap_or(0))
+    }
+
+    /// `anchored` / `smoothed` after a range, PromQL only. ParQL does not accept them.
+    fn parse_range_modifier(&mut self) -> Result<Option<RangeModifier>> {
+        let m = match self.tok.clone() {
+            Some(Tok::Ident(k)) if k == "anchored" => RangeModifier::Anchored,
+            Some(Tok::Ident(k)) if k == "smoothed" => RangeModifier::Smoothed,
+            _ => return Ok(None),
+        };
+        if self.lang != QueryLanguage::PromQl {
+            return Err(Error::Validation(format!(
+                "range modifier {k} is a PromQL experimental feature; use lang=promql",
+                k = match m {
+                    RangeModifier::Anchored => "anchored",
+                    RangeModifier::Smoothed => "smoothed",
+                }
+            )));
+        }
+        self.advance()?;
+        Ok(Some(m))
     }
 
     /// `offset <duration>` if present. PromQL also takes a leading `-`; ParQL

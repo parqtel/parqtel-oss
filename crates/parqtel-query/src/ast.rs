@@ -85,6 +85,13 @@ pub struct AggregationExpr {
     pub expr: Box<Expr>,
 }
 
+/// Experimental range modifier (`[d] anchored` / `[d] smoothed`), PromQL only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeModifier {
+    Anchored,
+    Smoothed,
+}
+
 /// Range selector / subquery.
 #[derive(Debug, Clone)]
 pub struct RangeExpr {
@@ -97,6 +104,8 @@ pub struct RangeExpr {
     pub offset_ns: i64,
     /// `@ <t>`: evaluate at this fixed time (ns) instead of the step time.
     pub at_ns: Option<i64>,
+    /// Experimental window modifier after the range; `None` is the default extrapolated window.
+    pub modifier: Option<RangeModifier>,
 }
 
 /// Binary operator.

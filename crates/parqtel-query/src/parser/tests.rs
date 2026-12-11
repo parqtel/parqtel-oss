@@ -755,3 +755,25 @@ fn promql_aggregation_keywords_are_case_insensitive() {
         assert!(parse_expr_in(q, QueryLanguage::PromQl).is_ok(), "{q}");
     }
 }
+
+/// Experimental range modifiers parse under PromQL and are rejected by ParQL.
+#[test]
+fn range_modifiers_are_promql_only() {
+    for (q, want) in [
+        ("increase(metric[1m] anchored)", RangeModifier::Anchored),
+        ("increase(metric[1m] smoothed)", RangeModifier::Smoothed),
+    ] {
+        let e = parse_expr_in(q, QueryLanguage::PromQl).unwrap();
+        let Expr::Call(c) = e else {
+            panic!("not a call: {q}")
+        };
+        let Expr::Range(r) = &c.args[0] else {
+            panic!("not a range: {q}")
+        };
+        assert_eq!(r.modifier, Some(want), "{q}");
+        assert!(
+            parse_expr_in(q, QueryLanguage::ParQl).is_err(),
+            "parql accepted {q}"
+        );
+    }
+}
