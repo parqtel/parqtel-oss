@@ -514,11 +514,26 @@ impl QueryExecutor {
                         .collect()
                 }
             } else {
+                // Instant plans carry no step, so point-wise transforms apply per sample.
+                use crate::plan::AggregationOp::{Abs, Ceil, ClampMax, ClampMin, Floor, Round};
+                let op = plan
+                    .aggregation
+                    .filter(|op| matches!(op, Abs | Ceil | Floor | Round | ClampMin | ClampMax));
                 points
                     .into_iter()
                     .map(|(t, v)| Sample {
                         timestamp_ns: t,
-                        value: v_to_f64(&v),
+                        value: match op {
+                            Some(op) => crate::aggregation::aggregate(
+                                op,
+                                &[(t, v)],
+                                None,
+                                plan.scalar_param,
+                                plan.clamp,
+                            )
+                            .unwrap_or(f64::NAN),
+                            None => v_to_f64(&v),
+                        },
                     })
                     .collect()
             };
