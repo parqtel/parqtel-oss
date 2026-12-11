@@ -966,9 +966,10 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 (n as i64) * 1_000_000_000
             }
-            // A parenthesised duration expression: `offset (20*(…) + 8000ms)`.
+            // A parenthesised duration: `offset (20*(…) + 8000ms)`. Only the group binds;
+            // a following `+8000` is a vector-level operator, not part of the offset.
             Some(Tok::LParen) if self.lang == QueryLanguage::PromQl => {
-                self.parse_duration_expr()?
+                secs_to_ns(self.dur_atom()?)?
             }
             other => {
                 return Err(Error::Validation(format!(
