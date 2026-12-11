@@ -435,6 +435,13 @@ fn retained_name(expr: &crate::ast::Expr) -> Option<&str> {
         Expr::Aggregation(a) if matches!(a.op, AggregationOp::TopK | AggregationOp::BottomK) => {
             retained_name(&a.expr)
         }
+        // `first_over_time` / `last_over_time` keep the name of the range they read.
+        Expr::Call(c) if matches!(c.name.as_str(), "first_over_time" | "last_over_time") => {
+            c.args.iter().find_map(|a| match a {
+                Expr::Range(r) => retained_name(&r.expr),
+                _ => None,
+            })
+        }
         _ => None,
     }
 }
