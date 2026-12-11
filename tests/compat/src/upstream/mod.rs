@@ -23,7 +23,6 @@ pub const SELECTED: &[(&str, usize)] = &[("selectors.test", 7), ("selectors.test
 
 /// Known deviations keyed `file:line`, each with its rationale. An entry that starts passing fails the run.
 const KNOWN: &[(&str, &str)] = &[
-    ("selectors.test:7", "rate() retains __name__ in Parqtel, unlike Prometheus"),
     ("operators.test:997", "range query returns no series for two finite samples at the evaluation boundaries"),
     ("operators.test:1006", "unary negation of two overlapping series does not report duplicate output labelsets"),
 ];
