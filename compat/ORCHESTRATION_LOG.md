@@ -26,6 +26,10 @@
 - Implementation proceeds with the brief's recommended defaults: one in-repo parser and registry-driven xtask, ParQL default with PromQL strict mode, typed evaluator values, Prometheus API under `/prometheus/api/v1/`, and a temporary global legacy-numeric switch. These are not maintainer-approved: G2 human review of parser choice, mode default, prefix, migration window and behavior change remains open.
 - `rate(x[300])` is valid Prometheus v3.16.0 syntax, not a ParQL extension. ADR-0002/0003 were corrected after review.
 
+## Phase 4 implementation in progress
+- W1's 95-row function registry, generator, parser modes, and default-ParQL golden tests are integrated. `promql` mode now accepts numeric ranges such as `[300]`; the registry supplies rollup classification to the evaluator and scan planner. `cargo test -p parqtel-query` passes 249 tests, standalone compat crate passes 14 tests, generator `--check`, rustfmt and scoped clippy pass. The HTTP differential remains 66 PASS, 53 FAIL, 11 SKIP after W1; the five selected upstream cases remain 2 PASS, 3 known FAIL.
+- Strict mode remains incomplete: `@` modifiers, argument types, Prometheus-exact error positions, and `lint`/`translate` are not implemented. Registry `owner` does not route evaluator dispatch. HTTP language selection and metric-name semantics are separate workstreams; do not describe either as integrated until verified.
+
 ## Worktree and commit discipline
 - G0–G2 research, W7 harness and the arity fix were initially written in a shared checkout with disjoint file ownership, contrary to the brief's one-agent/one-worktree rule. Verified changes were committed in five selective commits before W1 edited shared parser files; unrelated `.omp/` and `package-lock.json` were excluded.
-- W1 now owns branch `compat/w1` in `../wt/w1`; W7 upstream test adaptation owns `compat/w7-upstream` in `../wt/w7-upstream`. Subsequent build workstreams use separate worktrees and integration in dependency order. Shared checkout still has only the unverified upstream draft and unrelated user files.
+- W1 registry, the W7 upstream adapter, 130-case differential corpus, and strict numeric-range support are integrated through isolated branches. W2 metric-name semantics and W6 HTTP language selection continue in separate worktrees. Unrelated user-owned `.omp/` and `package-lock.json` remain untouched.
