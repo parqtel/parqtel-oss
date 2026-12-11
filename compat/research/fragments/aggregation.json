@@ -330,14 +330,16 @@
     "note": "offset 0 is correct (NM2). Nonzero offset on an instant selector wraps it in RangeExpr, and top-level Range errors in eval_range_top (selectors.rs:155-164). Offset inside [range] is stored in RangeExpr.offset_ns, which no evaluator reads (only ctx.offset_ns is read, selectors.rs:46,77), so it is silently dropped. [INFERENCE] from source; no catalog case with nonzero offset."
   },
   "mod.at": {
-    "status": "MISSING",
+    "status": "PARTIAL",
     "evidence": [
-      "crates/parqtel-query/src/parser.rs:549-553"
+      "crates/parqtel-query/src/parser.rs (parse_at_time, AtTime::Fixed/Start/End)",
+      "crates/parqtel-query/src/eval/mod.rs (resolve_at)",
+      "tests/compat upstream at_modifier.test: 16 PASS, 17 FAIL in the strict run of 58a1c2b"
     ],
     "catalog_cases": [
       "NM3"
     ],
-    "note": "Explicitly rejected with 'not supported yet'. NM3 disagrees."
+    "note": "@ <t>, @ start() and @ end() parse and evaluate. Still failing: scalar(arg) inside a range function pinned to @ (at_modifier:224-239, 283) and timestamp(metric @ t) over a fixed time (at_modifier:307-335)."
   },
   "kw.smoothed": {
     "status": "MISSING",

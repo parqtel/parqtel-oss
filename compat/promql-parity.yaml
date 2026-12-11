@@ -4,9 +4,10 @@ schema: compat/promql-parity.yaml, row schema from brief Appendix B.2
 counts:
   status:
     EXT: 6
-    MISSING: 26
-    PARTIAL: 82
-    VERIFY: 30
+    MISSING: 25
+    OK: 11
+    PARTIAL: 83
+    VERIFY: 19
   priority:
     P0: 28
     P1: 89
@@ -27,13 +28,14 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: aggregation.json
-    status_reason: aggregation.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/parser.rs:917
     - crates/parqtel-query/src/eval/aggregation.rs:148
-  tests: []
+  tests:
+  - avg_by_rack
   catalog_cases:
     agrees: []
     disagrees: []
@@ -56,7 +58,9 @@ rows:
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/aggregation.rs:196-213
-  tests: []
+  tests:
+  - bottomk_edge_k_zero
+  - bottomk_happy_two
   catalog_cases:
     agrees: []
     disagrees: []
@@ -73,13 +77,14 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: aggregation.json
-    status_reason: aggregation.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/parser.rs:920
     - crates/parqtel-query/src/eval/aggregation.rs:166
-  tests: []
+  tests:
+  - count_by_rack
   catalog_cases:
     agrees:
     - EV10
@@ -249,7 +254,10 @@ rows:
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/aggregation.rs:214-227
-  tests: []
+  tests:
+  - quantile_agg
+  - quantile_edge_phi_above_one
+  - quantile_happy_grouped
   catalog_cases:
     agrees: []
     disagrees: []
@@ -322,7 +330,16 @@ rows:
     evidence:
     - crates/parqtel-query/src/parser.rs:916
     - crates/parqtel-query/src/eval/aggregation.rs:147
-  tests: []
+  tests:
+  - histogram_quantile_edge_phi_zero
+  - histogram_quantile_gt1
+  - histogram_quantile_p50_inst
+  - histogram_quantile_p90
+  - range_histogram_quantile
+  - range_sum_by
+  - sum_by_job
+  - sum_by_job_code
+  - sum_without
   catalog_cases:
     agrees:
     - EV5
@@ -352,7 +369,10 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/aggregation.rs:196-213
     - crates/parqtel-query/src/parser.rs:898-912
-  tests: []
+  tests:
+  - topk
+  - topk_edge_k_zero
+  - topk_happy_grouped
   catalog_cases:
     agrees: []
     disagrees:
@@ -525,15 +545,17 @@ rows:
     feature_flag: null
     signature: abs(Vector) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: math.json
-    status_reason: math.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/calls.rs:59-64
     - crates/parqtel-query/src/eval/functions.rs:7
     - crates/parqtel-query/src/eval/functions.rs:44-60
     - /tmp/prom/promql/functions.go:2119-2121
-  tests: []
+  tests:
+  - abs_edge_negative_scale
+  - abs_happy_offset
   catalog_cases:
     agrees:
     - NM9
@@ -559,7 +581,11 @@ rows:
     - crates/parqtel-query/src/eval/calls.rs:297-321 eval_absent emits 1 with equality matchers when the arg is empty
     - calls.rs:306 duplicate equality matchers merge, later value overwrites
     - promql/functions.go:2075 funcAbsent, :3207 createLabelsForAbsentFunction
-  tests: []
+  tests:
+  - absent_gap
+  - absent_missing
+  - absent_present
+  - range_absent
   catalog_cases:
     agrees:
     - EV1
@@ -690,7 +716,8 @@ rows:
     - crates/parqtel-query/src/eval/functions.rs:25
     - /tmp/prom/promql/functions.go:2214-2216
     - crates/parqtel-query/src/eval/tests.rs:80
-  tests: []
+  tests:
+  - verify_asinh
   catalog_cases:
     agrees: []
     disagrees:
@@ -717,7 +744,8 @@ rows:
     - crates/parqtel-query/src/eval/functions.rs:21
     - /tmp/prom/promql/functions.go:2194-2196
     - crates/parqtel-query/src/eval/tests.rs:76
-  tests: []
+  tests:
+  - verify_atan
   catalog_cases:
     agrees: []
     disagrees:
@@ -788,14 +816,16 @@ rows:
     feature_flag: null
     signature: ceil(Vector) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: math.json
-    status_reason: math.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/calls.rs:59-64
     - crates/parqtel-query/src/eval/functions.rs:8
     - /tmp/prom/promql/functions.go:2124-2126
-  tests: []
+  tests:
+  - ceil_edge_negative
+  - ceil_happy_fraction
   catalog_cases:
     agrees:
     - NM10
@@ -845,7 +875,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/calls.rs:88-93
     - /tmp/prom/promql/functions.go:1320-1339
-  tests: []
+  tests:
+  - clamp_edge_min_above_max
+  - clamp_happy_window
   catalog_cases:
     agrees:
     - NM11
@@ -872,7 +904,9 @@ rows:
     - crates/parqtel-query/src/eval/calls.rs:94-104
     - /tmp/prom/promql/functions.go:1349-1354
     - /tmp/prom/promql/functions.go:1320-1339
-  tests: []
+  tests:
+  - clamp_max_edge_below_all
+  - clamp_max_happy_ceiling
   catalog_cases:
     agrees: []
     disagrees: []
@@ -897,7 +931,9 @@ rows:
     - crates/parqtel-query/src/eval/calls.rs:94-104
     - /tmp/prom/promql/functions.go:1357-1360
     - /tmp/prom/promql/functions.go:1320-1339
-  tests: []
+  tests:
+  - clamp_min_edge_above_all
+  - clamp_min_happy_floor
   catalog_cases:
     agrees: []
     disagrees: []
@@ -921,7 +957,8 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/functions.rs:17
     - /tmp/prom/promql/functions.go:2174-2176
-  tests: []
+  tests:
+  - verify_cos
   catalog_cases:
     agrees: []
     disagrees:
@@ -948,7 +985,8 @@ rows:
     - crates/parqtel-query/src/eval/functions.rs:23
     - /tmp/prom/promql/functions.go:2204-2206
     - crates/parqtel-query/src/eval/tests.rs:78
-  tests: []
+  tests:
+  - verify_cosh
   catalog_cases:
     agrees: []
     disagrees:
@@ -1001,7 +1039,8 @@ rows:
     - crates/parqtel-query/src/eval/calls.rs:136-149 no-arg uses ctx.ts_ns, vector arg maps values
     - crates/parqtel-query/src/eval/functions.rs:106-118 date_component
     - promql/functions.go:2932-2955 dateWrapper, :2967 funcDayOfMonth
-  tests: []
+  tests:
+  - verify_day_of_month
   catalog_cases:
     agrees:
     - VF_day_of_month
@@ -1025,7 +1064,8 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/functions.rs:112 num_days_from_sunday
     - promql/functions.go:2974 funcDayOfWeek
-  tests: []
+  tests:
+  - verify_day_of_week
   catalog_cases:
     agrees:
     - VF_day_of_week
@@ -1049,7 +1089,8 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/functions.rs:114 dt.ordinal()
     - promql/functions.go:2981 funcDayOfYear
-  tests: []
+  tests:
+  - verify_day_of_year
   catalog_cases:
     agrees:
     - VF_day_of_year
@@ -1074,7 +1115,8 @@ rows:
     - crates/parqtel-query/src/eval/functions.rs:115 days_in_month
     - crates/parqtel-query/src/eval/functions.rs:118-130 days_in_month helper
     - promql/functions.go:2960 funcDaysInMonth
-  tests: []
+  tests:
+  - verify_days_in_month
   catalog_cases:
     agrees:
     - VF_days_in_month
@@ -1099,7 +1141,8 @@ rows:
     - crates/parqtel-query/src/eval/functions.rs:29
     - /tmp/prom/promql/functions.go:2236-2240
     - crates/parqtel-query/src/eval/tests.rs:86-87
-  tests: []
+  tests:
+  - verify_deg
   catalog_cases:
     agrees: []
     disagrees:
@@ -1125,7 +1168,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:54-59 last minus first, no extrapolation
     - crates/parqtel-query/src/eval/range_fn.rs:198-199 NaN dropped
-  tests: []
+  tests:
+  - delta_edge_single_sample
+  - delta_happy
   catalog_cases:
     agrees: []
     disagrees:
@@ -1236,7 +1281,10 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/functions.rs:11
     - /tmp/prom/promql/functions.go:2134-2136
-  tests: []
+  tests:
+  - exp_edge_underflow
+  - exp_happy_scaled
+  - verify_exp
   catalog_cases:
     agrees: []
     disagrees:
@@ -1286,7 +1334,10 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/functions.rs:9
     - /tmp/prom/promql/functions.go:2129-2131
-  tests: []
+  tests:
+  - floor_edge_negative
+  - floor_happy_fraction
+  - verify_floor
   catalog_cases:
     agrees: []
     disagrees:
@@ -1418,7 +1469,14 @@ rows:
     - /tmp/prom promql/quantile.go:105-168 BucketQuantile (bucketStart defaults 0; q<0 -> -Inf, q>1 -> +Inf; ensureMonotonic;
       coalesce), :230-330 HistogramQuantile
     - /tmp/prom promql/functions.go:2535-2580
-  tests: []
+  tests:
+  - histogram_quantile_edge_phi_zero
+  - histogram_quantile_gt1
+  - histogram_quantile_happy_instance
+  - histogram_quantile_p50_inst
+  - histogram_quantile_p90
+  - histogram_quantile_p99
+  - range_histogram_quantile
   catalog_cases:
     agrees:
     - AN4
@@ -1565,7 +1623,8 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/functions.rs:111 dt.hour()
     - promql/functions.go:2988 funcHour
-  tests: []
+  tests:
+  - verify_hour
   catalog_cases:
     agrees:
     - VF_hour
@@ -1616,7 +1675,10 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:48-53 windowed_rate_val * span
     - crates/parqtel-query/src/eval/range_fn.rs:209-211 window_ns passed as 0.0, so no extrapolation
-  tests: []
+  tests:
+  - increase_edge_single_sample
+  - increase_happy
+  - increase_reset
   catalog_cases:
     agrees:
     - AN3
@@ -1696,7 +1758,8 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:32-47 last two samples, reset substitutes lv
     - compat/research/semantics-catalog.md LG2/LG7
-  tests: []
+  tests:
+  - irate
   catalog_cases:
     agrees:
     - IR1
@@ -1726,7 +1789,8 @@ rows:
     - crates/parqtel-query/src/eval/calls.rs:355-378 join with separator
     - calls.rs:372 merge keeps empty value
     - promql/functions.go:2890 evalLabelJoin
-  tests: []
+  tests:
+  - label_join
   catalog_cases:
     agrees: []
     disagrees:
@@ -1758,7 +1822,10 @@ rows:
     - calls.rs:336-341 only $N is replaced, ${N} is not expanded
     - calls.rs:346 merge keeps empty-valued labels
     - promql/functions.go:2849 anchors with ^(?s:...)$, :2865 ExpandString
-  tests: []
+  tests:
+  - label_replace
+  - label_replace_nomatch
+  - range_label_replace
   catalog_cases:
     agrees:
     - LR8
@@ -1822,7 +1889,9 @@ rows:
     - crates/parqtel-query/src/eval/functions.rs:51-57
     - /tmp/prom/promql/functions.go:2154-2156
     - /tmp/prom/promql/functions.go:2102-2116
-  tests: []
+  tests:
+  - ln_edge_signed
+  - ln_happy_temperature
   catalog_cases:
     agrees: []
     disagrees: []
@@ -1871,7 +1940,9 @@ rows:
     - crates/parqtel-query/src/eval/functions.rs:13
     - crates/parqtel-query/src/eval/functions.rs:51-57
     - /tmp/prom/promql/functions.go:2159-2161
-  tests: []
+  tests:
+  - log2_edge_signed
+  - log2_happy_temperature
   catalog_cases:
     agrees: []
     disagrees: []
@@ -1995,7 +2066,8 @@ rows:
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:99 fold(INFINITY, f64::min)
-  tests: []
+  tests:
+  - verify_min_over_time
   catalog_cases:
     agrees: []
     disagrees:
@@ -2022,7 +2094,8 @@ rows:
     - crates/parqtel-query/src/eval/functions.rs:110 dt.minute()
     - crates/parqtel-query/src/eval/calls.rs:136-149
     - promql/functions.go:2995 funcMinute
-  tests: []
+  tests:
+  - verify_minute
   catalog_cases:
     agrees:
     - VF_minute
@@ -2046,7 +2119,8 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/functions.rs:116 dt.month()
     - promql/functions.go:3002 funcMonth
-  tests: []
+  tests:
+  - verify_month
   catalog_cases:
     agrees:
     - VF_month
@@ -2070,7 +2144,8 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/calls.rs:65-69 returns std::f64::consts::PI
     - promql/functions.go:2243-2245 funcPi returns math.Pi
-  tests: []
+  tests:
+  - verify_pi
   catalog_cases:
     agrees: []
     disagrees:
@@ -2124,7 +2199,8 @@ rows:
     - crates/parqtel-query/src/eval/range_fn.rs:107 returns 1.0
     - crates/parqtel-query/src/eval/range_fn.rs:311 rollup arm
     - crates/parqtel-query/src/eval/tests.rs:264 unit assertion
-  tests: []
+  tests:
+  - verify_present_over_time
   catalog_cases:
     agrees:
     - VF_present_over_time
@@ -2174,7 +2250,8 @@ rows:
     - crates/parqtel-query/src/eval/functions.rs:30
     - /tmp/prom/promql/functions.go:2229-2233
     - crates/parqtel-query/src/eval/tests.rs:86-87
-  tests: []
+  tests:
+  - verify_rad
   catalog_cases:
     agrees: []
     disagrees:
@@ -2227,7 +2304,22 @@ rows:
     - crates/parqtel-query/src/eval/range_fn.rs:209-211 windowed_rate_val passes window_ns 0.0
     - crates/parqtel-query/src/eval/range_fn.rs:229-248 rate_over_samples extrapolation branch at :242 never runs
     - crates/parqtel-query/src/eval/range_fn.rs:312-317 rollup rate has the same gap
-  tests: []
+  tests:
+  - histogram_quantile_edge_phi_zero
+  - histogram_quantile_gt1
+  - histogram_quantile_happy_instance
+  - histogram_quantile_p50_inst
+  - histogram_quantile_p90
+  - histogram_quantile_p99
+  - range_histogram_quantile
+  - range_rate
+  - range_sum_by
+  - rate
+  - rate_edge_gap_empty
+  - rate_happy_worker
+  - rate_reset
+  - sum_by_job
+  - sum_by_job_code
   catalog_cases:
     agrees:
     - NM6
@@ -2255,13 +2347,14 @@ rows:
     feature_flag: null
     signature: resets(Matrix) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: range.json
-    status_reason: range.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:128-136 counts w[1]<w[0]
     - crates/parqtel-query/src/eval/range_fn.rs:131 strict decrease, NaN compares false
-  tests: []
+  tests:
+  - resets
   catalog_cases:
     agrees:
     - CR2
@@ -2305,13 +2398,15 @@ rows:
     feature_flag: null
     signature: scalar(Vector) -> Scalar
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: label_time.json
-    status_reason: label_time.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/calls.rs:107-121 one series returns its value, otherwise NaN
     - promql/functions.go:1379 funcScalar
-  tests: []
+  tests:
+  - scalar_edge_multi_series_nan
+  - scalar_happy_single_series
   catalog_cases:
     agrees:
     - EV14
@@ -2361,7 +2456,8 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/functions.rs:16
     - /tmp/prom/promql/functions.go:2169-2171
-  tests: []
+  tests:
+  - verify_sin
   catalog_cases:
     agrees: []
     disagrees:
@@ -2388,7 +2484,8 @@ rows:
     - crates/parqtel-query/src/eval/functions.rs:22
     - /tmp/prom/promql/functions.go:2199-2201
     - crates/parqtel-query/src/eval/tests.rs:77
-  tests: []
+  tests:
+  - verify_sinh
   catalog_cases:
     agrees: []
     disagrees:
@@ -2415,7 +2512,8 @@ rows:
     - crates/parqtel-query/src/eval/calls.rs:163-172 sort_by with partial_cmp, NaN compares as Equal
     - crates/parqtel-query/src/eval/calls.rs:317-318 AST path strips __name__ (executor/series.rs:381)
     - promql/functions.go:1251 funcSort
-  tests: []
+  tests:
+  - sort
   catalog_cases:
     agrees: []
     disagrees:
@@ -2491,7 +2589,8 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/calls.rs:163-172 shared sort branch
     - promql/functions.go:1260 funcSortDesc
-  tests: []
+  tests:
+  - sort_desc
   catalog_cases:
     agrees: []
     disagrees: []
@@ -2586,7 +2685,8 @@ rows:
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:108-113 population stddev
-  tests: []
+  tests:
+  - verify_stddev_over_time
   catalog_cases:
     agrees: []
     disagrees:
@@ -2610,7 +2710,8 @@ rows:
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:114-118 population variance
-  tests: []
+  tests:
+  - verify_stdvar_over_time
   catalog_cases:
     agrees: []
     disagrees:
@@ -2685,7 +2786,8 @@ rows:
     - crates/parqtel-query/src/eval/functions.rs:18
     - /tmp/prom/promql/functions.go:2179-2181
     - crates/parqtel-query/src/eval/tests.rs:69
-  tests: []
+  tests:
+  - verify_tan
   catalog_cases:
     agrees: []
     disagrees:
@@ -2712,7 +2814,8 @@ rows:
     - crates/parqtel-query/src/eval/functions.rs:24
     - /tmp/prom/promql/functions.go:2209-2211
     - crates/parqtel-query/src/eval/tests.rs:79
-  tests: []
+  tests:
+  - verify_tanh
   catalog_cases:
     agrees: []
     disagrees:
@@ -2732,13 +2835,14 @@ rows:
     feature_flag: null
     signature: time() -> Scalar
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: label_time.json
-    status_reason: label_time.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/calls.rs:128-133 time() returns ctx.ts_ns/1e9
     - promql/functions.go:63-67 funcTime returns enh.Ts/1000
-  tests: []
+  tests:
+  - scalar_time
   catalog_cases:
     agrees:
     - SA5
@@ -2764,7 +2868,9 @@ rows:
     - crates/parqtel-query/src/eval/calls.rs:150-161 returns the evaluation time for every series
     - calls.rs:152-159 comment confirms the eval time is used
     - promql/functions.go:2262-2274 funcTimestamp uses el.T
-  tests: []
+  tests:
+  - timestamp_edge_no_samples
+  - timestamp_happy
   catalog_cases:
     agrees:
     - NM12
@@ -2873,13 +2979,14 @@ rows:
     feature_flag: null
     signature: vector(Scalar) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: label_time.json
-    status_reason: label_time.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/calls.rs:122-127 wraps eval_scalar in an empty-label series
     - promql/functions.go:2881-2888 funcVector
-  tests: []
+  tests:
+  - vector_one
   catalog_cases:
     agrees:
     - EV14
@@ -2904,7 +3011,8 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/functions.rs:117 dt.year() as fallback arm
     - promql/functions.go:3009 funcYear
-  tests: []
+  tests:
+  - verify_year
   catalog_cases:
     agrees:
     - VF_year
@@ -2972,14 +3080,26 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: aggregation.json
-    status_reason: aggregation.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/parser.rs:669-687
     - crates/parqtel-query/src/parser.rs:898-912
     - crates/parqtel-query/src/eval/aggregation.rs:16-36
-  tests: []
+  tests:
+  - avg_by_rack
+  - count_by_rack
+  - histogram_quantile_edge_phi_zero
+  - histogram_quantile_gt1
+  - histogram_quantile_p50_inst
+  - histogram_quantile_p90
+  - quantile_happy_grouped
+  - range_histogram_quantile
+  - range_sum_by
+  - sum_by_job
+  - sum_by_job_code
+  - topk_happy_grouped
   catalog_cases:
     agrees:
     - NM18
@@ -3151,7 +3271,9 @@ rows:
     - crates/parqtel-query/src/parser.rs:621-640
     - crates/parqtel-query/src/eval/selectors.rs:77-78
     - crates/parqtel-query/src/eval/mod.rs:193
-  tests: []
+  tests:
+  - offset_edge_zero
+  - offset_happy
   catalog_cases:
     agrees:
     - NM2
@@ -3241,7 +3363,8 @@ rows:
     - crates/parqtel-query/src/parser.rs:898-912
     - crates/parqtel-query/src/eval/aggregation.rs:16-36
     - crates/parqtel-query/src/eval/aggregation.rs:56-64
-  tests: []
+  tests:
+  - sum_without
   catalog_cases:
     agrees: []
     disagrees:
@@ -3260,18 +3383,23 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: MISSING
+    status: PARTIAL
     status_source: aggregation.json
     status_reason: null
     evidence:
-    - crates/parqtel-query/src/parser.rs:549-553
-  tests: []
+    - crates/parqtel-query/src/parser.rs (parse_at_time, AtTime::Fixed/Start/End)
+    - crates/parqtel-query/src/eval/mod.rs (resolve_at)
+    - 'tests/compat upstream at_modifier.test: 16 PASS, 17 FAIL in the strict run of 58a1c2b'
+  tests:
+  - at_edge_before_data
+  - at_happy
   catalog_cases:
     agrees: []
     disagrees:
     - NM3
     untested: []
-  delta: Explicitly rejected with 'not supported yet'. NM3 disagrees.
+  delta: '@ <t>, @ start() and @ end() parse and evaluate. Still failing: scalar(arg) inside a range function pinned to @
+    (at_modifier:224-239, 283) and timestamp(metric @ t) over a fixed time (at_modifier:307-335).'
   priority: P0
   priority_source: policy
   workstream: W2
@@ -3289,7 +3417,8 @@ rows:
     evidence:
     - crates/parqtel-query/src/parser.rs:382-398
     - crates/parqtel-query/src/eval/binary.rs:74
-  tests: []
+  tests:
+  - verify_pi
   catalog_cases:
     agrees:
     - EV11
@@ -3337,12 +3466,15 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: aggregation.json
-    status_reason: aggregation.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/binary.rs:77
-  tests: []
+  tests:
+  - ceil_happy_fraction
+  - exp_happy_scaled
+  - floor_happy_fraction
   catalog_cases:
     agrees:
     - NI1
@@ -3592,7 +3724,16 @@ rows:
     status_reason: 'aggregation.json says OK, but catalog cases disagree with Prometheus: VM1, VM2, VM3, VM5, VM6, VF_pi'
     evidence:
     - crates/parqtel-query/src/eval/binary.rs:76
-  tests: []
+  tests:
+  - verify_day_of_month
+  - verify_day_of_week
+  - verify_day_of_year
+  - verify_days_in_month
+  - verify_hour
+  - verify_minute
+  - verify_month
+  - verify_pi
+  - verify_year
   catalog_cases:
     agrees: []
     disagrees:
@@ -3665,13 +3806,14 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: aggregation.json
-    status_reason: aggregation.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/parser.rs:382-398
     - crates/parqtel-query/src/eval/binary.rs:75
-  tests: []
+  tests:
+  - abs_happy_offset
   catalog_cases:
     agrees: []
     disagrees: []
