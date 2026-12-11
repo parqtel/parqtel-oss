@@ -1453,3 +1453,63 @@ fn binary_fill_matches_upstream() {
         ]
     );
 }
+
+/// group_left fill: an unmatched "one" series keeps only the match-group labels.
+#[test]
+fn binary_group_fill_drops_non_matching_one_side_labels() {
+    let ls = |pairs: &[(&str, &str)]| {
+        let v: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        crate::ast::shared_labels(LabelSet::try_from_iter(v).unwrap())
+    };
+    let mut data = SeriesData::new();
+    data.insert(
+        "requests".into(),
+        vec![(
+            ls(&[("method", "GET"), ("status", "200")]),
+            vec![(0i64, 100.0)],
+        )],
+    );
+    data.insert(
+        "limits".into(),
+        vec![
+            (
+                ls(&[("status", "200"), ("team", "a")]),
+                vec![(0i64, 1000.0)],
+            ),
+            (ls(&[("status", "404"), ("team", "b")]), vec![(0i64, 500.0)]),
+        ],
+    );
+    let expr = crate::parser::parse_expr_in(
+        "requests + on(status) group_left fill_left(0) limits",
+        crate::lang::QueryLanguage::PromQl,
+    )
+    .unwrap();
+    let ctx = EvalContext {
+        ts_ns: 0,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let v = Evaluator::new(&data).eval(&expr, ctx).unwrap();
+    let mut got: Vec<Vec<(String, String)>> = v
+        .series
+        .iter()
+        .map(|(l, _)| {
+            let mut kv: Vec<(String, String)> = l
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            kv.sort();
+            kv
+        })
+        .collect();
+    got.sort();
+    // The 404 series has no requests match: only `status` (the match group) survives.
+    assert!(
+        got.contains(&vec![("status".to_string(), "404".to_string())]),
+        "unmatched one-side series kept non-group labels: {got:?}"
+    );
+}

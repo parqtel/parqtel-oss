@@ -332,7 +332,15 @@ impl<'a> Evaluator<'a> {
                 for (rlabels, rv) in matches {
                     let v = apply_binary_op(b.op, fill_l, *rv, b.return_bool)?;
                     if let Some(v) = filter_cmp(b, v) {
-                        out.push((result_labels(b, rlabels, rlabels), v));
+                        let labels = match card {
+                            // group_left: the unmatched "one" side has no many-side labels,
+                            // so the result is the match group only (the key pairs).
+                            MatchCardinality::ManyToOne(_) => crate::ast::shared_labels(
+                                LabelSet::try_from_iter(key.iter().cloned()).unwrap_or_default(),
+                            ),
+                            _ => result_labels(b, rlabels, rlabels),
+                        };
+                        out.push((labels, v));
                     }
                 }
             }
