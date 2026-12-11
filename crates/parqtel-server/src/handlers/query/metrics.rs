@@ -40,6 +40,33 @@ pub struct RangeQuery {
 }
 
 /// `scalar()` and `time()` return a scalar, not an instant vector.
+/// Renders a sample value as Prometheus's HTTP API does (`jsonutil.MarshalFloat`): `+Inf`, `-Inf`
+/// and `NaN` for the specials; `e` form with a signed two-digit exponent outside `[1e-6, 1e21)`;
+/// otherwise the shortest fixed-point form.
+fn prom_value(v: f64) -> String {
+    if v.is_nan() {
+        return "NaN".to_string();
+    }
+    if v == f64::INFINITY {
+        return "+Inf".to_string();
+    }
+    if v == f64::NEG_INFINITY {
+        return "-Inf".to_string();
+    }
+    let abs = v.abs();
+    if abs != 0.0 && (abs < 1e-6 || abs >= 1e21) {
+        // Go 'e' with shortest digits: Rust's `{:e}` is `1e21` / `1.5e-7`; Go writes a sign and at
+        // least two exponent digits (`1e+21`, `1.5e-07`).
+        let s = format!("{v:e}");
+        let (mant, exp) = s.split_once('e').unwrap_or((&s, "0"));
+        let exp: i32 = exp.parse().unwrap_or(0);
+        let sign = if exp < 0 { '-' } else { '+' };
+        return format!("{mant}e{sign}{:02}", exp.abs());
+    }
+    // Go 'f' with shortest digits; Rust's `Display` for finite values matches it in this range.
+    format!("{v}")
+}
+
 fn is_scalar_expr(expr: &parqtel_query::ast::Expr) -> bool {
     use parqtel_query::ast::Expr;
     match expr {
@@ -58,7 +85,7 @@ fn render_scalar_result(result: parqtel_query::QueryResult) -> Response {
         .series
         .first()
         .and_then(|ts| ts.samples.last())
-        .map(|s| (s.timestamp_ns as f64 / 1_000_000_000.0, s.value.to_string()))
+        .map(|s| (s.timestamp_ns as f64 / 1_000_000_000.0, prom_value(s.value)))
         .unwrap_or_else(|| (0.0, "NaN".to_string()));
     let response = (
         StatusCode::OK,
@@ -84,7 +111,7 @@ fn render_vector_result(result: parqtel_query::QueryResult) -> Response {
         let values: Vec<(f64, String)> = ts
             .samples
             .into_iter()
-            .map(|s| (s.timestamp_ns as f64 / 1_000_000_000.0, s.value.to_string()))
+            .map(|s| (s.timestamp_ns as f64 / 1_000_000_000.0, prom_value(s.value)))
             .collect();
         // Instant vector: expose the (single) evaluation-timestamp sample in
         // the spec-required `value` field. The AST path evaluates one step
@@ -127,7 +154,7 @@ fn render_range_result(
         let values = ts
             .samples
             .into_iter()
-            .map(|s| (s.timestamp_ns as f64 / 1_000_000_000.0, s.value.to_string()))
+            .map(|s| (s.timestamp_ns as f64 / 1_000_000_000.0, prom_value(s.value)))
             .collect();
         res.push(PrometheusResult {
             metric: serde_json::to_value(&ts.labels).unwrap_or_default(),
@@ -353,7 +380,7 @@ async fn instant_query(state: AppState, lang: QueryLanguage, params: InstantQuer
                 let values: Vec<(f64, String)> = ts
                     .samples
                     .into_iter()
-                    .map(|s| (s.timestamp_ns as f64 / 1_000_000_000.0, s.value.to_string()))
+                    .map(|s| (s.timestamp_ns as f64 / 1_000_000_000.0, prom_value(s.value)))
                     .collect();
 
                 res.push(PrometheusResult {
@@ -678,6 +705,21 @@ mod tests {
         assert!(parse("info(up)", true).is_ok());
         assert!(parse("rate(up[5m] anchored)", false).is_err());
         assert!(parse("rate(up[5m] anchored)", true).is_ok());
+    }
+
+    /// Prometheus renders the infinities as `+Inf`/`-Inf` and NaN as `NaN`; finite values use the
+    /// shortest fixed-point form, which Rust's `to_string` already matches (Go `FormatFloat 'f'`).
+    #[test]
+    fn sample_values_render_as_prometheus_does() {
+        assert_eq!(prom_value(f64::INFINITY), "+Inf");
+        assert_eq!(prom_value(f64::NEG_INFINITY), "-Inf");
+        assert_eq!(prom_value(f64::NAN), "NaN");
+        assert_eq!(prom_value(1.5), "1.5");
+        // Go's MarshalFloat switches to exponent form outside [1e-6, 1e21).
+        assert_eq!(prom_value(1e21), "1e+21");
+        assert_eq!(prom_value(1.5e-7), "1.5e-07");
+        assert_eq!(prom_value(0.0), "0");
+        assert_eq!(prom_value(123456.0), "123456");
     }
 
     #[test]
