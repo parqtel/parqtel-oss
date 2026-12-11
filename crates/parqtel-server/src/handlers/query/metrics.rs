@@ -70,7 +70,8 @@ fn prom_value(v: f64) -> String {
 fn is_scalar_expr(expr: &parqtel_query::ast::Expr) -> bool {
     use parqtel_query::ast::Expr;
     match expr {
-        Expr::Call(c) => matches!(c.name.as_str(), "scalar" | "time"),
+        // max_of/min_of return a Scalar (parser/functions.go:274-275, :285-286).
+        Expr::Call(c) => matches!(c.name.as_str(), "scalar" | "time" | "max_of" | "min_of"),
         Expr::Paren(e) => is_scalar_expr(e),
         _ => false,
     }
@@ -732,6 +733,8 @@ mod tests {
             is_scalar_expr(&parqtel_query::parser::parse_expr_in(q, QueryLanguage::PromQl).unwrap())
         };
         assert!(is("time()"));
+        assert!(is("max_of(1, 2)"));
+        assert!(is("min_of(1, 2)"));
         assert!(is("scalar(up)"));
         assert!(is("(scalar(up))"));
         assert!(!is("vector(1)"));
