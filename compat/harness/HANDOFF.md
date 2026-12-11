@@ -17,6 +17,18 @@ python3 compat/harness/cases/gen.py      # writes $HARNESS_OUT/body.md + open.js
 - Outputs: `prom_out.json` (production engine), `prom_out_exp.json` (same cases with `EnableExperimentalFunctions`, `PROM_MODE=experimental`), `pq_out.json`, plus inputs `prom_in.json`, `pq_in.json`.
 - Cold run about 2.5 min (cargo build + Go compile); warm about 12 s.
 
+## Differential evidence (HTTP)
+
+The matrix (`compat/scripts/build_parity_matrix.py --results`) reads the HTTP differential run, not the in-process harness above. Run it in strict mode, because the default answers on the lenient ParQL endpoint:
+
+```
+cargo build --offline -p parqtel-server --bin parqtel
+cd tests/compat
+PARQTEL_COMPAT_LANG=promql cargo run --offline -- run --parqtel-bin "$PWD/../../target/debug/parqtel"
+```
+
+Copy the resulting `results.json` to `compat/evidence/differential-promql-<sha>.json` (the build's commit) and pass that path to the matrix. Without `PARQTEL_COMPAT_LANG=promql` the results score ParQL and must not be used as matrix evidence.
+
 ## Catalog
 
 `gen.py --write-catalog` rewrites `compat/research/semantics-catalog.md`: the header, summary, `verify-fn` section (26 `VF_*` items with Prometheus and parqtel observed outputs, verdicts, repo-relative provenance and cites) and the O9 note are regenerated. The original sections (`rate-extrapolation` through `function-gating`, 165 items) are spliced in unchanged from the committed file. It refuses to write if the freshly run originals differ from the committed ones after ignoring series order, so a stale run cannot alter them. The Go side sorts series by metric (except `sort*` queries) so output no longer depends on Go's hash order. Series-order-only differences in `DS2`/`RM4` were why a fresh run first failed the guard.

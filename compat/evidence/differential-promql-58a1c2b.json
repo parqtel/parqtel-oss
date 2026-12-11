@@ -1,0 +1,1317 @@
+{
+  "parqtel": "http://127.0.0.1:59738",
+  "prometheus": "v3.16.0",
+  "results": [
+    {
+      "endpoint": "query",
+      "id": "rate",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "rate(http_requests_total[5m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "rate_reset",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "rate(http_requests_total{job=\"api\",instance=\"i-0\",code=\"200\"}[10m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "increase_reset",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "increase(http_requests_total{instance=\"i-0\"}[10m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "irate",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "irate(http_requests_total[2m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "resets",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "resets(http_requests_total[30m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_asinh",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "asinh(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_atan",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "atan(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_cos",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "cos(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_cosh",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "cosh(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_deg",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "deg(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_exp",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "exp(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_floor",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "floor(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_rad",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "rad(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_sin",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "sin(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_sinh",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "sinh(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_tan",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "tan(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_tanh",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "tanh(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_days_in_month",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "days_in_month(node_temperature_celsius * 100000000)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_day_of_month",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "day_of_month(node_temperature_celsius * 100000000)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_day_of_week",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "day_of_week(node_temperature_celsius * 100000000)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_day_of_year",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "day_of_year(node_temperature_celsius * 100000000)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_hour",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "hour(node_temperature_celsius * 100000000)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_minute",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "minute(node_temperature_celsius * 100000000)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_month",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "month(node_temperature_celsius * 100000000)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_year",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "year(node_temperature_celsius * 100000000)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_pi",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "node_temperature_celsius * 0 + pi()",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_mad_over_time",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "mad_over_time(node_temperature_celsius[10m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_min_over_time",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "min_over_time(node_temperature_celsius[10m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_present_over_time",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "present_over_time(node_temperature_celsius[10m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_stddev_over_time",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "stddev_over_time(node_temperature_celsius[10m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "verify_stdvar_over_time",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "stdvar_over_time(node_temperature_celsius[10m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "sum_by_job",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "sum by (job) (rate(http_requests_total[5m]))",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "sum_by_job_code",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "sum by (job, code) (rate(http_requests_total[5m]))",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "sum_without",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "sum without (instance, method, region, path) (http_requests_total)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "count_by_rack",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "count by (rack) (node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "avg_by_rack",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "avg by (rack) (node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "topk",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "topk(2, node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "quantile_agg",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "quantile(0.5, node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "histogram_quantile_p90",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "histogram_quantile(0.9, sum by (le) (rate(rpc_duration_seconds_bucket[5m])))",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "histogram_quantile_p50_inst",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "histogram_quantile(0.5, sum by (le, instance) (rate(rpc_duration_seconds_bucket[5m])))",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "histogram_quantile_p99",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "histogram_quantile(0.99, rate(rpc_duration_seconds_bucket[5m]))",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "histogram_quantile_gt1",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "histogram_quantile(1.5, sum by (le) (rate(rpc_duration_seconds_bucket[5m])))",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "label_replace",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "label_replace(http_requests_total{job=\"api\"}, \"host\", \"$1-x\", \"instance\", \"i-(.*)\")",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "label_replace_nomatch",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "label_replace(node_temperature_celsius, \"h\", \"$1\", \"host\", \"nomatch(.*)\")",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "label_join",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "label_join(node_temperature_celsius, \"hr\", \"-\", \"host\", \"rack\")",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "absent_gap",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "absent(stale_gap_gauge)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "absent_present",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "absent(stale_gap_gauge)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "absent_missing",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "absent(no_such_metric{job=\"x\"})",
+      "verdict": "PASS"
+    },
+    {
+      "detail": "OTLP JSON numeric values cannot represent NaN or infinity",
+      "endpoint": "query",
+      "id": "special_raw",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "SKIP",
+      "query": "special_values",
+      "verdict": "SKIP"
+    },
+    {
+      "detail": "OTLP JSON numeric values cannot represent NaN or infinity",
+      "endpoint": "query",
+      "id": "special_sum",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "SKIP",
+      "query": "sum(special_values)",
+      "verdict": "SKIP"
+    },
+    {
+      "detail": "OTLP JSON numeric values cannot represent NaN or infinity",
+      "endpoint": "query",
+      "id": "special_max_over_time",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "SKIP",
+      "query": "max_over_time(special_values[5m])",
+      "verdict": "SKIP"
+    },
+    {
+      "detail": "OTLP JSON numeric values cannot represent NaN or infinity",
+      "endpoint": "query",
+      "id": "special_avg_over_time",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "SKIP",
+      "query": "avg_over_time(special_values[5m])",
+      "verdict": "SKIP"
+    },
+    {
+      "detail": "OTLP JSON numeric values cannot represent NaN or infinity",
+      "endpoint": "query",
+      "id": "special_cmp",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "SKIP",
+      "query": "special_values > 1",
+      "verdict": "SKIP"
+    },
+    {
+      "detail": "quoted UTF-8 metric/label names require verified round-trip support",
+      "endpoint": "query",
+      "id": "utf8_selector",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "SKIP",
+      "query": "{\"http.server.duration\"}",
+      "verdict": "SKIP"
+    },
+    {
+      "detail": "quoted UTF-8 metric/label names require verified round-trip support",
+      "endpoint": "query",
+      "id": "utf8_sum_by",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "SKIP",
+      "query": "sum by (\"service.name\") ({\"http.server.duration\"})",
+      "verdict": "SKIP"
+    },
+    {
+      "detail": "quoted UTF-8 metric/label names require verified round-trip support",
+      "endpoint": "query",
+      "id": "utf8_matcher",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "SKIP",
+      "query": "{\"http.server.duration\",\"région\"=\"île-de-France\"}",
+      "verdict": "SKIP"
+    },
+    {
+      "detail": "quoted dotted label names require verified round-trip support",
+      "endpoint": "query",
+      "id": "dotted_label_classic_name",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "SKIP",
+      "query": "sum by (\"service.name\") (plain_metric)",
+      "verdict": "SKIP"
+    },
+    {
+      "detail": "quoted UTF-8 metric/label names require verified round-trip support",
+      "endpoint": "query",
+      "id": "utf8_label_replace",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "SKIP",
+      "query": "label_replace({\"http.server.duration\"}, \"svc.id\", \"$1\", \"service.name\", \"(.*)\")",
+      "verdict": "SKIP"
+    },
+    {
+      "endpoint": "query",
+      "id": "sort",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": true,
+      "parqtel": "PASS",
+      "query": "sort(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "sort_desc",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": true,
+      "parqtel": "PASS",
+      "query": "sort_desc(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "scalar_time",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "time()",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "vector_one",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "vector(1)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "syntax_error",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "sum(",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "delta_happy",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "delta(node_temperature_celsius[10m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "delta_edge_single_sample",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "delta(stale_gap_gauge[10m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "delta_error_instant_arg",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "delta(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "increase_happy",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "increase(http_requests_total{job=\"api\",instance=\"i-1\",code=\"500\"}[5m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "increase_edge_single_sample",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "increase(stale_gap_gauge[10m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "increase_error_instant_arg",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "increase(http_requests_total)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "rate_happy_worker",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "rate(http_requests_total{job=\"worker\",instance=\"i-2\",code=\"500\"}[5m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "rate_edge_gap_empty",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "rate(stale_gap_gauge[5m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "rate_error_instant_arg",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "rate(http_requests_total)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "offset_happy",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "node_temperature_celsius offset 5m",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "offset_edge_zero",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "node_temperature_celsius offset 0s",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "offset_error_missing_duration",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "node_temperature_celsius offset",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "at_happy",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "node_temperature_celsius @ 1767226800",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "at_edge_before_data",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "node_temperature_celsius @ 0",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "at_error_missing_time",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "node_temperature_celsius @",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "topk_happy_grouped",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "topk by (rack) (1, node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "topk_edge_k_zero",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "topk(0, node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "topk_error_param_order",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "topk(node_temperature_celsius, 2)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "quantile_happy_grouped",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "quantile by (rack) (0.5, node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "quantile_edge_phi_above_one",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "quantile(1.5, node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "quantile_error_vector_phi",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "quantile(node_temperature_celsius, node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "scalar_happy_single_series",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "scalar(node_temperature_celsius{host=\"h0\"})",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "scalar_edge_multi_series_nan",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "scalar(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "scalar_error_range_arg",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "scalar(node_temperature_celsius[5m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "timestamp_happy",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "timestamp(node_temperature_celsius{host=\"h0\"})",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "timestamp_edge_no_samples",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "timestamp(stale_gap_gauge)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "timestamp_error_range_arg",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "timestamp(node_temperature_celsius[5m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "histogram_quantile_happy_instance",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "histogram_quantile(0.5, rate(rpc_duration_seconds_bucket{job=\"api\",instance=\"i-0\"}[5m]))",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "histogram_quantile_edge_phi_zero",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "histogram_quantile(0, sum by (le) (rate(rpc_duration_seconds_bucket[5m])))",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "histogram_quantile_error_range_arg",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "histogram_quantile(0.5, rpc_duration_seconds_bucket[5m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "bottomk_happy_two",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "bottomk(2, node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "bottomk_edge_k_zero",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "bottomk(0, node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "bottomk_error_param_order",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "bottomk(node_temperature_celsius, 2)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "abs_happy_offset",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "abs(node_temperature_celsius - 25)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "abs_edge_negative_scale",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "abs(signed_gauge)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "abs_error_range_arg",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "abs(node_temperature_celsius[5m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "ceil_happy_fraction",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "ceil(node_temperature_celsius / 3)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "ceil_edge_negative",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "ceil(signed_gauge)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "ceil_error_range_arg",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "ceil(node_temperature_celsius[5m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "clamp_happy_window",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "clamp(node_temperature_celsius, 21, 30)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "clamp_edge_min_above_max",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "clamp(node_temperature_celsius, 30, 21)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "clamp_error_arity",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "clamp(node_temperature_celsius, 0)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "clamp_max_happy_ceiling",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "clamp_max(node_temperature_celsius, 25)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "clamp_max_edge_below_all",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "clamp_max(node_temperature_celsius, -1000)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "clamp_max_error_arity",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "clamp_max(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "clamp_min_happy_floor",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "clamp_min(node_temperature_celsius, 25)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "clamp_min_edge_above_all",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "clamp_min(node_temperature_celsius, 1000)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "clamp_min_error_range_arg",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "clamp_min(node_temperature_celsius[5m], 25)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "exp_happy_scaled",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "exp(node_temperature_celsius / 10)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "exp_edge_underflow",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "exp(signed_gauge)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "exp_error_range_arg",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "exp(node_temperature_celsius[5m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "floor_happy_fraction",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "floor(node_temperature_celsius / 3)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "floor_edge_negative",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "floor(signed_gauge)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "floor_error_range_arg",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "floor(http_requests_total[5m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "ln_happy_temperature",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "ln(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "ln_edge_signed",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "ln(signed_gauge)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "ln_error_range_arg",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "ln(node_temperature_celsius[5m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "log2_happy_temperature",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "log2(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "log2_edge_signed",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "log2(signed_gauge)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "log2_error_range_arg",
+      "oracle": "PASS",
+      "oracle_status": "error",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "log2(node_temperature_celsius[5m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query_range",
+      "id": "range_rate",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "rate(http_requests_total[5m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query_range",
+      "id": "range_sum_by",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "sum by (job) (rate(http_requests_total[5m]))",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query_range",
+      "id": "range_histogram_quantile",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "histogram_quantile(0.9, sum by (le) (rate(rpc_duration_seconds_bucket[5m])))",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query_range",
+      "id": "range_label_replace",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "label_replace(node_temperature_celsius, \"h\", \"$1\", \"host\", \"(.*)\")",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query_range",
+      "id": "range_absent",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "absent(stale_gap_gauge)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query_range",
+      "id": "range_stale_gap",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "stale_gap_gauge",
+      "verdict": "PASS"
+    },
+    {
+      "detail": "OTLP JSON numeric values cannot represent NaN or infinity",
+      "endpoint": "query_range",
+      "id": "range_special",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "SKIP",
+      "query": "special_values",
+      "verdict": "SKIP"
+    }
+  ]
+}
