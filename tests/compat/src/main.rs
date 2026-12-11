@@ -362,8 +362,13 @@ fn run(parqtel: Option<String>, bin: Option<PathBuf>) -> Result<()> {
         results.len()
     );
     let fails = count("FAIL");
+    save(
+        "results.json",
+        json!({"prometheus": version, "parqtel": parqtel, "results": results}),
+    )?;
     // Default (ParQL) mode: the FAIL set must equal the pinned list. Promql mode is not pinned.
-    if std::env::var_os("PARQTEL_COMPAT_LANG").is_none_or(|v| v != "promql") {
+    // Oracle-only runs have no Parqtel FAILs to compare, so the pin applies only with an endpoint.
+    if parqtel.is_some() && std::env::var_os("PARQTEL_COMPAT_LANG").is_none_or(|v| v != "promql") {
         let pinned = pinned_default_fails()?;
         let observed: std::collections::BTreeSet<String> = results
             .iter()
@@ -376,10 +381,6 @@ fn run(parqtel: Option<String>, bin: Option<PathBuf>) -> Result<()> {
             bail!("default-mode FAIL set differs from KNOWN_DEVIATIONS.md: new {new:?}, no longer failing {gone:?}");
         }
     }
-    save(
-        "results.json",
-        json!({"prometheus": version, "parqtel": parqtel, "results": results}),
-    )?;
     if bad_oracle > 0 {
         bail!("{bad_oracle} oracle responses did not match the corpus expectation");
     }
