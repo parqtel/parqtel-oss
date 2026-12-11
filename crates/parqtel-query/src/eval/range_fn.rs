@@ -24,7 +24,7 @@ fn apply_range_fn(
     _call: &CallExpr,
     ctx: EvalContext,
     lookback_ns: i64,
-    phi: Option<f64>,
+    scalars: &[f64],
 ) -> Result<Option<f64>> {
     if vals.is_empty() {
         return Ok(None);
@@ -72,7 +72,7 @@ fn apply_range_fn(
         "quantile_over_time" => {
             // φ is the FIRST arg, range second: quantile_over_time(φ, x[5m]).
             // φ is evaluated per step by the caller, so it may be any scalar expression.
-            let Some(q) = phi else {
+            let Some(q) = scalars.first().copied() else {
                 return Ok(None);
             };
             if !(0.0..=1.0).contains(&q) {
@@ -150,10 +150,7 @@ fn apply_range_fn(
                 return Ok(None);
             }
             let (slope, intercept) = linear_regression(vals);
-            let horizon = match _call.args.get(1) {
-                Some(crate::ast::Expr::Number(n)) => *n,
-                _ => 0.0,
-            };
+            let horizon = scalars.first().copied().unwrap_or(0.0);
             // linear_regression() returns the intercept at the LAST
             // sample (value-at-window-end convention), so the prediction
             // point is (eval_ts + horizon - last_sample_ts).
@@ -168,14 +165,8 @@ fn apply_range_fn(
             if vals.len() < 2 {
                 return Ok(None);
             }
-            let sf = match _call.args.get(1) {
-                Some(crate::ast::Expr::Number(n)) => (*n).clamp(0.0, 1.0),
-                _ => 0.1,
-            };
-            let tf = match _call.args.get(2) {
-                Some(crate::ast::Expr::Number(n)) => (*n).clamp(0.0, 1.0),
-                _ => 0.3,
-            };
+            let sf = scalars.first().copied().unwrap_or(0.1).clamp(0.0, 1.0);
+            let tf = scalars.get(1).copied().unwrap_or(0.3).clamp(0.0, 1.0);
             let mut s = vals[0].1;
             let mut b = vals[1].1 - vals[0].1;
             for w in vals.windows(2) {
@@ -542,11 +533,33 @@ impl<'a> Evaluator<'a> {
                 }
                 vals.drain(..boundary.saturating_sub(1));
             }
-            let phi = match (name, call.args.first()) {
-                ("quantile_over_time", Some(arg)) => Some(self.eval_scalar(arg, step_ctx)?),
-                _ => None,
+            // Scalar parameters are evaluated once per step, at the step time (not the @ pin).
+            // quantile_over_time reads φ first; predict_linear reads the horizon second;
+            // double_exponential_smoothing reads sf and tf after the range.
+            let scalars: Vec<f64> = match name {
+                "quantile_over_time" => call
+                    .args
+                    .first()
+                    .map(|a| self.eval_scalar(a, step_ctx))
+                    .transpose()?
+                    .into_iter()
+                    .collect(),
+                "predict_linear" => call
+                    .args
+                    .get(1)
+                    .map(|a| self.eval_scalar(a, step_ctx))
+                    .transpose()?
+                    .into_iter()
+                    .collect(),
+                "double_exponential_smoothing" => call
+                    .args
+                    .iter()
+                    .filter(|a| !matches!(a, Expr::Range(_)))
+                    .map(|a| self.eval_scalar(a, step_ctx))
+                    .collect::<Result<Vec<f64>>>()?,
+                _ => Vec::new(),
             };
-            let val = apply_range_fn(name, &vals, call, ctx, self.lookback_ns, phi)?;
+            let val = apply_range_fn(name, &vals, call, ctx, self.lookback_ns, &scalars)?;
             if let Some(v) = val {
                 out.push((labels, v));
             }

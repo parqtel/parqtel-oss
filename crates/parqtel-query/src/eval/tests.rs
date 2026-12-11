@@ -1662,3 +1662,22 @@ fn scalar_phi_is_evaluated_at_the_step_not_the_pinned_at() {
         v.series[0].1
     );
 }
+
+/// A computed scalar parameter must be evaluated, not read as a literal with a silent default:
+/// `predict_linear(x[1m], 2*30)` is the same prediction as the literal horizon 60.
+#[test]
+fn computed_scalar_params_match_their_literal_values() {
+    let t = 95_000_000_000;
+    let literal = scalar("predict_linear(requests[1m], 60)", t);
+    let computed = scalar("predict_linear(requests[1m], 2*30)", t);
+    assert!(
+        (computed - literal).abs() < 1e-9,
+        "computed {computed} != literal {literal}"
+    );
+    let des_literal = scalar("double_exponential_smoothing(requests[1m], 0.5, 0.2)", t);
+    let des_computed = scalar("double_exponential_smoothing(requests[1m], 1/2, 0.1*2)", t);
+    assert!(
+        (des_computed - des_literal).abs() < 1e-9,
+        "des computed {des_computed} != literal {des_literal}"
+    );
+}
