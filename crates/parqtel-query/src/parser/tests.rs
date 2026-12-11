@@ -878,3 +878,32 @@ fn query_context_duration_functions_resolve_against_the_window() {
     assert_eq!(range_of("x[range()+5s]", (7, 7, 0)), 5_000_000_000);
     assert!(parse_expr_in("x[step()]", QueryLanguage::PromQl).is_err());
 }
+
+/// `step()` reports the requested step, even when it is longer than the range (Prometheus has
+/// no widening; the executor's span+1 sentinel is an evaluation detail, not the query step).
+#[test]
+fn step_reports_requested_step_longer_than_range() {
+    // Range 10s, requested step 30s.
+    let win = (0_i64, 10_000_000_000_i64, 30_000_000_000_i64);
+    let v = match parse_expr_ctx("x[step()]", QueryLanguage::PromQl, win).unwrap() {
+        Expr::Range(r) => r.range_ns,
+        other => panic!("not a range: {other:?}"),
+    };
+    assert_eq!(v, 30_000_000_000);
+}
+
+/// `offset step()` and `offset range()` resolve against the window (the offset gate routes them).
+#[test]
+fn offset_accepts_query_context_functions() {
+    let win = (0_i64, 60_000_000_000_i64, 10_000_000_000_i64);
+    let off = match parse_expr_ctx("x offset step()", QueryLanguage::PromQl, win).unwrap() {
+        Expr::Selector(s) => s.offset_ns,
+        other => panic!("not a selector: {other:?}"),
+    };
+    assert_eq!(off, Some(10_000_000_000));
+    let off = match parse_expr_ctx("x offset range()", QueryLanguage::PromQl, win).unwrap() {
+        Expr::Selector(s) => s.offset_ns,
+        other => panic!("not a selector: {other:?}"),
+    };
+    assert_eq!(off, Some(60_000_000_000));
+}

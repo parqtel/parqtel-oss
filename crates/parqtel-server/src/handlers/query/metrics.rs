@@ -496,7 +496,7 @@ async fn range_query(state: AppState, lang: QueryLanguage, params: RangeQuery) -
         QueryLanguage::PromQl => match parqtel_query::parser::parse_expr_ctx(
             &params.query,
             lang,
-            (start_ns, end_ns, step_ns),
+            (start_ns, end_ns, requested_step_ns),
         ) {
             Ok(e) => Some(e),
             Err(e) => return map_error(e),
@@ -513,7 +513,7 @@ async fn range_query(state: AppState, lang: QueryLanguage, params: RangeQuery) -
                 parqtel_query::parser::parse_expr_ctx(
                     &params.query,
                     lang,
-                    (start_ns, end_ns, step_ns),
+                    (start_ns, end_ns, requested_step_ns),
                 )
             },
             Ok,

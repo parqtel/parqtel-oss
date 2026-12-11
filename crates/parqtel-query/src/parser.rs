@@ -909,6 +909,14 @@ impl<'a> Parser<'a> {
             1
         };
         let ns = match self.tok.clone() {
+            // A query-context atom in PromQL: `offset step()`, `offset range()`.
+            // Only the atom binds to offset: `x offset step()*0` is `(x offset step()) * 0`.
+            Some(Tok::Ident(s))
+                if self.lang == QueryLanguage::PromQl && self.is_query_ctx_fn(&s) =>
+            {
+                let secs = self.dur_atom()?;
+                (secs * 1e9).trunc() as i64
+            }
             Some(Tok::Ident(s)) => {
                 self.advance()?;
                 crate::matcher::parse_duration_str(&s)?
