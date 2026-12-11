@@ -58,10 +58,9 @@ fn write_request() -> Vec<u8> {
 }
 
 /// Remote-write readback through the real server, with no `Content-Encoding` header (the handler
-/// defaults to snappy). The stored values survive; the rendering is wrong, so this is ignored until
-/// the two output fixes land. Run with `--ignored` to see the diff against Prometheus.
+/// defaults to snappy). Pins the `+Inf` rendering (`ac8c9be`) and the stale-marker end-of-series
+/// rule (`59a4114`, `6cd9bd3`) end to end. Needs `PARQTEL_COMPAT_BIN`; without it the test returns.
 #[test]
-#[ignore = "stale marker returned as a NaN point; Inf rendered as \"inf\" not \"+Inf\""]
 fn nonfinite_and_stale_samples_read_back_through_real_server() -> Result<()> {
     let Some(bin) = std::env::var_os("PARQTEL_COMPAT_BIN") else {
         return Ok(());
