@@ -193,6 +193,18 @@ fn corpus() -> Vec<Q> {
         .collect()
 }
 
+/// The default-mode (ParQL) failure set pinned in `compat/KNOWN_DEVIATIONS.md`, read from its
+/// `<!-- default-mode-fail-set: ... -->` marker. Failing to find the marker is an error, not an empty set.
+fn pinned_default_fails() -> Result<std::collections::BTreeSet<String>> {
+    let text = std::fs::read_to_string(root().join("compat/KNOWN_DEVIATIONS.md"))?;
+    let line = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("<!-- default-mode-fail-set:"))
+        .and_then(|rest| rest.strip_suffix("-->"))
+        .context("KNOWN_DEVIATIONS.md has no default-mode-fail-set marker")?;
+    Ok(line.split_whitespace().map(str::to_string).collect())
+}
+
 fn root() -> PathBuf {
     std::env::var_os("PARQTEL_COMPAT_ROOT")
         .map(PathBuf::from)
@@ -350,6 +362,20 @@ fn run(parqtel: Option<String>, bin: Option<PathBuf>) -> Result<()> {
         results.len()
     );
     let fails = count("FAIL");
+    // Default (ParQL) mode: the FAIL set must equal the pinned list. Promql mode is not pinned.
+    if std::env::var_os("PARQTEL_COMPAT_LANG").is_none_or(|v| v != "promql") {
+        let pinned = pinned_default_fails()?;
+        let observed: std::collections::BTreeSet<String> = results
+            .iter()
+            .filter(|r| r["verdict"] == "FAIL")
+            .filter_map(|r| r["id"].as_str().map(str::to_string))
+            .collect();
+        if observed != pinned {
+            let new: Vec<_> = observed.difference(&pinned).cloned().collect();
+            let gone: Vec<_> = pinned.difference(&observed).cloned().collect();
+            bail!("default-mode FAIL set differs from KNOWN_DEVIATIONS.md: new {new:?}, no longer failing {gone:?}");
+        }
+    }
     save(
         "results.json",
         json!({"prometheus": version, "parqtel": parqtel, "results": results}),
@@ -357,7 +383,9 @@ fn run(parqtel: Option<String>, bin: Option<PathBuf>) -> Result<()> {
     if bad_oracle > 0 {
         bail!("{bad_oracle} oracle responses did not match the corpus expectation");
     }
-    if fails > 0 {
+    // Promql mode: any FAIL fails the run. Default mode: the pinned set above decides.
+    let promql = std::env::var_os("PARQTEL_COMPAT_LANG").is_some_and(|v| v == "promql");
+    if promql && fails > 0 {
         bail!("{fails} queries FAILED");
     }
     Ok(())

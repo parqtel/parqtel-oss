@@ -27,3 +27,22 @@ failures, and only the entries below have been investigated and classified.
 - Status: harness gap, not a product deviation. Fixing it requires rebasing `@`
   times in the upstream runner or running these statements at Unix 0, which
   Parqtel rejects.
+
+## Default-mode (ParQL) cases that fail by design
+
+Under the default ParQL endpoint these cases fail; `lang=promql` passes them. The runner
+(`tests/compat`, `run`) reads the IDs below and fails when the default-mode FAIL set differs.
+This is an enforced list, not an exemption: a case moving in or out of it is a change to review.
+
+- Basis: `compat/ORCHESTRATION_LOG.md:34` says the default ParQL endpoint "deliberately accepts input
+  that Prometheus rejects". Line 35 records the `errors`, `stale` and `scalar` fixes as scoped to
+  `promql` on purpose ("range-vector and non-scalar aggregation-parameter errors under `promql`",
+  "`resultType: scalar` ... under `promql`").
+- Error acceptance (ParQL accepts; PromQL returns an error): `abs_error_range_arg`,
+  `ceil_error_range_arg`, `floor_error_range_arg`, `topk_error_param_order`,
+  `bottomk_error_param_order`, `quantile_error_vector_phi`, `verify_mad_over_time`.
+- Result type (ParQL returns `vector`; PromQL returns `scalar`): `scalar_time`,
+  `scalar_happy_single_series`, `scalar_edge_multi_series_nan`.
+- Bare-selector range lookback: `range_stale_gap` (ParQL returns 35 points where PromQL returns 40).
+
+<!-- default-mode-fail-set: abs_error_range_arg bottomk_error_param_order ceil_error_range_arg floor_error_range_arg quantile_error_vector_phi range_stale_gap scalar_edge_multi_series_nan scalar_happy_single_series scalar_time topk_error_param_order verify_mad_over_time -->
