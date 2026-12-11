@@ -378,6 +378,11 @@ fn judge(http: &reqwest::blocking::Client, base: &str, e: &Eval) -> Result<Optio
         ]),
         None => ("query", vec![("query", e.query.clone()), ("time", at.to_string())]),
     };
+    // The upstream suite is a PromQL oracle: score Parqtel in strict mode when asked.
+    let mut params = params;
+    if std::env::var_os("PARQTEL_COMPAT_LANG").is_some_and(|v| v == "promql") {
+        params.push(("lang", "promql".to_string()));
+    }
     let got = oracle::api(http, base, endpoint, &params)?;
     match &e.expect {
         Expect::Error => Ok((got["status"] != "error").then(|| format!("expected a query error, got status {}", got["status"]))),
