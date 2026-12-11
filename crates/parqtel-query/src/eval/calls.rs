@@ -39,7 +39,8 @@ impl<'a> Evaluator<'a> {
                 continue;
             }
             let s = &samples[idx - 1];
-            if s.timestamp_ns < shifted - lookback {
+            // Left-open lookback: a sample exactly one lookback old is stale (engine.go).
+            if s.timestamp_ns <= shifted - lookback {
                 continue;
             }
             // `labels` is shared across every step; cloning the Arc is a

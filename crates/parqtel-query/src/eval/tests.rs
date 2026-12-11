@@ -1513,3 +1513,67 @@ fn binary_group_fill_drops_non_matching_one_side_labels() {
         "unmatched one-side series kept non-group labels: {got:?}"
     );
 }
+
+/// Instant lookback is left-open for floats and native histograms alike: a sample
+/// exactly one lookback (5m) before the evaluation time is stale, one nanosecond newer is not.
+#[test]
+fn instant_lookback_is_left_open_for_float_and_histogram() {
+    const M: i64 = 60_000_000_000;
+    let ls = LabelSet::try_from_iter(vec![("service".to_string(), "a".to_string())]).unwrap();
+    let hist_at = |ts: i64| crate::ast::HistSample {
+        timestamp_ns: ts,
+        count: 50,
+        sum: 150.0,
+        boundaries: vec![1.0, 5.0, 10.0],
+        counts: vec![10, 30, 10],
+    };
+    let ctx = EvalContext {
+        ts_ns: 10 * M,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+
+    // Float: sample at exactly ts - 5m is stale; one nanosecond newer is selected.
+    for (sample_ts, expect_present) in [(5 * M, false), (5 * M + 1, true)] {
+        let mut data = SeriesData::new();
+        data.insert(
+            "fl".into(),
+            vec![(
+                crate::ast::shared_labels(ls.clone()),
+                vec![(sample_ts, 1.0)],
+            )],
+        );
+        let e = crate::parser::parse_expr("fl").unwrap();
+        let v = Evaluator::new(&data).eval(&e, ctx).unwrap();
+        assert_eq!(
+            !v.series.is_empty(),
+            expect_present,
+            "float sample at {sample_ts}ns"
+        );
+    }
+
+    // Histogram: the same boundary through the native-histogram instant path.
+    for (sample_ts, expect_present) in [(5 * M, false), (5 * M + 1, true)] {
+        let mut hist = crate::ast::HistData::new();
+        hist.insert(
+            "lat".into(),
+            vec![(
+                crate::ast::shared_labels(ls.clone()),
+                vec![hist_at(sample_ts)],
+            )],
+        );
+        let mut data = SeriesData::new();
+        data.insert("lat".into(), vec![]);
+        let e = crate::parser::parse_expr("histogram_count(lat)").unwrap();
+        let v = Evaluator::new(&data)
+            .with_hist_data(&hist)
+            .eval(&e, ctx)
+            .unwrap();
+        assert_eq!(
+            !v.series.is_empty(),
+            expect_present,
+            "histogram sample at {sample_ts}ns"
+        );
+    }
+}
