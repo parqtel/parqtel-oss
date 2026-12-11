@@ -9,13 +9,13 @@ use serde_json::Value;
 const REL: f64 = 1e-9;
 const ABS: f64 = 1e-12;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Series {
     pub labels: Vec<(String, String)>,
     pub points: Vec<(f64, f64)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Norm {
     pub status: String,
     pub error_type: Option<String>,

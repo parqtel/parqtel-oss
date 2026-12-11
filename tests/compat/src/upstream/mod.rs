@@ -368,6 +368,47 @@ fn start_loaded(bin: &Path, http: &reqwest::blocking::Client, loads: &[Load]) ->
     Ok(server)
 }
 
+/// Upstream runs at Unix 0 and Parqtel at `T0`, so a query whose *value* is an absolute time
+/// (`time()`, `timestamp()`, `start()`, `end()`) returns `T0` more than upstream expects.
+/// Returns `got` with `T0` taken off each value, but only when the query names one of those
+/// functions, every series matches by labels, every point matches by timestamp, and every value
+/// differs from `want` by exactly `T0` (with the same fractional part). Any other difference
+/// returns `got` unchanged, so the normal comparison still fails.
+fn unshift_absolute_time(
+    query: &str,
+    want: &normalise::Norm,
+    got: normalise::Norm,
+) -> normalise::Norm {
+    const ABSOLUTE_TIME_FNS: [&str; 4] = ["time(", "timestamp(", "start(", "end("];
+    if !ABSOLUTE_TIME_FNS.iter().any(|f| query.contains(f)) || want.series.len() != got.series.len()
+    {
+        return got;
+    }
+    let mut shifted = got.series.clone();
+    for gs in &mut shifted {
+        let Some(ws) = want.series.iter().find(|w| w.labels == gs.labels) else {
+            return got;
+        };
+        if ws.points.len() != gs.points.len() {
+            return got;
+        }
+        for (gp, wp) in gs.points.iter_mut().zip(&ws.points) {
+            if gp.0 != wp.0 {
+                return got;
+            }
+            let exact_t0 = gp.1 - wp.1 == T0 as f64 && gp.1.fract() == wp.1.fract();
+            if !exact_t0 {
+                return got;
+            }
+            gp.1 -= T0 as f64;
+        }
+    }
+    normalise::Norm {
+        series: shifted,
+        ..got
+    }
+}
+
 /// `Ok(None)` when the result matches the upstream expectation, else a description of the mismatch.
 fn judge(http: &reqwest::blocking::Client, base: &str, e: &Eval) -> Result<Option<String>> {
     let at = T0 + e.at_s;
@@ -400,7 +441,7 @@ fn judge(http: &reqwest::blocking::Client, base: &str, e: &Eval) -> Result<Optio
             }).collect();
             let rt = if e.range.is_some() { "matrix" } else { "vector" };
             let want = normalise::normalise(&json!({"status": "success", "data": {"resultType": rt, "result": result}}), false)?;
-            let got = normalise::normalise(&got, false)?;
+            let got = unshift_absolute_time(&e.query, &want, normalise::normalise(&got, false)?);
             Ok(normalise::compare(&want, &got).err())
         }
     }
@@ -496,6 +537,33 @@ pub fn run(bin: &Path, checkout: &Path, all: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    fn norm_one(value: f64) -> normalise::Norm {
+        normalise::Norm {
+            status: "success".into(),
+            error_type: None,
+            result_type: Some("vector".into()),
+            series: vec![normalise::Series {
+                labels: vec![],
+                points: vec![(1767225600.0, value)],
+            }],
+        }
+    }
+
+    #[test]
+    fn absolute_time_shift_applies_only_on_exact_t0_offset() {
+        let want = norm_one(30.0);
+        let q = "timestamp(metric)";
+        // Exact T0 offset: shifted back, so it now equals the oracle value.
+        let ok = unshift_absolute_time(q, &want, norm_one(30.0 + T0 as f64));
+        assert_eq!(ok.series[0].points[0].1, 30.0);
+        // T0 + 1: the mapping must not apply, so the value stays off and compare fails.
+        let bad = unshift_absolute_time(q, &want, norm_one(31.0 + T0 as f64));
+        assert_eq!(bad.series[0].points[0].1, 31.0 + T0 as f64);
+        // No absolute-time function in the query: never shifted, even on an exact offset.
+        let plain = unshift_absolute_time("metric", &want, norm_one(30.0 + T0 as f64));
+        assert_eq!(plain.series[0].points[0].1, 30.0 + T0 as f64);
+    }
+
     use super::*;
 
     #[test]
