@@ -493,7 +493,8 @@ impl<'a> Evaluator<'a> {
     }
 }
 
-/// A destination label name must be non-empty UTF-8 (Prometheus UTF8Validation).
+/// A destination label name must be non-empty. Rust strings are always valid UTF-8, so
+/// the Prometheus UTF-8 rule reduces to this check for names reaching here as `str`.
 fn valid_label_name(name: &str) -> bool {
     !name.is_empty()
 }
@@ -501,13 +502,51 @@ fn valid_label_name(name: &str) -> bool {
 /// Two output series with one labelset at the same step is the error Prometheus raises
 /// for label_replace / label_join results.
 fn reject_same_labelset(out: &[(crate::ast::SharedLabels, f64)]) -> Result<()> {
-    let mut seen = std::collections::HashSet::with_capacity(out.len());
+    // Compare the labels themselves, not a hash: a fingerprint collision must not
+    // reject two distinct labelsets.
+    let mut seen: std::collections::HashSet<Vec<(String, String)>> =
+        std::collections::HashSet::with_capacity(out.len());
     for (labels, _) in out {
-        if !seen.insert(labels.fingerprint()) {
+        let mut key: Vec<(String, String)> = labels
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        key.sort();
+        if !seen.insert(key) {
             return Err(Error::Validation(
                 "vector cannot contain metrics with the same labelset".into(),
             ));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod same_labelset_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::reject_same_labelset;
+    use parqtel_core::LabelSet;
+
+    fn ls(pairs: &[(&str, &str)]) -> crate::ast::SharedLabels {
+        let v: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        crate::ast::shared_labels(LabelSet::try_from_iter(v).unwrap())
+    }
+
+    #[test]
+    fn distinct_labelsets_are_accepted() {
+        let out = vec![(ls(&[("a", "1")]), 1.0), (ls(&[("a", "2")]), 2.0)];
+        assert!(reject_same_labelset(&out).is_ok());
+    }
+
+    #[test]
+    fn identical_labelsets_in_one_step_are_rejected() {
+        let out = vec![
+            (ls(&[("a", "1"), ("b", "x")]), 1.0),
+            (ls(&[("b", "x"), ("a", "1")]), 2.0),
+        ];
+        assert!(reject_same_labelset(&out).is_err());
+    }
 }
