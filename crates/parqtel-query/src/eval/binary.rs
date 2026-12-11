@@ -304,12 +304,27 @@ impl<'a> Evaluator<'a> {
                                 out.push((result_labels(b, rlabels, &llabels), v));
                             }
                         }
+                    } else if let Some(fill_r) = b.fill.rhs {
+                        // `fill_right` on group_right: an unmatched "many" left series
+                        // takes the right fill value, keeping its own labels.
+                        let v = apply_binary_op(b.op, lv, fill_r, b.return_bool)?;
+                        if let Some(v) = filter_cmp(b, v) {
+                            out.push((result_labels(b, &llabels, &llabels), v));
+                        }
                     }
                 }
             }
         }
         // `fill` / `fill_left`: a right series with no left match takes the left fill value.
-        if let (Some(fill_l), MatchCardinality::OneToOne) = (b.fill.lhs, card) {
+        // Unmatched right ("one") series take the left fill. For group_left/group_right the
+        // many side is absent, so the result keeps only the match-group labels.
+        if let (
+            Some(fill_l),
+            MatchCardinality::OneToOne
+            | MatchCardinality::ManyToOne(_)
+            | MatchCardinality::OneToMany(_),
+        ) = (b.fill.lhs, card)
+        {
             for (key, matches) in &rhs_index {
                 if lhs_keys.contains(key) {
                     continue;
