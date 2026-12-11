@@ -1145,3 +1145,25 @@ fn offset_shifts_instant_and_range_selectors() {
     let q = format!("sum_over_time(({sel} offset 10s)[20s:10s])");
     assert_eq!(offset_value(&q, PromQl, 95), Some(8.0 + 7.0));
 }
+
+#[test]
+fn topk_by_keeps_top_k_per_group() {
+    // mk_data has two series (service a, b), each its own group under `by (service)`.
+    let v = eval_query("topk by (service) (1, requests)", 95_000_000_000);
+    assert_eq!(v.series.len(), 2);
+}
+
+#[test]
+fn quantile_by_reduces_each_group_separately() {
+    let v = eval_query("quantile by (service) (0.5, requests)", 95_000_000_000);
+    assert_eq!(v.series.len(), 2);
+    assert!(v.series.iter().all(|(_, val)| (*val - 9.0).abs() < 1e-9));
+}
+
+#[test]
+fn quantile_phi_above_one_is_positive_infinity() {
+    assert_eq!(
+        scalar("quantile(1.5, requests)", 95_000_000_000),
+        f64::INFINITY
+    );
+}
