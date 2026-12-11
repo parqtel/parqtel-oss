@@ -23,6 +23,32 @@ fn rolled_sample_at(buckets: &[RolledBucket], at: i64) -> Option<(i64, f64, i64)
 }
 
 impl<'a> Evaluator<'a> {
+    /// The metric names a selector reads. A named selector reads its own name. A nameless one
+    /// (`{__name__=~"a.*"}`, or `{env="1"}`) reads every stored metric its matchers accept,
+    /// since the stored labels carry no name and `__name__` is matched against the key.
+    pub(super) fn selector_metric_names(&self, sel: &SelectorExpr) -> Vec<String> {
+        match &sel.metric_name {
+            Some(name) => vec![name.clone()],
+            None => {
+                let mut names: Vec<String> = self
+                    .data
+                    .keys()
+                    .filter(|n| {
+                        // The metric name is chosen by its __name__ matchers; the other matchers
+                        // apply per series in `selects`.
+                        sel.matchers
+                            .iter()
+                            .filter(|m| m.name == "__name__")
+                            .all(|m| m.matches(Some(n)))
+                    })
+                    .cloned()
+                    .collect();
+                names.sort();
+                names
+            }
+        }
+    }
+
     pub(super) fn eval_selector(
         &self,
         sel: &SelectorExpr,
@@ -41,52 +67,59 @@ impl<'a> Evaluator<'a> {
         let ctx = ctx.at(sel.at_ns);
         let mut times: Vec<i64> = Vec::new();
         let mut out = Vec::new();
-        let Some(name) = &sel.metric_name else {
-            return Ok((InstantVector::default(), times));
-        };
-        let Some(series) = self.data.get(name) else {
-            return Ok((InstantVector::default(), times));
-        };
-        let lookback = ctx.range_ns.max(self.lookback_ns);
-        let rolled = self.rolled.and_then(|r| r.get(name));
-        let kept = self.kept_series(sel, name);
-        for (i, (labels, points)) in series.iter().enumerate() {
-            if !Self::selects(sel, kept, labels, name) {
+        // A nameless selector reads every stored metric its matchers accept; each one's series
+        // carry that metric's name, since stored labels do not.
+        for name in self.selector_metric_names(sel) {
+            let name = name.as_str();
+            let Some(series) = self.data.get(name) else {
                 continue;
-            }
-            // Instant selector: last sample within lookback ending at ts.
-            let shifted = ctx.ts_ns - ctx.offset_ns - sel.offset_ns.unwrap_or(0);
-            let idx = points.partition_point(|(t, _)| *t <= shifted);
-            let mut best =
-                (idx > 0 && points[idx - 1].0 > shifted - lookback).then(|| points[idx - 1]);
-            // Smoothed selectors interpolate linearly between the surrounding samples
-            // at the evaluation time (Prometheus smoothed; experimental).
-            if sel.modifier == Some(crate::ast::RangeModifier::Smoothed) {
-                if let (Some(prev), Some(next)) = (best, points.get(idx)) {
-                    if prev.0 != shifted {
-                        let v = prev.1
-                            + (next.1 - prev.1) * (shifted - prev.0) as f64
-                                / (next.0 - prev.0) as f64;
-                        best = Some((shifted, v));
+            };
+            let lookback = ctx.range_ns.max(self.lookback_ns);
+            let rolled = self.rolled.and_then(|r| r.get(name));
+            let kept = self.kept_series(sel, name);
+            for (i, (labels, points)) in series.iter().enumerate() {
+                if !Self::selects(sel, kept, labels, name) {
+                    continue;
+                }
+                // Instant selector: last sample within lookback ending at ts.
+                let shifted = ctx.ts_ns - ctx.offset_ns - sel.offset_ns.unwrap_or(0);
+                let idx = points.partition_point(|(t, _)| *t <= shifted);
+                let mut best =
+                    (idx > 0 && points[idx - 1].0 > shifted - lookback).then(|| points[idx - 1]);
+                // Smoothed selectors interpolate linearly between the surrounding samples
+                // at the evaluation time (Prometheus smoothed; experimental).
+                if sel.modifier == Some(crate::ast::RangeModifier::Smoothed) {
+                    if let (Some(prev), Some(next)) = (best, points.get(idx)) {
+                        if prev.0 != shifted {
+                            let v = prev.1
+                                + (next.1 - prev.1) * (shifted - prev.0) as f64
+                                    / (next.0 - prev.0) as f64;
+                            best = Some((shifted, v));
+                        }
                     }
                 }
-            }
-            // Rolled history, consulted only before the seam: from there on raw
-            // samples are the truth and a stale series stays stale. A bucket
-            // keeps only its first and last sample, so before the seam the
-            // staleness limit is widened to the bucket width.
-            if let Some(r) = rolled.filter(|r| shifted < r.seam_ns) {
-                if let Some((t, v, width)) =
-                    r.buckets.get(i).and_then(|b| rolled_sample_at(b, shifted))
-                {
-                    if t > shifted - lookback.max(width) && best.is_none_or(|b| t > b.0) {
-                        best = Some((t, v));
+                // Rolled history, consulted only before the seam: from there on raw
+                // samples are the truth and a stale series stays stale. A bucket
+                // keeps only its first and last sample, so before the seam the
+                // staleness limit is widened to the bucket width.
+                if let Some(r) = rolled.filter(|r| shifted < r.seam_ns) {
+                    if let Some((t, v, width)) =
+                        r.buckets.get(i).and_then(|b| rolled_sample_at(b, shifted))
+                    {
+                        if t > shifted - lookback.max(width) && best.is_none_or(|b| t > b.0) {
+                            best = Some((t, v));
+                        }
                     }
                 }
-            }
-            if let Some((t, v)) = best {
-                out.push((labels.clone(), v));
-                times.push(t);
+                if let Some((t, v)) = best {
+                    let labels = if sel.metric_name.is_none() {
+                        crate::ast::shared_labels(labels.with("__name__", name))
+                    } else {
+                        labels.clone()
+                    };
+                    out.push((labels, v));
+                    times.push(t);
+                }
             }
         }
         Ok((InstantVector { series: out }, times))
@@ -114,28 +147,35 @@ impl<'a> Evaluator<'a> {
         // even when the inner expression is a plain selector.
         match &*r.expr {
             Expr::Selector(sel) if r.step_ns.is_none() => {
-                let Some(name) = &sel.metric_name else {
-                    return Ok(out);
-                };
-                let Some(series) = self.data.get(name) else {
-                    return Ok(out);
-                };
-                let kept = self.kept_series(sel, name);
-                for (labels, points) in series {
-                    if !Self::selects(sel, kept, labels, name) {
+                // A nameless selector reads every stored metric its matchers accept; each
+                // metric's series carry its name, since stored labels do not.
+                for name in self.selector_metric_names(sel) {
+                    let name = name.as_str();
+                    let Some(series) = self.data.get(name) else {
                         continue;
-                    }
-                    let lo = points.partition_point(|(t, _)| *t <= window_start);
-                    let hi = points.partition_point(|(t, _)| *t <= window_end);
-                    if hi > lo {
-                        let samples: Vec<crate::models::Sample> = points[lo..hi]
-                            .iter()
-                            .map(|(t, v)| crate::models::Sample {
-                                timestamp_ns: *t,
-                                value: *v,
-                            })
-                            .collect();
-                        out.push((labels.clone(), samples));
+                    };
+                    let kept = self.kept_series(sel, name);
+                    for (labels, points) in series {
+                        if !Self::selects(sel, kept, labels, name) {
+                            continue;
+                        }
+                        let lo = points.partition_point(|(t, _)| *t <= window_start);
+                        let hi = points.partition_point(|(t, _)| *t <= window_end);
+                        if hi > lo {
+                            let samples: Vec<crate::models::Sample> = points[lo..hi]
+                                .iter()
+                                .map(|(t, v)| crate::models::Sample {
+                                    timestamp_ns: *t,
+                                    value: *v,
+                                })
+                                .collect();
+                            let labels = if sel.metric_name.is_none() {
+                                crate::ast::shared_labels(labels.with("__name__", name))
+                            } else {
+                                labels.clone()
+                            };
+                            out.push((labels, samples));
+                        }
                     }
                 }
                 Ok(out)

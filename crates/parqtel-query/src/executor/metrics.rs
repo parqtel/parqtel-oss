@@ -49,6 +49,12 @@ impl QueryExecutor {
         // Collect referenced metric names + their selectors' matchers.
         let mut refs: Vec<(String, Vec<crate::matcher::LabelMatcher>)> = Vec::new();
         collect_metric_refs(expr, &mut refs);
+        // A nameless selector reads every stored metric its matchers accept, so each such
+        // metric is loaded (the eval side iterates the same names).
+        if has_nameless_selector(expr) {
+            let catalog = self.list_metrics().await;
+            collect_nameless_refs(expr, &catalog, &mut refs);
+        }
         // A selector written twice reads the same series once. Loading it per
         // leaf would append its series to the metric's slot again, and every
         // selector over that metric would then see each series twice.
@@ -583,5 +589,64 @@ impl QueryExecutor {
             truncated_blocks,
             warnings: Vec::new(),
         })
+    }
+}
+
+/// Pushes a ref for every catalog metric a nameless selector's matchers accept.
+fn collect_nameless_refs(
+    expr: &crate::ast::Expr,
+    catalog: &std::collections::HashSet<String>,
+    out: &mut Vec<(String, Vec<crate::matcher::LabelMatcher>)>,
+) {
+    use crate::ast::Expr;
+    match expr {
+        Expr::Selector(s) if s.metric_name.is_none() => {
+            for name in catalog {
+                // The metric name is chosen by its __name__ matchers alone; series-level
+                // matchers apply per series at evaluation.
+                if s.matchers
+                    .iter()
+                    .filter(|m| m.name == "__name__")
+                    .all(|m| m.matches(Some(name)))
+                {
+                    out.push((name.clone(), s.matchers.clone()));
+                }
+            }
+        }
+        Expr::Paren(e) | Expr::Range(crate::ast::RangeExpr { expr: e, .. }) => {
+            collect_nameless_refs(e, catalog, out)
+        }
+        Expr::Call(c) => c
+            .args
+            .iter()
+            .for_each(|a| collect_nameless_refs(a, catalog, out)),
+        Expr::Aggregation(a) => {
+            if let Some(p) = &a.param {
+                collect_nameless_refs(p, catalog, out);
+            }
+            collect_nameless_refs(&a.expr, catalog, out);
+        }
+        Expr::Binary(b) => {
+            collect_nameless_refs(&b.lhs, catalog, out);
+            collect_nameless_refs(&b.rhs, catalog, out);
+        }
+        _ => {}
+    }
+}
+
+/// Whether the tree has a selector with no metric name.
+fn has_nameless_selector(expr: &crate::ast::Expr) -> bool {
+    use crate::ast::Expr;
+    match expr {
+        Expr::Selector(s) => s.metric_name.is_none(),
+        Expr::Paren(e) | Expr::Range(crate::ast::RangeExpr { expr: e, .. }) => {
+            has_nameless_selector(e)
+        }
+        Expr::Call(c) => c.args.iter().any(has_nameless_selector),
+        Expr::Aggregation(a) => {
+            a.param.as_deref().is_some_and(has_nameless_selector) || has_nameless_selector(&a.expr)
+        }
+        Expr::Binary(b) => has_nameless_selector(&b.lhs) || has_nameless_selector(&b.rhs),
+        Expr::Number(_) | Expr::Str(_) => false,
     }
 }

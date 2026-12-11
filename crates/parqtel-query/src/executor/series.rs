@@ -375,6 +375,23 @@ pub(super) fn evaluate_steps_to_series(
     // First-appearance order of each series; only `sort*` output reads it.
     let mut order: Vec<u64> = Vec::new();
     eval.eval_steps_into(expr, start_ns, end_ns, step, |ts, iv| {
+        // Two output series with one labelset at one step is an error (Prometheus). Output
+        // labels drop __name__ first, so series that differ only by name collide here.
+        let mut step_labels: std::collections::HashSet<Vec<(String, String)>> =
+            std::collections::HashSet::with_capacity(iv.series.len());
+        for (labels, _) in &iv.series {
+            let stripped = output_labels(labels, kept_name);
+            let mut key: Vec<(String, String)> = stripped
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            key.sort();
+            if !step_labels.insert(key) {
+                return Err(parqtel_core::Error::Validation(
+                    "vector cannot contain metrics with the same labelset".into(),
+                ));
+            }
+        }
         for (labels, value) in &iv.series {
             // Hashed from the label *contents*, not cached by Arc address: the
             // step's vector is dropped at the end of this call, so a freed Arc's
