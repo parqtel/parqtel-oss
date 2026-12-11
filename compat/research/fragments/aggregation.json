@@ -323,7 +323,7 @@
       "crates/parqtel-query/src/eval/selectors.rs:85 (selector shifts by offset)",
       "crates/parqtel-query/src/eval/calls.rs:60 (range offset folded into the context offset)",
       "crates/parqtel-query/src/eval/range_fn.rs:219,536 (range windows use the context offset)",
-      "probe (not committed): rate(requests[30s] offset 20s) at t equals rate(requests[30s]) at t-20s"
+      "crates/parqtel-query/src/eval/tests.rs range_inner_offset_shifts_window (max_over_time(requests[30s] offset 20s) = 7, fails when the inner offset is dropped at calls.rs:60)"
     ],
     "catalog_cases": [
       "NM2"

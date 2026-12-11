@@ -156,6 +156,16 @@ fn fn_atan2() {
 }
 
 #[test]
+fn range_inner_offset_shifts_window() {
+    // The fixture rises 1 per 10s: value i at t = i*10s. At t = 95s the window (65, 95] holds
+    // 7..9 -> max 9. An inner `offset 20s` moves it to (45, 75] -> max 7. rate is constant on this
+    // fixture, so the test reads max_over_time, which depends on the window.
+    let t = 95_000_000_000;
+    assert_eq!(scalar("max_over_time(requests[30s] offset 20s)", t), 7.0);
+    assert_eq!(scalar("max_over_time(requests[30s])", t), 9.0);
+}
+
+#[test]
 fn atan2_infix_operator_orders_operands() {
     let t = 95_000_000_000;
     // `y atan2 x` is atan2(y, x): the left operand is y.
