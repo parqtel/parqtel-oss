@@ -815,6 +815,18 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 Ok(n)
             }
+            Some(Tok::Ident(s))
+                if s.eq_ignore_ascii_case("min_of") || s.eq_ignore_ascii_case("max_of") =>
+            {
+                let is_min = s.eq_ignore_ascii_case("min_of");
+                self.advance()?;
+                self.expect(&Tok::LParen)?;
+                let a = self.dur_add()?;
+                self.expect(&Tok::Comma)?;
+                let b = self.dur_add()?;
+                self.expect(&Tok::RParen)?;
+                Ok(if is_min { a.min(b) } else { a.max(b) })
+            }
             Some(Tok::Ident(s)) if self.is_query_ctx_fn(&s) => {
                 self.advance()?;
                 self.expect(&Tok::LParen)?;
