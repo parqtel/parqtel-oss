@@ -530,6 +530,10 @@ impl<'a> Evaluator<'a> {
             {
                 let plain_start = ctx.ts_ns - ctx.offset_ns - range_expr.range_ns;
                 let boundary = vals.partition_point(|(t, _)| *t <= plain_start);
+                // Nothing strictly after the plain start: Prometheus emits no series.
+                if boundary == vals.len() {
+                    continue;
+                }
                 vals.drain(..boundary.saturating_sub(1));
             }
             let phi = match (name, call.args.first()) {
