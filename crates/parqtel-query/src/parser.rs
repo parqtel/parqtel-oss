@@ -799,6 +799,7 @@ impl<'a> Parser<'a> {
         let mut args = Vec::new();
         if self.tok == Some(Tok::RParen) {
             self.advance()?;
+            check_arity(&name, 0)?;
             return Ok(Expr::Call(CallExpr { name, args }));
         }
         loop {
@@ -816,6 +817,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        check_arity(&name, args.len())?;
         Ok(Expr::Call(CallExpr { name, args }))
     }
 
@@ -909,6 +911,66 @@ impl<'a> Parser<'a> {
         }
         Ok(Grouping::None)
     }
+}
+
+/// Rejects a call whose argument count the function cannot take, with
+/// Prometheus's wording. Unknown names pass; evaluation reports those.
+/// The evaluator re-checks, so hand-built ASTs cannot index past `args`.
+pub(crate) fn check_arity(name: &str, got: usize) -> Result<()> {
+    arity_range(name, got).map_or(Ok(()), |m| {
+        Err(Error::Validation(format!(
+            "{m} {ARITY_MARK} \"{name}\", got {got}"
+        )))
+    })
+}
+
+/// Text every arity error contains; `is_arity_error` keys on it.
+const ARITY_MARK: &str = "argument(s) in call to";
+
+/// True for the error `check_arity` raises. The legacy parser uses it to tell a
+/// malformed call from a query shape only the legacy parser understands.
+pub(crate) fn is_arity_error(e: &Error) -> bool {
+    matches!(e, Error::Validation(m) if m.contains(ARITY_MARK))
+}
+
+/// `Some("expected ...")` describing the violated bound, `None` when `got` is valid.
+fn arity_range(name: &str, got: usize) -> Option<String> {
+    // (min, max); `usize::MAX` marks a variadic tail.
+    let (min, max) = match name {
+        "abs" | "ceil" | "floor" | "sqrt" | "exp" | "ln" | "log2" | "log10" | "sgn" | "sin"
+        | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "asinh"
+        | "acosh" | "atanh" | "deg" | "rad" | "scalar" | "vector" | "absent" | "timestamp"
+        | "sort" | "sort_desc" | "histogram_count" | "histogram_sum" | "histogram_avg"
+        | "histogram_stddev" | "histogram_stdvar" | "rate" | "irate" | "increase" | "delta"
+        | "idelta" | "changes" | "resets" | "deriv" | "avg_over_time" | "min_over_time"
+        | "max_over_time" | "sum_over_time" | "count_over_time" | "last_over_time"
+        | "present_over_time" | "stddev_over_time" | "stdvar_over_time" | "mad_over_time"
+        | "absent_over_time" => (1, 1),
+        "pi" | "time" => (0, 0),
+        "round" => (1, 2),
+        "minute" | "hour" | "day_of_week" | "day_of_month" | "day_of_month_iso" | "day_of_year"
+        | "days_in_month" | "month" | "year" => (0, 1),
+        "atan2" | "clamp_min" | "clamp_max" | "histogram_quantile" | "quantile_over_time"
+        | "predict_linear" => (2, 2),
+        "clamp" | "histogram_fraction" => (3, 3),
+        "label_replace" => (5, 5),
+        "label_join" => (3, usize::MAX),
+        "label_del" => (1, usize::MAX),
+        "sort_by_label" | "sort_by_label_desc" => (2, usize::MAX),
+        // Smoothing and trend factors default to 0.1 and 0.3.
+        "double_exponential_smoothing" | "holt_winters" => (1, 3),
+        _ => return None,
+    };
+    if min == max && got != min {
+        return Some(format!("expected {min}"));
+    }
+    if got < min {
+        return Some(format!("expected at least {min}"));
+    }
+    if got > max {
+        return Some(format!("expected at most {max}"));
+    }
+    None
 }
 
 fn agg_op_from_name(name: &str) -> Option<AggregationOp> {

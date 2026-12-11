@@ -1085,6 +1085,38 @@ async fn test_query_range_widens_a_tiny_step_on_both_engines() {
 }
 
 #[tokio::test]
+async fn test_malformed_function_arity_is_bad_data_on_every_route() {
+    let app = setup_test_app().await;
+    for query in [
+        "clamp(x,1)",
+        "clamp(x,1,2,3)",
+        "histogram_fraction(1)",
+        "histogram_quantile()",
+        "abs()",
+        "label_replace(x,\"a\")",
+        "sum(clamp(x,1))",
+    ] {
+        let q = urlencoding::encode(query);
+        for uri in [
+            format!("/api/v1/query?query={q}"),
+            format!("/api/v1/query_range?query={q}&start=0&end=100&step=10s"),
+        ] {
+            let (status, body) = range_json(&app, &uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert_eq!(body["errorType"], "bad_data", "{uri}: {body}");
+        }
+    }
+    // Valid calls on the same routes are unaffected.
+    for uri in [
+        "/api/v1/query?query=clamp(vector(1),0,2)",
+        "/api/v1/query_range?query=clamp(vector(1),2,0)&start=0&end=100&step=10s",
+    ] {
+        let (status, body) = range_json(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    }
+}
+
+#[tokio::test]
 async fn test_query_range_rejects_invalid_ranges() {
     let app = setup_test_app().await;
     for uri in [

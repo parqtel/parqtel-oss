@@ -177,3 +177,24 @@ fn test_invalid_selector() {
     assert!(parse_selector("m{a=").is_err());
     assert!(parse_selector("m{a").is_err());
 }
+
+#[test]
+fn parse_query_rejects_wrong_arity_instead_of_reading_a_selector() {
+    for q in [
+        "clamp(x, 1)",
+        "histogram_fraction(1)",
+        "histogram_quantile()",
+        "abs()",
+        r#"label_replace(x, "a")"#,
+    ] {
+        let err = parse_query(q).expect_err(q).to_string();
+        assert!(err.contains("argument"), "{q}: {err}");
+    }
+}
+
+#[test]
+fn parse_query_keeps_legacy_only_syntax() {
+    // Not valid in the AST parser, still accepted by the legacy one.
+    assert!(parse_query("sum(cpu by (host))").is_ok());
+    assert!(parse_query("abs(cpu)").is_ok());
+}

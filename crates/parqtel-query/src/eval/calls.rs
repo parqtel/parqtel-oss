@@ -50,6 +50,7 @@ impl<'a> Evaluator<'a> {
     }
 
     pub(super) fn eval_call(&self, call: &CallExpr, ctx: EvalContext) -> Result<InstantVector> {
+        crate::parser::check_arity(&call.name, call.args.len())?;
         // Range functions take a RangeExpr arg.
         if let Some((fn_range, fn_name)) = range_fn_args(call) {
             return self.eval_range_fn(&fn_name, fn_range, call, ctx);
@@ -89,7 +90,18 @@ impl<'a> Evaluator<'a> {
                 let v = self.eval(&call.args[0], ctx)?;
                 let min = self.eval_scalar(&call.args[1], ctx)?;
                 let max = self.eval_scalar(&call.args[2], ctx)?;
-                Ok(map_values(v, |x| x.clamp(min, max)))
+                // Prometheus: min > max yields no samples. `f64::clamp` would
+                // panic there and on NaN bounds.
+                if max < min {
+                    return Ok(InstantVector::default());
+                }
+                Ok(map_values(v, |x| {
+                    if min.is_nan() || max.is_nan() {
+                        f64::NAN
+                    } else {
+                        x.clamp(min, max)
+                    }
+                }))
             }
             "clamp_min" | "clamp_max" => {
                 let v = self.eval(&call.args[0], ctx)?;

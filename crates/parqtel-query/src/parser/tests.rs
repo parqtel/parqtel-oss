@@ -251,3 +251,60 @@ fn set_operators() {
     assert_parses(r#"a{f="1"} unless b"#);
     assert_parses(r#"a or b"#);
 }
+
+#[test]
+fn wrong_arity_is_a_parse_error() {
+    for q in [
+        "clamp(x, 1)",
+        "clamp(x, 1, 2, 3)",
+        r#"label_replace(x, "a")"#,
+        "histogram_fraction(1)",
+        "histogram_quantile()",
+        "abs()",
+        "abs(x, 1)",
+        "pi(1)",
+        "time(1)",
+        "round(x, 1, 2)",
+        "hour(x, 1)",
+        "clamp_min(x)",
+        "atan2(x)",
+        "rate(x[5m], 1)",
+        "quantile_over_time(x[5m])",
+        r#"label_join(x, "a")"#,
+        "label_del()",
+        "holt_winters()",
+        "holt_winters(x[5m], 0.1, 0.3, 0.5)",
+    ] {
+        let err = parse_expr(q).expect_err(q).to_string();
+        assert!(err.contains("argument"), "{q}: {err}");
+    }
+}
+
+#[test]
+fn valid_arity_forms_still_parse() {
+    for q in [
+        "abs(x)",
+        "pi()",
+        "time()",
+        "round(x)",
+        "round(x, 5)",
+        "hour()",
+        "hour(x)",
+        "clamp(x, 1, 2)",
+        "clamp_max(x, 1)",
+        "histogram_quantile(0.9, x)",
+        "histogram_fraction(0, 1, x)",
+        r#"label_replace(x, "a", "$1", "b", "(.*)")"#,
+        r#"label_join(x, "a", "-")"#,
+        r#"label_join(x, "a", "-", "b", "c")"#,
+        r#"label_del(x, "a", "b")"#,
+        r#"sort_by_label(x, "a", "b")"#,
+        "holt_winters(x[5m])",
+        "double_exponential_smoothing(x[5m], 0.1)",
+        "double_exponential_smoothing(x[5m], 0.1, 0.3)",
+        "predict_linear(x[5m], 60)",
+        "unknown_fn(1, 2, 3)",
+    ] {
+        assert_parses(q);
+    }
+}

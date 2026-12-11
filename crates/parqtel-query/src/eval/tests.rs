@@ -102,6 +102,42 @@ fn fn_atan2() {
 }
 
 #[test]
+fn clamp_reversed_bounds_is_empty() {
+    let t = 95_000_000_000;
+    assert!(eval_query("clamp(requests, 5, 2)", t).series.is_empty());
+    // min == max pins the value.
+    assert_eq!(scalar("clamp(requests, 5, 5)", t), 5.0);
+}
+
+#[test]
+fn evaluator_rejects_hand_built_wrong_arity_calls() {
+    let data = mk_data();
+    let ev = Evaluator::new(&data);
+    let ctx = EvalContext {
+        ts_ns: 95_000_000_000,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    for name in [
+        "abs",
+        "clamp",
+        "label_replace",
+        "histogram_fraction",
+        "histogram_quantile",
+    ] {
+        let call = Expr::Call(CallExpr {
+            name: name.into(),
+            args: vec![],
+        });
+        assert!(
+            ev.eval(&call, ctx).is_err(),
+            "{name}() must error, not panic"
+        );
+    }
+}
+
+#[test]
 fn fn_round_clamp() {
     let t = 95_000_000_000;
     assert_eq!(scalar("round(requests, 4)", t), 8.0); // 9 → nearest 4
