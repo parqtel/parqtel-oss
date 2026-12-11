@@ -750,7 +750,7 @@ impl<'a> Parser<'a> {
                         expr: Box::new(e),
                         range_ns,
                         step_ns,
-                        offset_ns: Dur::resolved(offset_ns),
+                        offset_ns,
                         at_ns: None,
                         modifier,
                     });
@@ -761,14 +761,14 @@ impl<'a> Parser<'a> {
                     let offset_ns = self.parse_offset()?;
                     e = match e {
                         Expr::Range(mut r) if r.step_ns.is_none() => {
-                            r.offset_ns = Dur::resolved(offset_ns);
+                            r.offset_ns = offset_ns;
                             Expr::Range(r)
                         }
                         other => Expr::Range(RangeExpr {
                             expr: Box::new(other),
                             range_ns: Dur::resolved(0),
                             step_ns: None,
-                            offset_ns: Dur::resolved(offset_ns),
+                            offset_ns,
                             at_ns: None,
                             modifier: None,
                         }),
@@ -782,11 +782,11 @@ impl<'a> Parser<'a> {
                     match &mut e {
                         Expr::Selector(s) if s.at_ns.is_none() => {
                             s.at_ns = Some(at);
-                            s.offset_ns = offset.map(Dur::resolved).or(s.offset_ns.clone());
+                            s.offset_ns = offset.or(s.offset_ns.clone());
                         }
                         Expr::Range(r) if r.at_ns.is_none() => {
                             r.at_ns = Some(at);
-                            r.offset_ns = offset.map_or(r.offset_ns.clone(), Dur::resolved);
+                            r.offset_ns = offset.unwrap_or(r.offset_ns.clone());
                         }
                         _ => return Err(Error::Validation(
                             "@ modifier must follow a selector, range or subquery, and appear once"
@@ -897,20 +897,6 @@ impl<'a> Parser<'a> {
         Ok((range, step_ns))
     }
 
-    /// Duration arithmetic inside `[...]` (Prometheus `duration_expr`): `+ - * / % ^`
-    /// with unary sign and parentheses. Operands are seconds (`f64`); the result is
-    /// converted to nanoseconds once.
-    /// Nanoseconds for a duration tree read at an offset gate. A tree that needs the window errors
-    /// when no window is present, as the slot parser does.
-    fn dur_ns_or_window_error(&self, tree: &DurExpr) -> Result<i64> {
-        match self.dur_window_eval(tree)? {
-            Some(ns) => Ok(ns),
-            None => Err(Error::Validation(
-                "step()/range() in a duration needs a query window".into(),
-            )),
-        }
-    }
-
     /// A duration expression: its source tree and its resolved nanoseconds. The nanoseconds
     /// come from `DurExpr::eval` against the query window. Without a window, `step()`/`range()`
     /// make the tree `Pending` and the nanoseconds are not available yet.
@@ -918,6 +904,18 @@ impl<'a> Parser<'a> {
         let tree = self.dur_add()?;
         // A lone literal (`[300]`, `[5m]`, `offset 5m`) is a plain duration and prints through
         // `model.Duration`, so it keeps no source tree. Only a real expression keeps its tree.
+        let is_literal = matches!(tree, DurExpr::Num { .. });
+        match self.dur_window_eval(&tree)? {
+            Some(ns) => Ok(Dur::Resolved {
+                ns,
+                src: if is_literal { None } else { Some(tree) },
+            }),
+            None => Ok(Dur::Pending(tree)),
+        }
+    }
+
+    /// Build a slot from a finished tree with the lone-literal rule of `parse_duration_slot`.
+    fn parse_dur_slot_from_tree(&self, tree: DurExpr) -> Result<Dur> {
         let is_literal = matches!(tree, DurExpr::Num { .. });
         match self.dur_window_eval(&tree)? {
             Some(ns) => Ok(Dur::Resolved {
@@ -1074,8 +1072,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_offset(&mut self) -> Result<i64> {
-        Ok(self.parse_offset_opt()?.unwrap_or(0))
+    fn parse_offset(&mut self) -> Result<Dur> {
+        Ok(self.parse_offset_opt()?.unwrap_or_else(|| Dur::resolved(0)))
     }
 
     /// `( <number> )` after `fill`, `fill_left` or `fill_right`.
@@ -1141,7 +1139,7 @@ impl<'a> Parser<'a> {
 
     /// `offset <duration>` if present. PromQL also takes a leading `-`; ParQL
     /// keeps rejecting negative offsets.
-    fn parse_offset_opt(&mut self) -> Result<Option<i64>> {
+    fn parse_offset_opt(&mut self) -> Result<Option<Dur>> {
         if self.tok != Some(Tok::Ident("offset".into())) {
             return Ok(None);
         }
@@ -1162,7 +1160,7 @@ impl<'a> Parser<'a> {
                 if self.lang == QueryLanguage::PromQl && self.is_query_ctx_fn(&s) =>
             {
                 let tree = self.dur_atom()?;
-                self.dur_ns_or_window_error(&tree)?
+                return Ok(Some(self.offset_slot(sign, tree)?));
             }
             Some(Tok::Ident(s)) => {
                 self.advance()?;
@@ -1176,7 +1174,7 @@ impl<'a> Parser<'a> {
             // a following `+8000` is a vector-level operator, not part of the offset.
             Some(Tok::LParen) if self.lang == QueryLanguage::PromQl => {
                 let tree = self.dur_atom()?;
-                self.dur_ns_or_window_error(&tree)?
+                return Ok(Some(self.offset_slot(sign, tree)?));
             }
             Some(Tok::Eof) | None => {
                 return Err(Error::Validation(format!(
@@ -1189,7 +1187,18 @@ impl<'a> Parser<'a> {
                 )))
             }
         };
-        Ok(Some(sign * ns))
+        Ok(Some(Dur::resolved(sign * ns)))
+    }
+
+    /// An offset from a duration tree. A tree that depends on the window stays `Pending` with the
+    /// sign applied to the tree, so resolution applies the offset rule; a fixed tree is evaluated.
+    fn offset_slot(&self, sign: i64, tree: DurExpr) -> Result<Dur> {
+        let tree = if sign < 0 {
+            DurExpr::Unary(DurUnary::Neg, Box::new(tree))
+        } else {
+            tree
+        };
+        self.parse_dur_slot_from_tree(tree)
     }
 
     fn parse_primary(&mut self) -> Result<Expr> {
@@ -1227,7 +1236,7 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Selector(SelectorExpr {
                     metric_name: metric,
                     matchers,
-                    offset_ns: offset_ns.map(Dur::resolved),
+                    offset_ns,
                     at_ns: None,
                     modifier,
                 }))
@@ -1291,7 +1300,7 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Selector(SelectorExpr {
                     metric_name: metric,
                     matchers,
-                    offset_ns: offset_ns.map(Dur::resolved),
+                    offset_ns,
                     at_ns: None,
                     modifier,
                 }))

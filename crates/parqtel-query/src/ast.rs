@@ -554,15 +554,29 @@ impl DurExpr {
 }
 
 impl Dur {
-    /// Resolve a `Pending` slot against the query window. A resolved slot is returned unchanged.
-    fn resolve(&self, w: DurWindow) -> parqtel_core::Result<Dur> {
+    /// Resolve a `Pending` slot against the query window. `kind` decides the sign rule, as
+    /// Prometheus `calculateDuration` does: a range or subquery step must be positive, while an
+    /// offset may be negative. A value outside the nanosecond range is an error.
+    fn resolve(&self, w: DurWindow, kind: DurKind) -> parqtel_core::Result<Dur> {
         match self {
             Dur::Resolved { .. } => Ok(self.clone()),
             Dur::Pending(tree) => {
                 let secs = tree.eval(w).map_err(parqtel_core::Error::Validation)?;
                 if !secs.is_finite() {
                     return Err(parqtel_core::Error::Validation(
-                        "duration out of range".into(),
+                        "duration is NaN or infinite".into(),
+                    ));
+                }
+                if secs <= 0.0 && kind == DurKind::Positive {
+                    return Err(parqtel_core::Error::Validation(
+                        "duration must be greater than 0".into(),
+                    ));
+                }
+                // Nanoseconds must fit in an i64: |secs| <= i64::MAX / 1e9. (`1i64 << 63` is
+                // i64::MIN, so the bound is written with i64::MAX.)
+                if secs.abs() > i64::MAX as f64 / 1e9 {
+                    return Err(parqtel_core::Error::Validation(
+                        "duration is out of range".into(),
                     ));
                 }
                 let ns = (secs * 1e9).round() as i64;
@@ -575,28 +589,36 @@ impl Dur {
     }
 }
 
+/// Which duration slot a value fills: a range or subquery step must be positive, an offset may
+/// be negative (Prometheus `calculateDuration`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurKind {
+    Positive,
+    Signed,
+}
+
 impl Expr {
     /// A copy of this expression with every window-dependent duration resolved against `w`.
     /// Execution entry points call this before planning, so planner and evaluator reads see
     /// resolved values only. An expression with no `Pending` slot comes back unchanged.
     pub fn resolve_durations(&self, w: DurWindow) -> parqtel_core::Result<Expr> {
         let rec = |e: &Expr| e.resolve_durations(w);
-        let opt = |d: &Option<Dur>| -> parqtel_core::Result<Option<Dur>> {
-            d.as_ref().map(|x| x.resolve(w)).transpose()
+        let opt = |d: &Option<Dur>, kind: DurKind| -> parqtel_core::Result<Option<Dur>> {
+            d.as_ref().map(|x| x.resolve(w, kind)).transpose()
         };
         Ok(match self {
             Expr::Number(_) | Expr::Str(_) => self.clone(),
             Expr::Selector(s) => {
                 let mut s = s.clone();
-                s.offset_ns = opt(&s.offset_ns)?;
+                s.offset_ns = opt(&s.offset_ns, DurKind::Signed)?;
                 Expr::Selector(s)
             }
             Expr::Range(r) => {
                 let mut r = r.clone();
                 r.expr = Box::new(rec(&r.expr)?);
-                r.range_ns = r.range_ns.resolve(w)?;
-                r.step_ns = opt(&r.step_ns)?;
-                r.offset_ns = r.offset_ns.resolve(w)?;
+                r.range_ns = r.range_ns.resolve(w, DurKind::Positive)?;
+                r.step_ns = opt(&r.step_ns, DurKind::Positive)?;
+                r.offset_ns = r.offset_ns.resolve(w, DurKind::Signed)?;
                 Expr::Range(r)
             }
             Expr::Call(c) => {

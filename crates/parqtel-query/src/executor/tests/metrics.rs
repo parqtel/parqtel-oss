@@ -1828,3 +1828,46 @@ async fn test_execute_ast_resolves_window_durations_on_the_instant_path() {
         .await
         .expect("an unresolved window-dependent duration runs through execute_ast");
 }
+
+/// `range()` is 0 on an instant query, and a range must be positive, so the query is rejected
+/// at resolution rather than evaluated over an empty window.
+#[tokio::test]
+async fn test_execute_ast_rejects_a_zero_range_from_range_on_an_instant_window() {
+    let (exec, _dir) = setup_with_data().await;
+    let expr = crate::parser::parse_expr_in(
+        "avg_over_time(cpu[range()])",
+        crate::lang::QueryLanguage::PromQl,
+    )
+    .expect("a window-free parse keeps the duration pending");
+    let err = exec
+        .execute_ast(&expr, 4000, 4001, None)
+        .await
+        .expect_err("range() is 0 on an instant query and must be rejected");
+    assert!(
+        err.to_string().contains("duration must be greater than 0"),
+        "unexpected error: {err}"
+    );
+}
+
+/// A negative range or step is rejected at resolution. An offset may be negative (it looks forward).
+#[tokio::test]
+async fn test_execute_ast_negative_range_rejected_but_negative_offset_allowed() {
+    let (exec, _dir) = setup_with_data().await;
+    let neg_range = crate::parser::parse_expr_in(
+        "avg_over_time(cpu[-step()])",
+        crate::lang::QueryLanguage::PromQl,
+    )
+    .expect("parses without a window");
+    assert!(
+        exec.execute_ast(&neg_range, 0, 4000, Some(1000))
+            .await
+            .is_err(),
+        "a negative range must be rejected"
+    );
+    let neg_offset =
+        crate::parser::parse_expr_in("cpu offset -step()", crate::lang::QueryLanguage::PromQl)
+            .expect("parses without a window");
+    exec.execute_ast(&neg_offset, 0, 4000, Some(1000))
+        .await
+        .expect("a negative offset is allowed");
+}
