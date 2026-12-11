@@ -2193,3 +2193,30 @@ fn histogram_quantiles_reads_native_histograms_like_histogram_quantile() {
         "native label uses the formatter"
     );
 }
+
+/// Edge for the `series` endpoint: a series whose only sample in the window is a stale marker. Prometheus
+/// `series` lists a series with any sample in the window; the range-window path drops a window that
+/// holds only markers. This pins the current behaviour so the gap is visible, not assumed.
+#[test]
+fn stale_only_series_has_no_range_window() {
+    const M: i64 = 60_000_000_000;
+    let ls = LabelSet::try_from_iter(vec![("service".to_string(), "a".to_string())]).unwrap();
+    let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+    let mut data = SeriesData::new();
+    data.insert(
+        "g".into(),
+        vec![(crate::ast::shared_labels(ls), vec![(9 * M, stale)])],
+    );
+    let ctx = EvalContext {
+        ts_ns: 10 * M,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let e = crate::parser::parse_expr("count_over_time(g[5m])").unwrap();
+    let v = Evaluator::new(&data).eval(&e, ctx).unwrap();
+    assert!(
+        v.series.is_empty(),
+        "a window holding only a stale marker yields no series (documented gap vs Prometheus series)"
+    );
+}

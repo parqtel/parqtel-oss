@@ -25,6 +25,7 @@ pub(crate) fn is_query_path(path: &str) -> bool {
         || path.starts_with("/parql/api/v1/query")
         || path.starts_with("/api/v1/label")
         || path == "/api/v1/labels"
+        || path == "/api/v1/series"
         || path == "/api/v1/logs"
         || path.starts_with("/api/v1/logs/tail")
         || path == "/v1/logs/count"
@@ -200,6 +201,10 @@ pub fn build_router(state: AppState) -> Router {
                 get(handlers::query::list_label_values),
             )
             .route("/api/v1/labels", get(handlers::query::list_label_names))
+            .route(
+                "/api/v1/series",
+                get(handlers::query::series).post(handlers::query::series),
+            )
             // Log API
             .route("/v1/logs/count", get(handlers::query::query_logs_count))
             .route("/v1/logs/fields", get(handlers::query::list_log_fields))

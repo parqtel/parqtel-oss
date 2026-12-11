@@ -3209,3 +3209,39 @@ async fn dataset_stats_count_the_service_and_report_unknown_blocks() {
         "no count when it would be low"
     );
 }
+
+/// `/api/v1/series` returns the label set of every series matching any `match[]`, from the Prometheus
+/// envelope. Two repeated `match[]` values must both contribute (serde_urlencoded would keep only one).
+#[tokio::test(flavor = "current_thread")]
+async fn series_returns_label_sets_for_every_repeated_match() {
+    use parqtel_core::{LabelSet, MetricValue};
+    let state = setup_test_state_from(temp_config()).await;
+    let app = build_router(state.clone());
+    let mk = |host: &str, value: f64| parqtel_core::DataPoint {
+        timestamp_ns: 60_000_000_000,
+        value: MetricValue::Double(value),
+        labels: LabelSet::try_from_iter([("host", host)]).unwrap(),
+    };
+    state
+        .inner
+        .query_executor
+        .memory_buffer()
+        .push_metrics("cpu", &[mk("a", 1.0), mk("b", 2.0)])
+        .await;
+    let uri = "/api/v1/series?match%5B%5D=cpu%7Bhost%3D%22a%22%7D&match%5B%5D=cpu%7Bhost%3D%22b%22%7D&start=0&end=120";
+    let (status, body) = range_json(&app, uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "success", "{body}");
+    let hosts: Vec<&str> = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["host"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        hosts.len(),
+        2,
+        "both repeated match[] selectors contribute: {body}"
+    );
+    assert!(hosts.contains(&"a") && hosts.contains(&"b"), "{hosts:?}");
+}
