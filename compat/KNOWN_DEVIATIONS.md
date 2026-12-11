@@ -5,6 +5,16 @@ Prometheus v3.16.0 corpus must be listed here with its rationale. This file is
 incomplete: as of this commit the strict upstream run reports 373 unexpected
 failures, and only the entries below have been investigated and classified.
 
+## Open gap (not an exception): bare-selector `smoothed` and `anchored`
+
+- Statements: `extended_vectors.test` `metric smoothed`, `metric offset -100 smoothed`,
+  `metric @ 100 smoothed` and siblings (about 10 `status: want success got error`).
+- Pinned Prometheus v3.16.0 parses `metric smoothed` and `metric[1m] smoothed`
+  without error (checked with `parser.NewParser` and experimental functions on).
+- Parqtel accepts the modifier only after a `[range]`, so these fail. This is a
+  real parity gap to implement (modifier on `SelectorExpr`, evaluator path), not a
+  documented exception. It is listed here so it is not mistaken for one.
+
 ## Harness: upstream `@` time base
 
 - Statements: `at_modifier.test:224`, `:227`, `:230`, `:233`
