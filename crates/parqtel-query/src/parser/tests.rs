@@ -697,3 +697,49 @@ fn promql_requires_scalar_aggregation_param() {
         assert!(parse_expr_in(q, QueryLanguage::PromQl).is_ok(), "{q}");
     }
 }
+
+/// S3: every query `promql` accepts, `parql` accepts too and builds the same AST.
+#[test]
+fn parql_superset_of_promql_same_ast() {
+    let corpus = [
+        "up",
+        "rate(http_requests_total[5m])",
+        "sum by (job) (rate(http_requests_total[5m]))",
+        "topk(3, node_temperature_celsius)",
+        "histogram_quantile(0.9, rate(rpc_bucket[5m]))",
+        "node_temperature_celsius offset 5m",
+        "node_temperature_celsius @ 1767226800",
+        "abs(signed_gauge)",
+        "scalar(node_temperature_celsius)",
+        "time()",
+        "node_temperature_celsius * 0 + pi()",
+        "count_values(\"v\", x)",
+    ];
+    for q in corpus {
+        let p = parse_expr_in(q, QueryLanguage::PromQl);
+        let r = parse_expr_in(q, QueryLanguage::ParQl);
+        assert!(p.is_ok(), "promql rejects {q}: {:?}", p.err());
+        assert!(r.is_ok(), "parql rejects valid PromQL {q}: {:?}", r.err());
+        assert_eq!(
+            format!("{:?}", p.unwrap()),
+            format!("{:?}", r.unwrap()),
+            "{q}"
+        );
+    }
+}
+
+/// S3: `promql` rejects the ParQL-only extensions listed in the objective.
+#[test]
+fn promql_rejects_parql_only_extensions() {
+    for q in [
+        "sum(x by (l))",
+        "holt_winters(x, 0.5, 0.5)",
+        "label_del(x, \"a\")",
+        "atan2(x, 1)",
+    ] {
+        assert!(
+            parse_expr_in(q, QueryLanguage::PromQl).is_err(),
+            "promql accepted ParQL-only {q}"
+        );
+    }
+}
