@@ -464,6 +464,17 @@ impl<'a> Evaluator<'a> {
                 else {
                     continue;
                 };
+                // A series that fails the selector's data matchers is not an info series (fetchInfoSeries).
+                let passes = data_matchers.iter().all(|m| {
+                    crate::matcher::evaluate_matchers(std::slice::from_ref(m), labels, &info_name)
+                });
+                if !passes {
+                    continue;
+                }
+                // Identifying labels: a series with neither instance nor job is never an info match.
+                if labels.get("instance").is_none() && labels.get("job").is_none() {
+                    continue;
+                }
                 let key: IdentKey = (
                     labels.get("instance").map(str::to_string),
                     labels.get("job").map(str::to_string),
@@ -492,6 +503,11 @@ impl<'a> Evaluator<'a> {
         };
         let mut out = Vec::with_capacity(base.series.len());
         for (labels, value) in base.series {
+            // A base series with neither instance nor job is not enriched (infoIdentifyingMatcherSets).
+            if labels.get("instance").is_none() && labels.get("job").is_none() {
+                out.push((labels, value));
+                continue;
+            }
             let key: IdentKey = (
                 labels.get("instance").map(str::to_string),
                 labels.get("job").map(str::to_string),

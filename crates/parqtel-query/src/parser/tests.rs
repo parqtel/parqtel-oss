@@ -848,3 +848,13 @@ fn binary_fill_modifiers_parse_under_promql_only() {
     };
     assert_eq!(b.fill, crate::ast::FillValues::default());
 }
+
+/// A nameless selector parses in PromQL when some matcher rejects the empty value; the
+/// all-empty forms are rejected, as Prometheus does.
+#[test]
+fn nameless_selector_requires_a_non_empty_matcher_in_promql() {
+    assert!(parse_expr_in(r#"{data=~".+"}"#, QueryLanguage::PromQl).is_ok());
+    assert!(parse_expr_in(r#"info(metric, {data=~".+"})"#, QueryLanguage::PromQl).is_ok());
+    assert!(parse_expr_in("{}", QueryLanguage::PromQl).is_err());
+    assert!(parse_expr_in(r#"{a=~".*"}"#, QueryLanguage::PromQl).is_err());
+}

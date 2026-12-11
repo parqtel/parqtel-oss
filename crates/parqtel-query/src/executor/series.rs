@@ -425,6 +425,7 @@ fn retained_name(expr: &crate::ast::Expr) -> Option<&str> {
                 c.name.as_str(),
                 "label_replace"
                     | "label_join"
+                    | "info"
                     | "sort"
                     | "sort_desc"
                     | "sort_by_label"

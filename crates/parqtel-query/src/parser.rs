@@ -895,6 +895,25 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Paren(Box::new(e)))
             }
             Some(Tok::Ident(_)) => self.parse_ident_start(),
+            // A nameless selector: `{data=~".+"}` (PromQL only; ParQL has no bare selectors).
+            Some(Tok::LBrace) if self.lang == QueryLanguage::PromQl => {
+                let brace_src = self.capture_braces()?;
+                let (metric, matchers) = parse_selector(&brace_src)?;
+                if !matchers.iter().any(|m| !m.matches(None)) {
+                    return Err(Error::Validation(
+                        "vector selector must contain at least one non-empty matcher".into(),
+                    ));
+                }
+                let offset_ns = self.parse_offset_opt()?;
+                let modifier = self.parse_range_modifier()?;
+                Ok(Expr::Selector(SelectorExpr {
+                    metric_name: metric,
+                    matchers,
+                    offset_ns,
+                    at_ns: None,
+                    modifier,
+                }))
+            }
             other => Err(Error::Validation(format!(
                 "unexpected token {other:?} in expression"
             ))),
@@ -1073,20 +1092,7 @@ impl<'a> Parser<'a> {
             return Ok(Expr::Call(CallExpr { name, args }));
         }
         loop {
-            // PromQL allows a bare matcher set as an argument (info(v, {data=~".+"})).
-            if self.lang == QueryLanguage::PromQl && self.tok == Some(Tok::LBrace) {
-                let brace_src = self.capture_braces()?;
-                let (metric, matchers) = parse_selector(&brace_src)?;
-                args.push(Expr::Selector(SelectorExpr {
-                    metric_name: metric,
-                    matchers,
-                    offset_ns: None,
-                    at_ns: None,
-                    modifier: None,
-                }));
-            } else {
-                args.push(self.parse_binary(0)?);
-            }
+            args.push(self.parse_binary(0)?);
             match self.tok.clone() {
                 Some(Tok::Comma) => self.advance()?,
                 Some(Tok::RParen) => {
