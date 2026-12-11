@@ -59,7 +59,9 @@ fn write_request() -> Vec<u8> {
 
 /// Remote-write readback through the real server, with no `Content-Encoding` header (the handler
 /// defaults to snappy). Pins the `+Inf` rendering (`ac8c9be`) and the stale-marker end-of-series
-/// rule (`59a4114`, `6cd9bd3`) end to end. Needs `PARQTEL_COMPAT_BIN`; without it the test returns.
+/// rule (`59a4114`, `6cd9bd3`) end to end. This is a manual check: `tests/compat` is not a workspace
+/// member, so CI's `cargo test --workspace` never runs it. It needs `PARQTEL_COMPAT_BIN` set to a
+/// built `parqtel`; without that variable the test returns early and checks nothing.
 #[test]
 fn nonfinite_and_stale_samples_read_back_through_real_server() -> Result<()> {
     let Some(bin) = std::env::var_os("PARQTEL_COMPAT_BIN") else {
