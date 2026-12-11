@@ -223,11 +223,17 @@ fn fn_time_and_date_family() {
 
 #[test]
 fn fn_timestamp() {
-    // All series present at eval time get the eval timestamp.
+    // timestamp() is the series' own sample time, not the evaluation time: at t=95s the
+    // newest sample (every 10s) is the one at 90s.
     let v = eval_query("timestamp(requests)", 95_000_000_000);
     assert_eq!(v.series.len(), 2);
     for (_, val) in &v.series {
-        assert!((val - 95.0).abs() < 1e-9, "timestamp = {val}");
+        assert!((val - 90.0).abs() < 1e-9, "timestamp = {val}");
+    }
+    // On a sample boundary the two coincide.
+    let v = eval_query("timestamp(requests)", 90_000_000_000);
+    for (_, val) in &v.series {
+        assert!((val - 90.0).abs() < 1e-9, "timestamp = {val}");
     }
 }
 

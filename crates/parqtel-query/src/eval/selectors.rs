@@ -28,13 +28,24 @@ impl<'a> Evaluator<'a> {
         sel: &SelectorExpr,
         ctx: EvalContext,
     ) -> Result<InstantVector> {
+        Ok(self.eval_selector_timed(sel, ctx)?.0)
+    }
+
+    /// Like [`Self::eval_selector`], also returning each series' own sample time (ns), in the
+    /// same order as the vector. `timestamp()` reads it.
+    pub(super) fn eval_selector_timed(
+        &self,
+        sel: &SelectorExpr,
+        ctx: EvalContext,
+    ) -> Result<(InstantVector, Vec<i64>)> {
         let ctx = ctx.at(sel.at_ns);
+        let mut times: Vec<i64> = Vec::new();
         let mut out = Vec::new();
         let Some(name) = &sel.metric_name else {
-            return Ok(InstantVector::default());
+            return Ok((InstantVector::default(), times));
         };
         let Some(series) = self.data.get(name) else {
-            return Ok(InstantVector::default());
+            return Ok((InstantVector::default(), times));
         };
         let lookback = ctx.range_ns.max(self.lookback_ns);
         let rolled = self.rolled.and_then(|r| r.get(name));
@@ -73,11 +84,12 @@ impl<'a> Evaluator<'a> {
                     }
                 }
             }
-            if let Some((_, v)) = best {
+            if let Some((t, v)) = best {
                 out.push((labels.clone(), v));
+                times.push(t);
             }
         }
-        Ok(InstantVector { series: out })
+        Ok((InstantVector { series: out }, times))
     }
 
     /// Range evaluation result: per-series windows (used by _over_time and
