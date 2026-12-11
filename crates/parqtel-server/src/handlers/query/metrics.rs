@@ -3,7 +3,7 @@
 use super::common::{
     effective_step, fallback_query_language, map_error, parse_step_duration,
     resolve_query_language, truncation_warnings, with_query_language, with_truncation_header,
-    PrometheusData, PrometheusResponse, PrometheusResult,
+    PrometheusData, PrometheusResponse, PrometheusResult, PrometheusScalarData,
 };
 use crate::state::AppState;
 use axum::{
@@ -38,6 +38,42 @@ pub struct RangeQuery {
     pub step: String,
     /// `promql` or `parql`. Absent uses the header, route prefix, then server default.
     pub lang: Option<String>,
+}
+
+/// `scalar()` and `time()` return a scalar, not an instant vector.
+fn is_scalar_expr(expr: &parqtel_query::ast::Expr) -> bool {
+    use parqtel_query::ast::Expr;
+    match expr {
+        Expr::Call(c) => matches!(c.name.as_str(), "scalar" | "time"),
+        Expr::Paren(e) => is_scalar_expr(e),
+        _ => false,
+    }
+}
+
+/// Renders a scalar result as Prometheus `resultType: "scalar"`: a single
+/// `[timestamp, "value"]` pair taken from the evaluated series.
+fn render_scalar_result(result: parqtel_query::QueryResult) -> Response {
+    let warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
+    let truncated = result.truncated_blocks;
+    let point = result
+        .series
+        .first()
+        .and_then(|ts| ts.samples.last())
+        .map(|s| (s.timestamp_ns as f64 / 1_000_000_000.0, s.value.to_string()))
+        .unwrap_or_else(|| (0.0, "NaN".to_string()));
+    let response = (
+        StatusCode::OK,
+        Json(PrometheusResponse {
+            status: "success".into(),
+            data: PrometheusScalarData {
+                result_type: "scalar",
+                result: point,
+            },
+            warnings,
+        }),
+    )
+        .into_response();
+    with_truncation_header(response, truncated)
 }
 
 /// Renders a QueryResult as a Prometheus instant-vector response.
@@ -215,6 +251,9 @@ async fn instant_query(state: AppState, lang: QueryLanguage, params: InstantQuer
             hist.record(query_start.elapsed().as_millis() as f64);
         }
         match result {
+            Ok(result) if lang == QueryLanguage::PromQl && is_scalar_expr(&expr) => {
+                return render_scalar_result(result)
+            }
             Ok(result) => return render_vector_result(result),
             Err(e) => {
                 state
@@ -540,5 +579,59 @@ async fn range_query(state: AppState, lang: QueryLanguage, params: RangeQuery) -
                 .fetch_add(1, Ordering::Relaxed);
             map_error(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use parqtel_core::LabelSet;
+    use parqtel_query::models::{QueryResult, Sample, TimeSeries};
+
+    fn result_of(value: f64) -> QueryResult {
+        QueryResult {
+            series: vec![TimeSeries {
+                labels: LabelSet::default(),
+                samples: vec![Sample {
+                    timestamp_ns: 1_500_000_000,
+                    value,
+                }],
+            }],
+            execution_time: std::time::Duration::ZERO,
+            points_scanned: 0,
+            total_series_count: 1,
+            volume_summary: vec![],
+            scanned_blocks: 0,
+            truncated_blocks: 0,
+            warnings: vec![],
+        }
+    }
+
+    async fn body_json(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn scalar_result_is_one_pair_with_nan_as_string() {
+        let v = body_json(render_scalar_result(result_of(f64::NAN))).await;
+        assert_eq!(v["data"]["resultType"], "scalar");
+        assert_eq!(v["data"]["result"], json!([1.5, "NaN"]));
+        let v = body_json(render_scalar_result(result_of(21.5))).await;
+        assert_eq!(v["data"]["result"], json!([1.5, "21.5"]));
+    }
+
+    #[test]
+    fn only_scalar_and_time_calls_are_scalar_exprs() {
+        let is = |q: &str| is_scalar_expr(&parse_expr_in(q, QueryLanguage::PromQl).unwrap());
+        assert!(is("time()"));
+        assert!(is("scalar(up)"));
+        assert!(is("(scalar(up))"));
+        assert!(!is("vector(1)"));
+        assert!(!is("scalar(up) + 1"));
+        assert!(!is("up"));
     }
 }
