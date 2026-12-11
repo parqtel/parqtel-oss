@@ -658,7 +658,7 @@ fn has_nameless_selector(expr: &crate::ast::Expr) -> bool {
     use crate::ast::Expr;
     match expr {
         Expr::Selector(s) => s.metric_name.is_none(),
-        Expr::Paren(e) | Expr::Range(crate::ast::RangeExpr { expr: e, .. }) => {
+        Expr::Paren(e) | Expr::Unary(_, e) | Expr::Range(crate::ast::RangeExpr { expr: e, .. }) => {
             has_nameless_selector(e)
         }
         Expr::Call(c) => c.args.iter().any(has_nameless_selector),

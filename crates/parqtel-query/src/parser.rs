@@ -11,6 +11,9 @@
 //! range       := primary [duration [:step]] [offset duration]
 //! ```
 
+/// Precedence of `^`, the tightest binary operator (generated_parser.y `%right POW`).
+const POW_PREC: u8 = 6;
+
 use crate::ast::*;
 use crate::lang::{Arg, QueryLanguage};
 use crate::matcher::parse_selector;
@@ -402,7 +405,10 @@ impl<'a> Lexer<'a> {
     fn lex_ident(&mut self) -> Result<Tok> {
         let start = self.pos;
         while let Some(c) = self.peek() {
-            if c == b'_' || c == b'.' || c.is_ascii_alphanumeric() {
+            // Pinned metric-name grammar allows `:` inside a name (recording-rule style
+            // `job:requests:rate5m`). A colon is only a range separator after a duration, so
+            // it never starts an identifier and does not affect `[range:step]`.
+            if c == b'_' || c == b'.' || c == b':' || c.is_ascii_alphanumeric() {
                 self.pos += 1;
             } else {
                 break;
@@ -558,7 +564,7 @@ impl<'a> Parser<'a> {
             Tok::Mul => (5, BinaryOp::Mul),
             Tok::Div => (5, BinaryOp::Div),
             Tok::Mod => (5, BinaryOp::Mod),
-            Tok::Pow => (6, BinaryOp::Pow),
+            Tok::Pow => (POW_PREC, BinaryOp::Pow),
             _ => return None,
         };
         Some((prec, op))
@@ -671,6 +677,12 @@ impl<'a> Parser<'a> {
                     self.advance()?;
                     labels.push(l)
                 }
+                // A quoted label name (`by ("foo.bar")`) is already the exact name; the
+                // bare-identifier rule does not apply to it.
+                Some(Tok::Str(l)) => {
+                    self.advance()?;
+                    labels.push(l)
+                }
                 other => {
                     return Err(Error::Validation(format!(
                         "expected label name in list, found {other:?}"
@@ -683,21 +695,22 @@ impl<'a> Parser<'a> {
 
     fn parse_unary(&mut self) -> Result<Expr> {
         match self.tok.clone() {
+            // Pinned grammar (generated_parser.y unary_expr, `unary_op expr %prec MUL`): the
+            // operand is a full expression down to `^`, which binds tighter than the sign, so
+            // `-2 ^ 2` is `-(2 ^ 2)`. A sign on a plain number literal folds into the literal.
             Some(Tok::Sub) => {
                 self.advance()?;
-                let inner = self.parse_unary()?;
-                Ok(Expr::Binary(BinaryExpr {
-                    op: BinaryOp::Sub,
-                    lhs: Box::new(Expr::Number(0.0)),
-                    rhs: Box::new(inner),
-                    matching: None,
-                    return_bool: false,
-                    fill: crate::ast::FillValues::default(),
-                }))
+                match self.parse_binary(POW_PREC)? {
+                    Expr::Number(n) => Ok(Expr::Number(-n)),
+                    inner => Ok(Expr::Unary(crate::ast::UnaryOp::Neg, Box::new(inner))),
+                }
             }
             Some(Tok::Add) => {
                 self.advance()?;
-                self.parse_unary()
+                match self.parse_binary(POW_PREC)? {
+                    n @ Expr::Number(_) => Ok(n),
+                    inner => Ok(Expr::Unary(crate::ast::UnaryOp::Pos, Box::new(inner))),
+                }
             }
             _ => self.parse_postfix_chain(),
         }
@@ -723,18 +736,23 @@ impl<'a> Parser<'a> {
                     });
                 }
                 Some(Tok::Ident(k)) if k == "offset" => {
-                    // offset without preceding [range] applies to selectors —
-                    // handled inside parse_primary; reaching here means the
-                    // offset came after a non-selector; treat as range offset.
+                    // `[range] anchored offset d`: the offset belongs to the range just parsed.
+                    // Only a bare operand (no range yet) gets a zero-range wrapper.
                     let offset_ns = self.parse_offset()?;
-                    e = Expr::Range(RangeExpr {
-                        expr: Box::new(e),
-                        range_ns: 0,
-                        step_ns: None,
-                        offset_ns,
-                        at_ns: None,
-                        modifier: None,
-                    });
+                    e = match e {
+                        Expr::Range(mut r) if r.step_ns.is_none() => {
+                            r.offset_ns = offset_ns;
+                            Expr::Range(r)
+                        }
+                        other => Expr::Range(RangeExpr {
+                            expr: Box::new(other),
+                            range_ns: 0,
+                            step_ns: None,
+                            offset_ns,
+                            at_ns: None,
+                            modifier: None,
+                        }),
+                    };
                 }
                 Some(Tok::At) => {
                     self.advance()?;
@@ -1266,6 +1284,12 @@ impl<'a> Parser<'a> {
     ///
     /// Prometheus 3.16 accepts dotted names only when quoted (`{"service.name"="x"}`).
     fn check_label_name(&self, name: &str) -> Result<()> {
+        // Pinned label names are `[a-zA-Z_][a-zA-Z0-9_]*`: a colon is never part of a label name.
+        if self.lang == QueryLanguage::PromQl && name.contains(':') {
+            return Err(Error::Validation(format!(
+                "label name {name:?} is not valid: label names cannot contain ':'"
+            )));
+        }
         if self.lang == QueryLanguage::PromQl && name.contains('.') {
             return Err(Error::Validation(format!(
                 "unquoted label name {name:?} is a ParQL extension; quote it, e.g. {{\"{name}\"=...}}"
@@ -1556,9 +1580,14 @@ fn check_agg_param(op: AggregationOp, name: &str, param: &Expr) -> Result<()> {
     fn is_scalar(e: &Expr) -> bool {
         match unparen(e) {
             Expr::Number(_) => true,
+            Expr::Unary(_, inner) => is_scalar(inner),
             Expr::Binary(b) => is_scalar(&b.lhs) && is_scalar(&b.rhs),
             Expr::Call(c) => matches!(c.name.as_str(), "time" | "scalar" | "pi"),
-            _ => false,
+            Expr::Selector(_)
+            | Expr::Str(_)
+            | Expr::Range(_)
+            | Expr::Aggregation(_)
+            | Expr::Paren(_) => false,
         }
     }
     let (ok, want) = match op {

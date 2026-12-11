@@ -152,7 +152,13 @@ pub fn parse_selector(selector: &str) -> Result<(Option<String>, Vec<LabelMatche
                 )));
             };
 
-            let name = part[..split_idx].trim().to_string();
+            // A quoted label name (`{"a.b"="c"}`) is stored unquoted; the printer requotes it only
+            // when it is not a plain identifier (pinned labelNameRequiresQuoting).
+            let raw_name = part[..split_idx].trim();
+            let name = match raw_name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+                Some(inner) => inner.to_string(),
+                None => raw_name.to_string(),
+            };
             let value = part[split_idx
                 + (if op == MatchOp::RegexMatch
                     || op == MatchOp::RegexNotMatch
@@ -531,6 +537,8 @@ fn ast_is_complex(expr: &crate::ast::Expr) -> bool {
     use crate::ast::Expr;
     match expr {
         Expr::Binary(_) => true,
+        // The legacy plan has no negation or unary plus, so any unary operator takes the AST path.
+        Expr::Unary(..) => true,
         Expr::Paren(e) => ast_is_complex(e),
         Expr::Call(c) => {
             // Range functions need per-evaluation windows, including instant queries.

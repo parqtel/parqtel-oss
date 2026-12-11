@@ -1764,3 +1764,41 @@ async fn bare_smoothed_selector_reads_the_next_sample_from_storage() {
         values[0]
     );
 }
+
+/// `-x` must reach the output negated through the executor, not only in the evaluator.
+#[tokio::test]
+async fn test_execute_ast_negates_unary_minus_end_to_end() {
+    let (exec, _dir) = setup_with_data().await;
+    let plain = crate::parser::parse_expr("cpu").unwrap();
+    let neg = crate::parser::parse_expr("-cpu").unwrap();
+    let plain = exec.execute_ast(&plain, 0, 4000, Some(1000)).await.unwrap();
+    let neg = exec.execute_ast(&neg, 0, 4000, Some(1000)).await.unwrap();
+    assert_eq!(plain.series.len(), neg.series.len());
+    let mut checked = 0;
+    for (p, n) in plain.series.iter().zip(neg.series.iter()) {
+        assert_eq!(p.samples.len(), n.samples.len());
+        for (ps, ns) in p.samples.iter().zip(n.samples.iter()) {
+            assert_eq!(ps.timestamp_ns, ns.timestamp_ns);
+            assert_eq!(ns.value, -ps.value);
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no samples compared");
+}
+
+/// `+x` keeps `__name__` (engine.go sets DropName only for `-`); `-x` drops it.
+#[tokio::test]
+async fn test_execute_ast_unary_plus_keeps_name_and_minus_drops_it() {
+    let (exec, _dir) = setup_with_data().await;
+    let pos = crate::parser::parse_expr("+cpu").unwrap();
+    let neg = crate::parser::parse_expr("-cpu").unwrap();
+    let pos = exec.execute_ast(&pos, 0, 4000, Some(1000)).await.unwrap();
+    let neg = exec.execute_ast(&neg, 0, 4000, Some(1000)).await.unwrap();
+    assert!(!pos.series.is_empty());
+    for ts in &pos.series {
+        assert!(ts.labels.get("__name__").is_some(), "+x must keep __name__");
+    }
+    for ts in &neg.series {
+        assert!(ts.labels.get("__name__").is_none(), "-x must drop __name__");
+    }
+}

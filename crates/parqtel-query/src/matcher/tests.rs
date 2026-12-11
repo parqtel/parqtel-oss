@@ -202,3 +202,17 @@ fn parse_query_keeps_legacy_only_syntax() {
     assert!(parse_query("sum(cpu by (host))").is_ok());
     assert!(parse_query("abs(cpu)").is_ok());
 }
+
+#[test]
+fn unary_operators_take_the_ast_path_in_both_languages() {
+    use crate::lang::QueryLanguage;
+    for q in ["-x", "+x", "-x{a=\"b\"}", "-rate(x[5m])"] {
+        let expr = crate::parser::parse_expr(q).unwrap();
+        for lang in [QueryLanguage::PromQl, QueryLanguage::ParQl] {
+            assert!(
+                needs_ast_expr(&expr, lang),
+                "AST routing expected for {q} in {lang:?}"
+            );
+        }
+    }
+}

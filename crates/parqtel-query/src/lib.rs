@@ -11,6 +11,7 @@ pub mod parser;
 pub mod pipeline;
 pub mod pipeline_exec;
 pub mod plan;
+pub mod printer;
 pub mod remote;
 
 pub use executor::QueryExecutor;

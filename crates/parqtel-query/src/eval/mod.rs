@@ -207,6 +207,20 @@ impl<'a> Evaluator<'a> {
                 series: vec![(crate::ast::shared_labels(LabelSet::default()), *n)],
             }),
             Expr::Paren(inner) => self.eval(inner, ctx),
+            Expr::Unary(op, inner) => match op {
+                crate::ast::UnaryOp::Pos => self.eval(inner, ctx),
+                crate::ast::UnaryOp::Neg => self.eval(
+                    &Expr::Binary(crate::ast::BinaryExpr {
+                        op: crate::ast::BinaryOp::Sub,
+                        lhs: Box::new(Expr::Number(0.0)),
+                        rhs: inner.clone(),
+                        matching: None,
+                        return_bool: false,
+                        fill: crate::ast::FillValues::default(),
+                    }),
+                    ctx,
+                ),
+            },
             Expr::Str(_) => Err(Error::Validation(
                 "string literal is only valid as a function argument".into(),
             )),

@@ -29,6 +29,15 @@ pub enum Expr {
     Binary(BinaryExpr),
     /// `(expr)` — parenthesized grouping (dropped after parsing)
     Paren(Box<Expr>),
+    /// `-expr` or `+expr`. Kept as written so the printer matches Prometheus `String()`.
+    Unary(UnaryOp, Box<Expr>),
+}
+
+/// Prefix operator of [`Expr::Unary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Pos,
 }
 
 /// Metric selector with optional label matchers.

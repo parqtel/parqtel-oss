@@ -437,6 +437,8 @@ fn retained_name(expr: &crate::ast::Expr) -> Option<&str> {
     match expr {
         Expr::Selector(s) => s.metric_name.as_deref(),
         Expr::Paren(e) => retained_name(e),
+        // engine.go sets DropName only for SUB, so `+x` keeps its name.
+        Expr::Unary(crate::ast::UnaryOp::Pos, e) => retained_name(e),
         Expr::Call(c)
             if matches!(
                 c.name.as_str(),
@@ -567,7 +569,7 @@ pub(super) fn collect_metric_refs(
                 out.push((name.clone(), s.matchers.clone()));
             }
         }
-        Expr::Paren(e) | Expr::Range(crate::ast::RangeExpr { expr: e, .. }) => {
+        Expr::Paren(e) | Expr::Unary(_, e) | Expr::Range(crate::ast::RangeExpr { expr: e, .. }) => {
             collect_metric_refs(e, out)
         }
         Expr::Call(c) => {
@@ -620,7 +622,7 @@ pub(super) fn offset_reach(expr: &crate::ast::Expr) -> (i64, i64) {
             let (ob, of) = step(r.offset_ns);
             (b.saturating_add(ob), f.saturating_add(of))
         }
-        Expr::Paren(e) => offset_reach(e),
+        Expr::Paren(e) | Expr::Unary(_, e) => offset_reach(e),
         Expr::Call(c) => c.args.iter().map(offset_reach).fold((0, 0), widen),
         Expr::Aggregation(a) => {
             let p = a.param.as_ref().map_or((0, 0), |p| offset_reach(p));
@@ -647,7 +649,7 @@ pub(super) fn at_bounds(expr: &crate::ast::Expr) -> Option<(i64, i64)> {
     match expr {
         Expr::Selector(s) => own(s.at_ns),
         Expr::Range(r) => merge(own(r.at_ns), at_bounds(&r.expr)),
-        Expr::Paren(e) => at_bounds(e),
+        Expr::Paren(e) | Expr::Unary(_, e) => at_bounds(e),
         Expr::Call(c) => c.args.iter().fold(None, |acc, a| merge(acc, at_bounds(a))),
         Expr::Aggregation(a) => merge(a.param.as_deref().and_then(at_bounds), at_bounds(&a.expr)),
         Expr::Binary(b) => merge(at_bounds(&b.lhs), at_bounds(&b.rhs)),
@@ -667,7 +669,7 @@ pub(super) fn range_modifier_in(
             r.modifier.as_ref().is_some_and(|m| want.contains(m))
                 || range_modifier_in(&r.expr, want)
         }
-        Expr::Paren(e) => range_modifier_in(e, want),
+        Expr::Paren(e) | Expr::Unary(_, e) => range_modifier_in(e, want),
         Expr::Call(c) => c.args.iter().any(|a| range_modifier_in(a, want)),
         Expr::Aggregation(a) => {
             a.param
@@ -687,7 +689,7 @@ pub(super) fn max_range_ns(expr: &crate::ast::Expr) -> i64 {
     use crate::ast::Expr;
     match expr {
         Expr::Range(r) => r.range_ns.max(max_range_ns(&r.expr)),
-        Expr::Paren(e) => max_range_ns(e),
+        Expr::Paren(e) | Expr::Unary(_, e) => max_range_ns(e),
         Expr::Call(c) => c.args.iter().map(max_range_ns).max().unwrap_or(0),
         Expr::Aggregation(a) => {
             let from_param = a.param.as_ref().map(|p| max_range_ns(p)).unwrap_or(0);
@@ -729,7 +731,7 @@ fn collect_usage(
                 u.raw_only |= inside_subquery;
             }
         }
-        Expr::Paren(e) => collect_usage(e, inside_subquery, out),
+        Expr::Paren(e) | Expr::Unary(_, e) => collect_usage(e, inside_subquery, out),
         Expr::Call(c) => {
             for a in &c.args {
                 match a {

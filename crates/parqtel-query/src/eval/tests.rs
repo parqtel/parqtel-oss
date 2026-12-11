@@ -2254,3 +2254,60 @@ fn nameless_regex_selector_keeps_each_metrics_name() {
     names.sort();
     assert_eq!(names, ["cpu", "mem"], "each metric keeps its own name");
 }
+
+#[test]
+fn unary_minus_negates_and_plus_is_identity() {
+    // Samples at ts=20s are the counter values 2 for both series.
+    let neg = eval_query("-requests", 20_000_000_000);
+    let pos = eval_query("+requests", 20_000_000_000);
+    let plain = eval_query("requests", 20_000_000_000);
+    assert_eq!(neg.series.len(), 2);
+    for ((_, n), ((_, p), (_, q))) in neg
+        .series
+        .iter()
+        .zip(pos.series.iter().zip(plain.series.iter()))
+    {
+        assert_eq!(*n, -q);
+        assert_eq!(*p, *q);
+    }
+}
+
+#[test]
+fn negative_literal_is_a_scalar_operand() {
+    // requests{service=a} = 2 at ts=20s, requests{service=b} = 2; `* -1` must scale both.
+    let neg = eval_query("requests * -1", 20_000_000_000);
+    assert_eq!(neg.series.len(), 2, "scalar rhs must keep every series");
+    for (_, v) in &neg.series {
+        assert_eq!(*v, -2.0);
+    }
+    // `> -1` keeps every series whose value exceeds -1.
+    let gt = eval_query("requests > -1", 20_000_000_000);
+    assert_eq!(
+        gt.series.len(),
+        2,
+        "scalar rhs in a comparison must not empty the result"
+    );
+}
+
+#[test]
+fn negative_literal_is_a_valid_agg_param() {
+    let ev = eval_query("quantile(-0.5, requests)", 20_000_000_000);
+    assert_eq!(ev.series.len(), 1);
+}
+
+#[test]
+fn unary_minus_binds_looser_than_power() {
+    // Pinned grammar: `-2 ^ 2` is `-(2 ^ 2)`, not `(-2) ^ 2`.
+    assert_eq!(scalar("-2 ^ 2", 0), -4.0);
+    assert_eq!(scalar("(-2) ^ 2", 0), 4.0);
+}
+
+#[test]
+fn unary_minus_on_a_vector_applies_after_power() {
+    let neg = eval_query("-requests ^ 2", 20_000_000_000);
+    let pow = eval_query("-(requests ^ 2)", 20_000_000_000);
+    assert_eq!(neg.series.len(), pow.series.len());
+    for ((_, a), (_, b)) in neg.series.iter().zip(pow.series.iter()) {
+        assert_eq!(*a, *b);
+    }
+}

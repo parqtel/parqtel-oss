@@ -10,10 +10,10 @@ use std::collections::BTreeMap;
 fn is_scalar(e: &Expr) -> bool {
     match e {
         Expr::Number(_) => true,
-        Expr::Paren(inner) => is_scalar(inner),
+        Expr::Paren(inner) | Expr::Unary(_, inner) => is_scalar(inner),
         Expr::Call(c) => matches!(c.name.as_str(), "pi" | "time" | "scalar"),
         Expr::Binary(b) => is_scalar(&b.lhs) && is_scalar(&b.rhs),
-        _ => false,
+        Expr::Selector(_) | Expr::Str(_) | Expr::Range(_) | Expr::Aggregation(_) => false,
     }
 }
 
