@@ -206,7 +206,7 @@ pub fn build_router(state: AppState) -> Router {
                 get(handlers::query::status_buildinfo),
             )
             .route("/api/v1/features", get(handlers::query::features))
-            // Scrape- and alert-model endpoints Parqtel does not have: explicit 501 with the reason.
+            // Scrape- and alert-model endpoints Parqtel does not have: explicit 500 `unavailable` with the reason.
             .route("/api/v1/targets", get(handlers::query::targets))
             .route(
                 "/api/v1/targets/metadata",

@@ -3431,10 +3431,10 @@ async fn malformed_match_time_is_bad_data_on_every_match_endpoint() {
     }
 }
 
-/// The scrape- and alert-model endpoints answer 501 with the Prometheus error envelope and a reason,
+/// The scrape- and alert-model endpoints answer 500 (errorType unavailable) with the Prometheus error envelope and a reason,
 /// not 404, so a client knows the endpoint exists and is not supported.
 #[tokio::test]
-async fn scrape_model_endpoints_answer_501_with_a_reason() {
+async fn scrape_model_endpoints_answer_500_unavailable_with_a_reason() {
     let app = setup_test_app().await;
     for uri in [
         "/api/v1/targets",
@@ -3453,5 +3453,20 @@ async fn scrape_model_endpoints_answer_501_with_a_reason() {
             body["error"].as_str().unwrap().contains("not supported"),
             "{uri}: {body}"
         );
+    }
+}
+
+/// Each match[] endpoint rejects a malformed start on its own, so a regression in one handler's parsing
+/// fails here regardless of the others. Asserted one at a time, not in a loop that stops at the first.
+#[tokio::test]
+async fn malformed_start_fails_each_match_endpoint_independently() {
+    let app = setup_test_app().await;
+    for uri in [
+        "/api/v1/series?match%5B%5D=cpu&start=abc",
+        "/api/v1/label/host/values?match%5B%5D=cpu&start=abc",
+        "/api/v1/label/__name__/values?match%5B%5D=cpu&start=abc",
+    ] {
+        let (status, body) = range_json(&app, uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
     }
 }
