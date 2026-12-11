@@ -1792,3 +1792,98 @@ fn stale_marker_is_excluded_from_range_windows() {
         "a window of only a marker has no series"
     );
 }
+
+/// The six registry entries with no evaluator arm yet (Prometheus functions.go: `integral`
+/// :3059, `ts_of_*` :3072-3075, `start_timestamp` :3096). Tracked as evaluator work; the test
+/// fails if one of them gains an arm, so this list stays accurate.
+const KNOWN_MISSING: &[&str] = &[
+    "integral",
+    "start_timestamp",
+    "ts_of_first_over_time",
+    "ts_of_last_over_time",
+    "ts_of_max_over_time",
+    "ts_of_min_over_time",
+    // Registered as calls, evaluated only as duration atoms (parser.rs:931-957); no call arm.
+    "max_of",
+    "min_of",
+    // Experimental multi-phi form (todo: W4/W5); no arm yet.
+    "histogram_quantiles",
+];
+
+/// Builds a valid call for one registry entry from its own argument spec, so no name is hand-written.
+fn call_from_spec(f: &crate::lang::spec::FunctionSpec) -> String {
+    use crate::lang::spec::Arg;
+    let args: Vec<&str> = f
+        .args
+        .iter()
+        .map(|a| match a {
+            Arg::Matrix => "requests[1m]",
+            Arg::Vector => "requests",
+            Arg::Scalar => "1",
+            Arg::String => "\"a\"",
+        })
+        .collect();
+    format!("{}({})", f.name, args.join(", "))
+}
+
+/// Every registry entry must dispatch to an evaluator arm: each call built from its argument spec
+/// either evaluates or fails with a missing-arm error, and only the names in `KNOWN_MISSING` may
+/// fail that way. Dispatch is decided by argument shape (`range_fn_args`) and the name `match`,
+/// not by the registry `owner` field, which the evaluator never reads. This test therefore does
+/// not verify `owner`; the owner-flip mutation leaves it green.
+#[test]
+fn every_registry_owner_dispatches_to_its_evaluator() {
+    use crate::lang::{generated::FUNCTIONS, spec::Owner};
+    let data = mk_data();
+    let ev = Evaluator::new(&data);
+    let ctx = EvalContext {
+        ts_ns: 90_000_000_000,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let mut unexpected = Vec::new();
+    let mut now_implemented = Vec::new();
+    let mut checked = 0usize;
+    for f in FUNCTIONS {
+        let q = call_from_spec(f);
+        let Ok(expr) = crate::parser::parse_expr_in(&q, crate::lang::QueryLanguage::ParQl) else {
+            unexpected.push(format!("{q}: parse failed"));
+            continue;
+        };
+        let forbidden = match f.owner {
+            Owner::RangeFn => "unknown function",
+            Owner::Calls => "unsupported range function",
+        };
+        let msg = match ev.eval(&expr, ctx) {
+            Ok(_) => String::new(),
+            Err(e) => e.to_string(),
+        };
+        let missing =
+            msg.contains("unknown function") || msg.contains("unsupported range function");
+        let listed = KNOWN_MISSING.contains(&f.name);
+        if msg.contains(forbidden) {
+            unexpected.push(format!(
+                "{} ({:?}) hit the wrong dispatch: {msg}",
+                f.name, f.owner
+            ));
+        } else if missing && !listed {
+            unexpected.push(format!(
+                "{} ({:?}) has no arm and is not in KNOWN_MISSING: {msg}",
+                f.name, f.owner
+            ));
+        } else if !missing && listed {
+            now_implemented.push(f.name);
+        }
+        checked += 1;
+    }
+    assert!(checked > 0, "no registry entry was dispatch-checked");
+    assert!(
+        unexpected.is_empty(),
+        "owner dispatch failures: {unexpected:#?}"
+    );
+    assert!(
+        now_implemented.is_empty(),
+        "KNOWN_MISSING entries now dispatch; remove them from the list: {now_implemented:?}"
+    );
+}
