@@ -3438,3 +3438,28 @@ async fn malformed_match_start_is_bad_data_on_every_match_endpoint() {
         "these match[] endpoints accepted start=abc: {accepted:?}"
     );
 }
+
+/// The scrape- and alert-model endpoints answer 500 (errorType unavailable) with the Prometheus error envelope and a reason,
+/// not 404, so a client knows the endpoint exists and is not supported.
+#[tokio::test]
+async fn scrape_model_endpoints_answer_500_unavailable_with_a_reason() {
+    let app = setup_test_app().await;
+    for uri in [
+        "/api/v1/targets",
+        "/api/v1/targets/metadata",
+        "/api/v1/scrape_pools",
+        "/api/v1/alertmanagers",
+        "/api/v1/status/walreplay",
+        "/api/v1/status/tsdb",
+    ] {
+        let (status, body) = range_json(&app, uri).await;
+        // Prometheus maps errorType `unavailable` to HTTP 500 (getDefaultErrorCode, default case).
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{uri}: {body}");
+        assert_eq!(body["status"], "error", "{uri}: {body}");
+        assert_eq!(body["errorType"], "unavailable", "{uri}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("not supported"),
+            "{uri}: {body}"
+        );
+    }
+}
