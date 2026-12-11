@@ -209,6 +209,7 @@ impl<'a> Evaluator<'a> {
                 let ts_secs = ctx.ts_ns as f64 / 1e9;
                 Ok(map_values(v, |_| ts_secs))
             }
+            "info" => self.eval_info(call, ctx),
             "sort" | "sort_desc" => {
                 let mut v = self.eval(&call.args[0], ctx)?;
                 if call.name == "sort" {
@@ -420,6 +421,105 @@ impl<'a> Evaluator<'a> {
             }
         }
         reject_same_labelset(&out)?;
+        Ok(InstantVector { series: out })
+    }
+
+    /// `info(v, selector)` (Prometheus info.go). Each base series takes the data labels of the
+    /// info series that share its `instance` and `job` at this step. The info series come from
+    /// the selector's `__name__` matcher (default `target_info`). The other matchers of that
+    /// selector restrict which data labels are copied, and a base series that already has a
+    /// label keeps its own value.
+    fn eval_info(&self, call: &CallExpr, ctx: EvalContext) -> Result<InstantVector> {
+        let base = self.eval(&call.args[0], ctx)?;
+        // Data-label matchers: every matcher of arg 1 except __name__ (those select the info metric).
+        let (info_name, data_matchers): (String, Vec<crate::matcher::LabelMatcher>) =
+            match call.args.get(1) {
+                Some(Expr::Selector(sel)) => {
+                    let name = sel
+                        .matchers
+                        .iter()
+                        .find(|m| m.name == "__name__" && m.op == crate::matcher::MatchOp::Equal)
+                        .map(|m| m.value.clone())
+                        .unwrap_or_else(|| "target_info".to_string());
+                    let data = sel
+                        .matchers
+                        .iter()
+                        .filter(|m| m.name != "__name__")
+                        .cloned()
+                        .collect();
+                    (name, data)
+                }
+                _ => ("target_info".to_string(), Vec::new()),
+            };
+        // Info series: the newest sample at or before this step, per (instance, job).
+        type IdentKey = (Option<String>, Option<String>);
+        let mut info_by_ident: std::collections::HashMap<IdentKey, (LabelSet, i64)> =
+            std::collections::HashMap::new();
+        if let Some(info_series) = self.data.get(&info_name) {
+            for (labels, points) in info_series {
+                let Some(&(t, _)) = points
+                    .iter()
+                    .rev()
+                    .find(|(t, _)| *t <= ctx.ts_ns && *t > ctx.ts_ns - self.lookback_ns)
+                else {
+                    continue;
+                };
+                let key: IdentKey = (
+                    labels.get("instance").map(str::to_string),
+                    labels.get("job").map(str::to_string),
+                );
+                let keep = info_by_ident.get(&key).is_none_or(|(_, prev)| t > *prev);
+                if keep {
+                    info_by_ident.insert(key, ((**labels).clone(), t));
+                }
+            }
+        }
+        let data_accepts = |k: &str, v: &str| -> bool {
+            let named: Vec<_> = data_matchers
+                .iter()
+                .filter(|m| m.name == k)
+                .cloned()
+                .collect();
+            named.is_empty()
+                || named.iter().all(|m| {
+                    crate::matcher::evaluate_matchers(
+                        std::slice::from_ref(m),
+                        &LabelSet::try_from_iter(vec![(k.to_string(), v.to_string())])
+                            .unwrap_or_default(),
+                        &info_name,
+                    )
+                })
+        };
+        let mut out = Vec::with_capacity(base.series.len());
+        for (labels, value) in base.series {
+            let key: IdentKey = (
+                labels.get("instance").map(str::to_string),
+                labels.get("job").map(str::to_string),
+            );
+            let Some((info_labels, _)) = info_by_ident.get(&key) else {
+                // No info match: drop the base series when a data matcher rejects the empty value.
+                let rejects_empty = data_matchers.iter().any(|m| !m.matches(None));
+                if rejects_empty {
+                    continue;
+                }
+                out.push((labels, value));
+                continue;
+            };
+            let mut merged = (*labels).clone();
+            for (k, v) in info_labels.iter() {
+                if matches!(k, "__name__" | "instance" | "job") || labels.get(k).is_some() {
+                    continue;
+                }
+                if !data_matchers.is_empty() && !data_matchers.iter().any(|m| m.name == k) {
+                    continue;
+                }
+                if !data_accepts(k, v) {
+                    continue;
+                }
+                merged = merged.with(k, v);
+            }
+            out.push((crate::ast::shared_labels(merged), value));
+        }
         Ok(InstantVector { series: out })
     }
 

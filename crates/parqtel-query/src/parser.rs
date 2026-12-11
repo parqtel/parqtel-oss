@@ -1073,7 +1073,20 @@ impl<'a> Parser<'a> {
             return Ok(Expr::Call(CallExpr { name, args }));
         }
         loop {
-            args.push(self.parse_binary(0)?);
+            // PromQL allows a bare matcher set as an argument (info(v, {data=~".+"})).
+            if self.lang == QueryLanguage::PromQl && self.tok == Some(Tok::LBrace) {
+                let brace_src = self.capture_braces()?;
+                let (metric, matchers) = parse_selector(&brace_src)?;
+                args.push(Expr::Selector(SelectorExpr {
+                    metric_name: metric,
+                    matchers,
+                    offset_ns: None,
+                    at_ns: None,
+                    modifier: None,
+                }));
+            } else {
+                args.push(self.parse_binary(0)?);
+            }
             match self.tok.clone() {
                 Some(Tok::Comma) => self.advance()?,
                 Some(Tok::RParen) => {

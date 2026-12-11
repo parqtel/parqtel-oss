@@ -528,6 +528,23 @@ pub(super) fn collect_metric_refs(
             for a in &c.args {
                 collect_metric_refs(a, out);
             }
+            // info() reads its info series, which the query text does not name. Load the
+            // metric it selects: the __name__ matcher of arg 1, or target_info by default.
+            if c.name == "info" {
+                let matchers = match c.args.get(1) {
+                    Some(Expr::Selector(sel)) => sel.matchers.clone(),
+                    _ => Vec::new(),
+                };
+                let name = match c.args.get(1) {
+                    Some(Expr::Selector(sel)) => sel
+                        .matchers
+                        .iter()
+                        .find(|m| m.name == "__name__" && m.op == crate::matcher::MatchOp::Equal)
+                        .map(|m| m.value.clone()),
+                    _ => None,
+                };
+                out.push((name.unwrap_or_else(|| "target_info".to_string()), matchers));
+            }
         }
         Expr::Aggregation(a) => {
             if let Some(p) = &a.param {
