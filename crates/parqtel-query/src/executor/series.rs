@@ -587,26 +587,27 @@ pub(super) fn at_bounds(expr: &crate::ast::Expr) -> Option<(i64, i64)> {
     }
 }
 
-/// Whether any range in the tree is `anchored` or `smoothed`. Those read one
-/// lookback delta before the window, so the scan must start that much earlier.
-pub(super) fn reads_lookback_past_range(expr: &crate::ast::Expr) -> bool {
-    use crate::ast::{Expr, RangeModifier};
+/// Whether any range in the tree has one of the given modifiers. `anchored` reads one
+/// lookback before the window, `smoothed` one lookback before and after it.
+pub(super) fn range_modifier_in(
+    expr: &crate::ast::Expr,
+    want: &[crate::ast::RangeModifier],
+) -> bool {
+    use crate::ast::Expr;
     match expr {
         Expr::Range(r) => {
-            matches!(
-                r.modifier,
-                Some(RangeModifier::Anchored | RangeModifier::Smoothed)
-            ) || reads_lookback_past_range(&r.expr)
+            r.modifier.as_ref().is_some_and(|m| want.contains(m))
+                || range_modifier_in(&r.expr, want)
         }
-        Expr::Paren(e) => reads_lookback_past_range(e),
-        Expr::Call(c) => c.args.iter().any(reads_lookback_past_range),
+        Expr::Paren(e) => range_modifier_in(e, want),
+        Expr::Call(c) => c.args.iter().any(|a| range_modifier_in(a, want)),
         Expr::Aggregation(a) => {
             a.param
-                .as_ref()
-                .is_some_and(|p| reads_lookback_past_range(p))
-                || reads_lookback_past_range(&a.expr)
+                .as_deref()
+                .is_some_and(|p| range_modifier_in(p, want))
+                || range_modifier_in(&a.expr, want)
         }
-        Expr::Binary(b) => reads_lookback_past_range(&b.lhs) || reads_lookback_past_range(&b.rhs),
+        Expr::Binary(b) => range_modifier_in(&b.lhs, want) || range_modifier_in(&b.rhs, want),
         Expr::Number(_) | Expr::Str(_) | Expr::Selector(_) => false,
     }
 }

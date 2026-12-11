@@ -2,10 +2,11 @@
 
 use super::series::{
     apply_post_processing, at_bounds, build_limited_series_data, collect_metric_refs,
-    evaluate_steps_to_series, max_range_ns, metric_usage, offset_reach, reads_lookback_past_range,
+    evaluate_steps_to_series, max_range_ns, metric_usage, offset_reach, range_modifier_in,
     series_filter, series_selector, union_series_filter, v_to_f64,
 };
 use super::QueryExecutor;
+use crate::ast::RangeModifier;
 use crate::matcher::{selector_key, SelectorMembers};
 use crate::models::{QueryResult, Sample, TimeSeries};
 use crate::plan::{bounded_step, QueryPlan};
@@ -107,12 +108,21 @@ impl QueryExecutor {
                 pad = pad.max(self.lookback_ns).saturating_add(reach_back);
             }
             // `anchored` / `smoothed` read the sample one lookback before the window.
-            if reads_lookback_past_range(expr) {
+            if range_modifier_in(expr, &[RangeModifier::Anchored, RangeModifier::Smoothed]) {
                 pad = pad.saturating_add(self.lookback_ns);
             }
             let (at_lo, at_hi) = at_bounds(expr).unwrap_or((start_ns, end_ns));
             let scan_start = start_ns.min(at_lo).saturating_sub(pad);
-            let scan_end = end_ns.max(at_hi).saturating_add(reach_fwd);
+            // `smoothed` interpolates the right edge from one lookback forward.
+            let fwd_lookback = if range_modifier_in(expr, &[RangeModifier::Smoothed]) {
+                self.lookback_ns
+            } else {
+                0
+            };
+            let scan_end = end_ns
+                .max(at_hi)
+                .saturating_add(reach_fwd)
+                .saturating_add(fwd_lookback);
             for (name, selector_matchers) in &groups {
                 // One read serves every selector of this metric. Buffered and remote
                 // rows are narrowed by what any of them accepts; each selector's own

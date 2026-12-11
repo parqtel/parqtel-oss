@@ -247,20 +247,26 @@ fn extrapolated_val(
             y1 + (y2 - y1) * (t - t1) as f64 / (t2 - t1) as f64
         };
         let all = vals;
+        // Prometheus emits no series when the last sample at or before the right edge
+        // is not after the range start (extendedRate: f[lastSampleIndex].T <= rangeStart).
+        match all.iter().rev().find(|(t, _)| *t <= maxt) {
+            Some((t, _)) if *t > mint => {}
+            _ => return None,
+        }
         let before = all.iter().rev().find(|(t, _)| *t <= mint).copied();
         let after = all.iter().find(|(t, _)| *t > mint).copied();
         let left = match (before, after) {
             (Some(b), Some(a)) if b.0 != mint => (mint, interp(b, a, mint)),
             (Some(b), _) => (mint, b.1),
             (None, Some(a)) => (mint, a.1),
-            (None, None) => return Some(0.0),
+            (None, None) => return None,
         };
         let le = all.iter().rev().find(|(t, _)| *t <= maxt).copied();
         let gt = all.iter().find(|(t, _)| *t > maxt).copied();
         let right = match (le, gt) {
             (Some(l), Some(g)) if l.0 != maxt => (maxt, interp(l, g, maxt)),
             (Some(l), _) => (maxt, l.1),
-            (None, _) => return Some(0.0),
+            (None, _) => return None,
         };
         let mut seq = vec![left];
         seq.extend(all.iter().copied().filter(|(t, _)| *t > mint && *t < maxt));

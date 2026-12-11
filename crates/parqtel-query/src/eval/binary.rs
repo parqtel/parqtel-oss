@@ -253,7 +253,7 @@ impl<'a> Evaluator<'a> {
                         // right fill value.
                         let v = apply_binary_op(b.op, lv, fill_r, b.return_bool)?;
                         if let Some(v) = filter_cmp(b, v) {
-                            out.push((llabels.clone(), v));
+                            out.push((result_labels(b, &llabels, &llabels), v));
                         }
                     }
                 }
@@ -301,7 +301,7 @@ impl<'a> Evaluator<'a> {
                 for (rlabels, rv) in matches {
                     let v = apply_binary_op(b.op, fill_l, *rv, b.return_bool)?;
                     if let Some(v) = filter_cmp(b, v) {
-                        out.push((rlabels.clone(), v));
+                        out.push((result_labels(b, rlabels, rlabels), v));
                     }
                 }
             }
