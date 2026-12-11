@@ -59,11 +59,16 @@ pub struct LabelValuesQuery {
     limit: Option<usize>,
     #[serde(default, rename = "match")]
     match_prefix: Option<String>,
+    #[serde(default)]
+    start: Option<f64>,
+    #[serde(default)]
+    end: Option<f64>,
 }
 
 pub async fn list_label_values(
     State(state): State<AppState>,
     axum::extract::Path(name): axum::extract::Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     params: Result<Query<LabelValuesQuery>, QueryRejection>,
 ) -> Response {
     let Query(params) = match params {
@@ -76,6 +81,45 @@ pub async fn list_label_values(
                 .into_response()
         }
     };
+    // Prometheus `match[]`: values of this label across the series the selectors match. The raw query
+    // holds every repeated match[]; it is read the same way `series` reads it.
+    let matchers: Vec<String> = form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
+        .filter(|(k, _)| k == "match[]")
+        .map(|(_, v)| v.into_owned())
+        .collect();
+    if !matchers.is_empty() {
+        let now_ns = (chrono::Utc::now().timestamp() as f64 * 1e9) as i64;
+        let start_ns = params.start.map(|s| (s * 1e9) as i64).unwrap_or(0);
+        let end_ns = params.end.map(|e| (e * 1e9) as i64).unwrap_or(now_ns);
+        let mut values = std::collections::BTreeSet::new();
+        for m in &matchers {
+            match matching_series_labels(&state, m, start_ns, end_ns).await {
+                Ok(series) => {
+                    for labels in series {
+                        if let Some(v) = labels.get(&name) {
+                            values.insert(v.to_string());
+                        }
+                    }
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"status": "error", "errorType": "bad_data", "error": e})),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        return (
+            StatusCode::OK,
+            Json(PrometheusResponse {
+                status: "success".into(),
+                data: values.into_iter().collect::<Vec<_>>(),
+                warnings: Vec::new(),
+            }),
+        )
+            .into_response();
+    }
     // Full listing unless the caller explicitly bounds it.
     let values: Vec<String> = match params.limit {
         Some(limit) => {

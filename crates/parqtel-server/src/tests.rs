@@ -3349,3 +3349,32 @@ async fn series_includes_a_sample_exactly_at_start() {
         "sample at start is included: {body}"
     );
 }
+
+/// `label/:name/values` with `match[]` returns that label's values only from the series the selector
+/// matches. The selector here keeps `host=a`, so `b` must not appear.
+#[tokio::test(flavor = "current_thread")]
+async fn label_values_with_match_returns_only_matched_series_values() {
+    use parqtel_core::{LabelSet, MetricValue};
+    let state = setup_test_state_from(temp_config()).await;
+    let app = build_router(state.clone());
+    let mk = |host: &str| parqtel_core::DataPoint {
+        timestamp_ns: 60_000_000_000,
+        value: MetricValue::Double(1.0),
+        labels: LabelSet::try_from_iter([("host", host)]).unwrap(),
+    };
+    state
+        .inner
+        .query_executor
+        .memory_buffer()
+        .push_metrics("cpu", &[mk("a"), mk("b")])
+        .await;
+    let uri = "/api/v1/label/host/values?match%5B%5D=cpu%7Bhost%3D%22a%22%7D&start=0&end=120";
+    let (status, body) = range_json(&app, uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "success", "{body}");
+    assert_eq!(
+        body["data"],
+        serde_json::json!(["a"]),
+        "only the matched series' values: {body}"
+    );
+}
