@@ -704,11 +704,13 @@ impl<'a> Parser<'a> {
         if !secs.is_finite() {
             return Err(Error::Validation("duration out of range".into()));
         }
-        let ns = secs * 1e9;
+        // Prometheus truncates to whole milliseconds: time.Duration(d*1000) * time.Millisecond.
+        let ms = (secs * 1000.0).trunc();
+        let ns = ms * 1e6;
         if ns > i64::MAX as f64 || ns < i64::MIN as f64 {
             return Err(Error::Validation("duration out of range".into()));
         }
-        Ok(ns.round() as i64)
+        Ok(ns as i64)
     }
 
     fn dur_add(&mut self) -> Result<f64> {
