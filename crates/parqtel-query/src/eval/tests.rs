@@ -1376,3 +1376,27 @@ fn first_over_time_returns_earliest_sample() {
     assert_eq!(at("first_over_time(metric_total[30s])"), 1.0);
     assert_eq!(at("last_over_time(metric_total[30s])"), 5.0);
 }
+
+/// Prometheus round: ties round up (toward +Inf), so -0.5 rounds to 0 and 0.5 to 1.
+#[test]
+fn round_ties_round_up_like_prometheus() {
+    let labels = LabelSet::try_from_iter(vec![("__name__".to_string(), "m".to_string())]).unwrap();
+    let mut data = SeriesData::new();
+    data.insert(
+        "m".into(),
+        vec![(crate::ast::shared_labels(labels), vec![(0, -0.5)])],
+    );
+    let r = |q: &str| {
+        let expr = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
+        let ctx = EvalContext {
+            ts_ns: 0,
+            range_ns: 0,
+            offset_ns: 0,
+            subquery_step_ns: None,
+        };
+        let v = Evaluator::new(&data).eval(&expr, ctx).unwrap();
+        v.series.first().map(|(_, x)| *x).unwrap_or(f64::NAN)
+    };
+    assert_eq!(r("round(m)"), 0.0);
+    assert_eq!(r("round(-1 * m)"), 1.0);
+}

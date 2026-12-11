@@ -90,7 +90,9 @@ impl<'a> Evaluator<'a> {
                     .map(|a| self.eval_scalar(a, ctx))
                     .transpose()?
                     .unwrap_or(1.0);
-                Ok(map_values(v, |x| (x / to).round() * to))
+                // Prometheus: ties round up, with the inverse multiply it uses for accuracy.
+                let inv = 1.0 / to;
+                Ok(map_values(v, |x| (x * inv + 0.5).floor() / inv))
             }
             "clamp" => {
                 let v = self.eval(&call.args[0], ctx)?;
