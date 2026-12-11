@@ -144,6 +144,46 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
 
+    /// Prometheus encodes a stale marker as a NaN with payload 0x...02 and sends NaN and +Inf as
+    /// ordinary doubles. The decode must keep each bit pattern: a stale marker that loses its
+    /// payload reads as a plain NaN, and the stale semantics are gone.
+    #[test]
+    fn non_finite_and_stale_marker_bits_survive_decode() {
+        let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+        let request = WriteRequest {
+            timeseries: vec![TimeSeries {
+                labels: vec![Label {
+                    name: "__name__".into(),
+                    value: "m".into(),
+                }],
+                samples: vec![
+                    Sample {
+                        value: stale,
+                        timestamp: 1,
+                    },
+                    Sample {
+                        value: f64::NAN,
+                        timestamp: 2,
+                    },
+                    Sample {
+                        value: f64::INFINITY,
+                        timestamp: 3,
+                    },
+                ],
+            }],
+        };
+        let bytes = prost::Message::encode_to_vec(&request);
+        let decoded = WriteRequest::decode(bytes.as_slice()).unwrap();
+        let v: Vec<u64> = decoded.timeseries[0]
+            .samples
+            .iter()
+            .map(|s| s.value.to_bits())
+            .collect();
+        assert_eq!(v[0], 0x7ff0_0000_0000_0002, "stale marker payload lost");
+        assert!(f64::from_bits(v[1]).is_nan());
+        assert_eq!(f64::from_bits(v[2]), f64::INFINITY);
+    }
+
     #[test]
     fn write_request_round_trips_through_snappy() {
         let request = WriteRequest {
