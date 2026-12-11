@@ -25,6 +25,21 @@ impl QueryExecutor {
         end_ns: i64,
         step_ns: Option<i64>,
     ) -> Result<QueryResult> {
+        self.execute_ast_requested(expr, start_ns, end_ns, step_ns, step_ns)
+            .await
+    }
+
+    /// Like [`Self::execute_ast`], with the step the caller requested. `step()` reports
+    /// `requested_step`, while evaluation uses the (capped, widened) `step_ns`.
+    pub async fn execute_ast_requested(
+        &self,
+        expr: &crate::ast::Expr,
+        start_ns: i64,
+        end_ns: i64,
+        step_ns: Option<i64>,
+        requested_step: Option<i64>,
+    ) -> Result<QueryResult> {
+        let requested_step = requested_step.unwrap_or(0);
         let start_time = Instant::now();
         // Whatever the caller asked for, a range never evaluates more than
         // `max_samples_per_series` timestamps.
@@ -386,7 +401,7 @@ impl QueryExecutor {
                 &rolled,
                 &members,
                 lookback_ns,
-                (start_ns, end_ns, step),
+                (start_ns, end_ns, step, requested_step),
             )
         })
         .await

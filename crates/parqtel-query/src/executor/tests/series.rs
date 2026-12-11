@@ -110,7 +110,7 @@ fn test_ast_result_keeps_metric_name_only_where_prometheus_does() {
             &Default::default(),
             &Default::default(),
             300_000_000_000,
-            (0, 1, 1),
+            (0, 1, 1, 1),
         )
         .unwrap()
     };
@@ -181,7 +181,7 @@ fn fill_origin_marker_never_reaches_output_or_grouping() {
             &Default::default(),
             &Default::default(),
             300_000_000_000,
-            (0, 1, 1),
+            (0, 1, 1, 1),
         )
         .unwrap()
     };
@@ -231,4 +231,29 @@ fn fill_origin_marker_never_reaches_output_or_grouping() {
     let res = run(&format!("quantile without (label) (0.5, {cmp})"));
     clean(&res);
     assert_eq!(res.len(), 1, "quantile without (label) is one group");
+}
+
+/// Runtime `step()` reports the requested step even when that step is longer than the range,
+/// where evaluation uses the widened sentinel. Here the evaluation step is span + 1 (10s + 1ns),
+/// but `step()` must read the requested 30s.
+#[test]
+fn runtime_step_reports_requested_step_when_longer_than_range() {
+    let mk = crate::ast::shared_labels(LabelSet::try_from_iter(vec![("x", "1")]).unwrap());
+    let mut data = crate::ast::SeriesData::default();
+    data.insert("m".into(), vec![(mk, vec![(0, 1.0)])]);
+    let expr =
+        crate::parser::parse_expr_in("vector(step())", crate::lang::QueryLanguage::PromQl).unwrap();
+    let span = 10_000_000_000_i64;
+    let res = evaluate_steps_to_series(
+        &expr,
+        &data,
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        300_000_000_000,
+        (0, span, span + 1, 30_000_000_000),
+    )
+    .unwrap();
+    let v = res[0].samples[0].value;
+    assert!((v - 30.0).abs() < 1e-9, "step() reported {v}, want 30");
 }

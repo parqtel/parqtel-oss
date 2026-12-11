@@ -530,7 +530,13 @@ async fn range_query(state: AppState, lang: QueryLanguage, params: RangeQuery) -
         let result = state
             .inner
             .query_executor
-            .execute_ast(&expr, start_ns, end_ns, Some(step_ns))
+            .execute_ast_requested(
+                &expr,
+                start_ns,
+                end_ns,
+                Some(step_ns),
+                Some(requested_step_ns),
+            )
             .await;
         state
             .inner

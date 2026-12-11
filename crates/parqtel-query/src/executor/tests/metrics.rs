@@ -649,7 +649,7 @@ async fn reference_ast(
             &Default::default(),
             &Default::default(),
             exec.lookback_ns,
-            (start_ns, end_ns, step_ns),
+            (start_ns, end_ns, step_ns, step_ns),
         )
         .unwrap(),
         execution_time: std::time::Duration::ZERO,
