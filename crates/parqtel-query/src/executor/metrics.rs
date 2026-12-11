@@ -2,8 +2,8 @@
 
 use super::series::{
     apply_post_processing, build_limited_series_data, collect_metric_refs,
-    evaluate_steps_to_series, max_range_ns, metric_usage, series_filter, series_selector,
-    union_series_filter, v_to_f64,
+    evaluate_steps_to_series, max_range_ns, metric_usage, offset_reach, series_filter,
+    series_selector, union_series_filter, v_to_f64,
 };
 use super::QueryExecutor;
 use crate::matcher::{selector_key, SelectorMembers};

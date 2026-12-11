@@ -531,8 +531,8 @@ fn ast_is_complex(expr: &crate::ast::Expr) -> bool {
             // For legacy-known functions, a Selector or Range-of-Selector
             // arg is the legacy shape; nested expressions need the AST.
             c.args.iter().any(|a| match a {
-                Expr::Selector(_) => false,
-                Expr::Range(r) => !matches!(&*r.expr, Expr::Selector(_)),
+                Expr::Selector(s) => s.offset_ns.is_some(),
+                Expr::Range(r) => r.offset_ns != 0 || !matches!(&*r.expr, Expr::Selector(_)),
                 _ => true,
             })
         }
