@@ -1799,10 +1799,6 @@ fn stale_marker_is_excluded_from_range_windows() {
 /// name gains an arm, so this list stays accurate.
 const KNOWN_MISSING: &[&str] = &[
     "integral",
-    "ts_of_first_over_time",
-    "ts_of_last_over_time",
-    "ts_of_max_over_time",
-    "ts_of_min_over_time",
     // Prometheus function-table entries (functions.go:3061, :3064): real call functions, parsed as
     // duration atoms too (parser.rs:931-957) but with no call arm here.
     "max_of",
@@ -1925,4 +1921,35 @@ fn start_timestamp_is_empty_and_rejects_bad_arguments() {
         errored,
         "start_timestamp(\"a\") must be an error, not an empty result"
     );
+}
+
+/// `ts_of_*_over_time` return the timestamp (seconds) of the chosen sample. max/min keep the last
+/// tied sample (`>=` / `<=` replace), matching compareOverTime (functions.go:1730-1760).
+#[test]
+fn ts_of_over_time_returns_the_chosen_sample_timestamp() {
+    const S: i64 = 1_000_000_000;
+    let ls = LabelSet::try_from_iter(vec![("service".to_string(), "a".to_string())]).unwrap();
+    // Values at t=1s,2s,3s,4s: 5, 9, 9, 2. Max ties at 2s and 3s; the last tie (3s) wins.
+    let mut data = SeriesData::new();
+    data.insert(
+        "g".into(),
+        vec![(
+            crate::ast::shared_labels(ls),
+            vec![(S, 5.0), (2 * S, 9.0), (3 * S, 9.0), (4 * S, 2.0)],
+        )],
+    );
+    let ctx = EvalContext {
+        ts_ns: 5 * S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let at = |q: &str| {
+        let e = crate::parser::parse_expr(q).unwrap();
+        Evaluator::new(&data).eval(&e, ctx).unwrap().series[0].1
+    };
+    assert_eq!(at("ts_of_first_over_time(g[10s])"), 1.0);
+    assert_eq!(at("ts_of_last_over_time(g[10s])"), 4.0);
+    assert_eq!(at("ts_of_max_over_time(g[10s])"), 3.0, "last tied max wins");
+    assert_eq!(at("ts_of_min_over_time(g[10s])"), 4.0);
 }

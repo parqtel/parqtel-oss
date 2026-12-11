@@ -18,6 +18,19 @@ pub(super) fn range_fn_args(call: &CallExpr) -> Option<(&RangeExpr, String)> {
 }
 
 /// Applies a range-window function over one series' samples.
+/// Timestamp (seconds) of the sample a left-to-right scan keeps for max/min. Seeded from the first
+/// sample, so a NaN seed is replaced by the next value, as in `compareOverTime`.
+fn ts_of_extreme(vals: &[(i64, f64)], replaces: impl Fn(f64, f64) -> bool) -> f64 {
+    let (mut best_t, mut best_v) = vals[0];
+    for &(t, v) in &vals[1..] {
+        if replaces(v, best_v) || best_v.is_nan() {
+            best_t = t;
+            best_v = v;
+        }
+    }
+    best_t as f64 / 1e9
+}
+
 fn apply_range_fn(
     name: &str,
     vals: &[(i64, f64)],
@@ -101,6 +114,13 @@ fn apply_range_fn(
         "count_over_time" => vals.len() as f64,
         "first_over_time" => vals.first().map(|x| x.1).unwrap_or(0.0),
         "last_over_time" => vals.last().map(|x| x.1).unwrap_or(0.0),
+        // Timestamps in seconds (functions.go:1677-1760). Samples are time-ordered. The max/min
+        // sample is the one a left-to-right scan keeps: the seed is the first sample, and a later
+        // sample replaces it on `>=` (max) or `<=` (min), so the last tied sample wins.
+        "ts_of_first_over_time" => vals.first().map(|x| x.0 as f64 / 1e9).unwrap_or(f64::NAN),
+        "ts_of_last_over_time" => vals.last().map(|x| x.0 as f64 / 1e9).unwrap_or(f64::NAN),
+        "ts_of_max_over_time" => ts_of_extreme(vals, |cur, best| cur >= best),
+        "ts_of_min_over_time" => ts_of_extreme(vals, |cur, best| cur <= best),
         "present_over_time" => 1.0,
         "stddev_over_time" => {
             let n = vals.len() as f64;
