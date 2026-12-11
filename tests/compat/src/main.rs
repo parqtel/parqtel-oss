@@ -7,6 +7,7 @@ mod fixture;
 mod loader;
 mod normalise;
 mod oracle;
+mod remote_write_probe;
 mod upstream;
 
 use anyhow::{bail, Context, Result};
