@@ -575,6 +575,17 @@ impl<'a> Parser<'a> {
         let mut range_ns: Option<i64> = None;
         let mut step_ns: Option<i64> = None;
         match self.tok.clone() {
+            // Prometheus reads a bare number as seconds and rejects `[0]`.
+            Some(Tok::Number(n)) if self.lang == QueryLanguage::PromQl => {
+                self.advance()?;
+                if !(n > 0.0) {
+                    return Err(Error::Validation("duration must be greater than 0".into()));
+                }
+                if n > (i64::MAX as f64) / 1e9 {
+                    return Err(Error::Validation("duration out of range".into()));
+                }
+                range_ns = Some((n * 1e9).round() as i64);
+            }
             Some(Tok::Number(0.0)) => {
                 // `[:step]`? no — zero-range is invalid; read as duration 0
                 self.advance()?;

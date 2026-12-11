@@ -583,3 +583,24 @@ fn parql_default_verdicts_match_pre_registry_baseline() {
         assert_eq!(got, *accepted, "verdict changed for {q:?}");
     }
 }
+
+#[test]
+fn promql_bare_number_range_matches_unit_range() {
+    let bare = parse_expr_in("rate(x[300])", QueryLanguage::PromQl).expect("bare");
+    let unit = parse_expr_in("rate(x[5m])", QueryLanguage::PromQl).expect("unit");
+    assert_eq!(format!("{bare:?}"), format!("{unit:?}"));
+    let sub = parse_expr_in("x[1.5]", QueryLanguage::PromQl).expect("fractional");
+    assert!(matches!(sub, Expr::Range(RangeExpr { range_ns: 1_500_000_000, .. })));
+}
+
+#[test]
+fn promql_rejects_zero_and_negative_bare_range() {
+    for q in ["x[0]", "x[-5]"] {
+        assert!(parse_expr_in(q, QueryLanguage::PromQl).is_err(), "{q}");
+    }
+}
+
+#[test]
+fn parql_default_rejects_bare_number_range_unchanged() {
+    assert!(parse_expr("rate(x[300])").is_err());
+}
