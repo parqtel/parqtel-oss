@@ -743,3 +743,15 @@ fn promql_rejects_parql_only_extensions() {
         );
     }
 }
+
+/// Prometheus aggregation keywords are case-insensitive.
+#[test]
+fn promql_aggregation_keywords_are_case_insensitive() {
+    for q in [
+        "SUM BY (group) (http_requests{job=\"api-server\"})",
+        "SUM(http_requests)",
+        "Sum by (job) (up)",
+    ] {
+        assert!(parse_expr_in(q, QueryLanguage::PromQl).is_ok(), "{q}");
+    }
+}

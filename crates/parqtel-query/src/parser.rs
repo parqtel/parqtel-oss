@@ -746,6 +746,7 @@ impl<'a> Parser<'a> {
         // `sum by (job) (...)` — check that shape first.
         if agg_op_from_name(&name).is_some() {
             if let Some(Tok::Ident(k)) = self.tok.clone() {
+                let k = k.to_ascii_lowercase();
                 if k == "by" || k == "without" {
                     self.advance()?;
                     let labels = self.parse_label_list()?;
@@ -1010,6 +1011,7 @@ impl<'a> Parser<'a> {
     /// aggregation's closing paren. Returns `Grouping::None` when absent.
     fn parse_trailing_grouping(&mut self, _name: &str) -> Result<Grouping> {
         if let Some(Tok::Ident(k)) = self.tok.clone() {
+            let k = k.to_ascii_lowercase();
             if k == "by" || k == "without" {
                 self.advance()?;
                 let labels = self.parse_label_list()?;
@@ -1119,7 +1121,8 @@ fn check_agg_param(op: AggregationOp, name: &str, param: &Expr) -> Result<()> {
 }
 
 fn agg_op_from_name(name: &str) -> Option<AggregationOp> {
-    Some(match name {
+    // Prometheus keywords are case-insensitive (`SUM BY (job) (...)`).
+    Some(match name.to_ascii_lowercase().as_str() {
         "sum" => AggregationOp::Sum,
         "avg" => AggregationOp::Avg,
         "min" => AggregationOp::Min,
