@@ -2220,3 +2220,37 @@ fn stale_only_series_has_no_range_window() {
         "a window holding only a stale marker yields no series (documented gap vs Prometheus series)"
     );
 }
+
+/// A nameless selector (`{__name__=~"cpu|mem"}`) yields one series per matching metric, each carrying
+/// its stored `__name__`. The series endpoint relies on this instead of rebuilding the name.
+#[test]
+fn nameless_regex_selector_keeps_each_metrics_name() {
+    const S: i64 = 1_000_000_000;
+    let ls = LabelSet::try_from_iter(vec![("host".to_string(), "a".to_string())]).unwrap();
+    let mut data = SeriesData::new();
+    for name in ["cpu", "mem"] {
+        data.insert(
+            name.into(),
+            vec![(crate::ast::shared_labels(ls.clone()), vec![(S, 1.0)])],
+        );
+    }
+    let ctx = EvalContext {
+        ts_ns: 2 * S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let e = crate::parser::parse_expr_in(
+        r#"last_over_time({__name__=~"cpu|mem"}[10s])"#,
+        crate::lang::QueryLanguage::PromQl,
+    )
+    .unwrap();
+    let v = Evaluator::new(&data).eval(&e, ctx).unwrap();
+    let mut names: Vec<&str> = v
+        .series
+        .iter()
+        .map(|(l, _)| l.get("__name__").unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["cpu", "mem"], "each metric keeps its own name");
+}

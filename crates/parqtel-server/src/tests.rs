@@ -3283,3 +3283,40 @@ async fn status_buildinfo_and_features_return_the_prometheus_envelope() {
     assert_eq!(body["status"], "success", "{body}");
     assert!(body["data"].as_object().unwrap().is_empty(), "{body}");
 }
+
+/// One `match[]` regex that matches two metrics returns each series with its own `__name__`, and a
+/// selector without a name (`{host="a"}`) still reports the stored name. `sel.metric_name` is `None`
+/// for both, so the name must come from the stored series.
+#[tokio::test(flavor = "current_thread")]
+async fn series_reports_each_metrics_own_name_for_nameless_selectors() {
+    use parqtel_core::{LabelSet, MetricValue};
+    let state = setup_test_state_from(temp_config()).await;
+    let app = build_router(state.clone());
+    let mk = |host: &str| parqtel_core::DataPoint {
+        timestamp_ns: 60_000_000_000,
+        value: MetricValue::Double(1.0),
+        labels: LabelSet::try_from_iter([("host", host)]).unwrap(),
+    };
+    for name in ["cpu", "mem"] {
+        state
+            .inner
+            .query_executor
+            .memory_buffer()
+            .push_metrics(name, &[mk("a")])
+            .await;
+    }
+    // {__name__=~"cpu|mem"} and {host="a"}, URL-encoded.
+    for sel in ["%7B__name__%3D~%22cpu%7Cmem%22%7D", "%7Bhost%3D%22a%22%7D"] {
+        let uri = format!("/api/v1/series?match%5B%5D={sel}&start=0&end=120");
+        let (status, body) = range_json(&app, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{sel}: {body}");
+        let mut names: Vec<&str> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["__name__"].as_str().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["cpu", "mem"], "{sel}: {body}");
+    }
+}

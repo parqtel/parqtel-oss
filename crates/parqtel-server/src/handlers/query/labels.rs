@@ -104,49 +104,76 @@ pub async fn list_label_values(
         .into_response()
 }
 
-/// Series that have a sample in `[start_ns, end_ns]` and match `selector`, as label sets with
-/// `__name__` set. The selector must parse as a bare vector selector (Prometheus parseMatchersParam
-/// rejects anything else); it is parsed before being wrapped, so no raw text is spliced into a query.
-/// Runs `count_over_time(selector[window])` through the AST engine at `end_ns`; a series with only
-/// stale markers in the window is dropped (see `stale_only_series_has_no_range_window`).
+/// Series that have a sample in `[start_ns, end_ns]` and match `selector`, as label sets.
+/// The selector must parse as a bare vector selector (Prometheus parseMatchersParam rejects anything
+/// else), and the query is built from the parsed selector, never spliced from text.
+///
+/// `__name__` handling: the engine drops a series' name unless the selector fixes it, and two metrics
+/// that differ only by name would collide. So the metric names the selector can match are resolved
+/// first (a fixed name, or every known metric accepted by its `__name__` matchers), and
+/// `last_over_time(name{other matchers}[w])` runs once per name, which keeps that name.
+/// A series with only stale markers in the window is dropped (see `stale_only_series_has_no_range_window`).
 pub(super) async fn matching_series_labels(
     state: &AppState,
     selector: &str,
     start_ns: i64,
     end_ns: i64,
 ) -> Result<Vec<parqtel_core::LabelSet>, String> {
+    use parqtel_query::ast::{CallExpr, Expr, RangeExpr};
     let parsed =
         parqtel_query::parser::parse_expr_in(selector, parqtel_query::lang::QueryLanguage::PromQl)
             .map_err(|e| e.to_string())?;
-    let sel = match parsed {
-        parqtel_query::ast::Expr::Selector(s) => s,
-        _ => return Err(format!("match[] must be a vector selector: {selector}")),
+    let Expr::Selector(sel) = parsed else {
+        return Err(format!("match[] must be a vector selector: {selector}"));
     };
-    // PromQL durations are seconds (the parser truncates to whole milliseconds), not ns.
-    let window_secs = (end_ns.saturating_sub(start_ns).max(1_000_000)) as f64 / 1e9;
-    let wrapped = format!("count_over_time({selector}[{window_secs}s])");
-    let expr =
-        parqtel_query::parser::parse_expr_in(&wrapped, parqtel_query::lang::QueryLanguage::PromQl)
+    // Candidate metric names: the fixed name, or every metric the __name__ matchers accept.
+    let names: Vec<String> = match &sel.metric_name {
+        Some(n) => vec![n.clone()],
+        None => {
+            let mut all: Vec<String> = state
+                .inner
+                .query_executor
+                .list_metrics()
+                .await
+                .into_iter()
+                .filter(|m| {
+                    sel.matchers
+                        .iter()
+                        .filter(|lm| lm.name == "__name__")
+                        .all(|lm| lm.matches(Some(m)))
+                })
+                .collect();
+            all.sort();
+            all
+        }
+    };
+    let window_ns = end_ns.saturating_sub(start_ns).max(1_000_000);
+    let mut out = Vec::new();
+    for name in names {
+        // The remaining matchers apply per metric; the __name__ ones were resolved above.
+        let mut per_metric = sel.clone();
+        per_metric.metric_name = Some(name);
+        per_metric.matchers.retain(|lm| lm.name != "__name__");
+        let expr = Expr::Call(CallExpr {
+            name: "last_over_time".into(),
+            args: vec![Expr::Range(RangeExpr {
+                expr: Box::new(Expr::Selector(per_metric)),
+                range_ns: window_ns,
+                step_ns: None,
+                offset_ns: 0,
+                at_ns: None,
+                modifier: None,
+            })],
+        });
+        let result = state
+            .inner
+            .query_executor
+            .execute_ast(&expr, end_ns, end_ns, None)
+            .await
             .map_err(|e| e.to_string())?;
-    let result = state
-        .inner
-        .query_executor
-        .execute_ast(&expr, end_ns, end_ns, None)
-        .await
-        .map_err(|e| e.to_string())?;
-    // count_over_time drops __name__ (retained_name keeps it only for listed functions); Prometheus
-    // series keeps it, so restore it from the selector.
-    Ok(result
-        .series
-        .into_iter()
-        .map(|ts| {
-            let labels = ts.labels;
-            match &sel.metric_name {
-                Some(name) if labels.get("__name__").is_none() => labels.with("__name__", name),
-                _ => labels,
-            }
-        })
-        .collect())
+        out.extend(result.series.into_iter().map(|ts| ts.labels));
+    }
+    Ok(out)
 }
 
 /// Handler for GET and POST /api/v1/series (Prometheus `series`, web/api/v1/api.go:1599). Returns the
