@@ -1755,4 +1755,40 @@ fn stale_marker_ends_instant_series() {
     let v = eval_with(vec![(8 * M, 1.0), (9 * M, 2.0)]);
     assert_eq!(v.series.len(), 1);
     assert_eq!(v.series[0].1, 2.0);
+    // An ordinary NaN (not the marker bits) is a real value: selected. Pins the bit-exact compare.
+    let v = eval_with(vec![(8 * M, 1.0), (9 * M, f64::NAN)]);
+    assert_eq!(v.series.len(), 1, "ordinary NaN must not end the series");
+    assert!(v.series[0].1.is_nan());
+}
+
+/// A stale marker inside a range window is not a sample: `count_over_time` over a window holding
+/// one real sample and one marker counts 1, and a window of only a marker yields no series.
+#[test]
+fn stale_marker_is_excluded_from_range_windows() {
+    const M: i64 = 60_000_000_000;
+    let ls = LabelSet::try_from_iter(vec![("service".to_string(), "a".to_string())]).unwrap();
+    let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+    let ctx = EvalContext {
+        ts_ns: 10 * M,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let count = |points: Vec<(i64, f64)>| {
+        let mut data = SeriesData::new();
+        data.insert(
+            "g".into(),
+            vec![(crate::ast::shared_labels(ls.clone()), points)],
+        );
+        let e = crate::parser::parse_expr("count_over_time(g[5m])").unwrap();
+        Evaluator::new(&data).eval(&e, ctx).unwrap()
+    };
+    let v = count(vec![(7 * M, 1.0), (9 * M, stale)]);
+    assert_eq!(v.series.len(), 1);
+    assert_eq!(v.series[0].1, 1.0, "marker must not count as a sample");
+    let v = count(vec![(9 * M, stale)]);
+    assert!(
+        v.series.is_empty(),
+        "a window of only a marker has no series"
+    );
 }

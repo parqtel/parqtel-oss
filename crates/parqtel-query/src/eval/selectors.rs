@@ -97,7 +97,9 @@ impl<'a> Evaluator<'a> {
                 // Smoothed selectors interpolate linearly between the surrounding samples
                 // at the evaluation time (Prometheus smoothed; experimental).
                 if sel.modifier == Some(crate::ast::RangeModifier::Smoothed) {
-                    if let (Some(prev), Some(next)) = (best, points.get(idx)) {
+                    // A stale next sample ends the series: no interpolation toward it.
+                    let next = points.get(idx).filter(|&&(_, v)| !is_stale(v));
+                    if let (Some(prev), Some(next)) = (best, next) {
                         if prev.0 != shifted {
                             let v = prev.1
                                 + (next.1 - prev.1) * (shifted - prev.0) as f64
@@ -169,14 +171,16 @@ impl<'a> Evaluator<'a> {
                         }
                         let lo = points.partition_point(|(t, _)| *t <= window_start);
                         let hi = points.partition_point(|(t, _)| *t <= window_end);
-                        if hi > lo {
-                            let samples: Vec<crate::models::Sample> = points[lo..hi]
-                                .iter()
-                                .map(|(t, v)| crate::models::Sample {
-                                    timestamp_ns: *t,
-                                    value: *v,
-                                })
-                                .collect();
+                        // Stale markers never enter a window (Prometheus matrixIterSlice).
+                        let samples: Vec<crate::models::Sample> = points[lo..hi]
+                            .iter()
+                            .filter(|(_, v)| !is_stale(*v))
+                            .map(|(t, v)| crate::models::Sample {
+                                timestamp_ns: *t,
+                                value: *v,
+                            })
+                            .collect();
+                        if !samples.is_empty() {
                             let labels = if sel.metric_name.is_none() {
                                 crate::ast::shared_labels(labels.with("__name__", name))
                             } else {
