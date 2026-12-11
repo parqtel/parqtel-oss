@@ -150,7 +150,7 @@ mod tests {
         let le = parse_line("rpc_duration_seconds_bucket{job=\"api\",le=\"1\"} 3 1767225600.000").unwrap();
         assert_eq!(le.labels, vec![("job".into(), "api".into()), ("le".into(), "1.0".into())]);
         let p = points(&crate::fixture::generate()).unwrap();
-        assert_eq!(p.len(), 7160); // 12 counter + 5 gauge + 42 classic histogram series, 80 gap points
+        assert_eq!(p.len(), 7520); // 12 counter + 5 gauge + 3 signed gauge + 42 classic histogram series, 80 gap points
         assert!(p.iter().all(|p| p.value.is_finite()));
     }
 }

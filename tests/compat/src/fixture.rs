@@ -130,6 +130,13 @@ fn gauges(o: &mut String) {
     for i in (0..N).filter(|i| !(GAP.0..GAP.1).contains(i)) {
         line(o, "stale_gap_gauge", &[("job", "gap")], i as f64, i);
     }
+
+    family(o, "signed_gauge", "gauge", "Constant finite negative, zero and fractional values.");
+    for (sign, v) in [("neg_frac", -1.5), ("neg_big", -1000.0), ("zero", 0.0)] {
+        for i in 0..N {
+            line(o, "signed_gauge", &[("sign", sign)], v, i);
+        }
+    }
 }
 
 const LE: [&str; 11] = ["0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10"];
