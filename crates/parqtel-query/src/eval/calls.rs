@@ -695,14 +695,13 @@ pub(super) fn format_openmetrics_float(f: f64) -> String {
     if f == f64::NEG_INFINITY {
         return "-Inf".into();
     }
-    // Go's strconv 'g' with shortest digits: exponent form when exp < -4 or exp >= the digit count
-    // (or 21, when the digit count is smaller). Rust's `{:e}` gives the shortest digits and exponent.
+    // Go's strconv 'g' with shortest digits (precision -1): exponent form when exp < -4 or exp >= 6
+    // (eprec = 6 for shortest output; 21 is the JSON MarshalFloat threshold, not this one). Checked
+    // against Go: 1000000 -> 1e+06, 123456 -> 123456. Rust's `{:e}` gives the shortest exponent.
     let sci = format!("{f:e}");
     let (mant, exp) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
-    let digits = mant.bytes().filter(u8::is_ascii_digit).count() as i32;
-    let eprec = if digits < 21 { 21 } else { digits };
-    let mut s = if exp < -4 || exp >= eprec {
+    let mut s = if !(-4..6).contains(&exp) {
         let sign = if exp < 0 { '-' } else { '+' };
         format!("{mant}e{sign}{:02}", exp.abs())
     } else {

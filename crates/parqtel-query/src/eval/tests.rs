@@ -2115,6 +2115,12 @@ fn format_openmetrics_float_matches_prometheus() {
         "1e-05",
         "exp < -4 uses exponent form"
     );
+    // Go's shortest 'g' switches at exp >= 6 (eprec = 6), checked with strconv.FormatFloat:
+    assert_eq!(super::calls::format_openmetrics_float(1_000_000.0), "1e+06");
+    assert_eq!(
+        super::calls::format_openmetrics_float(123_456.0),
+        "123456.0"
+    );
     assert_eq!(super::calls::format_openmetrics_float(1.0), "1.0");
     assert_eq!(super::calls::format_openmetrics_float(0.0), "0.0");
     assert_eq!(super::calls::format_openmetrics_float(0.9), "0.9");
