@@ -2121,6 +2121,11 @@ fn format_openmetrics_float_matches_prometheus() {
         super::calls::format_openmetrics_float(123_456.0),
         "123456.0"
     );
+    // 8 digits, exp 7: a fixed threshold of 6 gives exponent form; max(digits, 6) would not.
+    assert_eq!(
+        super::calls::format_openmetrics_float(12_345_678.0),
+        "1.2345678e+07"
+    );
     assert_eq!(super::calls::format_openmetrics_float(1.0), "1.0");
     assert_eq!(super::calls::format_openmetrics_float(0.0), "0.0");
     assert_eq!(super::calls::format_openmetrics_float(0.9), "0.9");
