@@ -1400,3 +1400,56 @@ fn round_ties_round_up_like_prometheus() {
     assert_eq!(r("round(m)"), 0.0);
     assert_eq!(r("round(-1 * m)"), 1.0);
 }
+
+/// Upstream fill-modifier.test: `fill(0)` fills both sides of a vector match.
+#[test]
+fn binary_fill_matches_upstream() {
+    let mk = |label: &str, v: f64| {
+        let labels =
+            LabelSet::try_from_iter(vec![("label".to_string(), label.to_string())]).unwrap();
+        (crate::ast::shared_labels(labels), vec![(0i64, v)])
+    };
+    let mut data = SeriesData::new();
+    data.insert(
+        "left_vector".into(),
+        vec![mk("a", 10.0), mk("b", 20.0), mk("c", 30.0)],
+    );
+    data.insert(
+        "right_vector".into(),
+        vec![mk("a", 100.0), mk("b", 200.0), mk("d", 400.0)],
+    );
+    let eval = |q: &str| {
+        let expr = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
+        let ctx = EvalContext {
+            ts_ns: 0,
+            range_ns: 0,
+            offset_ns: 0,
+            subquery_step_ns: None,
+        };
+        let v = Evaluator::new(&data).eval(&expr, ctx).unwrap();
+        let mut out: Vec<(String, f64)> = v
+            .series
+            .iter()
+            .map(|(l, x)| (l.get("label").unwrap_or("").to_string(), *x))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    };
+    assert_eq!(
+        eval("left_vector + fill(0) right_vector"),
+        vec![
+            ("a".into(), 110.0),
+            ("b".into(), 220.0),
+            ("c".into(), 30.0),
+            ("d".into(), 400.0)
+        ]
+    );
+    assert_eq!(
+        eval("left_vector + fill_left(0) right_vector"),
+        vec![
+            ("a".into(), 110.0),
+            ("b".into(), 220.0),
+            ("d".into(), 400.0)
+        ]
+    );
+}

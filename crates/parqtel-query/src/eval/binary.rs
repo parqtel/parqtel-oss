@@ -231,8 +231,11 @@ impl<'a> Evaluator<'a> {
         }
 
         let mut out = Vec::new();
+        // Keys that the left side matched, so the right side can emit its unmatched series.
+        let mut lhs_keys: std::collections::BTreeSet<MatchKey> = std::collections::BTreeSet::new();
         for (llabels, lv) in lhs.series {
             let key = match_key(&llabels);
+            lhs_keys.insert(key.clone());
             let matches = rhs_index.get(&key);
             match card {
                 MatchCardinality::OneToOne => {
@@ -245,6 +248,13 @@ impl<'a> Evaluator<'a> {
                             }
                         }
                         // multiple matches with 1:1 -> drop (Prometheus: many-to-many not allowed)
+                    } else if let Some(fill_r) = b.fill.rhs {
+                        // `fill` / `fill_right`: a left series with no right match takes the
+                        // right fill value.
+                        let v = apply_binary_op(b.op, lv, fill_r, b.return_bool)?;
+                        if let Some(v) = filter_cmp(b, v) {
+                            out.push((llabels.clone(), v));
+                        }
                     }
                 }
                 MatchCardinality::ManyToOne(extra) => {
@@ -278,6 +288,20 @@ impl<'a> Evaluator<'a> {
                                 out.push((result_labels(b, rlabels, &llabels), v));
                             }
                         }
+                    }
+                }
+            }
+        }
+        // `fill` / `fill_left`: a right series with no left match takes the left fill value.
+        if let (Some(fill_l), MatchCardinality::OneToOne) = (b.fill.lhs, card) {
+            for (key, matches) in &rhs_index {
+                if lhs_keys.contains(key) {
+                    continue;
+                }
+                for (rlabels, rv) in matches {
+                    let v = apply_binary_op(b.op, fill_l, *rv, b.return_bool)?;
+                    if let Some(v) = filter_cmp(b, v) {
+                        out.push((rlabels.clone(), v));
                     }
                 }
             }

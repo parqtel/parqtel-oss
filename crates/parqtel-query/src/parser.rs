@@ -356,6 +356,14 @@ pub fn parse_expr_in(query: &str, lang: QueryLanguage) -> Result<Expr> {
 }
 
 impl<'a> Parser<'a> {
+    /// The token after the current one, without consuming either.
+    fn peek_next(&mut self) -> Result<Option<&Tok>> {
+        if self.peeked.is_none() {
+            self.peeked = Some(self.lexer.next_token()?);
+        }
+        Ok(self.peeked.as_ref())
+    }
+
     fn advance(&mut self) -> Result<()> {
         if self.peeked.is_some() {
             self.tok = self.peeked.take();
@@ -431,9 +439,12 @@ impl<'a> Parser<'a> {
                         self.advance()?;
                         return_bool = true;
                     }
+                    // `fill` / `fill_left` / `fill_right` are modifiers only when a `(` follows;
+                    // otherwise they are metric names (`other + fill`).
                     Some(Tok::Ident(k))
                         if matches!(k.as_str(), "fill" | "fill_left" | "fill_right")
-                            && self.lang == QueryLanguage::PromQl =>
+                            && self.lang == QueryLanguage::PromQl
+                            && self.peek_next()? == Some(&Tok::LParen) =>
                     {
                         self.advance()?;
                         let v = self.parse_fill_value()?;

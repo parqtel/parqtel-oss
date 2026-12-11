@@ -841,4 +841,10 @@ fn binary_fill_modifiers_parse_under_promql_only() {
         parse_expr_in("a + fill(0) b", QueryLanguage::ParQl).is_err(),
         "parql accepted fill"
     );
+    // Without a following `(`, `fill` is a metric name, not a modifier.
+    let e = parse_expr_in("other + fill", QueryLanguage::PromQl).unwrap();
+    let Expr::Binary(b) = e else {
+        panic!("not binary")
+    };
+    assert_eq!(b.fill, crate::ast::FillValues::default());
 }
