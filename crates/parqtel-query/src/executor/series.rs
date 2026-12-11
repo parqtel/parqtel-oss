@@ -498,11 +498,29 @@ fn is_sort(expr: &crate::ast::Expr) -> bool {
 /// Result labels: the retained metric name when `name` is set (unless the
 /// labels already name one, e.g. a `label_replace` onto `__name__`), else none.
 fn output_labels(labels: &LabelSet, name: Option<&str>) -> LabelSet {
+    // A fill-only series of a filtering comparison has no metric name: keep it nameless.
+    if labels.get(crate::eval::FILL_ORIGIN_LABEL).is_some() {
+        return strip_fill_origin(labels);
+    }
     match name {
         Some(n) if labels.get("__name__").is_none() => labels.with("__name__", n),
         Some(_) => labels.clone(),
         None => strip_metric_name(labels),
     }
+}
+
+/// The labels without the fill-origin marker (and without a metric name).
+fn strip_fill_origin(labels: &LabelSet) -> LabelSet {
+    let mut out = LabelSet::default();
+    for (k, v) in labels.iter() {
+        if k == crate::eval::FILL_ORIGIN_LABEL || k == "__name__" {
+            continue;
+        }
+        out = out.merge(
+            &LabelSet::try_from_iter(vec![(k.to_string(), v.to_string())]).unwrap_or_default(),
+        );
+    }
+    out
 }
 
 /// The value of a `service.name` equality selector, when the query has one.

@@ -17,6 +17,7 @@ use parqtel_core::{Error, LabelSet, Result};
 
 mod aggregation;
 mod binary;
+pub(crate) use binary::FILL_ORIGIN_LABEL;
 mod calls;
 mod functions;
 mod range_fn;

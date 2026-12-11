@@ -21,6 +21,10 @@ fn scalar_of(v: &InstantVector) -> f64 {
     v.series.first().map_or(f64::NAN, |s| s.1)
 }
 
+/// Reserved label marking a fill-only series from a filtering comparison. Its name starts with a
+/// NUL byte, so no user label can equal it. The executor strips it before any output.
+pub(crate) const FILL_ORIGIN_LABEL: &str = "\u{0}fill_origin";
+
 fn filter_cmp(b: &BinaryExpr, v: f64) -> Option<f64> {
     if b.return_bool {
         Some(v)
@@ -339,6 +343,13 @@ impl<'a> Evaluator<'a> {
                                 LabelSet::try_from_iter(key.iter().cloned()).unwrap_or_default(),
                             ),
                             _ => result_labels(b, rlabels, rlabels),
+                        };
+                        // A filtering comparison's fill-only series has no left metric name
+                        // (Prometheus): mark it so the executor does not stamp one on it.
+                        let labels = if b.op.is_comparison() && !b.return_bool {
+                            crate::ast::shared_labels(labels.with(FILL_ORIGIN_LABEL, "1"))
+                        } else {
+                            labels
                         };
                         out.push((labels, v));
                     }
