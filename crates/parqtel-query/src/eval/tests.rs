@@ -1793,9 +1793,10 @@ fn stale_marker_is_excluded_from_range_windows() {
     );
 }
 
-/// The six registry entries with no evaluator arm yet (Prometheus functions.go: `integral`
-/// :3059, `ts_of_*` :3072-3075, `start_timestamp` :3096). Tracked as evaluator work; the test
-/// fails if one of them gains an arm, so this list stays accurate.
+/// The eight registry entries with no evaluator arm yet: `integral` (functions.go:3059),
+/// `ts_of_*_over_time` (:3072-3075), `max_of` (:3061), `min_of` (:3064), `histogram_quantiles`
+/// (:3050). `start_timestamp` has an arm (empty result, see calls.rs). The test fails if a listed
+/// name gains an arm, so this list stays accurate.
 const KNOWN_MISSING: &[&str] = &[
     "integral",
     "ts_of_first_over_time",
@@ -1897,14 +1898,30 @@ fn every_registry_owner_dispatches_to_its_evaluator() {
     );
 }
 
-/// `start_timestamp` matches Prometheus with start timestamps off (its default): the argument is
-/// evaluated and the result is empty. Start timestamps are never stored, so no value is invented.
+/// `start_timestamp` returns the empty result Prometheus gives with start timestamps off, and still
+/// evaluates its argument: a valid vector gives no series, and a bad argument (a string or a range
+/// where a vector is required) is an error.
 #[test]
-fn start_timestamp_is_empty_without_stored_start_times() {
+fn start_timestamp_is_empty_and_rejects_bad_arguments() {
     let v = eval_query("start_timestamp(requests)", 90_000_000_000);
     assert!(
         v.series.is_empty(),
         "start_timestamp must be empty, got {:?}",
         v.series
     );
+    let data = mk_data();
+    let ctx = EvalContext {
+        ts_ns: 90_000_000_000,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    for bad in ["start_timestamp(\"a\")", "start_timestamp(requests[1m])"] {
+        let expr = crate::parser::parse_expr_in(bad, crate::lang::QueryLanguage::ParQl);
+        let errored = match expr {
+            Ok(e) => Evaluator::new(&data).eval(&e, ctx).is_err(),
+            Err(_) => true,
+        };
+        assert!(errored, "{bad} must be an error, not an empty result");
+    }
 }
