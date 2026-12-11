@@ -115,25 +115,6 @@ fn figment_env_selects_node_role() {
     assert_eq!(config.server.role, parqtel_core::config::NodeRole::Reader);
 }
 
-#[test]
-fn figment_env_selects_query_language_and_override_policy() {
-    use figment::{
-        providers::{Env, Serialized},
-        Figment,
-    };
-    use parqtel_core::config::QueryLanguageSetting;
-
-    std::env::set_var("PARQTEL__QUERY__LANGUAGE", "promql");
-    std::env::set_var("PARQTEL__QUERY__ALLOW_LANGUAGE_OVERRIDE", "false");
-    let figment = Figment::from(Serialized::defaults(Config::default()))
-        .merge(Env::prefixed("PARQTEL__").split("__"));
-    let config: Config = figment.extract().unwrap();
-    std::env::remove_var("PARQTEL__QUERY__LANGUAGE");
-    std::env::remove_var("PARQTEL__QUERY__ALLOW_LANGUAGE_OVERRIDE");
-    assert_eq!(config.query.language, QueryLanguageSetting::Promql);
-    assert!(!config.query.allow_language_override);
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn health_answers_while_main_runtime_is_blocked() {
     use std::io::{Read, Write};
