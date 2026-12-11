@@ -3378,3 +3378,39 @@ async fn label_values_with_match_returns_only_matched_series_values() {
         "only the matched series' values: {body}"
     );
 }
+
+/// Two repeated `match[]` values on label values, and the `__name__` route with `match[]`. Both use the
+/// same selector path as `series`. `cpu{host="a"}` keeps only host a; the __name__ route returns only the
+/// metric names the selectors match.
+#[tokio::test(flavor = "current_thread")]
+async fn label_values_and_name_route_honour_repeated_match() {
+    use parqtel_core::{LabelSet, MetricValue};
+    let state = setup_test_state_from(temp_config()).await;
+    let app = build_router(state.clone());
+    let mk = |host: &str| parqtel_core::DataPoint {
+        timestamp_ns: 60_000_000_000,
+        value: MetricValue::Double(1.0),
+        labels: LabelSet::try_from_iter([("host", host)]).unwrap(),
+    };
+    for (name, hosts) in [("cpu", vec!["a", "b"]), ("mem", vec!["c"])] {
+        let pts: Vec<_> = hosts.iter().map(|h| mk(h)).collect();
+        state
+            .inner
+            .query_executor
+            .memory_buffer()
+            .push_metrics(name, &pts)
+            .await;
+    }
+
+    // Two repeated match[] on label values: cpu{host="a"} and mem, so host values a and c.
+    let uri = "/api/v1/label/host/values?match%5B%5D=cpu%7Bhost%3D%22a%22%7D&match%5B%5D=mem&start=0&end=120";
+    let (status, body) = range_json(&app, uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"], serde_json::json!(["a", "c"]), "{body}");
+
+    // __name__ route with match[]: cpu{host="a"} alone returns only the cpu metric name.
+    let uri = "/api/v1/label/__name__/values?match%5B%5D=cpu%7Bhost%3D%22a%22%7D&start=0&end=120";
+    let (status, body) = range_json(&app, uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"], serde_json::json!(["cpu"]), "{body}");
+}

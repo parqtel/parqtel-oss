@@ -3,16 +3,74 @@
 use super::common::PrometheusResponse;
 use crate::state::AppState;
 use axum::{
-    extract::{rejection::QueryRejection, Query, State},
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
-use serde::Deserialize;
 use serde_json::json;
 
 /// Handler for GET /api/v1/label/__name__/values.
-pub async fn list_metric_names(State(state): State<AppState>) -> Response {
+pub async fn list_metric_names(
+    State(state): State<AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+) -> Response {
+    // `match[]` on the __name__ route (Grafana's metric browser) lists the metric names the selectors
+    // match: the `__name__` values of the matched series, via the same path as label/:name/values.
+    let pairs: Vec<(String, String)> = form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let matchers: Vec<String> = pairs
+        .iter()
+        .filter(|(k, _)| k == "match[]")
+        .map(|(_, v)| v.clone())
+        .collect();
+    if !matchers.is_empty() {
+        let find = |key: &str| {
+            pairs
+                .iter()
+                .rev()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+        let now_ns = (chrono::Utc::now().timestamp() as f64 * 1e9) as i64;
+        let start_ns = find("start")
+            .and_then(|v| v.parse::<f64>().ok())
+            .map(|s| (s * 1e9) as i64)
+            .unwrap_or(0);
+        let end_ns = find("end")
+            .and_then(|v| v.parse::<f64>().ok())
+            .map(|e| (e * 1e9) as i64)
+            .unwrap_or(now_ns);
+        let mut names = std::collections::BTreeSet::new();
+        for m in &matchers {
+            match matching_series_labels(&state, m, start_ns, end_ns).await {
+                Ok(series) => {
+                    for labels in series {
+                        if let Some(n) = labels.get("__name__") {
+                            names.insert(n.to_string());
+                        }
+                    }
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"status": "error", "errorType": "bad_data", "error": e})),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        return (
+            StatusCode::OK,
+            Json(PrometheusResponse {
+                status: "success".into(),
+                data: names.into_iter().collect::<Vec<_>>(),
+                warnings: Vec::new(),
+            }),
+        )
+            .into_response();
+    }
     let names = state.inner.query_executor.list_metrics().await;
     (
         StatusCode::OK,
@@ -53,44 +111,66 @@ pub async fn list_label_names(State(state): State<AppState>) -> Response {
 /// With `limit` it switches to the recency-bounded path (in-memory buffer
 /// first, then the newest blocks' flush-time label-value index) — safe for
 /// labels with tens of thousands of distinct values.
-#[derive(Deserialize)]
-pub struct LabelValuesQuery {
-    #[serde(default)]
-    limit: Option<usize>,
-    #[serde(default, rename = "match")]
-    match_prefix: Option<String>,
-    #[serde(default)]
-    start: Option<f64>,
-    #[serde(default)]
-    end: Option<f64>,
-}
-
 pub async fn list_label_values(
     State(state): State<AppState>,
     axum::extract::Path(name): axum::extract::Path<String>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-    params: Result<Query<LabelValuesQuery>, QueryRejection>,
 ) -> Response {
-    let Query(params) = match params {
-        Ok(q) => q,
-        Err(e) => {
+    // One parsing path, as `series`: every parameter comes from the raw pairs, so repeated keys are kept.
+    let pairs: Vec<(String, String)> = form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let find = |key: &str| {
+        pairs
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    };
+    let limit = match find("limit") {
+        None => None,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) => Some(n),
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"status": "error", "errorType": "bad_data", "error": format!("invalid limit: {v}")})),
+                )
+                    .into_response()
+            }
+        },
+    };
+    let num = |key: &str| -> Result<Option<f64>, String> {
+        match find(key) {
+            None => Ok(None),
+            Some(v) => v
+                .parse::<f64>()
+                .map(Some)
+                .map_err(|_| format!("invalid {key}: {v}")),
+        }
+    };
+    let (start, end) = match (num("start"), num("end")) {
+        (Ok(s), Ok(e)) => (s, e),
+        (Err(e), _) | (_, Err(e)) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({"status": "error", "error": e.to_string()})),
+                Json(json!({"status": "error", "errorType": "bad_data", "error": e})),
             )
                 .into_response()
         }
     };
+    let match_prefix = find("match");
     // Prometheus `match[]`: values of this label across the series the selectors match. The raw query
     // holds every repeated match[]; it is read the same way `series` reads it.
-    let matchers: Vec<String> = form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
+    let matchers: Vec<String> = pairs
+        .iter()
         .filter(|(k, _)| k == "match[]")
-        .map(|(_, v)| v.into_owned())
+        .map(|(_, v)| v.clone())
         .collect();
     if !matchers.is_empty() {
         let now_ns = (chrono::Utc::now().timestamp() as f64 * 1e9) as i64;
-        let start_ns = params.start.map(|s| (s * 1e9) as i64).unwrap_or(0);
-        let end_ns = params.end.map(|e| (e * 1e9) as i64).unwrap_or(now_ns);
+        let start_ns = start.map(|s| (s * 1e9) as i64).unwrap_or(0);
+        let end_ns = end.map(|e| (e * 1e9) as i64).unwrap_or(now_ns);
         let mut values = std::collections::BTreeSet::new();
         for m in &matchers {
             match matching_series_labels(&state, m, start_ns, end_ns).await {
@@ -121,12 +201,12 @@ pub async fn list_label_values(
             .into_response();
     }
     // Full listing unless the caller explicitly bounds it.
-    let values: Vec<String> = match params.limit {
+    let values: Vec<String> = match limit {
         Some(limit) => {
             state
                 .inner
                 .query_executor
-                .recent_label_values(&name, params.match_prefix.as_deref(), limit, 5)
+                .recent_label_values(&name, match_prefix.as_deref(), limit, 5)
                 .await
         }
         None => state
