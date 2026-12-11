@@ -147,3 +147,88 @@ fn test_ast_result_keeps_metric_name_only_where_prometheus_does() {
     assert_eq!(hosts("sort(temp)"), ["b", "c", "a"]);
     assert_eq!(hosts("sort_desc(temp)"), ["a", "c", "b"]);
 }
+
+/// A fill-only series of a filtering comparison carries an internal NUL-prefixed marker. Nested
+/// operators and grouping must not see it: every output key is clean, and the counts match what
+/// the visible labels give.
+#[test]
+fn fill_origin_marker_never_reaches_output_or_grouping() {
+    let mk = |label: &str| {
+        crate::ast::shared_labels(LabelSet::try_from_iter(vec![("label", label)]).unwrap())
+    };
+    let mut data = crate::ast::SeriesData::default();
+    data.insert(
+        "left_vector".into(),
+        vec![
+            (mk("a"), vec![(0, 10.0)]),
+            (mk("b"), vec![(0, 20.0)]),
+            (mk("c"), vec![(0, 30.0)]),
+        ],
+    );
+    data.insert(
+        "right_vector".into(),
+        vec![
+            (mk("a"), vec![(0, 100.0)]),
+            (mk("b"), vec![(0, 200.0)]),
+            (mk("d"), vec![(0, 400.0)]),
+        ],
+    );
+    let run = |q: &str| {
+        evaluate_steps_to_series(
+            &crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap(),
+            &data,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            300_000_000_000,
+            (0, 1, 1),
+        )
+        .unwrap()
+    };
+    let clean = |series: &[crate::models::TimeSeries]| {
+        for ts in series {
+            for (k, _) in ts.labels.iter() {
+                assert!(!k.starts_with('\0'), "internal marker leaked: {k:?}");
+            }
+        }
+    };
+    let cmp = "left_vector != fill(30) right_vector";
+
+    let res = run(&format!("count({cmp})"));
+    clean(&res);
+    assert_eq!(res.len(), 1, "count() is one series");
+
+    let res = run(&format!("sum without (label) ({cmp})"));
+    clean(&res);
+    assert_eq!(res.len(), 1, "sum without (label) is one series");
+
+    let res = run(&format!("count without (label) ({cmp})"));
+    clean(&res);
+    assert_eq!(res.len(), 1, "count without (label) is one series");
+
+    let res = run(&format!("sum by (label) ({cmp})"));
+    clean(&res);
+    assert_eq!(res.len(), 3, "sum by (label) keeps a series per label");
+
+    let res = run(&format!("({cmp}) + 1"));
+    clean(&res);
+    assert_eq!(res.len(), 3, "arithmetic keeps all three series");
+
+    let res = run(&format!(
+        "label_replace({cmp}, \"x\", \"$1\", \"label\", \"(.*)\")"
+    ));
+    clean(&res);
+    assert_eq!(res.len(), 3, "label_replace keeps all three series");
+    // Ranked aggregations group with the same projection as sum/count.
+    let res = run(&format!("topk(10, {cmp})"));
+    clean(&res);
+    assert_eq!(res.len(), 3, "topk keeps all three members");
+
+    let res = run(&format!("topk without (label) (10, {cmp})"));
+    clean(&res);
+    assert_eq!(res.len(), 3, "topk without (label) keeps all three members");
+
+    let res = run(&format!("quantile without (label) (0.5, {cmp})"));
+    clean(&res);
+    assert_eq!(res.len(), 1, "quantile without (label) is one group");
+}
