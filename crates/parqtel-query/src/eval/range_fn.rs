@@ -213,10 +213,11 @@ fn extrapolated_val(
     })?;
     let range = range_expr.range_ns;
     let anchored = range_expr.modifier == Some(crate::ast::RangeModifier::Anchored);
+    let smoothed = range_expr.modifier == Some(crate::ast::RangeModifier::Smoothed);
     let end = ctx.ts_ns - ctx.offset_ns;
     // `anchored` keeps samples back to the lookback-extended start (Prometheus), so
     // the trim below must use that start, not the plain range start.
-    let start = if anchored {
+    let start = if anchored || smoothed {
         end - range - lookback_ns
     } else {
         end - range
@@ -230,6 +231,45 @@ fn extrapolated_val(
                 change += pair[0].1;
             }
         }
+    }
+    if smoothed {
+        // Prometheus interpolates both window edges (interpolate, pickOrInterpolateLeft/Right)
+        // and counts the in-window samples between them.
+        let end_ts = end;
+        let mint = end_ts - range;
+        let maxt = end_ts;
+        let interp = |p1: (i64, f64), p2: (i64, f64), t: i64| -> f64 {
+            let (t1, y1) = p1;
+            let (t2, y2) = p2;
+            let y1 = if counter && y2 < y1 { 0.0 } else { y1 };
+            y1 + (y2 - y1) * (t - t1) as f64 / (t2 - t1) as f64
+        };
+        let all = vals;
+        let before = all.iter().rev().find(|(t, _)| *t <= mint).copied();
+        let after = all.iter().find(|(t, _)| *t > mint).copied();
+        let left = match (before, after) {
+            (Some(b), Some(a)) if b.0 != mint => (mint, interp(b, a, mint)),
+            (Some(b), _) => (mint, b.1),
+            (None, Some(a)) => (mint, a.1),
+            (None, None) => return Some(0.0),
+        };
+        let le = all.iter().rev().find(|(t, _)| *t <= maxt).copied();
+        let gt = all.iter().find(|(t, _)| *t > maxt).copied();
+        let right = match (le, gt) {
+            (Some(l), Some(g)) if l.0 != maxt => (maxt, interp(l, g, maxt)),
+            (Some(l), _) => (maxt, l.1),
+            (None, _) => return Some(0.0),
+        };
+        let mut seq = vec![left];
+        seq.extend(all.iter().copied().filter(|(t, _)| *t > mint && *t < maxt));
+        seq.push(right);
+        let mut inc = 0.0;
+        for pair in seq.windows(2) {
+            let d = pair[1].1 - pair[0].1;
+            inc += if counter && d < 0.0 { pair[1].1 } else { d };
+        }
+        let span = (seq[seq.len() - 1].0 - seq[0].0) as f64 / 1e9;
+        return Some(if rate { inc / span } else { inc });
     }
     if anchored {
         // Prometheus anchors the left boundary on the last sample at or before the

@@ -1209,9 +1209,9 @@ fn quantile_phi_above_one_is_positive_infinity() {
     );
 }
 
-/// Upstream extended_vectors.test (`load 15s`, `metric 1+1x4 9+1x4`): anchored increase.
+/// Upstream extended_vectors.test (`load 15s`, `metric 1+1x4 9+1x4`): anchored and smoothed increase.
 #[test]
-fn anchored_increase_matches_upstream() {
+fn anchored_and_smoothed_increase_match_upstream() {
     let labels =
         LabelSet::try_from_iter(vec![("__name__".to_string(), "metric".to_string())]).unwrap();
     let values = [1.0, 2.0, 3.0, 4.0, 5.0, 9.0, 10.0, 11.0, 12.0, 13.0];
@@ -1225,12 +1225,9 @@ fn anchored_increase_matches_upstream() {
         "metric".into(),
         vec![(crate::ast::shared_labels(labels), points)],
     );
-    let at = |secs: i64, want: f64| {
-        let expr = crate::parser::parse_expr_in(
-            "increase(metric[1m] anchored)",
-            crate::lang::QueryLanguage::PromQl,
-        )
-        .unwrap();
+    let check = |modifier: &str, secs: i64, want: f64| {
+        let q = format!("increase(metric[1m] {modifier})");
+        let expr = crate::parser::parse_expr_in(&q, crate::lang::QueryLanguage::PromQl).unwrap();
         let ctx = EvalContext {
             ts_ns: secs * 1_000_000_000,
             range_ns: 0,
@@ -1241,13 +1238,30 @@ fn anchored_increase_matches_upstream() {
         let got = v.series.first().map(|(_, x)| *x).unwrap_or(f64::NAN);
         assert!(
             (got - want).abs() < 1e-6,
-            "anchored increase at {secs}s = {got}, want {want}"
+            "{modifier} increase at {secs}s = {got}, want {want}"
         );
     };
-    at(5, 0.0);
-    at(20, 1.0);
-    at(35, 2.0);
-    at(50, 3.0);
-    at(65, 4.0);
-    at(80, 7.0);
+    for (secs, want) in [
+        (5, 0.0),
+        (20, 1.0),
+        (35, 2.0),
+        (50, 3.0),
+        (65, 4.0),
+        (80, 7.0),
+    ] {
+        check("anchored", secs, want);
+    }
+    for (secs, want) in [
+        (5, 1.0 / 3.0),
+        (20, 4.0 / 3.0),
+        (35, 7.0 / 3.0),
+        (50, 10.0 / 3.0),
+        (65, 5.0),
+        (80, 7.0),
+        (95, 7.0),
+        (110, 7.0),
+        (125, 6.0),
+    ] {
+        check("smoothed", secs, want);
+    }
 }

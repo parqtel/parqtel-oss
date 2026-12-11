@@ -76,13 +76,15 @@ impl<'a> Evaluator<'a> {
         ctx: EvalContext,
     ) -> Result<RangeVector> {
         let window_end = ctx.ts_ns - ctx.offset_ns;
-        // `anchored` reads back one lookback delta further, as Prometheus does.
-        let anchor = if r.modifier == Some(crate::ast::RangeModifier::Anchored) {
-            self.lookback_ns
-        } else {
-            0
+        // `anchored` reads back one lookback delta further; `smoothed` also reads
+        // forward one lookback so the right edge can be interpolated (Prometheus).
+        let (back, fwd) = match r.modifier {
+            Some(crate::ast::RangeModifier::Anchored) => (self.lookback_ns, 0),
+            Some(crate::ast::RangeModifier::Smoothed) => (self.lookback_ns, self.lookback_ns),
+            None => (0, 0),
         };
-        let window_start = window_end - r.range_ns - anchor;
+        let window_start = window_end - r.range_ns - back;
+        let window_end = window_end + fwd;
         let mut out = Vec::new();
         match &*r.expr {
             Expr::Selector(sel) => {
