@@ -47,7 +47,7 @@ impl<'a> Evaluator<'a> {
             let shifted = ctx.ts_ns - ctx.offset_ns - sel.offset_ns.unwrap_or(0);
             let idx = points.partition_point(|(t, _)| *t <= shifted);
             let mut best =
-                (idx > 0 && points[idx - 1].0 >= shifted - lookback).then(|| points[idx - 1]);
+                (idx > 0 && points[idx - 1].0 > shifted - lookback).then(|| points[idx - 1]);
             // Smoothed selectors interpolate linearly between the surrounding samples
             // at the evaluation time (Prometheus smoothed; experimental).
             if sel.modifier == Some(crate::ast::RangeModifier::Smoothed) {
@@ -68,7 +68,7 @@ impl<'a> Evaluator<'a> {
                 if let Some((t, v, width)) =
                     r.buckets.get(i).and_then(|b| rolled_sample_at(b, shifted))
                 {
-                    if t >= shifted - lookback.max(width) && best.is_none_or(|b| t > b.0) {
+                    if t > shifted - lookback.max(width) && best.is_none_or(|b| t > b.0) {
                         best = Some((t, v));
                     }
                 }
