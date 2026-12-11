@@ -353,12 +353,15 @@
     "note": "Implemented in the parser and both evaluators. Not verified: no differential query uses it, and the upstream smoothed value statements are skipped by the runner. Experimental, not in the catalog (O5)."
   },
   "kw.anchored": {
-    "status": "MISSING",
+    "status": "PARTIAL",
     "evidence": [
-      "crates/parqtel-query/src/parser.rs:522-556"
+      "crates/parqtel-query/src/parser.rs:1012 (parses `anchored`, RangeModifier::Anchored)",
+      "crates/parqtel-query/src/eval/selectors.rs:139 (reads one lookback before the window)",
+      "crates/parqtel-query/src/eval/range_fn.rs:217,533 (range functions honour anchored)",
+      "tests/compat upstream extended_vectors.test:388,390 PASS (resets/changes with anchored) in the strict run of ad506d2"
     ],
     "catalog_cases": [],
-    "note": "Not handled in parse_postfix_chain or the selector path. Prometheus lexes it as a keyword (lex.go:133). Experimental, not in the catalog (O5)."
+    "note": "Implemented; two upstream anchored statements pass. Not OK: no differential query uses anchored, so the matrix has no differential PASS for it. Experimental, not in the catalog (O5)."
   },
   "kw.by": {
     "status": "OK",

@@ -4,9 +4,9 @@ schema: compat/promql-parity.yaml, row schema from brief Appendix B.2
 counts:
   status:
     EXT: 6
-    MISSING: 24
+    MISSING: 23
     OK: 11
-    PARTIAL: 84
+    PARTIAL: 85
     VERIFY: 19
   priority:
     P0: 28
@@ -3030,18 +3030,21 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: MISSING
+    status: PARTIAL
     status_source: aggregation.json
     status_reason: null
     evidence:
-    - crates/parqtel-query/src/parser.rs:522-556
+    - crates/parqtel-query/src/parser.rs:1012 (parses `anchored`, RangeModifier::Anchored)
+    - crates/parqtel-query/src/eval/selectors.rs:139 (reads one lookback before the window)
+    - crates/parqtel-query/src/eval/range_fn.rs:217,533 (range functions honour anchored)
+    - tests/compat upstream extended_vectors.test:388,390 PASS (resets/changes with anchored) in the strict run of ad506d2
   tests: []
   catalog_cases:
     agrees: []
     disagrees: []
     untested: []
-  delta: Not handled in parse_postfix_chain or the selector path. Prometheus lexes it as a keyword (lex.go:133). Experimental,
-    not in the catalog (O5).
+  delta: 'Implemented; two upstream anchored statements pass. Not OK: no differential query uses anchored, so the matrix has
+    no differential PASS for it. Experimental, not in the catalog (O5).'
   priority: P1
   priority_source: policy
   workstream: W5

@@ -17,8 +17,8 @@ Catalog verdicts (`compat/research/semantics-catalog.md`) are evaluator-level re
 | status | P0 | P1 | P2 | total |
 |---|---|---|---|---|
 | OK | 3 | 8 | 0 | 11 |
-| PARTIAL | 25 | 55 | 4 | 84 |
-| MISSING | 0 | 8 | 16 | 24 |
+| PARTIAL | 25 | 56 | 4 | 85 |
+| MISSING | 0 | 7 | 16 | 23 |
 | EXT | 0 | 0 | 6 | 6 |
 | VERIFY | 0 | 18 | 1 | 19 |
 | UNAUDITED | 0 | 0 | 0 | 0 |
@@ -32,7 +32,7 @@ Catalog verdicts (`compat/research/semantics-catalog.md`) are evaluator-level re
 | binary_op | 18 | 2 | 10 | 3 | 0 | 3 | 0 |
 | extension | 7 | 0 | 0 | 0 | 6 | 1 | 0 |
 | function | 91 | 6 | 59 | 15 | 0 | 11 | 0 |
-| modifier | 14 | 1 | 7 | 4 | 0 | 2 | 0 |
+| modifier | 14 | 1 | 8 | 3 | 0 | 2 | 0 |
 
 ## Top gaps (ranked)
 
@@ -184,7 +184,7 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `fn.ts_of_min_over_time` | function | experimental | MISSING | P2 | W3 | 0 | 0/0 | No arm, no catalog case. Experimental in Prometheus (inventory experimental=true). |
 | `fn.vector` | function | stable | OK | P1 | W2 | 1 | 2/0 | EV14 agrees for vector(scalar(nothere)). SA5 also uses vector(time()) and agrees. |
 | `fn.year` | function | stable | VERIFY | P1 | W2 | 1 | 1/0 | Logic matches. No catalog case. day_of_month_iso in calls.rs:137 is not a Prometheus function. |
-| `kw.anchored` | modifier | stable | MISSING | P1 | W5 | 0 | 0/0 | Not handled in parse_postfix_chain or the selector path. Prometheus lexes it as a keyword (lex.go:133). Experimental, not in the catalog ... |
+| `kw.anchored` | modifier | stable | PARTIAL | P1 | W5 | 0 | 0/0 | Implemented; two upstream anchored statements pass. Not OK: no differential query uses anchored, so the matrix has no differential PASS f... |
 | `kw.bool` | modifier | stable | VERIFY | P1 | W2 | 0 | 2/0 | Only accepted after a comparison operator. Returns 0 or 1 without filtering (filter_cmp returns Some when return_bool). Both bool cases a... |
 | `kw.by` | modifier | stable | OK | P1 | W2 | 12 | 1/0 | Parsed before and after the paren. Works for sum/avg/min/max/count/group/stddev/stdvar. Ignored by topk, bottomk, quantile and count_valu... |
 | `kw.fill` | modifier | experimental | MISSING | P1 | W2 | 0 | 0/0 | No fill arm in the binary-modifier loop. Prometheus has fill, fill_left and fill_right as keywords (lex.go:140-141). |
