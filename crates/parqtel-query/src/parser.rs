@@ -826,9 +826,10 @@ impl<'a> Parser<'a> {
                 self.expect(&Tok::RParen)?;
                 Ok(v)
             }
+            // Prometheus: unary minus binds looser than `^`, so `-2^2` is -(2^2).
             Some(Tok::Sub) => {
                 self.advance()?;
-                Ok(-self.dur_atom()?)
+                Ok(-self.dur_pow()?)
             }
             Some(Tok::Number(n)) => {
                 self.advance()?;
