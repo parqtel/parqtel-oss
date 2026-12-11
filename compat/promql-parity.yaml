@@ -3270,10 +3270,11 @@ rows:
     status_source: aggregation.json
     status_reason: null
     evidence:
-    - crates/parqtel-query/src/parser.rs:537-547
-    - crates/parqtel-query/src/parser.rs:621-640
-    - crates/parqtel-query/src/eval/selectors.rs:77-78
-    - crates/parqtel-query/src/eval/mod.rs:193
+    - crates/parqtel-query/src/parser.rs:621-640 (offset after a selector or [range])
+    - crates/parqtel-query/src/eval/selectors.rs:85 (selector shifts by offset)
+    - crates/parqtel-query/src/eval/calls.rs:60 (range offset folded into the context offset)
+    - crates/parqtel-query/src/eval/range_fn.rs:219,536 (range windows use the context offset)
+    - 'probe (not committed): rate(requests[30s] offset 20s) at t equals rate(requests[30s]) at t-20s'
   tests:
   - offset_edge_zero
   - offset_happy
@@ -3282,10 +3283,9 @@ rows:
     - NM2
     disagrees: []
     untested: []
-  delta: offset 0 is correct (NM2). Nonzero offset on an instant selector wraps it in RangeExpr, and top-level Range errors
-    in eval_range_top (selectors.rs:155-164). Offset inside [range] is stored in RangeExpr.offset_ns, which no evaluator reads
-    (only ctx.offset_ns is read, selectors.rs:46,77), so it is silently dropped. [INFERENCE] from source; no catalog case
-    with nonzero offset.
+  delta: offset 0 is correct (NM2). A nonzero offset on an instant selector and on a range both shift the window; the offset
+    inside [range] is applied, not dropped. Remaining gaps are the offset-operand forms covered by the upstream duration_expression
+    statements, tracked separately.
   priority: P0
   priority_source: policy
   workstream: W2
@@ -3340,17 +3340,19 @@ rows:
     status_reason: null
     evidence:
     - crates/parqtel-query/src/parser.rs:1013 (parses `smoothed`, RangeModifier::Smoothed)
-    - crates/parqtel-query/src/eval/selectors.rs:89-91 (selector interpolates between samples)
-    - crates/parqtel-query/src/eval/range_fn.rs:218 (range function reads smoothed)
-    - 'tests/compat upstream extended_vectors.test: smoothed value statements are skipped (native-histogram loads); its error-message
-      statements are skipped (messages not compared)'
+    - crates/parqtel-query/src/eval/selectors.rs:89-91,140 (bare selector interpolates between samples)
+    - crates/parqtel-query/src/eval/range_fn.rs:218 (range functions read smoothed)
+    - 'tests/compat upstream extended_vectors.test strict run of ad506d2: PASS at 59,62,65,68,145,225,247,358,366,404,427,455'
+    - 'tests/compat upstream extended_vectors.test strict run of ad506d2: FAIL at 407 (metric smoothed returns 2, want 2.5:
+      bare-selector interpolation wrong) and 446 (metric @ 100 smoothed errors)'
   tests: []
   catalog_cases:
     agrees: []
     disagrees: []
     untested: []
-  delta: 'Implemented in the parser and both evaluators. Not verified: no differential query uses it, and the upstream smoothed
-    value statements are skipped by the runner. Experimental, not in the catalog (O5).'
+  delta: 'Parsed and evaluated; most upstream smoothed statements pass. Open: bare-selector interpolation at 407 and @ with
+    smoothed at 446. Native-histogram smoothed statements (484+) are skipped by the loader. Experimental, not in the catalog
+    (O5).'
   priority: P1
   priority_source: policy
   workstream: W5

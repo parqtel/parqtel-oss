@@ -193,9 +193,9 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `kw.group_left` | modifier | stable | PARTIAL | P1 | W2 | 0 | 0/3 | Emits one series per rhs match with no uniqueness check, so the duplicate-rhs error is missing (VM3). The result labels run through resul... |
 | `kw.group_right` | modifier | stable | PARTIAL | P1 | W2 | 0 | 0/1 | No duplicate-lhs error (VM4). OneToMany never inserts the extra labels from the group modifier, so the group_right(extra) form is not imp... |
 | `kw.ignoring` | modifier | stable | PARTIAL | P1 | W2 | 0 | 0/1 | Arithmetic matching ignores the listed labels. Set operators ignore ignoring() (VM12). Same missing cardinality validation as on. |
-| `kw.offset` | modifier | stable | PARTIAL | P0 | W2 | 2 | 1/0 | offset 0 is correct (NM2). Nonzero offset on an instant selector wraps it in RangeExpr, and top-level Range errors in eval_range_top (sel... |
+| `kw.offset` | modifier | stable | PARTIAL | P0 | W2 | 2 | 1/0 | offset 0 is correct (NM2). A nonzero offset on an instant selector and on a range both shift the window; the offset inside [range] is app... |
 | `kw.on` | modifier | stable | PARTIAL | P1 | W2 | 0 | 3/10 | Matching and label projection for one-to-one work (VM7, VM8). Many-to-one without group_left is not rejected: `a * on(k) b` emits both ma... |
-| `kw.smoothed` | modifier | stable | PARTIAL | P1 | W5 | 0 | 0/0 | Implemented in the parser and both evaluators. Not verified: no differential query uses it, and the upstream smoothed value statements ar... |
+| `kw.smoothed` | modifier | stable | PARTIAL | P1 | W5 | 0 | 0/0 | Parsed and evaluated; most upstream smoothed statements pass. Open: bare-selector interpolation at 407 and @ with smoothed at 446. Native... |
 | `kw.without` | modifier | stable | VERIFY | P1 | W2 | 1 | 0/1 | Same caveat as by. Grouping projection drops __name__ (aggregation.rs:59). DS3 disagrees because of duplicate-series handling in the foll... |
 | `mod.at` | modifier | stable | PARTIAL | P0 | W2 | 2 | 0/1 | @ <t>, @ start() and @ end() parse and evaluate. Still failing: scalar(arg) inside a range function pinned to @ (at_modifier:224-239, 283... |
 | `op.add` | binary_op | stable | VERIFY | P1 | W2 | 1 | 5/2 | Precedence 4, left-associative. Vector-scalar and one-to-one vector cases agree in the catalog. |
