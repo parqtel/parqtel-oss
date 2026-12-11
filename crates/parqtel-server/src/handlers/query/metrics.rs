@@ -707,8 +707,10 @@ mod tests {
         assert!(parse("rate(up[5m] anchored)", true).is_ok());
     }
 
-    /// Prometheus renders the infinities as `+Inf`/`-Inf` and NaN as `NaN`; finite values use the
-    /// shortest fixed-point form, which Rust's `to_string` already matches (Go `FormatFloat 'f'`).
+    /// Pins `prom_value` to `jsonutil.MarshalFloat` (the HTTP API's sample encoder, web/api/v1
+    /// json_codec.go): `+Inf`/`-Inf`/`NaN` for the specials, the `e` form with a signed two-digit
+    /// exponent outside `[1e-6, 1e21)`, and fixed-point otherwise. Rust's `to_string` alone differs
+    /// (it prints `inf` and never switches to the exponent form).
     #[test]
     fn sample_values_render_as_prometheus_does() {
         assert_eq!(prom_value(f64::INFINITY), "+Inf");
@@ -719,7 +721,9 @@ mod tests {
         assert_eq!(prom_value(1e21), "1e+21");
         assert_eq!(prom_value(1.5e-7), "1.5e-07");
         assert_eq!(prom_value(0.0), "0");
+        assert_eq!(prom_value(-0.0), "-0");
         assert_eq!(prom_value(123456.0), "123456");
+        assert_eq!(prom_value(123.456), "123.456");
     }
 
     #[test]
