@@ -1,0 +1,235 @@
+//! PromQL conformance harness. Usage:
+//!   parqtel-compat gen                      write compat/fixtures/metrics.om
+//!   parqtel-compat run [--parqtel BASE_URL | --parqtel-bin PATH]
+//!     regenerate fixture, load an empty Parqtel instance if requested, and compare to oracle
+mod fixture;
+mod loader;
+mod normalise;
+mod oracle;
+
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+use fixture::{N, STEP, T0};
+
+struct Q {
+    id: &'static str,
+    q: &'static str,
+    /// Instant evaluation time, as an offset in seconds from T0.
+    at: i64,
+    range: bool,
+    ordered: bool,
+    expect_error: bool,
+}
+
+const fn q(id: &'static str, q: &'static str) -> Q {
+    Q { id, q, at: 1800, range: false, ordered: false, expect_error: false }
+}
+
+fn corpus() -> Vec<Q> {
+    let inst = vec![
+        q("rate", "rate(http_requests_total[5m])"),
+        q("rate_reset", r#"rate(http_requests_total{job="api",instance="i-0",code="200"}[10m])"#),
+        q("increase_reset", r#"increase(http_requests_total{instance="i-0"}[10m])"#),
+        q("irate", "irate(http_requests_total[2m])"),
+        q("resets", "resets(http_requests_total[30m])"),
+        q("verify_asinh", "asinh(node_temperature_celsius)"),
+        q("verify_atan", "atan(node_temperature_celsius)"),
+        q("verify_cos", "cos(node_temperature_celsius)"),
+        q("verify_cosh", "cosh(node_temperature_celsius)"),
+        q("verify_deg", "deg(node_temperature_celsius)"),
+        q("verify_exp", "exp(node_temperature_celsius)"),
+        q("verify_floor", "floor(node_temperature_celsius)"),
+        q("verify_rad", "rad(node_temperature_celsius)"),
+        q("verify_sin", "sin(node_temperature_celsius)"),
+        q("verify_sinh", "sinh(node_temperature_celsius)"),
+        q("verify_tan", "tan(node_temperature_celsius)"),
+        q("verify_tanh", "tanh(node_temperature_celsius)"),
+        q("verify_days_in_month", "days_in_month(node_temperature_celsius * 100000000)"),
+        q("verify_day_of_month", "day_of_month(node_temperature_celsius * 100000000)"),
+        q("verify_day_of_week", "day_of_week(node_temperature_celsius * 100000000)"),
+        q("verify_day_of_year", "day_of_year(node_temperature_celsius * 100000000)"),
+        q("verify_hour", "hour(node_temperature_celsius * 100000000)"),
+        q("verify_minute", "minute(node_temperature_celsius * 100000000)"),
+        q("verify_month", "month(node_temperature_celsius * 100000000)"),
+        q("verify_year", "year(node_temperature_celsius * 100000000)"),
+        q("verify_pi", "node_temperature_celsius * 0 + pi()"),
+        Q { expect_error: true, ..q("verify_mad_over_time", "mad_over_time(node_temperature_celsius[10m])") },
+        q("verify_min_over_time", "min_over_time(node_temperature_celsius[10m])"),
+        q("verify_present_over_time", "present_over_time(node_temperature_celsius[10m])"),
+        q("verify_stddev_over_time", "stddev_over_time(node_temperature_celsius[10m])"),
+        q("verify_stdvar_over_time", "stdvar_over_time(node_temperature_celsius[10m])"),
+        q("sum_by_job", "sum by (job) (rate(http_requests_total[5m]))"),
+        q("sum_by_job_code", "sum by (job, code) (rate(http_requests_total[5m]))"),
+        q("sum_without", "sum without (instance, method, region, path) (http_requests_total)"),
+        q("count_by_rack", "count by (rack) (node_temperature_celsius)"),
+        q("avg_by_rack", "avg by (rack) (node_temperature_celsius)"),
+        q("topk", "topk(2, node_temperature_celsius)"),
+        q("quantile_agg", "quantile(0.5, node_temperature_celsius)"),
+        q("histogram_quantile_p90", "histogram_quantile(0.9, sum by (le) (rate(rpc_duration_seconds_bucket[5m])))"),
+        q("histogram_quantile_p50_inst", "histogram_quantile(0.5, sum by (le, instance) (rate(rpc_duration_seconds_bucket[5m])))"),
+        q("histogram_quantile_p99", "histogram_quantile(0.99, rate(rpc_duration_seconds_bucket[5m]))"),
+        q("histogram_quantile_gt1", "histogram_quantile(1.5, sum by (le) (rate(rpc_duration_seconds_bucket[5m])))"),
+        q("label_replace", r#"label_replace(http_requests_total{job="api"}, "host", "$1-x", "instance", "i-(.*)")"#),
+        q("label_replace_nomatch", r#"label_replace(node_temperature_celsius, "h", "$1", "host", "nomatch(.*)")"#),
+        q("label_join", r#"label_join(node_temperature_celsius, "hr", "-", "host", "rack")"#),
+        Q { at: 1800, ..q("absent_gap", "absent(stale_gap_gauge)") },
+        Q { at: 600, ..q("absent_present", "absent(stale_gap_gauge)") },
+        q("absent_missing", r#"absent(no_such_metric{job="x"})"#),
+        q("special_raw", "special_values"),
+        q("special_sum", "sum(special_values)"),
+        q("special_max_over_time", "max_over_time(special_values[5m])"),
+        q("special_avg_over_time", "avg_over_time(special_values[5m])"),
+        q("special_cmp", "special_values > 1"),
+        q("utf8_selector", r#"{"http.server.duration"}"#),
+        q("utf8_sum_by", r#"sum by ("service.name") ({"http.server.duration"})"#),
+        q("utf8_matcher", r#"{"http.server.duration","région"="île-de-France"}"#),
+        q("dotted_label_classic_name", r#"sum by ("service.name") (plain_metric)"#),
+        q("utf8_label_replace", r#"label_replace({"http.server.duration"}, "svc.id", "$1", "service.name", "(.*)")"#),
+        Q { ordered: true, ..q("sort", "sort(node_temperature_celsius)") },
+        Q { ordered: true, ..q("sort_desc", "sort_desc(node_temperature_celsius)") },
+        q("scalar_time", "time()"),
+        q("vector_one", "vector(1)"),
+        Q { expect_error: true, ..q("syntax_error", "sum(") },
+    ];
+    let range = vec![
+        "rate(http_requests_total[5m])",
+        "sum by (job) (rate(http_requests_total[5m]))",
+        "histogram_quantile(0.9, sum by (le) (rate(rpc_duration_seconds_bucket[5m])))",
+        r#"label_replace(node_temperature_celsius, "h", "$1", "host", "(.*)")"#,
+        "absent(stale_gap_gauge)",
+        "stale_gap_gauge",
+        "special_values",
+    ];
+    let ids = ["range_rate", "range_sum_by", "range_histogram_quantile", "range_label_replace", "range_absent", "range_stale_gap", "range_special"];
+    inst.into_iter()
+        .chain(range.into_iter().zip(ids).map(|(query, id)| Q { range: true, ..q(id, query) }))
+        .collect()
+}
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn params(c: &Q) -> (&'static str, Vec<(&'static str, String)>) {
+    let mut p = vec![("query", c.q.to_string())];
+    if c.range {
+        // 5 minutes in, to the last sample; spans the 20 minute gap.
+        p.push(("start", (T0 + 300).to_string()));
+        p.push(("end", (T0 + (N - 1) * STEP).to_string()));
+        p.push(("step", "60".into()));
+        ("query_range", p)
+    } else {
+        p.push(("time", (T0 + c.at).to_string()));
+        ("query", p)
+    }
+}
+
+fn gen() -> Result<PathBuf> {
+    let dir = root().join("compat/fixtures");
+    std::fs::create_dir_all(dir.join("out"))?;
+    std::fs::write(dir.join("metrics.om"), fixture::generate()).context("writing metrics.om")?;
+    println!("wrote {}", dir.join("metrics.om").canonicalize()?.display());
+    Ok(dir)
+}
+
+fn run(parqtel: Option<String>, bin: Option<PathBuf>) -> Result<()> {
+    let dir = gen()?;
+    let version = std::fs::read_to_string(root().join("compat/PROMETHEUS_VERSION"))?.trim().to_string();
+    let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(30)).build()?;
+    let server = bin.as_deref().map(loader::Server::start).transpose()?;
+    let parqtel = server.as_ref().map(|s| s.base.clone()).or(parqtel);
+    if let Some(server) = &server {
+        loader::load(&http, &server.base, &fixture::generate())?;
+    }
+    let mut oracle_out = Vec::new();
+    let mut results = Vec::new();
+    let mut bad_oracle = 0;
+    {
+        let o = oracle::Oracle::start(&version, &dir)?;
+        if let Some(base) = &parqtel {
+            // Read-only integrity checks also guard externally supplied URLs; never ingest there.
+            for at in [0, 600, 1800, (N - 1) * STEP] {
+                for name in ["http_requests_total", "node_temperature_celsius", "rpc_duration_seconds_bucket", "rpc_duration_seconds_sum", "rpc_duration_seconds_count", "stale_gap_gauge"] {
+                    let check = Q { at, ..q("fixture_integrity", name) };
+                    let (ep, p) = params(&check);
+                    let want = oracle::api(&http, &o.base, ep, &p)?;
+                    let got = oracle::api(&http, base, ep, &p)?;
+                    normalise::compare(&normalise::normalise(&want, false)?, &normalise::normalise(&got, false)?)
+                        .map_err(|e| anyhow::anyhow!("fixture integrity {name} at {}: {e}; no comparison made", T0 + at))?;
+                }
+            }
+        }
+        for c in corpus() {
+            let (ep, p) = params(&c);
+            let want = oracle::api(&http, &o.base, ep, &p)?;
+            let failed = want["status"] != "success";
+            let oracle_ok = failed == c.expect_error;
+            if !oracle_ok {
+                bad_oracle += 1;
+                eprintln!("oracle surprise for {}: {}", c.id, want);
+            }
+            let (oracle_verdict, parqtel_verdict, detail) = if !oracle_ok {
+                ("FAIL", "SKIP", Some("unexpected oracle status".to_string()))
+            } else if let Some(reason) = loader::unsupported(c.q).filter(|_| parqtel.is_some()) {
+                ("PASS", "SKIP", Some(reason.to_string()))
+            } else if let Some(base) = &parqtel {
+                match oracle::api(&http, base, ep, &p)
+                    .and_then(|got| Ok(normalise::compare(&normalise::normalise(&want, c.ordered)?, &normalise::normalise(&got, c.ordered)?)))
+                {
+                    Ok(Ok(())) => ("PASS", "PASS", None),
+                    Ok(Err(d)) => ("PASS", "FAIL", Some(d)),
+                    Err(e) => ("PASS", "FAIL", Some(e.to_string())),
+                }
+            } else {
+                ("PASS", "SKIP", None)
+            };
+            let verdict = if oracle_verdict == "FAIL" || parqtel_verdict == "FAIL" { "FAIL" }
+                else if parqtel_verdict == "SKIP" { "SKIP" } else { "PASS" };
+            println!("{:<32} oracle {:<4} parqtel {:<4} {verdict}{}", c.id, oracle_verdict, parqtel_verdict,
+                detail.as_ref().map(|d| format!(": {d}")).unwrap_or_default());
+            let mut r = json!({"id": c.id, "endpoint": ep, "query": c.q, "ordered": c.ordered,
+                               "oracle_status": want["status"], "oracle": oracle_verdict,
+                               "parqtel": parqtel_verdict, "verdict": verdict});
+            if let Some(d) = detail { r["detail"] = json!(d); }
+            results.push(r);
+            oracle_out.push(json!({"id": c.id, "endpoint": ep, "params": p.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "response": want}));
+        }
+    } // oracle dropped here: container removed before we report
+    let out = dir.join("out");
+    let save = |name: &str, v: Value| -> Result<()> {
+        std::fs::write(out.join(name), serde_json::to_string_pretty(&v)? + "\n")?;
+        println!("wrote {}", out.join(name).canonicalize()?.display());
+        Ok(())
+    };
+    save("oracle.json", json!({"prometheus": version, "queries": oracle_out}))?;
+    let count = |v: &str| results.iter().filter(|r| r["verdict"] == v).count();
+    println!("PASS {} FAIL {} SKIP {} (of {})", count("PASS"), count("FAIL"), count("SKIP"), results.len());
+    let fails = count("FAIL");
+    save("results.json", json!({"prometheus": version, "parqtel": parqtel, "results": results}))?;
+    if bad_oracle > 0 {
+        bail!("{bad_oracle} oracle responses did not match the corpus expectation");
+    }
+    if fails > 0 {
+        bail!("{fails} queries FAILED");
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("gen") => gen().map(|_| ()),
+        Some("run") => {
+            let (parqtel, bin) = match (args.get(1).map(String::as_str), args.get(2), args.get(3)) {
+                (Some("--parqtel"), Some(url), None) => (Some(url.trim_end_matches('/').to_string()), None),
+                (Some("--parqtel-bin"), Some(path), None) => (None, Some(PathBuf::from(path))),
+                (None, None, None) => (None, None),
+                _ => bail!("usage: parqtel-compat gen | run [--parqtel BASE_URL | --parqtel-bin PATH]"),
+            };
+            run(parqtel, bin)
+        }
+        _ => bail!("usage: parqtel-compat gen | run [--parqtel BASE_URL | --parqtel-bin PATH]"),
+    }
+}

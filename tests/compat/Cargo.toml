@@ -1,0 +1,25 @@
+[package]
+name = "parqtel-compat"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "PromQL conformance harness: Prometheus oracle runner, fixture generator and response normaliser"
+publish = false
+
+# Standalone: not a member of the root workspace (the root Cargo.toml is not
+# touched). Build with `cargo run --manifest-path tests/compat/Cargo.toml -- run`.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

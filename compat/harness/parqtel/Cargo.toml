@@ -1,0 +1,11 @@
+[package]
+name = "pq_harness"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+parqtel-query = { path = "../../../crates/parqtel-query" }
+parqtel-core = { path = "../../../crates/parqtel-core" }
+serde_json = "1"
