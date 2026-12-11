@@ -17,9 +17,24 @@ response shapes (Grafana works out of the box).
 
 ## 1. ParQL — Metrics (PromQL-compatible)
 
-Parqtel implements the PromQL grammar your dashboards already speak:
-selectors, the counter family with true `[range]` windows, the
-`_over_time` family, binary ops with vector matching, and aggregations.
+Parqtel supports many PromQL selectors, functions, aggregations and binary
+operations, but its numeric and error semantics are not yet fully identical to
+Prometheus. See the [parity matrix](../compat/promql-parity.md) for current gaps.
+
+### Select a metrics query language
+
+`/api/v1/query` and `/api/v1/query_range` default to `parql` for existing
+dashboards. Set `lang=promql` or `lang=parql` in the query string, send
+`X-Parqtel-Query-Language: promql` (or `parql`), or use the pinned
+`/promql/api/v1/query` and `/parql/api/v1/query` routes (also available for
+`query_range`). All supplied selectors must agree; unknown or conflicting
+values return HTTP 400 with `errorType: bad_data`. Responses include
+`X-Parqtel-Query-Language` with the effective mode.
+
+`promql` rejects known ParQL-only syntax before query execution; it is not yet
+Prometheus-exact. In particular, `@` modifiers, argument-type errors and
+error positions still differ. Rules and non-metrics endpoints do not use this
+HTTP selector.
 
 ### 1.1 Selectors
 
@@ -44,7 +59,8 @@ delta(memory_usage[10m])                 # raw difference (gauges)
 ```
 
 Ranges combine `ms`, `s`, `m`, `h`, `d` and `w` units: `5m`, `1h30m`, `2d`,
-`250ms`. A bare number of seconds (`[300]`) is accepted only for a plain
+`250ms`. In `promql` mode, bare seconds such as `[300]` work in range
+selectors; the default `parql` path supports them only for a plain
 `rate`/`irate`/`increase`/`delta` over one selector.
 Counter resets inside a window are handled **per-segment** (multi-reset
 safe). `rate` divides the increase between the first and last sample by the
