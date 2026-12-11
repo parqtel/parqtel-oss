@@ -665,11 +665,11 @@ mod tests {
         assert_eq!(v["data"]["result"], json!([1.5, "21.5"]));
     }
 
-    /// The instant and range handlers parse PromQL with the config's experimental setting
-    /// through `parse_expr_experimental_ctx`. Off, an experimental function and an `anchored`
-    /// modifier are rejected; on, both parse.
+    /// Parser-level only: `parse_expr_experimental_ctx` rejects an experimental function and an
+    /// `anchored` modifier when the flag is off, and accepts them when on. It does not cover the
+    /// handlers' wiring; the router tests in `crate::tests` do that.
     #[test]
-    fn promql_handlers_gate_experimental_functions_by_config() {
+    fn parse_ctx_gates_experimental_by_flag() {
         use parqtel_query::parser::parse_expr_experimental_ctx;
         let window = (1_500_000_000, 1_500_000_000, 0);
         let parse =
