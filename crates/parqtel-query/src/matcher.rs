@@ -522,6 +522,10 @@ fn ast_is_complex(expr: &crate::ast::Expr) -> bool {
         Expr::Binary(_) => true,
         Expr::Paren(e) => ast_is_complex(e),
         Expr::Call(c) => {
+            // Range functions need per-evaluation windows, including instant queries.
+            if matches!(c.name.as_str(), "rate" | "increase" | "delta" | "irate") {
+                return true;
+            }
             // The legacy engine supports a fixed function set; anything
             // else (e.g. avg_over_time) must take the AST path even when
             // the argument shape looks legacy-compatible.
@@ -679,8 +683,8 @@ mod needs_ast_tests {
     }
 
     #[test]
-    fn simple_rate_is_legacy() {
-        assert!(!needs_ast("rate(http_requests_total[5m])"));
+    fn simple_rate_is_ast() {
+        assert!(needs_ast("rate(http_requests_total[5m])"));
     }
 
     #[test]

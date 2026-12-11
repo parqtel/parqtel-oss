@@ -230,8 +230,9 @@ pub fn corpus() -> Vec<Case> {
                     name: "rate_multireset",
                     query: "rate(churn[1m])",
                     ts_ns: 60 * S,
-                    expect: vec![("api", 110.0 / 60.0)],
-                    tol: 0.3,
+                    // Prometheus extrapolatedRate: change 60 over 50s, start edge 10s.
+                    expect: vec![("api", 1.2)],
+                    tol: 1e-9,
                 },
                 // ── composition ───────────────────────────────────────────
                 Case {
@@ -308,7 +309,7 @@ pub fn corpus() -> Vec<Case> {
                     query: "clamp_min(rate(requests[5m]), 0.1)",
                     ts_ns: 2 * H,
                     expect: vec![("api", 0.1), ("web", 0.2)],
-                    tol: 0.0,
+                    tol: 1e-9,
                 }, // web already 0.2 > clamp
                 Case {
                     name: "abs",

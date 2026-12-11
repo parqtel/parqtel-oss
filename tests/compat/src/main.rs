@@ -175,7 +175,9 @@ fn corpus() -> Vec<Q> {
 }
 
 fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    std::env::var_os("PARQTEL_COMPAT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
 }
 
 fn params(c: &Q) -> (&'static str, Vec<(&'static str, String)>) {
