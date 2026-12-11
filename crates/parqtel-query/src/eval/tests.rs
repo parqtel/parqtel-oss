@@ -329,18 +329,11 @@ fn fn_range_over_time_family() {
 #[test]
 fn fn_range_counter_family() {
     let t = 95_000_000_000;
-    // rate over 1m at t=95s: samples 40..90s (values 4..9) → 5/50s = 0.1/s.
-    assert!(
-        (scalar("rate(requests[1m])", t) - 0.1).abs() < 0.02,
-        "rate = 0.1/s"
-    );
-    // increase ≈ rate × window ≈ 0.1 × 60 ≈ 6 (± extrapolation).
-    assert!(
-        (scalar("increase(requests[1m])", t) - 6.0).abs() < 1.5,
-        "increase"
-    );
-    // delta: 9-4 = 5.
-    assert_eq!(scalar("delta(requests[1m])", t), 5.0);
+    // Samples 40..90s (values 4..9) lie in (35,95]. Prometheus extrapolates
+    // 5s on each side: change 5 grows to 6 over the 60s window.
+    assert!((scalar("rate(requests[1m])", t) - 0.1).abs() < 1e-12);
+    assert!((scalar("increase(requests[1m])", t) - 6.0).abs() < 1e-12);
+    assert_eq!(scalar("delta(requests[1m])", t), 6.0);
     // idelta: last pair 8→9 → 1.
     assert_eq!(scalar("idelta(requests[1m])", t), 1.0);
     // irate: last interval 10s × 1 unit → 0.1/s.
@@ -817,11 +810,11 @@ fn scalar_arith() {
 
 #[test]
 fn avg_over_time_window() {
-    // avg over [1m] ending at 100s: samples at 40..100 = 4..9, avg 6.5
+    // avg over (40s, 100s] = samples 50..90 = 5..9, avg 7.0 (Prometheus left-open range)
     let v = eval_query("avg_over_time(requests[1m])", 100_000_000_000);
     assert_eq!(v.series.len(), 2);
     let (_, val) = &v.series[0];
-    assert!((val - 6.5).abs() < 1e-9, "avg_over_time = {val}");
+    assert!((val - 7.0).abs() < 1e-9, "avg_over_time = {val}");
 }
 
 #[test]
@@ -836,8 +829,8 @@ fn count_over_time() {
     let v = eval_query("count_over_time(requests[1m])", 100_000_000_000);
     let (_, val) = &v.series[0];
     assert!(
-        (val - 6.0).abs() < 1e-9,
-        "6 samples in [40s,100s), got {val}"
+        (val - 5.0).abs() < 1e-9,
+        "5 samples in (40s,100s], got {val}"
     );
 }
 

@@ -22,13 +22,13 @@ fn apply_range_fn(
     name: &str,
     vals: &[(i64, f64)],
     _call: &CallExpr,
-    _ctx: EvalContext,
+    ctx: EvalContext,
 ) -> Result<Option<f64>> {
     if vals.is_empty() {
         return Ok(None);
     }
     let result = match name {
-        "rate" => windowed_rate_val(vals),
+        "rate" => extrapolated_val(vals, _call, ctx, true, true).unwrap_or(f64::NAN),
         "irate" => {
             if vals.len() < 2 {
                 return Ok(None);
@@ -45,18 +45,8 @@ fn apply_range_fn(
             }
             dv / dt
         }
-        "increase" => {
-            let r = windowed_rate_val(vals);
-            let span =
-                vals.last().map(|x| x.0).unwrap_or(0) - vals.first().map(|x| x.0).unwrap_or(0);
-            r * span as f64 / 1e9
-        }
-        "delta" => {
-            if vals.len() < 2 {
-                return Ok(None);
-            }
-            vals.last().map(|x| x.1).unwrap_or(0.0) - vals.first().map(|x| x.1).unwrap_or(0.0)
-        }
+        "increase" => extrapolated_val(vals, _call, ctx, true, false).unwrap_or(f64::NAN),
+        "delta" => extrapolated_val(vals, _call, ctx, false, false).unwrap_or(f64::NAN),
         "idelta" => {
             // Last sample minus the one before it (counter resets
             // corrected to the current value, like rate's per-segment fix).
@@ -161,7 +151,7 @@ fn apply_range_fn(
             // sample (value-at-window-end convention), so the prediction
             // point is (eval_ts + horizon - last_sample_ts).
             let t_last = vals.last().map(|v| v.0).unwrap_or(0) as f64 / 1e9;
-            let eval_secs = _ctx.ts_ns as f64 / 1e9;
+            let eval_secs = ctx.ts_ns as f64 / 1e9;
             let x = eval_secs + horizon - t_last;
             intercept + slope * x
         }
@@ -202,49 +192,34 @@ fn apply_range_fn(
     }
 }
 
-/// rate with per-segment reset accumulation + extrapolation:
-/// a window may contain MULTIPLE counter resets; sum the increase of each
-/// monotonic segment instead of collapsing to a single-reset correction.
-/// `range_ns` is the window width for edge extrapolation (0 = none).
-fn windowed_rate_val(vals: &[(i64, f64)]) -> f64 {
-    rate_over_samples(vals, 0.0)
-}
-
-/// Core: per-segment counter increase over samples.
-fn segment_increase(vals: &[(i64, f64)]) -> f64 {
-    let mut total = 0.0;
-    for w in vals.windows(2) {
-        let (t0, v0) = w[0];
-        let (t1, v1) = w[1];
-        let delta = if v1 >= v0 { v1 - v0 } else { v1 };
-        let _ = t0;
-        let _ = t1;
-        total += delta;
+/// Extrapolate counter changes or gauge deltas using the same window math as
+/// the legacy downsampler. The reset correction is applied before extrapolation.
+fn extrapolated_val(
+    vals: &[(i64, f64)],
+    call: &CallExpr,
+    ctx: EvalContext,
+    counter: bool,
+    rate: bool,
+) -> Option<f64> {
+    let range = call.args.iter().find_map(|a| match a {
+        Expr::Range(r) => Some(r.range_ns),
+        _ => None,
+    })?;
+    let end = ctx.ts_ns - ctx.offset_ns;
+    let start = end - range;
+    let vals = &vals[vals.partition_point(|(t, _)| *t <= start)..];
+    let (&(first_ts, first_value), &(last_ts, last_value)) = (vals.first()?, vals.last()?);
+    let mut change = last_value - first_value;
+    if counter {
+        for pair in vals.windows(2) {
+            if pair[1].1 < pair[0].1 {
+                change += pair[0].1;
+            }
+        }
     }
-    total
-}
-
-/// Prometheus-style rate: segment increase over the observed span,
-/// extrapolated toward the window edges (capped at 10% of span per side).
-fn rate_over_samples(vals: &[(i64, f64)], window_ns: f64) -> f64 {
-    if vals.len() < 2 {
-        return f64::NAN;
-    }
-    let (t0, _) = vals.first().copied().unwrap_or((0, 0.0));
-    let (t1, _) = vals.last().copied().unwrap_or((0, 0.0));
-    let span = (t1 - t0) as f64 / 1e9;
-    if span <= 0.0 {
-        return f64::NAN;
-    }
-    let increase = segment_increase(vals);
-    let rate = increase / span;
-    // Extrapolate to window edges when the window exceeds the observed span.
-    if window_ns > span && window_ns > 0.0 {
-        let slack = ((window_ns - span) / 2.0).min(span * 0.1);
-        rate * (span + 2.0 * slack) / span
-    } else {
-        rate
-    }
+    crate::aggregation::extrapolated_change(
+        first_ts, first_value, last_ts, vals.len(), change, start, end, counter, rate,
+    )
 }
 
 /// Ordinary least squares over (t_seconds, value) for predict_linear.
@@ -284,8 +259,12 @@ fn rolled_end_sample(
 
 /// The window function applied to the merged aggregate of a window, mirroring
 /// [`apply_range_fn`] sample for sample.
-fn apply_bucket_fn(name: &str, m: &parqtel_core::storage::rollup::Bucket) -> Option<f64> {
-    let span_secs = (m.last_ts - m.first_ts) as f64 / 1e9;
+fn apply_bucket_fn(
+    name: &str,
+    m: &parqtel_core::storage::rollup::Bucket,
+    start: i64,
+    end: i64,
+) -> Option<f64> {
     let v = match name {
         "sum_over_time" => m.sum,
         "count_over_time" => m.count as f64,
@@ -295,20 +274,36 @@ fn apply_bucket_fn(name: &str, m: &parqtel_core::storage::rollup::Bucket) -> Opt
         "last_over_time" => m.last,
         "present_over_time" => 1.0,
         "rate" | "increase" => {
-            if m.count < 2 || span_secs <= 0.0 {
+            if m.count < 2 {
                 return None;
             }
-            if name == "rate" {
-                m.increase / span_secs
-            } else {
-                m.increase
-            }
+            crate::aggregation::extrapolated_change(
+                m.first_ts,
+                m.first,
+                m.last_ts,
+                m.count as usize,
+                m.increase,
+                start,
+                end,
+                true,
+                name == "rate",
+            )?
         }
         "delta" => {
             if m.count < 2 {
                 return None;
             }
-            m.last - m.first
+            crate::aggregation::extrapolated_change(
+                m.first_ts,
+                m.first,
+                m.last_ts,
+                m.count as usize,
+                m.last - m.first,
+                start,
+                end,
+                false,
+                false,
+            )?
         }
         _ => return None,
     };
@@ -355,7 +350,7 @@ impl<'a> Evaluator<'a> {
             if !Self::selects(sel, kept, labels, metric) {
                 continue;
             }
-            let lo = points.partition_point(|(t, _)| *t < window_start);
+            let lo = points.partition_point(|(t, _)| *t <= window_start);
             let hi = points.partition_point(|(t, _)| *t <= window_end);
             let mid = |b: &RolledBucket| b.bucket.ts + b.width_ns / 2;
             let first = buckets.partition_point(|b| mid(b) <= window_start);
@@ -388,7 +383,7 @@ impl<'a> Evaluator<'a> {
             let Some(merged) = merged else {
                 continue;
             };
-            if let Some(v) = apply_bucket_fn(name, &merged) {
+            if let Some(v) = apply_bucket_fn(name, &merged, window_start, window_end) {
                 out.push((labels.clone(), v));
             }
         }
@@ -462,7 +457,7 @@ mod tests {
     fn rollup_flag_matches_bucket_implementation() {
         let bucket = Bucket::from_samples(0, &[(0, 1.0), (10, 2.0), (20, 4.0)]).unwrap();
         for f in FUNCTIONS.iter().filter(|f| f.rollup) {
-            assert!(apply_bucket_fn(f.name, &bucket).is_some(), "{}", f.name);
+            assert!(apply_bucket_fn(f.name, &bucket, 0, 20).is_some(), "{}", f.name);
         }
     }
 }

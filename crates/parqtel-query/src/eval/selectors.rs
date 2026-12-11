@@ -90,7 +90,7 @@ impl<'a> Evaluator<'a> {
                     if !Self::selects(sel, kept, labels, name) {
                         continue;
                     }
-                    let lo = points.partition_point(|(t, _)| *t < window_start);
+                    let lo = points.partition_point(|(t, _)| *t <= window_start);
                     let hi = points.partition_point(|(t, _)| *t <= window_end);
                     if hi > lo {
                         let samples: Vec<crate::models::Sample> = points[lo..hi]
