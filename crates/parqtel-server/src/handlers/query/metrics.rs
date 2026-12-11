@@ -194,7 +194,7 @@ async fn instant_query(state: AppState, lang: QueryLanguage, params: InstantQuer
         },
         QueryLanguage::ParQl => None,
     };
-    if parqtel_query::needs_ast(&params.query) {
+    if parqtel_query::needs_ast_in(&params.query, lang) {
         let expr = match strict_expr.map_or_else(|| parse_expr_in(&params.query, lang), Ok) {
             Ok(e) => e,
             Err(e) => return map_error(e),
@@ -443,7 +443,7 @@ async fn range_query(state: AppState, lang: QueryLanguage, params: RangeQuery) -
         },
         QueryLanguage::ParQl => None,
     };
-    let needs_ast = parqtel_query::needs_ast(&params.query);
+    let needs_ast = parqtel_query::needs_ast_in(&params.query, lang);
     let ast = if needs_ast || beyond_legacy {
         match strict_expr.map_or_else(|| parse_expr_in(&params.query, lang), Ok) {
             Ok(e) => Some(e),

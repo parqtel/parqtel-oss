@@ -1107,3 +1107,48 @@ fn set_ops_and_or() {
     );
     assert_eq!(v.series.len(), 1);
 }
+
+/// `requests` is `i` at `i * 10s`; evaluating `q` at `t_s` seconds.
+fn offset_value(q: &str, lang: crate::lang::QueryLanguage, t_s: i64) -> Option<f64> {
+    let expr = crate::parser::parse_expr_in(q, lang).unwrap();
+    let data = mk_data();
+    let ctx = EvalContext {
+        ts_ns: t_s * 1_000_000_000,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    Evaluator::new(&data)
+        .eval(&expr, ctx)
+        .unwrap()
+        .series
+        .first()
+        .map(|(_, v)| *v)
+}
+
+#[test]
+fn offset_shifts_instant_and_range_selectors() {
+    use crate::lang::QueryLanguage::{ParQl, PromQl};
+    let sel = r#"requests{service="a"}"#;
+    assert_eq!(
+        offset_value(&format!("{sel} offset 0s"), PromQl, 95),
+        Some(9.0)
+    );
+    assert_eq!(
+        offset_value(&format!("{sel} offset 30s"), PromQl, 95),
+        Some(6.0)
+    );
+    // Negative offsets look forward: t=45s + 30s reads the sample at 70s.
+    assert_eq!(
+        offset_value(&format!("{sel} offset -30s"), PromQl, 45),
+        Some(7.0)
+    );
+    // Before the first sample the series is absent, not an error.
+    assert_eq!(offset_value(&format!("{sel} offset 10m"), ParQl, 95), None);
+    // Window [45s, 65s] holds the samples at 50s and 60s.
+    let q = format!("sum_over_time({sel}[20s] offset 30s)");
+    assert_eq!(offset_value(&q, PromQl, 95), Some(11.0));
+    // Offsets add to enclosing subquery shifts only once.
+    let q = format!("sum_over_time(({sel} offset 10s)[20s:10s])");
+    assert_eq!(offset_value(&q, PromQl, 95), Some(8.0 + 7.0));
+}
