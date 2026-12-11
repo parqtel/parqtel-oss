@@ -473,7 +473,17 @@ fn retained_name(expr: &crate::ast::Expr) -> Option<&str> {
             retained_name(&b.lhs)
         }
         // `first_over_time` / `last_over_time` keep the name of the range they read.
-        Expr::Call(c) if matches!(c.name.as_str(), "first_over_time" | "last_over_time") => {
+        // ts_of_first/last keep the name (functions.go:1693, :1716); ts_of_max/min go through
+        // aggrOverTime and drop it, like max_over_time.
+        Expr::Call(c)
+            if matches!(
+                c.name.as_str(),
+                "first_over_time"
+                    | "last_over_time"
+                    | "ts_of_first_over_time"
+                    | "ts_of_last_over_time"
+            ) =>
+        {
             c.args.iter().find_map(|a| match a {
                 Expr::Range(r) => retained_name(&r.expr),
                 _ => None,

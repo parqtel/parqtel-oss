@@ -1953,3 +1953,39 @@ fn ts_of_over_time_returns_the_chosen_sample_timestamp() {
     assert_eq!(at("ts_of_max_over_time(g[10s])"), 3.0, "last tied max wins");
     assert_eq!(at("ts_of_min_over_time(g[10s])"), 4.0);
 }
+
+/// A NaN running max/min is replaced by the next sample (compareOverTime, functions.go:1749-1757),
+/// so a window starting with NaN reports the timestamp of the first non-NaN extreme.
+#[test]
+fn ts_of_max_min_replace_a_nan_seed() {
+    const S: i64 = 1_000_000_000;
+    let ls = LabelSet::try_from_iter(vec![("service".to_string(), "a".to_string())]).unwrap();
+    let mut data = SeriesData::new();
+    data.insert(
+        "g".into(),
+        vec![(
+            crate::ast::shared_labels(ls),
+            vec![(S, f64::NAN), (2 * S, 4.0), (3 * S, 7.0)],
+        )],
+    );
+    let ctx = EvalContext {
+        ts_ns: 5 * S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let at = |q: &str| {
+        let e = crate::parser::parse_expr(q).unwrap();
+        Evaluator::new(&data).eval(&e, ctx).unwrap().series[0].1
+    };
+    assert_eq!(
+        at("ts_of_max_over_time(g[10s])"),
+        3.0,
+        "7 replaces the NaN seed and is the max"
+    );
+    assert_eq!(
+        at("ts_of_min_over_time(g[10s])"),
+        2.0,
+        "4 replaces the NaN seed and is the min"
+    );
+}

@@ -257,3 +257,53 @@ fn runtime_step_reports_requested_step_when_longer_than_range() {
     let v = res[0].samples[0].value;
     assert!((v - 30.0).abs() < 1e-9, "step() reported {v}, want 30");
 }
+
+/// `ts_of_first/last_over_time` keep `__name__` (functions.go:1693, :1716); `ts_of_max/min_over_time`
+/// go through aggrOverTime and drop it. Pins the name rule at the executor, where it is applied.
+#[test]
+fn test_ts_of_over_time_keeps_name_only_for_first_and_last() {
+    let mut data = crate::ast::SeriesData::default();
+    data.insert(
+        "temp".into(),
+        vec![(
+            crate::ast::shared_labels(LabelSet::try_from_iter(vec![("host", "a")]).unwrap()),
+            vec![
+                (1_000_000_000, 5.0),
+                (2_000_000_000, 9.0),
+                (3_000_000_000, 9.0),
+            ],
+        )],
+    );
+    let run = |q: &str| {
+        evaluate_steps_to_series(
+            &crate::parser::parse_expr(q).unwrap(),
+            &data,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            300_000_000_000,
+            (3_000_000_000, 3_000_000_000, 1, 1),
+        )
+        .unwrap()
+    };
+    for q in [
+        "ts_of_first_over_time(temp[10s])",
+        "ts_of_last_over_time(temp[10s])",
+    ] {
+        let out = run(q);
+        assert!(!out.is_empty(), "{q}");
+        for s in out {
+            assert_eq!(s.labels.get("__name__"), Some("temp"), "{q} keeps the name");
+        }
+    }
+    for q in [
+        "ts_of_max_over_time(temp[10s])",
+        "ts_of_min_over_time(temp[10s])",
+    ] {
+        let out = run(q);
+        assert!(!out.is_empty(), "{q}");
+        for s in out {
+            assert!(s.labels.get("__name__").is_none(), "{q} drops the name");
+        }
+    }
+}
