@@ -1661,6 +1661,80 @@ async fn test_otlp_http_accepts_gzip_request_bodies() {
     );
 }
 
+/// A Prometheus remote-write request with `Content-Encoding: snappy` reaches the handler through
+/// the router and is accepted. The path-scoped middleware keeps the gzip-only decompression layer
+/// from refusing it with 415. Pins the fix in the default suite, without the compat binary.
+#[tokio::test]
+async fn remote_write_accepts_snappy_content_encoding() {
+    // WriteRequest { timeseries: [ TimeSeries { labels: [__name__=probe], samples: [1.0 @ T0] } ] }
+    // encoded by hand: the handler's own decoder reads these fields.
+    fn varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                return;
+            }
+            out.push(b | 0x80);
+        }
+    }
+    fn len(tag: u8, payload: &[u8], out: &mut Vec<u8>) {
+        out.push(tag);
+        varint(payload.len() as u64, out);
+        out.extend_from_slice(payload);
+    }
+    let mut label = Vec::new();
+    len(0x0a, b"__name__", &mut label);
+    len(0x12, b"snappy_probe", &mut label);
+    let mut sample = vec![0x09];
+    sample.extend_from_slice(&1.0_f64.to_le_bytes());
+    sample.push(0x10);
+    varint(1_767_225_600_000, &mut sample);
+    let mut series = Vec::new();
+    len(0x0a, &label, &mut series);
+    len(0x12, &sample, &mut series);
+    let mut request = Vec::new();
+    len(0x0a, &series, &mut request);
+    let body = snap::raw::Encoder::new().compress_vec(&request).unwrap();
+
+    let app = setup_test_app().await;
+    let status = post(
+        app,
+        "/api/v1/write",
+        "application/x-protobuf",
+        Some("snappy"),
+        body,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "snappy remote-write must be accepted"
+    );
+}
+
+/// The middleware only touches `/api/v1/write`; a gzip-encoded OTLP JSON body still decompresses
+/// and is ingested.
+#[tokio::test]
+async fn gzip_otlp_json_still_decodes_after_snappy_passthrough() {
+    use std::io::Write;
+    let body = br#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"gzip_probe","gauge":{"dataPoints":[{"timeUnixNano":"1767225600000000000","asDouble":2.0,"attributes":[]}]}}]}]}]}"#;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(body).unwrap();
+    let gz = enc.finish().unwrap();
+    let app = setup_test_app().await;
+    let status = post(
+        app,
+        "/v1/metrics/json",
+        "application/json",
+        Some("gzip"),
+        gz,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "gzip OTLP JSON must still decode");
+}
+
 #[tokio::test]
 async fn test_otlp_http_rejects_bad_or_oversized_compressed_bodies() {
     let app = setup_test_app().await;

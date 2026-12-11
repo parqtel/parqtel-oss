@@ -11,8 +11,8 @@ mod remote_write_probe;
 mod upstream;
 
 use anyhow::{bail, Context, Result};
-use std::path::Path;
 use serde_json::{json, Value};
+use std::path::Path;
 use std::path::PathBuf;
 
 use fixture::{N, STEP, T0};
@@ -28,7 +28,14 @@ struct Q {
 }
 
 const fn q(id: &'static str, q: &'static str) -> Q {
-    Q { id, q, at: 1800, range: false, ordered: false, expect_error: false }
+    Q {
+        id,
+        q,
+        at: 1800,
+        range: false,
+        ordered: false,
+        expect_error: false,
+    }
 }
 
 fn corpus() -> Vec<Q> {
@@ -169,9 +176,20 @@ fn corpus() -> Vec<Q> {
         "stale_gap_gauge",
         "special_values",
     ];
-    let ids = ["range_rate", "range_sum_by", "range_histogram_quantile", "range_label_replace", "range_absent", "range_stale_gap", "range_special"];
+    let ids = [
+        "range_rate",
+        "range_sum_by",
+        "range_histogram_quantile",
+        "range_label_replace",
+        "range_absent",
+        "range_stale_gap",
+        "range_special",
+    ];
     inst.into_iter()
-        .chain(range.into_iter().zip(ids).map(|(query, id)| Q { range: true, ..q(id, query) }))
+        .chain(range.into_iter().zip(ids).map(|(query, id)| Q {
+            range: true,
+            ..q(id, query)
+        }))
         .collect()
 }
 
@@ -205,9 +223,16 @@ fn gen() -> Result<PathBuf> {
 
 fn run(parqtel: Option<String>, bin: Option<PathBuf>) -> Result<()> {
     let dir = gen()?;
-    let version = std::fs::read_to_string(root().join("compat/PROMETHEUS_VERSION"))?.trim().to_string();
-    let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(30)).build()?;
-    let server = bin.as_deref().map(|b| loader::Server::start(b, false)).transpose()?;
+    let version = std::fs::read_to_string(root().join("compat/PROMETHEUS_VERSION"))?
+        .trim()
+        .to_string();
+    let http = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    let server = bin
+        .as_deref()
+        .map(|b| loader::Server::start(b, false))
+        .transpose()?;
     let parqtel = server.as_ref().map(|s| s.base.clone()).or(parqtel);
     if let Some(server) = &server {
         loader::load(&http, &server.base, &fixture::generate())?;
@@ -220,13 +245,31 @@ fn run(parqtel: Option<String>, bin: Option<PathBuf>) -> Result<()> {
         if let Some(base) = &parqtel {
             // Read-only integrity checks also guard externally supplied URLs; never ingest there.
             for at in [0, 600, 1800, (N - 1) * STEP] {
-                for name in ["http_requests_total", "node_temperature_celsius", "rpc_duration_seconds_bucket", "rpc_duration_seconds_sum", "rpc_duration_seconds_count", "stale_gap_gauge"] {
-                    let check = Q { at, ..q("fixture_integrity", name) };
+                for name in [
+                    "http_requests_total",
+                    "node_temperature_celsius",
+                    "rpc_duration_seconds_bucket",
+                    "rpc_duration_seconds_sum",
+                    "rpc_duration_seconds_count",
+                    "stale_gap_gauge",
+                ] {
+                    let check = Q {
+                        at,
+                        ..q("fixture_integrity", name)
+                    };
                     let (ep, p) = params(&check);
                     let want = oracle::api(&http, &o.base, ep, &p)?;
                     let got = oracle::api(&http, base, ep, &p)?;
-                    normalise::compare(&normalise::normalise(&want, false)?, &normalise::normalise(&got, false)?)
-                        .map_err(|e| anyhow::anyhow!("fixture integrity {name} at {}: {e}; no comparison made", T0 + at))?;
+                    normalise::compare(
+                        &normalise::normalise(&want, false)?,
+                        &normalise::normalise(&got, false)?,
+                    )
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "fixture integrity {name} at {}: {e}; no comparison made",
+                            T0 + at
+                        )
+                    })?;
                 }
             }
         }
@@ -248,9 +291,12 @@ fn run(parqtel: Option<String>, bin: Option<PathBuf>) -> Result<()> {
                 if std::env::var_os("PARQTEL_COMPAT_LANG").is_some_and(|v| v == "promql") {
                     pq.push(("lang", "promql".to_string()));
                 }
-                match oracle::api(&http, base, ep, &pq)
-                    .and_then(|got| Ok(normalise::compare(&normalise::normalise(&want, c.ordered)?, &normalise::normalise(&got, c.ordered)?)))
-                {
+                match oracle::api(&http, base, ep, &pq).and_then(|got| {
+                    Ok(normalise::compare(
+                        &normalise::normalise(&want, c.ordered)?,
+                        &normalise::normalise(&got, c.ordered)?,
+                    ))
+                }) {
                     Ok(Ok(())) => ("PASS", "PASS", None),
                     Ok(Err(d)) => ("PASS", "FAIL", Some(d)),
                     Err(e) => ("PASS", "FAIL", Some(e.to_string())),
@@ -258,14 +304,29 @@ fn run(parqtel: Option<String>, bin: Option<PathBuf>) -> Result<()> {
             } else {
                 ("PASS", "SKIP", None)
             };
-            let verdict = if oracle_verdict == "FAIL" || parqtel_verdict == "FAIL" { "FAIL" }
-                else if parqtel_verdict == "SKIP" { "SKIP" } else { "PASS" };
-            println!("{:<32} oracle {:<4} parqtel {:<4} {verdict}{}", c.id, oracle_verdict, parqtel_verdict,
-                detail.as_ref().map(|d| format!(": {d}")).unwrap_or_default());
+            let verdict = if oracle_verdict == "FAIL" || parqtel_verdict == "FAIL" {
+                "FAIL"
+            } else if parqtel_verdict == "SKIP" {
+                "SKIP"
+            } else {
+                "PASS"
+            };
+            println!(
+                "{:<32} oracle {:<4} parqtel {:<4} {verdict}{}",
+                c.id,
+                oracle_verdict,
+                parqtel_verdict,
+                detail
+                    .as_ref()
+                    .map(|d| format!(": {d}"))
+                    .unwrap_or_default()
+            );
             let mut r = json!({"id": c.id, "endpoint": ep, "query": c.q, "ordered": c.ordered,
                                "oracle_status": want["status"], "oracle": oracle_verdict,
                                "parqtel": parqtel_verdict, "verdict": verdict});
-            if let Some(d) = detail { r["detail"] = json!(d); }
+            if let Some(d) = detail {
+                r["detail"] = json!(d);
+            }
             results.push(r);
             oracle_out.push(json!({"id": c.id, "endpoint": ep, "params": p.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "response": want}));
         }
@@ -276,11 +337,23 @@ fn run(parqtel: Option<String>, bin: Option<PathBuf>) -> Result<()> {
         println!("wrote {}", out.join(name).canonicalize()?.display());
         Ok(())
     };
-    save("oracle.json", json!({"prometheus": version, "queries": oracle_out}))?;
+    save(
+        "oracle.json",
+        json!({"prometheus": version, "queries": oracle_out}),
+    )?;
     let count = |v: &str| results.iter().filter(|r| r["verdict"] == v).count();
-    println!("PASS {} FAIL {} SKIP {} (of {})", count("PASS"), count("FAIL"), count("SKIP"), results.len());
+    println!(
+        "PASS {} FAIL {} SKIP {} (of {})",
+        count("PASS"),
+        count("FAIL"),
+        count("SKIP"),
+        results.len()
+    );
     let fails = count("FAIL");
-    save("results.json", json!({"prometheus": version, "parqtel": parqtel, "results": results}))?;
+    save(
+        "results.json",
+        json!({"prometheus": version, "parqtel": parqtel, "results": results}),
+    )?;
     if bad_oracle > 0 {
         bail!("{bad_oracle} oracle responses did not match the corpus expectation");
     }
