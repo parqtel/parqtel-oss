@@ -28,6 +28,7 @@ impl<'a> Evaluator<'a> {
         sel: &SelectorExpr,
         ctx: EvalContext,
     ) -> Result<InstantVector> {
+        let ctx = ctx.at(sel.at_ns);
         let mut out = Vec::new();
         let Some(name) = &sel.metric_name else {
             return Ok(InstantVector::default());

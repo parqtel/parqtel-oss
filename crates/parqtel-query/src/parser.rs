@@ -544,6 +544,7 @@ impl<'a> Parser<'a> {
                         range_ns,
                         step_ns,
                         offset_ns,
+                        at_ns: None,
                     });
                 }
                 Some(Tok::Ident(k)) if k == "offset" => {
@@ -556,17 +557,53 @@ impl<'a> Parser<'a> {
                         range_ns: 0,
                         step_ns: None,
                         offset_ns,
+                        at_ns: None,
                     });
                 }
                 Some(Tok::At) => {
-                    return Err(Error::Validation(
-                        "@ timestamp modifier is not supported yet".into(),
-                    ));
+                    self.advance()?;
+                    let at = self.parse_at_time()?;
+                    // `@` and `offset` may come in either order.
+                    let offset = self.parse_offset_opt()?;
+                    match &mut e {
+                        Expr::Selector(s) if s.at_ns.is_none() => {
+                            s.at_ns = Some(at);
+                            s.offset_ns = offset.or(s.offset_ns);
+                        }
+                        Expr::Range(r) if r.at_ns.is_none() => {
+                            r.at_ns = Some(at);
+                            r.offset_ns = offset.unwrap_or(r.offset_ns);
+                        }
+                        _ => return Err(Error::Validation(
+                            "@ modifier must follow a selector, range or subquery, and appear once"
+                                .into(),
+                        )),
+                    }
                 }
                 _ => break,
             }
         }
         Ok(e)
+    }
+
+    /// The timestamp after `@`: a possibly signed number of seconds, in ns.
+    /// `start()` and `end()` need the query bounds and are not supported.
+    fn parse_at_time(&mut self) -> Result<i64> {
+        let sign = if self.tok == Some(Tok::Sub) {
+            self.advance()?;
+            -1.0
+        } else {
+            1.0
+        };
+        match self.tok.clone() {
+            Some(Tok::Number(n)) if n.is_finite() => {
+                self.advance()?;
+                Ok((sign * n * 1e9).round() as i64)
+            }
+            other => Err(Error::Validation(format!(
+                "expected a timestamp in seconds after @, found {other:?}"
+            ))),
+        }
     }
 
     /// Parses the inside of `[...]`: `5m`, `1h:30s` (subquery), or `:30s`.
@@ -750,6 +787,7 @@ impl<'a> Parser<'a> {
                     metric_name: metric,
                     matchers,
                     offset_ns,
+                    at_ns: None,
                 }))
             }
         }

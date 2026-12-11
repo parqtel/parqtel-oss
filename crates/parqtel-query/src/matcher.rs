@@ -538,8 +538,10 @@ fn ast_is_complex(expr: &crate::ast::Expr) -> bool {
             // For legacy-known functions, a Selector or Range-of-Selector
             // arg is the legacy shape; nested expressions need the AST.
             c.args.iter().any(|a| match a {
-                Expr::Selector(s) => s.offset_ns.is_some(),
-                Expr::Range(r) => r.offset_ns != 0 || !matches!(&*r.expr, Expr::Selector(_)),
+                Expr::Selector(s) => s.offset_ns.is_some() || s.at_ns.is_some(),
+                Expr::Range(r) => {
+                    r.offset_ns != 0 || r.at_ns.is_some() || !matches!(&*r.expr, Expr::Selector(_))
+                }
                 _ => true,
             })
         }
@@ -553,9 +555,9 @@ fn ast_is_complex(expr: &crate::ast::Expr) -> bool {
             // aggregation semantics for both grouping positions.
             true
         }
-        Expr::Range(r) => r.offset_ns != 0 || ast_is_complex(&r.expr),
-        // The legacy plan has no time shift.
-        Expr::Selector(s) => s.offset_ns.is_some(),
+        Expr::Range(r) => r.offset_ns != 0 || r.at_ns.is_some() || ast_is_complex(&r.expr),
+        // The legacy plan has no time shift or pinned time.
+        Expr::Selector(s) => s.offset_ns.is_some() || s.at_ns.is_some(),
         Expr::Number(_) | Expr::Str(_) => false,
     }
 }

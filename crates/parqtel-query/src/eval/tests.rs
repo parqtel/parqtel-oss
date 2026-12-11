@@ -117,6 +117,37 @@ fn fn_pi() {
 }
 
 #[test]
+fn at_modifier_ignores_step_time() {
+    // Evaluated at t=95s, `@ 30` still reads the sample at 30s (value 3).
+    let v = eval_query("requests @ 30", 95_000_000_000);
+    assert_eq!(v.series.len(), 2);
+    assert!(v.series.iter().all(|(_, x)| *x == 3.0));
+    // offset applies relative to the pinned time: 30s - 10s -> value 2.
+    assert_eq!(scalar("requests @ 30 offset 10s", 95_000_000_000), 2.0);
+    // Range function window is pinned too: increase over [20s,30s] at @ 30.
+    assert!(scalar("sum(increase(requests[20s] @ 30))", 0) > 0.0);
+    // Before any data: empty, not an error.
+    assert!(eval_query("requests @ -100", 95_000_000_000)
+        .series
+        .is_empty());
+}
+
+#[test]
+fn vector_scalar_arithmetic_with_scalar_call() {
+    let t = 90_000_000_000;
+    // pi() is a scalar, so it broadcasts over every series instead of matching labels.
+    let v = eval_query("requests * 0 + pi()", t);
+    assert_eq!(v.series.len(), 2);
+    assert!(v
+        .series
+        .iter()
+        .all(|(_, x)| (*x - std::f64::consts::PI).abs() < 1e-12));
+    let v = eval_query("pi() * requests", t);
+    assert_eq!(v.series.len(), 2);
+    assert!((v.series[0].1 - 9.0 * std::f64::consts::PI).abs() < 1e-9);
+}
+
+#[test]
 fn fn_atan2() {
     let t = 95_000_000_000;
     // atan2(y=9, x=1): y from the vector, x scalar.

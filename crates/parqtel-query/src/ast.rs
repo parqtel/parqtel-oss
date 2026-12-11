@@ -38,6 +38,8 @@ pub struct SelectorExpr {
     pub matchers: Vec<crate::matcher::LabelMatcher>,
     /// `offset <d>` as written (`Some(0)` for `offset 0s`); negative looks forward.
     pub offset_ns: Option<i64>,
+    /// `@ <t>`: evaluate at this fixed time (ns) instead of the step time.
+    pub at_ns: Option<i64>,
 }
 
 /// Function call. Args can themselves be any expression.
@@ -93,6 +95,8 @@ pub struct RangeExpr {
     pub step_ns: Option<i64>,
     /// `offset <d>` after the range; negative looks forward.
     pub offset_ns: i64,
+    /// `@ <t>`: evaluate at this fixed time (ns) instead of the step time.
+    pub at_ns: Option<i64>,
 }
 
 /// Binary operator.
@@ -204,6 +208,20 @@ pub struct EvalContext {
     pub offset_ns: i64,
     /// Subquery resolution step (if inside a subquery).
     pub subquery_step_ns: Option<i64>,
+}
+
+impl EvalContext {
+    /// The context an `@ <t>` modifier evaluates in: pinned to `t`, ignoring the step.
+    pub fn at(self, at_ns: Option<i64>) -> Self {
+        match at_ns {
+            Some(ts_ns) => Self {
+                ts_ns,
+                offset_ns: 0,
+                ..self
+            },
+            None => self,
+        }
+    }
 }
 
 /// Raw sample source for the evaluator: metric name → per-series points
