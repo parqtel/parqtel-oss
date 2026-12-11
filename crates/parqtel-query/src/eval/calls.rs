@@ -73,6 +73,13 @@ impl<'a> Evaluator<'a> {
                 let v = self.eval(&call.args[0], ctx)?;
                 Ok(map_values(v, |x| math_fn(&call.name, x)))
             }
+            // shortcut: start timestamps are never recorded, so this matches Prometheus with the
+            // use-start-timestamps feature off (its default): the argument is evaluated, the result
+            // is empty. Upgrade when start timestamps are stored.
+            "start_timestamp" => {
+                self.eval(&call.args[0], ctx)?;
+                Ok(InstantVector { series: Vec::new() })
+            }
             "pi" => Ok(InstantVector {
                 series: vec![(
                     crate::ast::shared_labels(LabelSet::default()),

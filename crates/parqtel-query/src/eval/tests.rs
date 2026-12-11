@@ -1798,7 +1798,6 @@ fn stale_marker_is_excluded_from_range_windows() {
 /// fails if one of them gains an arm, so this list stays accurate.
 const KNOWN_MISSING: &[&str] = &[
     "integral",
-    "start_timestamp",
     "ts_of_first_over_time",
     "ts_of_last_over_time",
     "ts_of_max_over_time",
@@ -1829,9 +1828,9 @@ fn call_from_spec(f: &crate::lang::spec::FunctionSpec) -> String {
 
 /// Every registry entry must dispatch to an evaluator arm: each call built from its argument spec
 /// either evaluates or fails with a missing-arm error, and only the names in `KNOWN_MISSING` may
-/// fail that way. Dispatch is decided by argument shape (`range_fn_args`) and the name `match`,
-/// not by the registry `owner` field, which the evaluator never reads. This test therefore does
-/// not verify `owner`; the owner-flip mutation leaves it green.
+/// fail that way. The test also asserts `owner == RangeFn` exactly when the args include `Matrix`,
+/// the rule `range_fn_args` dispatches by, so a flipped `owner` fails here. The evaluator itself
+/// still never reads `owner`; dispatch uses argument shape and the name `match`.
 #[test]
 fn every_registry_owner_dispatches_to_its_evaluator() {
     use crate::lang::{generated::FUNCTIONS, spec::Owner};
@@ -1895,5 +1894,17 @@ fn every_registry_owner_dispatches_to_its_evaluator() {
     assert!(
         now_implemented.is_empty(),
         "KNOWN_MISSING entries now dispatch; remove them from the list: {now_implemented:?}"
+    );
+}
+
+/// `start_timestamp` matches Prometheus with start timestamps off (its default): the argument is
+/// evaluated and the result is empty. Start timestamps are never stored, so no value is invented.
+#[test]
+fn start_timestamp_is_empty_without_stored_start_times() {
+    let v = eval_query("start_timestamp(requests)", 90_000_000_000);
+    assert!(
+        v.series.is_empty(),
+        "start_timestamp must be empty, got {:?}",
+        v.series
     );
 }
