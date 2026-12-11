@@ -353,6 +353,11 @@ pub fn build_router(state: AppState) -> Router {
         // bound the *decompressed* size: a small gzip bomb is refused with 413
         // rather than inflated into memory. Other encodings get 415.
         .layer(tower_http::decompression::RequestDecompressionLayer::new().gzip(true))
+        // Prometheus remote-write sends `Content-Encoding: snappy`, which the gzip layer above
+        // refuses with 415. Strip that header on the write route only, so the handler reads the
+        // body as snappy (its default when the header is absent). Every other route keeps the
+        // strict 415 for encodings it does not implement.
+        .layer(axum::middleware::from_fn(strip_snappy_on_remote_write))
         // Bounded ingest concurrency: when every permit is held, reject the
         // request instead of letting the per-request work queue grow.
         .layer(axum::middleware::from_fn_with_state(
@@ -371,6 +376,27 @@ pub fn build_router(state: AppState) -> Router {
             crate::auth::require_auth,
         ))
         .with_state(state)
+}
+
+/// Removes `Content-Encoding: snappy` from `/api/v1/write` requests so the gzip-only decompression
+/// layer passes them to the remote-write handler, which decodes snappy itself.
+async fn strip_snappy_on_remote_write(
+    mut request: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if request.uri().path() == "/api/v1/write" {
+        let is_snappy = request
+            .headers()
+            .get(axum::http::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("snappy"));
+        if is_snappy {
+            request
+                .headers_mut()
+                .remove(axum::http::header::CONTENT_ENCODING);
+        }
+    }
+    next.run(request).await
 }
 
 #[cfg(test)]

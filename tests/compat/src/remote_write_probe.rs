@@ -82,15 +82,24 @@ fn nonfinite_and_stale_samples_read_back_through_real_server() -> Result<()> {
         .json()?;
     eprintln!("NONFINITE_READBACK {query}");
     let series = query["data"]["result"].as_array().context("no result array")?;
-    anyhow::ensure!(!series.is_empty(), "probe series not returned: {query}");
+    anyhow::ensure!(series.len() == 1, "expected one series: {query}");
+    // Prometheus: the sample at T0 is 1; the stale marker at T0+1 is not a point; the ordinary NaN
+    // sample at T0+2 IS a point ("NaN"); +Inf renders as "+Inf". Exactly these points, in order.
+    let want = serde_json::json!([
+        [T0 as f64, "1"],
+        [(T0 + 2) as f64, "NaN"],
+        [(T0 + 3) as f64, "+Inf"],
+        [(T0 + 4) as f64, "+Inf"],
+        [(T0 + 5) as f64, "+Inf"],
+    ]);
+    let got = &series[0]["values"];
+    anyhow::ensure!(got == &want, "points differ from Prometheus\n  got  {got}\n  want {want}");
     Ok(())
 }
 
-/// Known production bug, tracked and not silently green: a `Content-Encoding: snappy` write (what
-/// Prometheus sends) is refused with 415 by tower-http's gzip-only decompression layer before the
-/// remote-write handler runs. Run with `--ignored` to reproduce.
+/// A `Content-Encoding: snappy` write (what Prometheus sends) must be accepted. The router's
+/// gzip-only decompression layer currently refuses it with 415 before the remote-write handler runs.
 #[test]
-#[ignore = "known bug: router's gzip decompression layer refuses Content-Encoding: snappy with 415"]
 fn snappy_content_encoding_write_is_accepted() -> Result<()> {
     let Some(bin) = std::env::var_os("PARQTEL_COMPAT_BIN") else {
         return Ok(());
