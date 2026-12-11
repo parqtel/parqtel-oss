@@ -104,6 +104,9 @@ pub async fn list_label_values(
         .into_response()
 }
 
+/// Most metrics one unbounded `match[]` may resolve to; each runs its own scan.
+const MAX_SERIES_METRICS: usize = 1000;
+
 /// Series that have a sample in `[start_ns, end_ns]` and match `selector`, as label sets.
 /// The selector must parse as a bare vector selector (Prometheus parseMatchersParam rejects anything
 /// else), and the query is built from the parsed selector, never spliced from text.
@@ -144,10 +147,20 @@ pub(super) async fn matching_series_labels(
                 })
                 .collect();
             all.sort();
+            // Each name runs its own scan, so an unbounded selector over a large store is capped
+            // (Prometheus bounds series queries the same way); narrow the selector to proceed.
+            if all.len() > MAX_SERIES_METRICS {
+                return Err(format!(
+                    "match[] {selector} matches {} metrics; the limit is {MAX_SERIES_METRICS}",
+                    all.len()
+                ));
+            }
             all
         }
     };
-    let window_ns = end_ns.saturating_sub(start_ns).max(1_000_000);
+    // The engine's range is left-open (start, end]; Prometheus includes a sample at exactly `start`,
+    // so the window is widened by 1 ms to include it.
+    let window_ns = end_ns.saturating_sub(start_ns).max(1_000_000) + 1_000_000;
     let mut out = Vec::new();
     for name in names {
         // The remaining matchers apply per metric; the __name__ ones were resolved above.

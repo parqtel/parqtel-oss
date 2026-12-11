@@ -3320,3 +3320,32 @@ async fn series_reports_each_metrics_own_name_for_nameless_selectors() {
         assert_eq!(names, ["cpu", "mem"], "{sel}: {body}");
     }
 }
+
+/// A sample exactly at `start` is in the window (Prometheus includes it). The engine's range is
+/// left-open, so the series helper widens the window by 1 ms to include it.
+#[tokio::test(flavor = "current_thread")]
+async fn series_includes_a_sample_exactly_at_start() {
+    use parqtel_core::{LabelSet, MetricValue};
+    let state = setup_test_state_from(temp_config()).await;
+    let app = build_router(state.clone());
+    let at_start = parqtel_core::DataPoint {
+        timestamp_ns: 60_000_000_000,
+        value: MetricValue::Double(1.0),
+        labels: LabelSet::try_from_iter([("host", "a")]).unwrap(),
+    };
+    state
+        .inner
+        .query_executor
+        .memory_buffer()
+        .push_metrics("cpu", &[at_start])
+        .await;
+    // start=60 s is exactly the sample's timestamp.
+    let uri = "/api/v1/series?match%5B%5D=cpu&start=60&end=120";
+    let (status, body) = range_json(&app, uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"].as_array().unwrap().len(),
+        1,
+        "sample at start is included: {body}"
+    );
+}
