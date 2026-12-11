@@ -196,10 +196,10 @@ pub type ParsedQuery = (
 pub fn parse_query(query: &str) -> Result<ParsedQuery> {
     let query = query.trim();
     // The shape matchers below read a malformed call such as `clamp(x, 1)` as a
-    // bare selector. Only an arity error is final here: other AST parse
-    // failures may still be legacy-only syntax.
+    // bare selector. An arity error or an expression that ends mid-way (`sum(`) is
+    // final here: other AST parse failures may still be legacy-only syntax.
     if let Err(e) = crate::parser::parse_expr(query) {
-        if crate::parser::is_arity_error(&e) {
+        if crate::parser::is_arity_error(&e) || crate::parser::is_incomplete_error(&e) {
             return Err(e);
         }
     }

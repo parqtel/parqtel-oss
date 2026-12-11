@@ -775,6 +775,9 @@ impl<'a> Parser<'a> {
                 let ns = crate::matcher::parse_duration_str(&s)?;
                 Ok(AtTime::Fixed(sign as i64 * ns))
             }
+            Some(Tok::Eof) | None => Err(Error::Validation(format!(
+                "{INCOMPLETE_MARK}: expected a timestamp in seconds after @, found end of input"
+            ))),
             other => Err(Error::Validation(format!(
                 "expected a timestamp in seconds after @, found {other:?}"
             ))),
@@ -1061,6 +1064,11 @@ impl<'a> Parser<'a> {
             Some(Tok::LParen) if self.lang == QueryLanguage::PromQl => {
                 secs_to_ns(self.dur_atom()?)?
             }
+            Some(Tok::Eof) | None => {
+                return Err(Error::Validation(format!(
+                    "{INCOMPLETE_MARK}: expected duration after offset, found end of input"
+                )))
+            }
             other => {
                 return Err(Error::Validation(format!(
                     "expected duration after offset, found {other:?}"
@@ -1110,6 +1118,9 @@ impl<'a> Parser<'a> {
                     modifier,
                 }))
             }
+            Some(Tok::Eof) | None => Err(Error::Validation(format!(
+                "{INCOMPLETE_MARK}: unexpected end of input in expression"
+            ))),
             other => Err(Error::Validation(format!(
                 "unexpected token {other:?} in expression"
             ))),
@@ -1431,10 +1442,19 @@ pub(crate) fn check_arity(name: &str, got: usize) -> Result<()> {
 /// Text every arity error contains; `is_arity_error` keys on it.
 const ARITY_MARK: &str = "argument(s) in call to";
 
+/// Marks an error where the input ends before the expression is complete (`sum(`, `x @`).
+/// The legacy parser treats these as final, since no legacy-only syntax ends mid-expression.
+const INCOMPLETE_MARK: &str = "incomplete expression";
+
 /// True for the error `check_arity` raises. The legacy parser uses it to tell a
 /// malformed call from a query shape only the legacy parser understands.
 pub(crate) fn is_arity_error(e: &Error) -> bool {
     matches!(e, Error::Validation(m) if m.contains(ARITY_MARK))
+}
+
+/// True for an error where the input ended mid-expression (see [`INCOMPLETE_MARK`]).
+pub(crate) fn is_incomplete_error(e: &Error) -> bool {
+    matches!(e, Error::Validation(m) if m.contains(INCOMPLETE_MARK))
 }
 
 /// `Some("expected ...")` describing the violated bound, `None` when `got` is valid.

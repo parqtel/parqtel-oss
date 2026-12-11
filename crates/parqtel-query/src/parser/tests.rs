@@ -981,3 +981,19 @@ fn atan2_function_call_is_still_a_parql_function() {
     assert!(parse_expr_in("atan2(x, 1)", QueryLanguage::ParQl).is_ok());
     assert!(parse_expr_in("atan2(x, 1)", QueryLanguage::PromQl).is_err());
 }
+
+#[test]
+fn malformed_queries_are_rejected_on_the_legacy_path() {
+    // parse_query is the legacy shape parser the server falls back to; it must not accept
+    // input that Prometheus rejects. Each of these is an incomplete expression.
+    for q in [
+        "sum(",
+        "node_temperature_celsius offset",
+        "node_temperature_celsius @",
+    ] {
+        assert!(
+            crate::matcher::parse_query(q).is_err(),
+            "legacy parser accepted malformed {q:?}"
+        );
+    }
+}
