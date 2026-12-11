@@ -318,15 +318,28 @@ impl<'a> Evaluator<'a> {
         let v = self.eval(&call.args[0], ctx)?;
         if v.series.is_empty() {
             if let Expr::Selector(sel) = &call.args[0] {
-                let mut labels = LabelSet::default();
-                for m in &sel.matchers {
-                    if m.op == crate::matcher::MatchOp::Equal {
-                        labels = labels.merge(
-                            &LabelSet::try_from_iter(vec![(m.name.clone(), m.value.clone())])
-                                .unwrap_or_default(),
-                        );
-                    }
+                // Equality matchers become labels; a name matched with two different
+                // values (`job="a",job="b"`) is contradictory and gets no label.
+                let mut eq: std::collections::BTreeMap<&str, Option<&str>> =
+                    std::collections::BTreeMap::new();
+                for m in sel
+                    .matchers
+                    .iter()
+                    .filter(|m| m.op == crate::matcher::MatchOp::Equal)
+                {
+                    eq.entry(m.name.as_str())
+                        .and_modify(|v| {
+                            if *v != Some(m.value.as_str()) {
+                                *v = None;
+                            }
+                        })
+                        .or_insert(Some(m.value.as_str()));
                 }
+                let labels = LabelSet::try_from_iter(
+                    eq.into_iter()
+                        .filter_map(|(k, v)| v.map(|v| (k.to_string(), v.to_string()))),
+                )
+                .unwrap_or_default();
                 return Ok(InstantVector {
                     series: vec![(crate::ast::shared_labels(labels), 1.0)],
                 });

@@ -1265,3 +1265,26 @@ fn anchored_and_smoothed_increase_match_upstream() {
         check("smoothed", secs, want);
     }
 }
+
+/// Upstream functions.test: absent() keeps equality matchers as labels; a name matched
+/// with two different values is dropped.
+#[test]
+fn absent_drops_contradictory_equality_labels() {
+    let expr = crate::parser::parse_expr_in(
+        r#"absent(nonexistent{job="testjob",job="testjob2",foo="bar"})"#,
+        crate::lang::QueryLanguage::PromQl,
+    )
+    .unwrap();
+    let data = SeriesData::new();
+    let ctx = EvalContext {
+        ts_ns: 3_000_000_000_000,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let v = Evaluator::new(&data).eval(&expr, ctx).unwrap();
+    let (labels, val) = &v.series[0];
+    assert_eq!(*val, 1.0);
+    assert_eq!(labels.get("job"), None);
+    assert_eq!(labels.get("foo"), Some("bar"));
+}
