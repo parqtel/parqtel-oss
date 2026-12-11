@@ -249,9 +249,8 @@ fn extrapolated_val(
         let all = vals;
         // Prometheus emits no series when the last sample at or before the right edge
         // is not after the range start (extendedRate: f[lastSampleIndex].T <= rangeStart).
-        match all.iter().rev().find(|(t, _)| *t <= maxt) {
-            Some((t, _)) if *t > mint => {}
-            _ => return None,
+        if !all.iter().any(|(t, _)| *t > mint) || !all.iter().any(|(t, _)| *t <= maxt) {
+            return None;
         }
         let before = all.iter().rev().find(|(t, _)| *t <= mint).copied();
         let after = all.iter().find(|(t, _)| *t > mint).copied();
