@@ -39,7 +39,6 @@ impl QueryExecutor {
         step_ns: Option<i64>,
         requested_step: Option<i64>,
     ) -> Result<QueryResult> {
-        let requested_step = requested_step.unwrap_or(0);
         let start_time = Instant::now();
         // Whatever the caller asked for, a range never evaluates more than
         // `max_samples_per_series` timestamps.
@@ -401,7 +400,12 @@ impl QueryExecutor {
                 &rolled,
                 &members,
                 lookback_ns,
-                (start_ns, end_ns, step, requested_step),
+                // An instant request (no requested step) is a single point: start == end, so
+                // range() is 0 and step() is 0, as in Prometheus.
+                match requested_step {
+                    Some(requested) => (start_ns, end_ns, step, requested),
+                    None => (start_ns, start_ns, step, 0),
+                },
             )
         })
         .await

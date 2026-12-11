@@ -1715,3 +1715,27 @@ async fn nested_selectors_fit_the_budget_of_the_broadest() {
     let err = run(nested, needed - 1).await.unwrap_err().to_string();
     assert!(err.contains("query.max_raw_samples"), "{err}");
 }
+
+/// An instant query (no requested step) is a single point: range() and step() are both 0, as
+/// in Prometheus. The instant handler passes end = start + 1 with no step.
+#[tokio::test]
+async fn instant_range_and_step_are_zero() {
+    let (exec, _dir) = setup_with_data().await;
+    for q in ["vector(range())", "vector(step())"] {
+        let expr = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
+        let res = exec
+            .execute_ast(&expr, 5_000_000_000, 5_000_000_001, None)
+            .await
+            .unwrap();
+        let values: Vec<f64> = res
+            .series
+            .iter()
+            .flat_map(|s| s.samples.iter().map(|x| x.value))
+            .collect();
+        assert!(!values.is_empty(), "{q} returned no samples");
+        assert!(
+            values.iter().all(|v| *v == 0.0),
+            "{q} must be 0 for an instant query, got {values:?}"
+        );
+    }
+}
