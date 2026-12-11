@@ -1797,8 +1797,6 @@ fn stale_marker_is_excluded_from_range_windows() {
 /// in functions.go. The dispatch test fails if a listed name gains an arm, so the list shrinks as
 /// arms land and never needs a count here.
 const KNOWN_MISSING: &[&str] = &[
-    // Prometheus function-table entries (functions.go:3061, :3064): real call functions, parsed as
-    // duration atoms too (parser.rs:931-957) but with no call arm here.
     // Prometheus function-table entry (functions.go:3050), experimental multi-phi form.
     "histogram_quantiles",
 ];
