@@ -412,31 +412,68 @@ fn unshift_absolute_time(
 /// Shifts each literal `@ <time>` in a query by `T0`. Upstream reads `@ <n>` as an absolute Unix
 /// time, and Parqtel runs at `T0`, so a literal time must move with it. `@ start()`, `@ end()`
 /// and every other token are left alone.
+/// Formats milliseconds as fractional seconds (`1767225600.250`) for the query text.
+fn fractional_secs(ms: i64) -> String {
+    format!("{}.{:03}", ms / 1000, ms % 1000)
+}
+
 fn shift_at_literals(query: &str) -> String {
     let mut out = String::with_capacity(query.len());
-    let mut rest = query;
-    while let Some(i) = rest.find('@') {
-        out.push_str(&rest[..i + 1]);
-        rest = &rest[i + 1..];
-        let trimmed = rest.trim_start();
-        let ws = rest.len() - trimmed.len();
+    let mut in_quote: Option<char> = None;
+    let mut chars = query.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match in_quote {
+            Some(q) => {
+                // Copy the escaped character too: `\xff` must reach the parser intact.
+                if c == '\\' {
+                    if let Some((_, esc)) = chars.next() {
+                        out.push(c);
+                        out.push(esc);
+                        continue;
+                    }
+                } else if c == q {
+                    in_quote = None;
+                }
+                out.push(c);
+                continue;
+            }
+            None if c == '"' || c == '\'' || c == '`' => {
+                in_quote = Some(c);
+                out.push(c);
+                continue;
+            }
+            None if c != '@' => {
+                out.push(c);
+                continue;
+            }
+            None => {}
+        }
+        out.push('@');
+        let after = &query[i + 1..];
+        let trimmed = after.trim_start();
+        let ws = &after[..after.len() - trimmed.len()];
         let lit_len = trimmed
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '.' || ch == '-'))
             .unwrap_or(trimmed.len());
         let lit = &trimmed[..lit_len];
-        let numeric_or_duration = lit.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '-')
-            && lit.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
-        if numeric_or_duration {
-            let secs = lit.parse::<f64>().ok().or_else(|| duration_ms(lit).ok().map(|ms| ms as f64 / 1000.0));
-            if let Some(secs) = secs {
-                out.push_str(&rest[..ws]);
-                out.push_str(&format!("{}", T0 as f64 + secs));
-                rest = &trimmed[lit_len..];
-                continue;
+        let secs_ms = if lit.starts_with(|ch: char| ch.is_ascii_digit() || ch == '-') {
+            lit.parse::<f64>()
+                .ok()
+                .map(|v| (v * 1000.0).round() as i64)
+                .or_else(|| duration_ms(lit).ok())
+        } else {
+            None
+        };
+        if let Some(ms) = secs_ms {
+            out.push_str(ws);
+            out.push_str(&fractional_secs(T0 * 1000 + ms));
+            // Skip the consumed literal (and the whitespace before it) in the char stream.
+            let consumed = ws.len() + lit_len;
+            while chars.peek().is_some_and(|(j, _)| *j < i + 1 + consumed) {
+                chars.next();
             }
         }
     }
-    out.push_str(rest);
     out
 }
 
@@ -612,12 +649,19 @@ mod tests {
 
     #[test]
     fn at_literals_shift_by_t0_and_keep_start_end() {
-        let t0 = T0 as f64;
-        assert_eq!(shift_at_literals("metric @ 11"), format!("metric @ {}", t0 + 11.0));
-        assert_eq!(shift_at_literals("metric @ 2m"), format!("metric @ {}", t0 + 120.0));
-        assert_eq!(shift_at_literals("metric @ -10"), format!("metric @ {}", t0 - 10.0));
+        let t0 = T0;
+        assert_eq!(shift_at_literals("metric @ 11"), format!("metric @ {}.000", t0 + 11));
+        assert_eq!(shift_at_literals("metric @ 2m"), format!("metric @ {}.000", t0 + 120));
+        assert_eq!(shift_at_literals("metric @ 100s"), format!("metric @ {}.000", t0 + 100));
+        assert_eq!(shift_at_literals("metric @ 1m40s"), format!("metric @ {}.000", t0 + 100));
+        assert_eq!(shift_at_literals("metric @ 1.234"), format!("metric @ {}.234", t0 + 1));
+        assert_eq!(shift_at_literals("metric @ -10"), format!("metric @ {}.000", t0 - 10));
         assert_eq!(shift_at_literals("metric @ start()"), "metric @ start()");
         assert_eq!(shift_at_literals("metric @ end()"), "metric @ end()");
+        // A literal inside quotes is text, not a time.
+        assert_eq!(shift_at_literals(r#"label_replace(x, "d", "@ 5", "s", "")"#), r#"label_replace(x, "d", "@ 5", "s", "")"#);
+        // Escapes inside a quoted string are copied verbatim (functions.test:523 `"\\xff"`).
+        assert_eq!(shift_at_literals(r#"label_replace(t, "\xff", "", "s", "(.*)")"#), r#"label_replace(t, "\xff", "", "s", "(.*)")"#);
         assert_eq!(shift_at_literals("rate(x[5m])"), "rate(x[5m])");
     }
 
@@ -687,3 +731,4 @@ mod tests {
         assert_eq!(openmetrics(&loads), format!("m{{a=\"x\"}} 1 {T0}.000\nm{{a=\"x\"}} 2 {}.000\n", T0 + 20));
     }
 }
+
