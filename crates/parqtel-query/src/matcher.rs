@@ -509,6 +509,9 @@ pub fn needs_ast(query: &str) -> bool {
 /// [`needs_ast`] for a query parsed in `lang` (PromQL accepts negative offsets).
 pub fn needs_ast_in(query: &str, lang: crate::lang::QueryLanguage) -> bool {
     match crate::parser::parse_expr_in(query, lang) {
+        // PromQL bare selectors need lookback semantics, which only the AST
+        // path applies; the legacy plan averages samples inside each step.
+        Ok(crate::ast::Expr::Selector(_)) if lang == crate::lang::QueryLanguage::PromQl => true,
         Ok(expr) => ast_is_complex(&expr),
         // Parse failures fall back to the legacy parser for its
         // historically-precise error messages.
@@ -692,6 +695,13 @@ mod needs_ast_tests {
         assert!(needs_ast("cpu offset 5m"));
         assert!(needs_ast("rate(cpu[5m] offset 1h)"));
         assert!(!needs_ast("cpu"));
+    }
+
+    #[test]
+    fn promql_bare_selector_is_ast_but_parql_is_not() {
+        use crate::lang::QueryLanguage;
+        assert!(needs_ast_in("stale_gap_gauge", QueryLanguage::PromQl));
+        assert!(!needs_ast_in("stale_gap_gauge", QueryLanguage::ParQl));
     }
 
     #[test]
