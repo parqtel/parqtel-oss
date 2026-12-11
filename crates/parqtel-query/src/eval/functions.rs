@@ -75,7 +75,12 @@ pub(super) fn quantile_from_buckets(q: f64, buckets: &[(f64, f64)]) -> Option<f6
     }
     let target = q * total;
     let mut prev_count = 0.0;
-    let mut prev_bound = f64::NEG_INFINITY;
+    // The first bucket starts at 0 when its bound is positive, else collapses to its bound.
+    let mut prev_bound = if buckets[0].0 > 0.0 {
+        0.0
+    } else {
+        buckets[0].0
+    };
     for (bound, count) in buckets.iter().copied() {
         if count >= target {
             if bound == f64::INFINITY {

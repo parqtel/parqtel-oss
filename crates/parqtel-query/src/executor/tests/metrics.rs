@@ -822,6 +822,41 @@ async fn series_limited_scans_match_full_scan_across_blocks_and_buffer() {
     );
 }
 
+/// An instant plan has no step; point-wise transforms must still apply.
+#[tokio::test]
+async fn test_instant_plan_applies_abs_ceil_floor_to_negatives() {
+    use crate::plan::AggregationOp::{Abs, Ceil, Floor};
+    let (exec, _dir) = q4_executor(
+        vec![(true, vec![point(10, "a", MetricValue::Double(-1.5))])],
+        Vec::new(),
+        10,
+    )
+    .await;
+    for (op, want) in [(Abs, 1.5), (Ceil, -1.0), (Floor, -2.0)] {
+        let plan = QueryPlan::new_full(
+            "q4_metric".into(),
+            vec![],
+            0,
+            100,
+            None,
+            10,
+            100,
+            Some(op),
+            None,
+            None,
+            vec![],
+            vec![],
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let res = exec.execute(plan).await.unwrap();
+        assert_eq!(res.series[0].samples[0].value, want, "{op:?}");
+    }
+}
+
 #[tokio::test]
 async fn series_limited_scan_matches_full_scan_below_the_limit() {
     let (exec, _dir) = q4_executor(

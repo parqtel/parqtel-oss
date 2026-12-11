@@ -1083,6 +1083,16 @@ fn histogram_quantile_from_buckets() {
 }
 
 #[test]
+fn histogram_quantile_phi_zero_is_the_lowest_bound() {
+    use super::functions::quantile_from_buckets;
+    let buckets = [(0.1, 10.0), (1.0, 50.0), (f64::INFINITY, 100.0)];
+    assert_eq!(quantile_from_buckets(0.0, &buckets), Some(0.0));
+    // A non-positive first bound has no lower edge to interpolate from.
+    let buckets = [(-1.0, 10.0), (1.0, 50.0), (f64::INFINITY, 100.0)];
+    assert_eq!(quantile_from_buckets(0.0, &buckets), Some(-1.0));
+}
+
+#[test]
 fn set_ops_and_or() {
     let v = eval_query(
         r#"requests{service="a"} and requests{service="b"}"#,
