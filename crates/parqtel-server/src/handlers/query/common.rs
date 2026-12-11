@@ -41,7 +41,11 @@ pub(super) fn effective_step(
     requested_ns: i64,
     max_points: usize,
 ) -> parqtel_core::Result<(i64, Option<String>)> {
-    let step = parqtel_query::bounded_step(start_ns, end_ns, requested_ns, max_points)?;
+    let mut step = parqtel_query::bounded_step(start_ns, end_ns, requested_ns, max_points)?;
+    // A step longer than the range evaluates `start` only: keep it past the inclusive end.
+    if requested_ns > end_ns - start_ns {
+        step = (end_ns - start_ns) + 1;
+    }
     let warning = (step != requested_ns).then(|| {
         format!(
             "step widened from {}s to {}s to stay within {max_points} points per series",

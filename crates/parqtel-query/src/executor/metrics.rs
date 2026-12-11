@@ -28,12 +28,20 @@ impl QueryExecutor {
         // Whatever the caller asked for, a range never evaluates more than
         // `max_samples_per_series` timestamps.
         let step_ns = match step_ns {
-            Some(step) if end_ns > start_ns => Some(bounded_step(
-                start_ns,
-                end_ns,
-                step,
-                self.max_samples_per_series,
-            )?),
+            // An inclusive range evaluates `end` as well, so `max_samples_per_series`
+            // evaluations need `max_samples_per_series - 1` intervals.
+            Some(step) if end_ns > start_ns => {
+                let capped = bounded_step(
+                    start_ns,
+                    end_ns,
+                    step,
+                    self.max_samples_per_series.saturating_sub(1).max(1),
+                )?;
+                // A step longer than the range evaluates `start` only: keep it past the
+                // inclusive end. Otherwise the capped step is used unchanged.
+                let span = end_ns - start_ns;
+                Some(if step > span { span + 1 } else { capped })
+            }
             other => other,
         };
 

@@ -425,7 +425,7 @@ fn eval_steps_into_matches_collecting_eval_steps() {
             assert_eq!(va, vb, "values must match");
         }
     }
-    assert_eq!(streamed.len(), 3, "steps at 0/10/20ms");
+    assert_eq!(streamed.len(), 4, "steps at 0/10/20/30s, end step included");
 }
 
 /// `eval_steps_into` must surface a sink error rather than swallowing it,
@@ -548,7 +548,7 @@ fn group_labels_are_cached_across_steps_but_values_are_not() {
     let steps = eval
         .eval_steps(&expr, 0, 20_000_000_000, 10_000_000_000)
         .unwrap();
-    assert_eq!(steps.len(), 2, "two steps");
+    assert_eq!(steps.len(), 3, "steps at 0/10/20s, end step included");
     for (_, iv) in &steps {
         assert_eq!(iv.series.len(), 2, "one group per dc value");
     }

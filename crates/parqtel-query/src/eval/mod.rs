@@ -138,7 +138,8 @@ impl<'a> Evaluator<'a> {
         F: FnMut(i64, InstantVector) -> Result<()>,
     {
         let mut ts = start_ns;
-        while ts < end_ns {
+        // Prometheus evaluates the end step too: the range is inclusive of end.
+        while ts <= end_ns {
             let ctx = EvalContext {
                 ts_ns: ts,
                 range_ns: 0,
