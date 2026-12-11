@@ -97,12 +97,84 @@ impl<'a> Evaluator<'a> {
         cache.insert(key, crate::ast::shared_labels(built));
     }
 
+    /// topk, bottomk and quantile reduce each `by`/`without` group on its own.
+    /// topk/bottomk keep the member series with their labels; quantile emits one
+    /// series per group. Phi outside [0, 1] yields -Inf or +Inf, as in Prometheus.
+    fn eval_ranked_aggregation(
+        &self,
+        agg: &AggregationExpr,
+        v: InstantVector,
+        ctx: EvalContext,
+    ) -> Result<InstantVector> {
+        let param = agg
+            .param
+            .as_ref()
+            .map(|p| self.eval_scalar(p, ctx))
+            .transpose()?;
+        let grouping = normalize_grouping(&agg.grouping);
+        let mut groups: BTreeMap<u64, Vec<(crate::ast::SharedLabels, f64)>> = BTreeMap::new();
+        for (labels, val) in v.series {
+            let key = grouping_fingerprint(&labels, &grouping);
+            if agg.op == AggregationOp::Quantile && !groups.contains_key(&key) {
+                self.cache_group_labels(key, &labels, &grouping);
+            }
+            groups.entry(key).or_default().push((labels, val));
+        }
+
+        let mut series = Vec::new();
+        match agg.op {
+            AggregationOp::Quantile => {
+                let q = param.unwrap_or(0.5);
+                let cache = self.group_cache.lock().unwrap_or_else(|e| e.into_inner());
+                for (key, members) in groups {
+                    let Some(labels) = cache.get(&key) else {
+                        continue;
+                    };
+                    let mut vals: Vec<f64> = members.iter().map(|(_, v)| *v).collect();
+                    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    let qv = if q.is_nan() {
+                        f64::NAN
+                    } else if q < 0.0 {
+                        f64::NEG_INFINITY
+                    } else if q > 1.0 {
+                        f64::INFINITY
+                    } else {
+                        quantile_of(q, &vals)
+                    };
+                    series.push((crate::ast::SharedLabels::clone(labels), qv));
+                }
+            }
+            _ => {
+                let n = param.unwrap_or(1.0) as usize;
+                for (_, mut members) in groups {
+                    members.sort_by(|a, b| {
+                        let o = a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal);
+                        if agg.op == AggregationOp::TopK {
+                            o.reverse()
+                        } else {
+                            o
+                        }
+                    });
+                    members.truncate(n);
+                    series.extend(members);
+                }
+            }
+        }
+        Ok(InstantVector { series })
+    }
+
     pub(super) fn eval_aggregation(
         &self,
         agg: &AggregationExpr,
         ctx: EvalContext,
     ) -> Result<InstantVector> {
         let v = self.eval(&agg.expr, ctx)?;
+        if matches!(
+            agg.op,
+            AggregationOp::TopK | AggregationOp::BottomK | AggregationOp::Quantile
+        ) {
+            return self.eval_ranked_aggregation(agg, v, ctx);
+        }
         // Grouping is recomputed for every series on every step, so this loop
         // is the hottest part of an aggregation. It used to build a
         // `Vec<(String, String)>` key (two allocations per label), clone it
@@ -180,79 +252,40 @@ impl<'a> Evaluator<'a> {
                     }
                 }
                 AggregationOp::CountValues => None, // param-label based; rare, not yet supported
-                AggregationOp::TopK | AggregationOp::BottomK => {
-                    // Handled below with per-series labels (not aggregated).
-                    None
-                }
-                AggregationOp::Quantile => None, // handled below
+                AggregationOp::TopK | AggregationOp::BottomK | AggregationOp::Quantile => None, // dispatched above
             };
             if let Some(r) = result {
                 out.push((labels, r));
             }
         }
 
-        // topk/bottomk/quantile need full series info, not just group values.
-        match agg.op {
-            AggregationOp::TopK | AggregationOp::BottomK => {
-                let n = agg
-                    .param
-                    .as_ref()
-                    .map(|p| self.eval_scalar(p, ctx))
-                    .transpose()?
-                    .unwrap_or(1.0) as usize;
-                let mut series: Vec<(crate::ast::SharedLabels, f64)> = v.series;
-                if agg.op == AggregationOp::TopK {
-                    series
-                        .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                } else {
-                    series
-                        .sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-                }
-                series.truncate(n);
-                return Ok(InstantVector { series });
+        // count_values is the only op here that needs the full set after grouping.
+        if agg.op == AggregationOp::CountValues {
+            // count_values("label", expr): counts series per distinct
+            // value of expr, exposing each as a series with the
+            // param-named label set to that value.
+            let label_param = agg
+                .param
+                .as_ref()
+                .ok_or_else(|| Error::Validation("count_values requires a label".into()))?;
+            let label_name = self.eval_string(label_param, ctx)?;
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for (_, v) in &v.series {
+                *counts.entry(fmt_num(*v)).or_insert(0) += 1;
             }
-            AggregationOp::Quantile => {
-                let q = agg
-                    .param
-                    .as_ref()
-                    .map(|p| self.eval_scalar(p, ctx))
-                    .transpose()?
-                    .unwrap_or(0.5);
-                let mut vals: Vec<f64> = v.series.iter().map(|(_, v)| *v).collect();
-                vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                let qv = quantile_of(q, &vals);
-                return Ok(InstantVector {
-                    series: vec![(crate::ast::shared_labels(LabelSet::default()), qv)],
-                });
-            }
-            AggregationOp::CountValues => {
-                // count_values("label", expr): counts series per distinct
-                // value of expr, exposing each as a series with the
-                // param-named label set to that value.
-                let label_param = agg
-                    .param
-                    .as_ref()
-                    .ok_or_else(|| Error::Validation("count_values requires a label".into()))?;
-                let label_name = self.eval_string(label_param, ctx)?;
-                let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-                for (_, v) in &v.series {
-                    *counts.entry(fmt_num(*v)).or_insert(0) += 1;
-                }
-                let out: Vec<(crate::ast::SharedLabels, f64)> = counts
-                    .into_iter()
-                    .map(|(val, n)| {
-                        (
-                            crate::ast::shared_labels(
-                                LabelSet::try_from_iter(vec![(label_name.clone(), val)])
-                                    .unwrap_or_default(),
-                            ),
-                            n as f64,
-                        )
-                    })
-                    .collect();
-                return Ok(InstantVector { series: out });
-            }
-            _ => {}
+            let out: Vec<(crate::ast::SharedLabels, f64)> = counts
+                .into_iter()
+                .map(|(val, n)| {
+                    (
+                        crate::ast::shared_labels(
+                            LabelSet::try_from_iter(vec![(label_name.clone(), val)])
+                                .unwrap_or_default(),
+                        ),
+                        n as f64,
+                    )
+                })
+                .collect();
+            return Ok(InstantVector { series: out });
         }
 
         Ok(InstantVector { series: out })
