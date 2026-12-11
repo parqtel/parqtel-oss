@@ -31,6 +31,63 @@ fn ts_of_extreme(vals: &[(i64, f64)], replaces: impl Fn(f64, f64) -> bool) -> f6
     best_t as f64 / 1e9
 }
 
+/// Neumaier-compensated add (`kahansum.Inc`, util/kahansum/kahansum.go:25-54). Returns (sum, c);
+/// the compensation is zeroed when the running sum overflows to Inf.
+fn kahan_inc(inc: f64, sum: f64, c: f64) -> (f64, f64) {
+    let t = sum + inc;
+    if t.is_infinite() {
+        return (t, 0.0);
+    }
+    let c = if sum.abs() >= inc.abs() {
+        c + ((sum - t) + inc)
+    } else {
+        c + ((inc - t) + sum)
+    };
+    (t, c)
+}
+
+/// `integral(v[r], s)`: the time integral in value-seconds (functions.go:1869-2000). `s` picks the
+/// quadrature rule: 0 left point, 1 right point, 2 trapezoidal (default). Any other or non-integer
+/// value falls back to trapezoidal; Prometheus only warns there, and this engine has no annotation
+/// channel, so the fallback is silent. NaN is treated as zero, as in Prometheus.
+fn integral(vals: &[(i64, f64)], strategy: Option<f64>) -> f64 {
+    let strategy = match strategy {
+        Some(s) if s.is_finite() && s.trunc() == s && (0.0..=2.0).contains(&s) => s as i64,
+        _ => 2,
+    };
+    let nan_as_zero = |v: f64| if v.is_nan() { 0.0 } else { v };
+    let (mut sum, mut c) = (0.0f64, 0.0f64);
+    let mut prev: Option<(i64, f64)> = None;
+    for &(t, v) in vals {
+        let curr = nan_as_zero(v);
+        let prev_val = prev.map_or(0.0, |(_, pv)| nan_as_zero(pv));
+        let (value, c_value) = match strategy {
+            0 => (prev_val, 0.0),
+            1 => (curr, 0.0),
+            _ if prev_val != 0.0 || curr != 0.0 => {
+                let (t2, c2) = kahan_inc(curr, prev_val, 0.0);
+                if t2.is_infinite() && !curr.is_infinite() && !prev_val.is_infinite() {
+                    kahan_inc(curr / 2.0, prev_val / 2.0, 0.0)
+                } else {
+                    (t2 / 2.0, c2 / 2.0)
+                }
+            }
+            _ => (0.0, 0.0),
+        };
+        if let Some((pt, _)) = prev {
+            if value != 0.0 || c_value != 0.0 {
+                let delta_t = (t - pt) as f64 / 1e9;
+                (sum, c) = kahan_inc(value * delta_t, sum, c + c_value * delta_t);
+            }
+        }
+        prev = Some((t, v));
+    }
+    if sum.is_infinite() {
+        return sum;
+    }
+    sum + c
+}
+
 fn apply_range_fn(
     name: &str,
     vals: &[(i64, f64)],
@@ -121,6 +178,7 @@ fn apply_range_fn(
         "ts_of_last_over_time" => vals.last().map(|x| x.0 as f64 / 1e9).unwrap_or(f64::NAN),
         "ts_of_max_over_time" => ts_of_extreme(vals, |cur, best| cur >= best),
         "ts_of_min_over_time" => ts_of_extreme(vals, |cur, best| cur <= best),
+        "integral" => integral(vals, scalars.first().copied()),
         "present_over_time" => 1.0,
         "stddev_over_time" => {
             let n = vals.len() as f64;
@@ -548,6 +606,13 @@ impl<'a> Evaluator<'a> {
                 .into_iter()
                 .collect(),
             "predict_linear" => call
+                .args
+                .get(1)
+                .map(|a| self.eval_scalar(a, step_ctx))
+                .transpose()?
+                .into_iter()
+                .collect(),
+            "integral" => call
                 .args
                 .get(1)
                 .map(|a| self.eval_scalar(a, step_ctx))

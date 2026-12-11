@@ -1797,7 +1797,6 @@ fn stale_marker_is_excluded_from_range_windows() {
 /// in functions.go. The dispatch test fails if a listed name gains an arm, so the list shrinks as
 /// arms land and never needs a count here.
 const KNOWN_MISSING: &[&str] = &[
-    "integral",
     // Prometheus function-table entries (functions.go:3061, :3064): real call functions, parsed as
     // duration atoms too (parser.rs:931-957) but with no call arm here.
     "max_of",
@@ -1986,5 +1985,45 @@ fn ts_of_max_min_replace_a_nan_seed() {
         at("ts_of_min_over_time(g[10s])"),
         2.0,
         "4 replaces the NaN seed and is the min"
+    );
+}
+
+/// `integral` over [(0s,1),(1s,3),(3s,NaN),(4s,5)]: left 1·1+3·2+0·1 = 7, right 3·1+0·2+5·1 = 8,
+/// trapezoid (1+3)/2·1+(3+0)/2·2+(0+5)/2·1 = 7.5. NaN is zero. An invalid strategy falls back to
+/// trapezoidal (7.5), as Prometheus does (functions.go:1885-1886; the warning has no channel here).
+#[test]
+fn integral_applies_each_quadrature_rule() {
+    const S: i64 = 1_000_000_000;
+    let ls = LabelSet::try_from_iter(vec![("service".to_string(), "a".to_string())]).unwrap();
+    let mut data = SeriesData::new();
+    data.insert(
+        "g".into(),
+        vec![(
+            crate::ast::shared_labels(ls),
+            vec![(0, 1.0), (S, 3.0), (3 * S, f64::NAN), (4 * S, 5.0)],
+        )],
+    );
+    let ctx = EvalContext {
+        ts_ns: 4 * S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let at = |q: &str| {
+        let e = crate::parser::parse_expr(q).unwrap();
+        Evaluator::new(&data).eval(&e, ctx).unwrap().series[0].1
+    };
+    let close = |got: f64, want: f64| (got - want).abs() < 1e-9;
+    assert!(close(at("integral(g[10s], 0)"), 7.0), "left point");
+    assert!(close(at("integral(g[10s], 1)"), 8.0), "right point");
+    assert!(close(at("integral(g[10s], 2)"), 7.5), "trapezoidal");
+    assert!(close(at("integral(g[10s])"), 7.5), "default is trapezoidal");
+    assert!(
+        close(at("integral(g[10s], 7)"), 7.5),
+        "out-of-range strategy falls back"
+    );
+    assert!(
+        close(at("integral(g[10s], 0.5)"), 7.5),
+        "non-integer strategy falls back"
     );
 }
