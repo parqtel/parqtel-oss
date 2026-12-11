@@ -1051,3 +1051,12 @@ fn bare_seconds_and_unit_duration_build_the_same_slot() {
     let unit = parse_expr_in("x[5m]", QueryLanguage::PromQl).expect("unit");
     assert_eq!(format!("{bare:?}"), format!("{unit:?}"));
 }
+
+#[test]
+fn offset_bare_number_keeps_its_fraction() {
+    let e = parse_expr_in("x offset 1.5", QueryLanguage::PromQl).expect("parses");
+    match e {
+        Expr::Selector(s) => assert_eq!(s.offset_ns.unwrap().ns().unwrap(), 1_500_000_000),
+        other => panic!("not a selector: {other:?}"),
+    }
+}

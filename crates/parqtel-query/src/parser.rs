@@ -1166,9 +1166,13 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 crate::matcher::parse_duration_str(&s)?
             }
+            // A bare number is seconds. Keep the fraction: `offset 1.5` is 1.5s, not 1s.
             Some(Tok::Number(n)) => {
                 self.advance()?;
-                (n as i64) * 1_000_000_000
+                if !n.is_finite() {
+                    return Err(Error::Validation("duration out of range".into()));
+                }
+                secs_to_ns(n)?
             }
             // A parenthesised duration: `offset (20*(…) + 8000ms)`. Only the group binds;
             // a following `+8000` is a vector-level operator, not part of the offset.
