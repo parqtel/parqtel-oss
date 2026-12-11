@@ -1,0 +1,26 @@
+{
+  "_meta": {
+    "note": "Rows with no Prometheus inventory entry. Evidence is source-read or observed as stated."
+  },
+  "ext.day_of_month_iso": {
+    "status": "EXT",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:137"
+    ],
+    "note": "parqtel-only function; no Prometheus equivalent. promql mode must reject it."
+  },
+  "op.trim_upper": {
+    "status": "MISSING",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs (no '</' or '>/' token; grep for TRIM/trim returned nothing)"
+    ],
+    "note": "Prometheus v3.16.0 histogram trim operators (generated_parser.y:298-299). Source grep only; not executed."
+  },
+  "op.trim_lower": {
+    "status": "MISSING",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs (no '</' or '>/' token; grep for TRIM/trim returned nothing)"
+    ],
+    "note": "Prometheus v3.16.0 histogram trim operators (generated_parser.y:298-299). Source grep only; not executed."
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "captured_on": "2026-12-11",
+  "host": "darwin 25.6.0 arm64",
+  "toolchain": {
+    "cargo": "1.100.0",
+    "rustc": "1.100.0",
+    "cmake": "4.5.1 (installed via brew)"
+  },
+  "make_test": {
+    "command": "cargo test --workspace --no-fail-fast",
+    "note": "make test (cargo test --workspace, fail-fast) stops at the first failing test binary; 565 was a partial count. Use --no-fail-fast for the real baseline.",
+    "exit": 101,
+    "tests_passed": 1166,
+    "tests_failed": 1,
+    "failing": "parqtel-core::scan_descriptors limited_scan_descriptors_do_not_scale_with_planned_blocks",
+    "failure_cause": "platform-specific: test reads /proc/self/fd, Linux-only; not a code regression on macOS",
+    "wall_seconds": 51
+  },
+  "make_lint": {
+    "exit": 0,
+    "warnings": [
+      "parqtel-server (manifest): unused dependency tower hint"
+    ],
+    "wall_seconds": 104
+  },
+  "benchmarks": "not captured; run crates/parqtel-query/examples/bench_* per CONTRIBUTING.md#performance-changes before W9",
+  "prometheus_oracle": {
+    "pinned_tag": "v3.16.0",
+    "tag_commit": "e2e28adeee2c5883d000fc82aca6008cfbf7e96d",
+    "published": "2026-11-05T16:06:52Z",
+    "selection_rule": "newest non-prerelease published at least 14 days before 2026-12-11 (cutoff 2026-11-26)",
+    "demo_stack": "deploy/compose runs prom/prometheus:v2.54.0 (user demo stack, unchanged)",
+    "differential_oracle": "W7 runner starts prom/prometheus:$(cat compat/PROMETHEUS_VERSION) on throwaway storage (not yet built)"
+  },
+  "environment": {
+    "cmake": "required by rdkafka-sys (librdkafka build). Missing cmake blocks every build. Fix: brew install cmake. CMake 4.x also needed CMAKE_POLICY_VERSION_MINIMUM=3.5 only if the librdkafka policy error appears; it did not appear here with cmake 4.5.1 after install."
+  }
+}

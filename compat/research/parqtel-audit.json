@@ -1,0 +1,395 @@
+{
+  "source": "parqtel working tree, commit 9d3d076 (v0.5.1)",
+  "method": "regex search for quoted function name across non-test crates/parqtel-query/src; plus read fallback messages in calls.rs and range_fn.rs",
+  "counts": {
+    "prom_functions": 91,
+    "code_reference_found": 76,
+    "no_code_reference": 15
+  },
+  "rows": [
+    {
+      "name": "abs",
+      "code_reference_found": true
+    },
+    {
+      "name": "absent",
+      "code_reference_found": true
+    },
+    {
+      "name": "absent_over_time",
+      "code_reference_found": true
+    },
+    {
+      "name": "acos",
+      "code_reference_found": true
+    },
+    {
+      "name": "acosh",
+      "code_reference_found": true
+    },
+    {
+      "name": "asin",
+      "code_reference_found": true
+    },
+    {
+      "name": "asinh",
+      "code_reference_found": true
+    },
+    {
+      "name": "atan",
+      "code_reference_found": true
+    },
+    {
+      "name": "atanh",
+      "code_reference_found": true
+    },
+    {
+      "name": "avg_over_time",
+      "code_reference_found": true
+    },
+    {
+      "name": "ceil",
+      "code_reference_found": true
+    },
+    {
+      "name": "changes",
+      "code_reference_found": true
+    },
+    {
+      "name": "clamp",
+      "code_reference_found": true
+    },
+    {
+      "name": "clamp_max",
+      "code_reference_found": true
+    },
+    {
+      "name": "clamp_min",
+      "code_reference_found": true
+    },
+    {
+      "name": "cos",
+      "code_reference_found": true
+    },
+    {
+      "name": "cosh",
+      "code_reference_found": true
+    },
+    {
+      "name": "count_over_time",
+      "code_reference_found": true
+    },
+    {
+      "name": "days_in_month",
+      "code_reference_found": true
+    },
+    {
+      "name": "day_of_month",
+      "code_reference_found": true
+    },
+    {
+      "name": "day_of_week",
+      "code_reference_found": true
+    },
+    {
+      "name": "day_of_year",
+      "code_reference_found": true
+    },
+    {
+      "name": "deg",
+      "code_reference_found": true
+    },
+    {
+      "name": "end",
+      "code_reference_found": false
+    },
+    {
+      "name": "delta",
+      "code_reference_found": true
+    },
+    {
+      "name": "deriv",
+      "code_reference_found": true
+    },
+    {
+      "name": "exp",
+      "code_reference_found": true
+    },
+    {
+      "name": "first_over_time",
+      "code_reference_found": false
+    },
+    {
+      "name": "floor",
+      "code_reference_found": true
+    },
+    {
+      "name": "histogram_avg",
+      "code_reference_found": true
+    },
+    {
+      "name": "histogram_count",
+      "code_reference_found": true
+    },
+    {
+      "name": "histogram_sum",
+      "code_reference_found": true
+    },
+    {
+      "name": "histogram_stddev",
+      "code_reference_found": true
+    },
+    {
+      "name": "histogram_stdvar",
+      "code_reference_found": true
+    },
+    {
+      "name": "histogram_fraction",
+      "code_reference_found": true
+    },
+    {
+      "name": "histogram_quantile",
+      "code_reference_found": true
+    },
+    {
+      "name": "histogram_quantiles",
+      "code_reference_found": false
+    },
+    {
+      "name": "double_exponential_smoothing",
+      "code_reference_found": true
+    },
+    {
+      "name": "hour",
+      "code_reference_found": true
+    },
+    {
+      "name": "idelta",
+      "code_reference_found": true
+    },
+    {
+      "name": "increase",
+      "code_reference_found": true
+    },
+    {
+      "name": "info",
+      "code_reference_found": false
+    },
+    {
+      "name": "integral",
+      "code_reference_found": false
+    },
+    {
+      "name": "irate",
+      "code_reference_found": true
+    },
+    {
+      "name": "label_replace",
+      "code_reference_found": true
+    },
+    {
+      "name": "label_join",
+      "code_reference_found": true
+    },
+    {
+      "name": "max_of",
+      "code_reference_found": false
+    },
+    {
+      "name": "last_over_time",
+      "code_reference_found": true
+    },
+    {
+      "name": "min_of",
+      "code_reference_found": false
+    },
+    {
+      "name": "ln",
+      "code_reference_found": true
+    },
+    {
+      "name": "log10",
+      "code_reference_found": true
+    },
+    {
+      "name": "log2",
+      "code_reference_found": true
+    },
+    {
+      "name": "mad_over_time",
+      "code_reference_found": true
+    },
+    {
+      "name": "max_over_time",
+      "code_reference_found": true
+    },
+    {
+      "name": "min_over_time",
+      "code_reference_found": true
+    },
+    {
+      "name": "ts_of_first_over_time",
+      "code_reference_found": false
+    },
+    {
+      "name": "ts_of_max_over_time",
+      "code_reference_found": false
+    },
+    {
+      "name": "ts_of_min_over_time",
+      "code_reference_found": false
+    },
+    {
+      "name": "ts_of_last_over_time",
+      "code_reference_found": false
+    },
+    {
+      "name": "minute",
+      "code_reference_found": true
+    },
+    {
+      "name": "month",
+      "code_reference_found": true
+    },
+    {
+      "name": "pi",
+      "code_reference_found": true
+    },
+    {
+      "name": "predict_linear",
+      "code_reference_found": true
+    },
+    {
+      "name": "present_over_time",
+      "code_reference_found": true
+    },
+    {
+      "name": "quantile_over_time",
+      "code_reference_found": true
+    },
+    {
+      "name": "rad",
+      "code_reference_found": true
+    },
+    {
+      "name": "range",
+      "code_reference_found": false
+    },
+    {
+      "name": "rate",
+      "code_reference_found": true
+    },
+    {
+      "name": "resets",
+      "code_reference_found": true
+    },
+    {
+      "name": "round",
+      "code_reference_found": true
+    },
+    {
+      "name": "scalar",
+      "code_reference_found": true
+    },
+    {
+      "name": "sgn",
+      "code_reference_found": true
+    },
+    {
+      "name": "sin",
+      "code_reference_found": true
+    },
+    {
+      "name": "sinh",
+      "code_reference_found": true
+    },
+    {
+      "name": "sort",
+      "code_reference_found": true
+    },
+    {
+      "name": "sort_desc",
+      "code_reference_found": true
+    },
+    {
+      "name": "sort_by_label",
+      "code_reference_found": true
+    },
+    {
+      "name": "sort_by_label_desc",
+      "code_reference_found": true
+    },
+    {
+      "name": "sqrt",
+      "code_reference_found": true
+    },
+    {
+      "name": "start",
+      "code_reference_found": false
+    },
+    {
+      "name": "start_timestamp",
+      "code_reference_found": false
+    },
+    {
+      "name": "step",
+      "code_reference_found": false
+    },
+    {
+      "name": "stddev_over_time",
+      "code_reference_found": true
+    },
+    {
+      "name": "stdvar_over_time",
+      "code_reference_found": true
+    },
+    {
+      "name": "sum_over_time",
+      "code_reference_found": true
+    },
+    {
+      "name": "tan",
+      "code_reference_found": true
+    },
+    {
+      "name": "tanh",
+      "code_reference_found": true
+    },
+    {
+      "name": "time",
+      "code_reference_found": true
+    },
+    {
+      "name": "timestamp",
+      "code_reference_found": true
+    },
+    {
+      "name": "vector",
+      "code_reference_found": true
+    },
+    {
+      "name": "year",
+      "code_reference_found": true
+    }
+  ],
+  "confirmed_missing_by_source_read": {
+    "first_over_time": "range_fn.rs:194 fallback 'unsupported range function'",
+    "histogram_quantiles": "no code reference",
+    "info": "no code reference",
+    "integral": "no code reference",
+    "ts_of_last_over_time": "no code reference (ts_of_* family absent)",
+    "max_of": "no code reference",
+    "start_timestamp": "no code reference"
+  },
+  "pending_verify": {
+    "end": "keyword/preprocessor; check parser for @ end()",
+    "range": "keyword/preprocessor",
+    "start": "keyword/preprocessor",
+    "step": "keyword/preprocessor",
+    "min_of": "verify with max_of; likely same absence",
+    "ts_of_first_over_time": "ts_of_* family",
+    "ts_of_max_over_time": "ts_of_* family",
+    "ts_of_min_over_time": "ts_of_* family"
+  },
+  "note": "'code_reference_found' is a string search and is not a status. Status (OK/PARTIAL/EXT) needs executed differential tests; this file only lists what the source reveals."
+}

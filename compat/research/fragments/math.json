@@ -1,0 +1,398 @@
+{
+  "fn.abs": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:59-64",
+      "crates/parqtel-query/src/eval/functions.rs:7",
+      "crates/parqtel-query/src/eval/functions.rs:44-60",
+      "/tmp/prom/promql/functions.go:2119-2121"
+    ],
+    "catalog_cases": [
+      "NM9"
+    ],
+    "note": "Same math.Abs semantics; NM9 agrees. Shared NaN-drop in map_values (functions.rs:44-60) differs from simpleFloatFunc (functions.go:2102-2116) only for NaN input."
+  },
+  "fn.ceil": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:59-64",
+      "crates/parqtel-query/src/eval/functions.rs:8",
+      "/tmp/prom/promql/functions.go:2124-2126"
+    ],
+    "catalog_cases": [
+      "NM10"
+    ],
+    "note": "NM10 agrees. Same shared NaN-input drop caveat as abs."
+  },
+  "fn.floor": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:9",
+      "/tmp/prom/promql/functions.go:2129-2131"
+    ],
+    "catalog_cases": [
+      "VF_floor"
+    ],
+    "note": "Evaluator harness case VF_floor (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution: direct per-function output, not a composed expression. Evaluator-level only; no HTTP differential evidence."
+  },
+  "fn.sqrt": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:10",
+      "crates/parqtel-query/src/eval/functions.rs:49-57",
+      "/tmp/prom/promql/functions.go:2139-2141",
+      "/tmp/prom/promql/functions.go:2102-2116"
+    ],
+    "catalog_cases": [],
+    "note": "sqrt(-1) is NaN. map_values drops NaN (functions.rs:51-57). Prometheus simpleFloatFunc appends f(el.F) without a NaN check, so it emits a NaN sample. Source-derived; no catalog case."
+  },
+  "fn.exp": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:11",
+      "/tmp/prom/promql/functions.go:2134-2136"
+    ],
+    "catalog_cases": [
+      "VF_exp"
+    ],
+    "note": "Evaluator harness case VF_exp (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution: direct per-function output, not a composed expression. Evaluator-level only; no HTTP differential evidence."
+  },
+  "fn.ln": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:12",
+      "crates/parqtel-query/src/eval/functions.rs:51-57",
+      "/tmp/prom/promql/functions.go:2154-2156",
+      "/tmp/prom/promql/functions.go:2102-2116"
+    ],
+    "catalog_cases": [],
+    "note": "ln(-1) is NaN and is dropped (functions.rs:51-57). Prometheus keeps the NaN sample. ln(0)=-Inf is kept in both. Source-derived; no catalog case."
+  },
+  "fn.log2": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:13",
+      "crates/parqtel-query/src/eval/functions.rs:51-57",
+      "/tmp/prom/promql/functions.go:2159-2161"
+    ],
+    "catalog_cases": [],
+    "note": "Negative input gives NaN, which map_values drops; Prometheus keeps it. Source-derived; no catalog case."
+  },
+  "fn.log10": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:14",
+      "crates/parqtel-query/src/eval/functions.rs:51-57",
+      "/tmp/prom/promql/functions.go:2164-2166"
+    ],
+    "catalog_cases": [],
+    "note": "Negative input gives NaN, which map_values drops; Prometheus keeps it. Source-derived; no catalog case."
+  },
+  "fn.sgn": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:31-39",
+      "/tmp/prom/promql/functions.go:2248-2259"
+    ],
+    "catalog_cases": [],
+    "note": "Parqtel's else branch returns 0.0 for NaN input. Prometheus default branch returns v, so NaN stays NaN. Sign results agree for finite input. Source-derived; no catalog case."
+  },
+  "fn.sin": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:16",
+      "/tmp/prom/promql/functions.go:2169-2171"
+    ],
+    "catalog_cases": [
+      "VF_sin"
+    ],
+    "note": "Evaluator harness case VF_sin (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution: direct per-function output, not a composed expression. Evaluator-level only; no HTTP differential evidence."
+  },
+  "fn.cos": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:17",
+      "/tmp/prom/promql/functions.go:2174-2176"
+    ],
+    "catalog_cases": [
+      "VF_cos"
+    ],
+    "note": "Evaluator harness case VF_cos (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution: direct per-function output, not a composed expression. Evaluator-level only; no HTTP differential evidence."
+  },
+  "fn.tan": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:18",
+      "/tmp/prom/promql/functions.go:2179-2181",
+      "crates/parqtel-query/src/eval/tests.rs:69"
+    ],
+    "catalog_cases": [
+      "VF_tan"
+    ],
+    "note": "Evaluator harness case VF_tan (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution: direct per-function output, not a composed expression. Evaluator-level only; no HTTP differential evidence."
+  },
+  "fn.asin": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:19",
+      "crates/parqtel-query/src/eval/functions.rs:51-57",
+      "crates/parqtel-query/src/eval/tests.rs:70-73",
+      "/tmp/prom/promql/functions.go:2184-2186"
+    ],
+    "catalog_cases": [],
+    "note": "asin(9) is NaN and the series is dropped; tests.rs:70-73 pins that drop. The test comment says Prometheus drops it too. Prometheus source (simpleFloatFunc) keeps the NaN sample, so the comment is wrong."
+  },
+  "fn.acos": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:20",
+      "crates/parqtel-query/src/eval/functions.rs:51-57",
+      "crates/parqtel-query/src/eval/tests.rs:74-75",
+      "/tmp/prom/promql/functions.go:2189-2191"
+    ],
+    "catalog_cases": [],
+    "note": "acos(9) is NaN and dropped; tests.rs:74-75 pins the drop. Prometheus keeps the NaN sample. Same wrong comment as asin."
+  },
+  "fn.atan": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:21",
+      "/tmp/prom/promql/functions.go:2194-2196",
+      "crates/parqtel-query/src/eval/tests.rs:76"
+    ],
+    "catalog_cases": [
+      "VF_atan"
+    ],
+    "note": "Evaluator harness case VF_atan (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution: direct per-function output, not a composed expression. Evaluator-level only; no HTTP differential evidence."
+  },
+  "fn.sinh": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:22",
+      "/tmp/prom/promql/functions.go:2199-2201",
+      "crates/parqtel-query/src/eval/tests.rs:77"
+    ],
+    "catalog_cases": [
+      "VF_sinh"
+    ],
+    "note": "Evaluator harness case VF_sinh (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution: direct per-function output, not a composed expression. Evaluator-level only; no HTTP differential evidence."
+  },
+  "fn.cosh": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:23",
+      "/tmp/prom/promql/functions.go:2204-2206",
+      "crates/parqtel-query/src/eval/tests.rs:78"
+    ],
+    "catalog_cases": [
+      "VF_cosh"
+    ],
+    "note": "Evaluator harness case VF_cosh (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution: direct per-function output, not a composed expression. Evaluator-level only; no HTTP differential evidence."
+  },
+  "fn.tanh": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:24",
+      "/tmp/prom/promql/functions.go:2209-2211",
+      "crates/parqtel-query/src/eval/tests.rs:79"
+    ],
+    "catalog_cases": [
+      "VF_tanh"
+    ],
+    "note": "Evaluator harness case VF_tanh (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution: direct per-function output, not a composed expression. Evaluator-level only; no HTTP differential evidence."
+  },
+  "fn.asinh": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:25",
+      "/tmp/prom/promql/functions.go:2214-2216",
+      "crates/parqtel-query/src/eval/tests.rs:80"
+    ],
+    "catalog_cases": [
+      "VF_asinh"
+    ],
+    "note": "Evaluator harness case VF_asinh (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution: direct per-function output, not a composed expression. Evaluator-level only; no HTTP differential evidence."
+  },
+  "fn.acosh": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:26",
+      "crates/parqtel-query/src/eval/functions.rs:51-57",
+      "crates/parqtel-query/src/eval/tests.rs:81",
+      "/tmp/prom/promql/functions.go:2219-2221"
+    ],
+    "catalog_cases": [],
+    "note": "acosh(x<1) is NaN and dropped. Prometheus keeps the NaN sample. tests.rs:81 covers only the valid domain."
+  },
+  "fn.atanh": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:27",
+      "crates/parqtel-query/src/eval/functions.rs:51-57",
+      "crates/parqtel-query/src/eval/tests.rs:82-85",
+      "/tmp/prom/promql/functions.go:2224-2226"
+    ],
+    "catalog_cases": [],
+    "note": "atanh(9) is NaN and dropped; tests.rs:82-85 pins the drop. Prometheus keeps the NaN sample. Same wrong comment as asin."
+  },
+  "fn.deg": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:29",
+      "/tmp/prom/promql/functions.go:2236-2240",
+      "crates/parqtel-query/src/eval/tests.rs:86-87"
+    ],
+    "catalog_cases": [
+      "VF_deg"
+    ],
+    "note": "Evaluator harness case VF_deg (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution: direct per-function output, not a composed expression. Evaluator-level only; no HTTP differential evidence."
+  },
+  "fn.rad": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:30",
+      "/tmp/prom/promql/functions.go:2229-2233",
+      "crates/parqtel-query/src/eval/tests.rs:86-87"
+    ],
+    "catalog_cases": [
+      "VF_rad"
+    ],
+    "note": "Evaluator harness case VF_rad (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution: direct per-function output, not a composed expression. Evaluator-level only; no HTTP differential evidence."
+  },
+  "fn.round": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:78-86",
+      "/tmp/prom/promql/functions.go:1364-1376"
+    ],
+    "catalog_cases": [],
+    "note": "Parqtel computes (x/to).round()*to, which rounds ties away from zero. Prometheus computes floor(x*(1/to)+0.5)/(1/to), which rounds ties up. round(-2.5) gives -3 in parqtel and -2 in Prometheus. Source-derived; no catalog case."
+  },
+  "fn.clamp": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:88-93",
+      "/tmp/prom/promql/functions.go:1320-1339"
+    ],
+    "catalog_cases": [
+      "NM11"
+    ],
+    "note": "NM11 agrees for clamp(up, 0, 2). calls.rs:91 calls f64::clamp, which per Rust std panics when min > max or a bound is NaN. Prometheus returns an empty vector when max < min (functions.go:1321-1323). The panic path is a divergence; the panic is from Rust std docs, not run here."
+  },
+  "fn.clamp_min": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:94-104",
+      "/tmp/prom/promql/functions.go:1357-1360",
+      "/tmp/prom/promql/functions.go:1320-1339"
+    ],
+    "catalog_cases": [],
+    "note": "x.max(bound) in Rust ignores a NaN operand, so NaN input returns the bound. Prometheus clamp uses math.Max(min, math.Min(+Inf, NaN)), which is NaN. Source-derived; no catalog case."
+  },
+  "fn.clamp_max": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:94-104",
+      "/tmp/prom/promql/functions.go:1349-1354",
+      "/tmp/prom/promql/functions.go:1320-1339"
+    ],
+    "catalog_cases": [],
+    "note": "x.min(bound) ignores a NaN operand, so NaN input returns the bound. Prometheus returns NaN. Source-derived; no catalog case."
+  },
+  "fn.end": {
+    "status": "MISSING",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:291-293",
+      "/tmp/prom/promql/parser/functions.go:147"
+    ],
+    "catalog_cases": [],
+    "note": "Not a parqtel function. Falls to the unknown-function error at calls.rs:291-293."
+  },
+  "fn.integral": {
+    "status": "MISSING",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:291-293",
+      "/tmp/prom/promql/parser/functions.go:249",
+      "/tmp/prom/promql/functions.go:1869"
+    ],
+    "catalog_cases": [],
+    "note": "Not a parqtel function. Falls to calls.rs:291-293."
+  },
+  "fn.max_of": {
+    "status": "MISSING",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:291-293",
+      "/tmp/prom/promql/parser/functions.go:272",
+      "/tmp/prom/promql/functions.go:2144"
+    ],
+    "catalog_cases": [],
+    "note": "Not a parqtel function. Falls to calls.rs:291-293."
+  },
+  "fn.min_of": {
+    "status": "MISSING",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:291-293",
+      "/tmp/prom/promql/parser/functions.go:283",
+      "/tmp/prom/promql/functions.go:2149"
+    ],
+    "catalog_cases": [],
+    "note": "Not a parqtel function. Falls to calls.rs:291-293."
+  },
+  "fn.range": {
+    "status": "MISSING",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:291-293",
+      "crates/parqtel-query/src/eval/range_fn.rs:12-18",
+      "/tmp/prom/promql/parser/functions.go:381"
+    ],
+    "catalog_cases": [],
+    "note": "Not a parqtel function. range_fn_args (range_fn.rs:12-18) only matches Expr::Range arguments, so the name still falls to calls.rs:291-293."
+  },
+  "fn.start": {
+    "status": "MISSING",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:291-293",
+      "/tmp/prom/promql/parser/functions.go:452"
+    ],
+    "catalog_cases": [],
+    "note": "Not a parqtel function. Falls to calls.rs:291-293."
+  },
+  "fn.start_timestamp": {
+    "status": "MISSING",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:291-293",
+      "/tmp/prom/promql/functions.go:2278"
+    ],
+    "catalog_cases": [],
+    "note": "Not a parqtel function. Falls to calls.rs:291-293."
+  },
+  "fn.step": {
+    "status": "MISSING",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:291-293",
+      "/tmp/prom/promql/parser/functions.go:464-468"
+    ],
+    "catalog_cases": [],
+    "note": "Not a parqtel function. Prometheus marks step as Experimental (parser/functions.go:468). Falls to calls.rs:291-293."
+  },
+  "fn.sort_by_label": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:174-187",
+      "crates/parqtel-query/src/eval/tests.rs:244-246",
+      "/tmp/prom/promql/functions.go:1269-1293"
+    ],
+    "catalog_cases": [],
+    "note": "Parqtel sorts by plain string order of the one label in args[1] (calls.rs:177, 181). Prometheus uses natural sort (natsort.Compare), accepts several label arguments, and breaks ties by the full label set (functions.go:1270-1292). Source-derived; no catalog case."
+  },
+  "fn.sort_by_label_desc": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:174-187",
+      "crates/parqtel-query/src/eval/tests.rs:248-249",
+      "/tmp/prom/promql/functions.go:1295-1318"
+    ],
+    "catalog_cases": [],
+    "note": "Same string-order and single-label divergence as sort_by_label. Ties keep input order (stable sort_by_key with Reverse on the label). Prometheus reverses the full label-set tiebreak too (functions.go:1314)."
+  }
+}

@@ -1,0 +1,218 @@
+{
+  "fn.time": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:128-133 time() returns ctx.ts_ns/1e9",
+      "promql/functions.go:63-67 funcTime returns enh.Ts/1000"
+    ],
+    "catalog_cases": [
+      "SA5"
+    ],
+    "note": "SA5 agrees (vector(time()) inside a subquery at 30s gives 60). SA4 disagrees, but the cause is subquery step alignment (mod.rs:142, selectors.rs:124-125), not time().",
+    "excluded_cases": {
+      "SA4": "disagreement is subquery step alignment (sum_over_time over [30s:10s]), not time()/vector(); see range.json fn.sum_over_time"
+    }
+  },
+  "fn.pi": {
+    "status": "VERIFY",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:65-69 returns std::f64::consts::PI",
+      "promql/functions.go:2243-2245 funcPi returns math.Pi"
+    ],
+    "catalog_cases": [],
+    "note": "Code matches Prometheus, but no catalog case covers pi(). Not settled by the catalog."
+  },
+  "fn.scalar": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:107-121 one series returns its value, otherwise NaN",
+      "promql/functions.go:1379 funcScalar"
+    ],
+    "catalog_cases": [
+      "EV7",
+      "EV8"
+    ],
+    "note": "EV7 (absent series gives NaN) and EV8 agree."
+  },
+  "fn.vector": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:122-127 wraps eval_scalar in an empty-label series",
+      "promql/functions.go:2881-2888 funcVector"
+    ],
+    "catalog_cases": [
+      "EV14",
+      "SA5"
+    ],
+    "note": "EV14 agrees for vector(scalar(nothere)). SA5 also uses vector(time()) and agrees.",
+    "excluded_cases": {
+      "SA4": "disagreement is subquery step alignment (sum_over_time over [30s:10s]), not time()/vector(); see range.json fn.sum_over_time"
+    }
+  },
+  "fn.absent": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:297-321 eval_absent emits 1 with equality matchers when the arg is empty",
+      "calls.rs:306 duplicate equality matchers merge, later value overwrites",
+      "promql/functions.go:2075 funcAbsent, :3207 createLabelsForAbsentFunction"
+    ],
+    "catalog_cases": [
+      "EV1",
+      "EV2",
+      "EV3",
+      "EV4",
+      "EV5"
+    ],
+    "note": "EV1, EV2, EV3, EV5 agree. EV4 disagrees: absent(nothere{job=\"a\", job=\"b\"}) gives {job=\"b\"} where Prometheus gives {}, because Prometheus drops a label that has conflicting equality matchers."
+  },
+  "fn.day_of_month": {
+    "status": "VERIFY",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:136-149 no-arg uses ctx.ts_ns, vector arg maps values",
+      "crates/parqtel-query/src/eval/functions.rs:106-118 date_component",
+      "promql/functions.go:2932-2955 dateWrapper, :2967 funcDayOfMonth"
+    ],
+    "catalog_cases": [],
+    "note": "Logic matches dateWrapper, but no catalog case covers the date family. Not settled by the catalog."
+  },
+  "fn.day_of_week": {
+    "status": "VERIFY",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:112 num_days_from_sunday",
+      "promql/functions.go:2974 funcDayOfWeek"
+    ],
+    "catalog_cases": [],
+    "note": "Sunday=0 matches Go. No catalog case."
+  },
+  "fn.day_of_year": {
+    "status": "VERIFY",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:114 dt.ordinal()",
+      "promql/functions.go:2981 funcDayOfYear"
+    ],
+    "catalog_cases": [],
+    "note": "Logic matches. No catalog case."
+  },
+  "fn.days_in_month": {
+    "status": "VERIFY",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:115 days_in_month",
+      "crates/parqtel-query/src/eval/functions.rs:118-130 days_in_month helper",
+      "promql/functions.go:2960 funcDaysInMonth"
+    ],
+    "catalog_cases": [],
+    "note": "Logic matches, including leap years through the helper. No catalog case."
+  },
+  "fn.hour": {
+    "status": "VERIFY",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:111 dt.hour()",
+      "promql/functions.go:2988 funcHour"
+    ],
+    "catalog_cases": [],
+    "note": "Logic matches. No catalog case."
+  },
+  "fn.minute": {
+    "status": "VERIFY",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:110 dt.minute()",
+      "crates/parqtel-query/src/eval/calls.rs:136-149",
+      "promql/functions.go:2995 funcMinute"
+    ],
+    "catalog_cases": [],
+    "note": "Logic matches. No catalog case."
+  },
+  "fn.month": {
+    "status": "VERIFY",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:116 dt.month()",
+      "promql/functions.go:3002 funcMonth"
+    ],
+    "catalog_cases": [],
+    "note": "Logic matches. No catalog case."
+  },
+  "fn.year": {
+    "status": "VERIFY",
+    "evidence": [
+      "crates/parqtel-query/src/eval/functions.rs:117 dt.year() as fallback arm",
+      "promql/functions.go:3009 funcYear"
+    ],
+    "catalog_cases": [],
+    "note": "Logic matches. No catalog case. day_of_month_iso in calls.rs:137 is not a Prometheus function."
+  },
+  "fn.label_replace": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:330 Regex::new on the raw pattern (unanchored)",
+      "calls.rs:335 re.captures unanchored match",
+      "calls.rs:336-341 only $N is replaced, ${N} is not expanded",
+      "calls.rs:346 merge keeps empty-valued labels",
+      "promql/functions.go:2849 anchors with ^(?s:...)$, :2865 ExpandString"
+    ],
+    "catalog_cases": [
+      "LR1",
+      "LR2",
+      "LR3",
+      "LR4",
+      "LR5",
+      "LR6",
+      "LR7",
+      "LR8",
+      "NM24",
+      "NM26",
+      "DS1"
+    ],
+    "note": "Confirmed: unanchored regex (LR1-LR3 match a substring) and ${1} not expanded (LR6). Empty replacement keeps a=\"\" instead of deleting the label (LR7). LR8 (invalid regex error) agrees. Most other disagreements are __name__ dropping (calls.rs eval path; executor/series.rs:381). Also, rep.replace runs $1 before $10, so $10 would expand wrongly; no catalog case covers it."
+  },
+  "fn.label_join": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:355-378 join with separator",
+      "calls.rs:372 merge keeps empty value",
+      "promql/functions.go:2890 evalLabelJoin"
+    ],
+    "catalog_cases": [
+      "NM25",
+      "LR9",
+      "LR10",
+      "LR11",
+      "DS2"
+    ],
+    "note": "Join output matches for LR10. LR9 and NM25 differ only by __name__. LR11 (no source label) gives b=\"\" where Prometheus sets no label. DS2 also keeps an empty s label."
+  },
+  "fn.sort": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:163-172 sort_by with partial_cmp, NaN compares as Equal",
+      "crates/parqtel-query/src/eval/calls.rs:317-318 AST path strips __name__ (executor/series.rs:381)",
+      "promql/functions.go:1251 funcSort"
+    ],
+    "catalog_cases": [
+      "NM21"
+    ],
+    "note": "NM21 disagrees only because __name__ is dropped; the order is not tested. NaN compares as Equal, so NaN placement is not a stable total order. Prometheus puts NaN at the bottom. sort_desc has no catalog case."
+  },
+  "fn.sort_desc": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:163-172 shared sort branch",
+      "promql/functions.go:1260 funcSortDesc"
+    ],
+    "catalog_cases": [],
+    "note": "Shares the sort branch, so the NaN-as-Equal issue applies. No catalog case, so the name-dropping and NaN ordering are not checked against the oracle."
+  },
+  "fn.timestamp": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:150-161 returns the evaluation time for every series",
+      "calls.rs:152-159 comment confirms the eval time is used",
+      "promql/functions.go:2262-2274 funcTimestamp uses el.T"
+    ],
+    "catalog_cases": [
+      "TS1",
+      "TS2",
+      "NM12"
+    ],
+    "note": "Confirmed: returns the eval time, not the sample time. TS1 disagrees (0@20 expected, 20@20 observed). TS2 and NM12 agree only because the eval time matches the sample time there."
+  }
+}

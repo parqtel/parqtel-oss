@@ -1,0 +1,970 @@
+{
+  "source": "prometheus/prometheus@v3.16.0 (commit e2e28adeee2c5883d000fc82aca6008cfbf7e96d)",
+  "generated_by": "compat/scripts/extract_prom_inventory.py",
+  "counts": {
+    "functions": 91,
+    "experimental_functions": 18,
+    "aggregators": 14,
+    "binary_operators": 18,
+    "keywords": 13,
+    "preprocessors": 6
+  },
+  "functions": [
+    {
+      "name": "abs",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "absent",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "absent_over_time",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "acos",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "acosh",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "asin",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "asinh",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "atan",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "atanh",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "avg_over_time",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "ceil",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "changes",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "clamp",
+      "experimental": false,
+      "args": [
+        "Vector",
+        "Scalar",
+        "Scalar"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "clamp_max",
+      "experimental": false,
+      "args": [
+        "Vector",
+        "Scalar"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "clamp_min",
+      "experimental": false,
+      "args": [
+        "Vector",
+        "Scalar"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "cos",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "cosh",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "count_over_time",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "days_in_month",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "day_of_month",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "day_of_week",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "day_of_year",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "deg",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "end",
+      "experimental": true,
+      "args": [],
+      "return": "Scalar"
+    },
+    {
+      "name": "delta",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "deriv",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "exp",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "first_over_time",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "floor",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "histogram_avg",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "histogram_count",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "histogram_sum",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "histogram_stddev",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "histogram_stdvar",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "histogram_fraction",
+      "experimental": false,
+      "args": [
+        "Scalar",
+        "Scalar",
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "histogram_quantile",
+      "experimental": false,
+      "args": [
+        "Scalar",
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "histogram_quantiles",
+      "experimental": true,
+      "args": [
+        "Vector",
+        "String",
+        "Scalar",
+        "Scalar"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "double_exponential_smoothing",
+      "experimental": true,
+      "args": [
+        "Matrix",
+        "Scalar",
+        "Scalar"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "hour",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "idelta",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "increase",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "info",
+      "experimental": true,
+      "args": [
+        "Vector",
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "integral",
+      "experimental": true,
+      "args": [
+        "Matrix",
+        "Scalar"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "irate",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "label_replace",
+      "experimental": false,
+      "args": [
+        "Vector",
+        "String",
+        "String",
+        "String",
+        "String"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "label_join",
+      "experimental": false,
+      "args": [
+        "Vector",
+        "String",
+        "String",
+        "String"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "max_of",
+      "experimental": true,
+      "args": [
+        "Scalar",
+        "Scalar"
+      ],
+      "return": "Scalar"
+    },
+    {
+      "name": "last_over_time",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "min_of",
+      "experimental": true,
+      "args": [
+        "Scalar",
+        "Scalar"
+      ],
+      "return": "Scalar"
+    },
+    {
+      "name": "ln",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "log10",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "log2",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "mad_over_time",
+      "experimental": true,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "max_over_time",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "min_over_time",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "ts_of_first_over_time",
+      "experimental": true,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "ts_of_max_over_time",
+      "experimental": true,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "ts_of_min_over_time",
+      "experimental": true,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "ts_of_last_over_time",
+      "experimental": true,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "minute",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "month",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "pi",
+      "experimental": false,
+      "args": [],
+      "return": "Scalar"
+    },
+    {
+      "name": "predict_linear",
+      "experimental": false,
+      "args": [
+        "Matrix",
+        "Scalar"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "present_over_time",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "quantile_over_time",
+      "experimental": false,
+      "args": [
+        "Scalar",
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "rad",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "range",
+      "experimental": true,
+      "args": [],
+      "return": "Scalar"
+    },
+    {
+      "name": "rate",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "resets",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "round",
+      "experimental": false,
+      "args": [
+        "Vector",
+        "Scalar"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "scalar",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Scalar"
+    },
+    {
+      "name": "sgn",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "sin",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "sinh",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "sort",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "sort_desc",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "sort_by_label",
+      "experimental": true,
+      "args": [
+        "Vector",
+        "String"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "sort_by_label_desc",
+      "experimental": true,
+      "args": [
+        "Vector",
+        "String"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "sqrt",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "start",
+      "experimental": true,
+      "args": [],
+      "return": "Scalar"
+    },
+    {
+      "name": "start_timestamp",
+      "experimental": true,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "step",
+      "experimental": true,
+      "args": [],
+      "return": "Scalar"
+    },
+    {
+      "name": "stddev_over_time",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "stdvar_over_time",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "sum_over_time",
+      "experimental": false,
+      "args": [
+        "Matrix"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "tan",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "tanh",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "time",
+      "experimental": false,
+      "args": [],
+      "return": "Scalar"
+    },
+    {
+      "name": "timestamp",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "vector",
+      "experimental": false,
+      "args": [
+        "Scalar"
+      ],
+      "return": "Vector"
+    },
+    {
+      "name": "year",
+      "experimental": false,
+      "args": [
+        "Vector"
+      ],
+      "return": "Vector"
+    }
+  ],
+  "aggregators": [
+    {
+      "token": "sum",
+      "item": "SUM"
+    },
+    {
+      "token": "avg",
+      "item": "AVG"
+    },
+    {
+      "token": "count",
+      "item": "COUNT"
+    },
+    {
+      "token": "min",
+      "item": "MIN"
+    },
+    {
+      "token": "max",
+      "item": "MAX"
+    },
+    {
+      "token": "group",
+      "item": "GROUP"
+    },
+    {
+      "token": "stddev",
+      "item": "STDDEV"
+    },
+    {
+      "token": "stdvar",
+      "item": "STDVAR"
+    },
+    {
+      "token": "topk",
+      "item": "TOPK"
+    },
+    {
+      "token": "bottomk",
+      "item": "BOTTOMK"
+    },
+    {
+      "token": "count_values",
+      "item": "COUNT_VALUES"
+    },
+    {
+      "token": "quantile",
+      "item": "QUANTILE"
+    },
+    {
+      "token": "limitk",
+      "item": "LIMITK"
+    },
+    {
+      "token": "limit_ratio",
+      "item": "LIMIT_RATIO"
+    }
+  ],
+  "binary_operators": [
+    {
+      "token": "+",
+      "item": "ADD"
+    },
+    {
+      "token": "atan2",
+      "item": "ATAN2"
+    },
+    {
+      "token": "/",
+      "item": "DIV"
+    },
+    {
+      "token": "==",
+      "item": "EQLC"
+    },
+    {
+      "token": ">=",
+      "item": "GTE"
+    },
+    {
+      "token": ">",
+      "item": "GTR"
+    },
+    {
+      "token": "and",
+      "item": "LAND"
+    },
+    {
+      "token": "or",
+      "item": "LOR"
+    },
+    {
+      "token": "<",
+      "item": "LSS"
+    },
+    {
+      "token": "<=",
+      "item": "LTE"
+    },
+    {
+      "token": "unless",
+      "item": "LUNLESS"
+    },
+    {
+      "token": "%",
+      "item": "MOD"
+    },
+    {
+      "token": "*",
+      "item": "MUL"
+    },
+    {
+      "token": "!=",
+      "item": "NEQ"
+    },
+    {
+      "token": "^",
+      "item": "POW"
+    },
+    {
+      "token": "-",
+      "item": "SUB"
+    },
+    {
+      "token": ">/",
+      "item": "TRIM_LOWER"
+    },
+    {
+      "token": "</",
+      "item": "TRIM_UPPER"
+    }
+  ],
+  "keywords": [
+    {
+      "token": "offset",
+      "item": "OFFSET"
+    },
+    {
+      "token": "smoothed",
+      "item": "SMOOTHED"
+    },
+    {
+      "token": "anchored",
+      "item": "ANCHORED"
+    },
+    {
+      "token": "by",
+      "item": "BY"
+    },
+    {
+      "token": "without",
+      "item": "WITHOUT"
+    },
+    {
+      "token": "on",
+      "item": "ON"
+    },
+    {
+      "token": "ignoring",
+      "item": "IGNORING"
+    },
+    {
+      "token": "group_left",
+      "item": "GROUP_LEFT"
+    },
+    {
+      "token": "group_right",
+      "item": "GROUP_RIGHT"
+    },
+    {
+      "token": "fill",
+      "item": "FILL"
+    },
+    {
+      "token": "fill_left",
+      "item": "FILL_LEFT"
+    },
+    {
+      "token": "fill_right",
+      "item": "FILL_RIGHT"
+    },
+    {
+      "token": "bool",
+      "item": "BOOL"
+    }
+  ],
+  "preprocessors": [
+    {
+      "token": "start",
+      "item": "START"
+    },
+    {
+      "token": "end",
+      "item": "END"
+    },
+    {
+      "token": "step",
+      "item": "STEP"
+    },
+    {
+      "token": "range",
+      "item": "RANGE"
+    },
+    {
+      "token": "max_of",
+      "item": "MAX_OF"
+    },
+    {
+      "token": "min_of",
+      "item": "MIN_OF"
+    }
+  ]
+}
