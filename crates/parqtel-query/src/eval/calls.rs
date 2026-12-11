@@ -330,6 +330,7 @@ impl<'a> Evaluator<'a> {
                     .collect();
                 Ok(InstantVector { series: out })
             }
+            "histogram_quantiles" => self.eval_histogram_quantiles(call, ctx),
             "histogram_quantile" => {
                 // Dual-mode: over le-bucket series (classic) OR over native
                 // OTLP histogram selectors (explicit bounds).
@@ -618,30 +619,78 @@ impl<'a> Evaluator<'a> {
     fn eval_histogram_quantile(&self, call: &CallExpr, ctx: EvalContext) -> Result<InstantVector> {
         let q = self.eval_scalar(&call.args[0], ctx)?;
         let v = self.eval(&call.args[1], ctx)?;
-        // Group series by all labels except le; collect (le, value).
-        let mut hists: BTreeMap<LabelSet, Vec<(f64, f64)>> = BTreeMap::new();
-        for (labels, val) in v.series {
-            let le = labels
-                .get("le")
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(f64::INFINITY);
-            // Drop the `le` bucket label in one pass; the previous
-            // merge-per-label loop was O(L² log L) per series per step.
-            let rest = labels.filtered(|k, _| k != "le");
-            hists.entry(rest).or_default().push((le, val));
-        }
-        let mut out = Vec::new();
-        for (labels, mut buckets) in hists {
-            buckets.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            if let Some(qv) = quantile_from_buckets(q, &buckets) {
-                // Prometheus clears the metric name for histogram_quantile
-                // results, which `filtered` does in one pass.
-                let clean = labels.filtered(|k, _| k != "__name__");
-                out.push((crate::ast::shared_labels(clean), qv));
+        Ok(classic_quantile(v, q, None))
+    }
+
+    /// `histogram_quantiles(v, label, φ…)` (functions.go:2600-2674): the classic-bucket quantile for
+    /// each φ, one output series per (group, φ), with `label` set to the formatted φ.
+    fn eval_histogram_quantiles(&self, call: &CallExpr, ctx: EvalContext) -> Result<InstantVector> {
+        let label = match &call.args[1] {
+            Expr::Str(s) => s.clone(),
+            _ => {
+                return Err(Error::Validation(
+                    "histogram_quantiles label must be a string".into(),
+                ))
             }
+        };
+        let v = self.eval(&call.args[0], ctx)?;
+        let mut out = Vec::new();
+        for phi in &call.args[2..] {
+            let q = self.eval_scalar(phi, ctx)?;
+            out.extend(classic_quantile(v.clone(), q, Some((&label, q))).series);
         }
         Ok(InstantVector { series: out })
     }
+}
+
+/// Classic `le`-bucket quantile per label group (grouped by all labels except `le`). With `extra`,
+/// each output also gets `label=<formatted φ>` (Prometheus FormatOpenMetricsFloat).
+fn classic_quantile(v: InstantVector, q: f64, extra: Option<(&str, f64)>) -> InstantVector {
+    // Group series by all labels except le; collect (le, value).
+    let mut hists: BTreeMap<LabelSet, Vec<(f64, f64)>> = BTreeMap::new();
+    for (labels, val) in v.series {
+        let le = labels
+            .get("le")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(f64::INFINITY);
+        // Drop the `le` bucket label in one pass; the previous
+        // merge-per-label loop was O(L² log L) per series per step.
+        let rest = labels.filtered(|k, _| k != "le");
+        hists.entry(rest).or_default().push((le, val));
+    }
+    let mut out = Vec::new();
+    for (labels, mut buckets) in hists {
+        buckets.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        if let Some(qv) = quantile_from_buckets(q, &buckets) {
+            // Prometheus clears the metric name for histogram_quantile results, which
+            // `filtered` does in one pass.
+            let mut clean = labels.filtered(|k, _| k != "__name__");
+            if let Some((name, phi)) = extra {
+                clean = clean.with(name, &format_openmetrics_float(phi));
+            }
+            out.push((crate::ast::shared_labels(clean), qv));
+        }
+    }
+    InstantVector { series: out }
+}
+
+/// Prometheus `labels.FormatOpenMetricsFloat` (model/labels/float.go:35): NaN, +Inf and -Inf by name,
+/// the shortest float form otherwise, and `.0` appended when there is neither a `.` nor an `e`.
+pub(super) fn format_openmetrics_float(f: f64) -> String {
+    if f.is_nan() {
+        return "NaN".into();
+    }
+    if f == f64::INFINITY {
+        return "+Inf".into();
+    }
+    if f == f64::NEG_INFINITY {
+        return "-Inf".into();
+    }
+    let mut s = format!("{f}");
+    if !s.contains('.') && !s.contains('e') {
+        s.push_str(".0");
+    }
+    s
 }
 
 /// A destination label name must be non-empty. Rust strings are always valid UTF-8, so

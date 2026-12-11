@@ -1796,10 +1796,7 @@ fn stale_marker_is_excluded_from_range_windows() {
 /// Registry entries that have no evaluator arm yet, each with its Prometheus function-table citation
 /// in functions.go. The dispatch test fails if a listed name gains an arm, so the list shrinks as
 /// arms land and never needs a count here.
-const KNOWN_MISSING: &[&str] = &[
-    // Prometheus function-table entry (functions.go:3050), experimental multi-phi form.
-    "histogram_quantiles",
-];
+const KNOWN_MISSING: &[&str] = &[];
 
 /// Builds a valid call for one registry entry from its own argument spec, so no name is hand-written.
 fn call_from_spec(f: &crate::lang::spec::FunctionSpec) -> String {
@@ -2049,4 +2046,75 @@ fn max_of_min_of_return_the_extreme_and_propagate_nan() {
         at("min_of(0/0, 2)").is_nan(),
         "NaN operand gives NaN, as Go's math.Min"
     );
+}
+
+/// `histogram_quantiles(v, label, φ…)` yields one series per (group, φ). Each carries the formatted
+/// φ under `label` (labels.FormatOpenMetricsFloat: "0.9", "1.0", "0.0"), and `__name__` is dropped.
+#[test]
+fn histogram_quantiles_adds_one_series_per_phi_with_formatted_label() {
+    let mut data = SeriesData::new();
+    for (le, count) in [
+        (0.1, 10.0),
+        (1.0, 50.0),
+        (10.0, 90.0),
+        (f64::INFINITY, 100.0),
+    ] {
+        let l = LabelSet::try_from_iter(vec![
+            ("le".to_string(), le.to_string()),
+            ("route".to_string(), "r".to_string()),
+        ])
+        .unwrap();
+        data.entry("latency_bucket".into()).or_default().push((
+            crate::ast::shared_labels(l),
+            vec![(0, count), (100_000_000_000, count)],
+        ));
+    }
+    let ctx = EvalContext {
+        ts_ns: 100_000_000_000,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let ev = Evaluator::new(&data);
+    let run = |q: &str| {
+        let e = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::ParQl).unwrap();
+        ev.eval(&e, ctx).unwrap()
+    };
+    // φ = 1 is where the `.0` rule matters: FormatOpenMetricsFloat gives "1.0", not "1".
+    let at_one = run(r#"histogram_quantiles(sum by (le, route) (latency_bucket), "quantile", 1)"#);
+    assert_eq!(at_one.series[0].0.get("quantile"), Some("1.0"));
+    let one = run(r#"histogram_quantiles(sum by (le, route) (latency_bucket), "quantile", 0.9)"#);
+    assert_eq!(one.series.len(), 1);
+    let labels = &one.series[0].0;
+    assert_eq!(labels.get("quantile"), Some("0.9"));
+    assert_eq!(labels.get("route"), Some("r"));
+    assert!(
+        labels.get("__name__").is_none(),
+        "histogram_quantiles drops __name__"
+    );
+
+    let two =
+        run(r#"histogram_quantiles(sum by (le, route) (latency_bucket), "quantile", 0.5, 0.9)"#);
+    assert_eq!(two.series.len(), 2, "two phi values, two series");
+    let phis: Vec<&str> = two
+        .series
+        .iter()
+        .map(|(l, _)| l.get("quantile").unwrap())
+        .collect();
+    assert!(phis.contains(&"0.5") && phis.contains(&"0.9"), "{phis:?}");
+}
+
+/// FormatOpenMetricsFloat (model/labels/float.go:35): `.0` is appended when there is no `.` or `e`,
+/// and the specials use their names.
+#[test]
+fn format_openmetrics_float_matches_prometheus() {
+    assert_eq!(super::calls::format_openmetrics_float(1.0), "1.0");
+    assert_eq!(super::calls::format_openmetrics_float(0.0), "0.0");
+    assert_eq!(super::calls::format_openmetrics_float(0.9), "0.9");
+    assert_eq!(super::calls::format_openmetrics_float(-1.0), "-1.0");
+    assert_eq!(
+        super::calls::format_openmetrics_float(f64::INFINITY),
+        "+Inf"
+    );
+    assert_eq!(super::calls::format_openmetrics_float(f64::NAN), "NaN");
 }
