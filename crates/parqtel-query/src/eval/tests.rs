@@ -156,6 +156,20 @@ fn fn_atan2() {
 }
 
 #[test]
+fn atan2_infix_operator_orders_operands() {
+    let t = 95_000_000_000;
+    // `y atan2 x` is atan2(y, x): the left operand is y.
+    assert!((scalar("requests atan2 1", t) - 9.0f64.atan2(1.0)).abs() < 1e-9);
+    assert!((scalar("1 atan2 requests", t) - 1.0f64.atan2(9.0)).abs() < 1e-9);
+    // Vector-vector: both series match themselves, so atan2(9, 9) for each.
+    let v = eval_query("requests atan2 requests", t);
+    assert_eq!(v.series.len(), 2);
+    for (_, val) in &v.series {
+        assert!((val - 9.0f64.atan2(9.0)).abs() < 1e-9);
+    }
+}
+
+#[test]
 fn clamp_reversed_bounds_is_empty() {
     let t = 95_000_000_000;
     assert!(eval_query("clamp(requests, 5, 2)", t).series.is_empty());

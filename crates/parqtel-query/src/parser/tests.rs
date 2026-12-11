@@ -544,7 +544,7 @@ fn parql_default_verdicts_match_pre_registry_baseline() {
         ("sum(x by (job))", false),
         ("label_del(x, \"instance\")", true),
         ("atan2(y, x)", true),
-        ("y atan2 x", false),
+        ("y atan2 x", true),
         ("rate(x[300])", false),
         ("1e3 + 0x1F", false),
         ("up # trailing comment", false),
@@ -594,7 +594,7 @@ fn parql_default_verdicts_match_pre_registry_baseline() {
         ("x[5m:1m]", true),
         ("max_over_time(rate(x[5m])[30m:1m])", true),
         ("atan2(y, x)", true),
-        ("y atan2 x", false),
+        ("y atan2 x", true),
         ("absent_over_time(nonexistent{env=\"prod\"}[5m])", true),
         ("vector(1)", true),
         ("scalar(sum(x))", true),
@@ -958,4 +958,26 @@ fn string_escapes_decode_like_prometheus() {
     );
     // \xff decodes to an invalid UTF-8 byte; the token cannot hold it.
     assert!(sel(r#"x{a="\xff"}"#).is_err());
+    // A backtick raw string keeps its backslashes verbatim: the usual way to write a regex.
+    let r = sel("x{a=~`\\d+`}").expect("raw string");
+    assert_eq!(
+        r.matchers.iter().find(|m| m.name == "a").unwrap().value,
+        r"\d+"
+    );
+}
+
+#[test]
+fn atan2_infix_operator_parses_in_both_modes() {
+    for lang in [QueryLanguage::PromQl, QueryLanguage::ParQl] {
+        match parse_expr_in("x atan2 y", lang).unwrap() {
+            Expr::Binary(b) => assert_eq!(b.op, BinaryOp::Atan2),
+            other => panic!("not a binary atan2: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn atan2_function_call_is_still_a_parql_function() {
+    assert!(parse_expr_in("atan2(x, 1)", QueryLanguage::ParQl).is_ok());
+    assert!(parse_expr_in("atan2(x, 1)", QueryLanguage::PromQl).is_err());
 }

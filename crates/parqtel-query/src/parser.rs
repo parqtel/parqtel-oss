@@ -207,6 +207,7 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'"' | b'\'' => self.lex_string(c),
+            b'`' => self.lex_raw_string(),
             b'@' => {
                 self.pos += 1;
                 Ok(Tok::At)
@@ -221,6 +222,24 @@ impl<'a> Lexer<'a> {
                 c as char
             ))),
         }
+    }
+
+    /// Lexes a backtick raw string (Prometheus `lexRawString`): the bytes up to the closing
+    /// backtick, with no escape processing. A raw string cannot contain a backtick.
+    fn lex_raw_string(&mut self) -> Result<Tok> {
+        self.pos += 1; // opening backtick
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if c == b'`' {
+                let s = std::str::from_utf8(&self.src[start..self.pos])
+                    .map_err(|_| Error::Validation("invalid UTF-8 in raw string".into()))?
+                    .to_string();
+                self.pos += 1;
+                return Ok(Tok::Str(s));
+            }
+            self.pos += 1;
+        }
+        Err(Error::Validation("unterminated raw string".into()))
     }
 
     /// Lexes a `"` or `'` string and decodes its escapes as Prometheus does (Go
@@ -500,6 +519,8 @@ impl<'a> Parser<'a> {
     fn op_precedence(t: &Tok) -> Option<(u8, BinaryOp)> {
         let (prec, op) = match t {
             Tok::Or => (1u8, BinaryOp::Or),
+            // `atan2` is an infix operator at MUL precedence (generated_parser.y:209).
+            Tok::Ident(k) if k == "atan2" => (5, BinaryOp::Atan2),
             Tok::And => (2, BinaryOp::And),
             Tok::Unless => (2, BinaryOp::Unless),
             Tok::EqStrict => (3, BinaryOp::Eq),

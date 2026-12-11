@@ -118,6 +118,8 @@ pub enum BinaryOp {
     Mul,
     Div,
     Mod,
+    /// `atan2` as an infix operator: `y atan2 x` is `atan2(y, x)`.
+    Atan2,
     Pow,
     Eq,
     Ne,

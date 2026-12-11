@@ -91,6 +91,7 @@ fn apply_binary_op(op: BinaryOp, a: f64, b: f64, return_bool: bool) -> Result<f6
         BinaryOp::Mul => a * b,
         BinaryOp::Div => a / b,
         BinaryOp::Mod => a % b,
+        BinaryOp::Atan2 => a.atan2(b),
         BinaryOp::Pow => a.powf(b),
         BinaryOp::Eq => bool_f(a == b, return_bool, a),
         BinaryOp::Ne => bool_f(a != b, return_bool, a),
