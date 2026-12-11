@@ -5,6 +5,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use parqtel_core::config::{QueryConfig, QueryLanguageSetting};
 use parqtel_query::lang::QueryLanguage;
 use serde::Serialize;
 use serde_json::json;
@@ -150,6 +151,90 @@ fn parse_duration(s: &str) -> Result<i64, ()> {
     Ok((val * multiplier as f64) as i64)
 }
 
+/// Request and response header naming the query language (`promql` or `parql`).
+const QUERY_LANGUAGE_HEADER: &str = "x-parqtel-query-language";
+
+fn language_name(lang: QueryLanguage) -> &'static str {
+    match lang {
+        QueryLanguage::PromQl => "promql",
+        QueryLanguage::ParQl => "parql",
+    }
+}
+
+/// Server default language from `[query] language`.
+pub(super) fn default_query_language(query: &QueryConfig) -> QueryLanguage {
+    match query.language {
+        QueryLanguageSetting::Parql => QueryLanguage::ParQl,
+        QueryLanguageSetting::Promql => QueryLanguage::PromQl,
+    }
+}
+
+/// Effective language. With overrides disabled, the server default applies and request
+/// params, headers and route pins are ignored. With overrides enabled, the `lang` param
+/// or header picks the language, falling back to the route pin, then the server default.
+/// A param and header that name different languages are rejected.
+pub(super) fn resolve_query_language(
+    query: &QueryConfig,
+    pinned: Option<QueryLanguage>,
+    param: Option<&str>,
+    headers: &HeaderMap,
+) -> parqtel_core::Result<QueryLanguage> {
+    if !query.allow_language_override {
+        return Ok(default_query_language(query));
+    }
+    let parse = |raw: &str| match raw {
+        "promql" => Ok(QueryLanguage::PromQl),
+        "parql" => Ok(QueryLanguage::ParQl),
+        other => Err(parqtel_core::Error::Validation(format!(
+            "unknown query language {other:?}; use promql or parql"
+        ))),
+    };
+    let header = headers
+        .get(QUERY_LANGUAGE_HEADER)
+        .map(|v| {
+            v.to_str()
+                .map_err(|_| {
+                    parqtel_core::Error::Validation("query language header must be ASCII".into())
+                })
+                .and_then(parse)
+        })
+        .transpose()?;
+    let param = param.map(parse).transpose()?;
+    if let (Some(p), Some(h)) = (param, header) {
+        if p != h {
+            return Err(parqtel_core::Error::Validation(format!(
+                "conflicting query languages {} and {}; send one",
+                language_name(p),
+                language_name(h)
+            )));
+        }
+    }
+    Ok(param
+        .or(header)
+        .or(pinned)
+        .unwrap_or_else(|| default_query_language(query)))
+}
+
+/// Language reported on an error response, when the request's own selection failed.
+pub(super) fn fallback_query_language(
+    query: &QueryConfig,
+    pinned: Option<QueryLanguage>,
+) -> QueryLanguage {
+    match (query.allow_language_override, pinned) {
+        (true, Some(lang)) => lang,
+        _ => default_query_language(query),
+    }
+}
+
+/// Reports the effective language on a response, success or error.
+pub(super) fn with_query_language(mut response: Response, lang: QueryLanguage) -> Response {
+    response.headers_mut().insert(
+        QUERY_LANGUAGE_HEADER,
+        HeaderValue::from_static(language_name(lang)),
+    );
+    response
+}
+
 #[cfg(test)]
 mod step_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -193,61 +278,4 @@ mod step_tests {
         assert_eq!(parse_step_duration(" 60s ").unwrap(), 60_000_000_000);
         assert_eq!(parse_step_duration(" 60 ").unwrap(), 60_000_000_000);
     }
-}
-
-/// Request and response header naming the query language (`promql` or `parql`).
-const QUERY_LANGUAGE_HEADER: &str = "x-parqtel-query-language";
-
-fn language_name(lang: QueryLanguage) -> &'static str {
-    match lang {
-        QueryLanguage::PromQl => "promql",
-        QueryLanguage::ParQl => "parql",
-    }
-}
-
-/// Effective language: route pin, then `lang` parameter, then header; every source that is
-/// present must agree. Without any of them the language is ParQL.
-pub(super) fn resolve_query_language(
-    pinned: Option<QueryLanguage>,
-    param: Option<&str>,
-    headers: &HeaderMap,
-) -> parqtel_core::Result<QueryLanguage> {
-    let header = headers
-        .get(QUERY_LANGUAGE_HEADER)
-        .map(|v| {
-            v.to_str().map_err(|_| {
-                parqtel_core::Error::Validation("query language header must be ASCII".into())
-            })
-        })
-        .transpose()?;
-    let mut chosen = pinned;
-    for raw in [param, header].into_iter().flatten() {
-        let lang = match raw {
-            "promql" => QueryLanguage::PromQl,
-            "parql" => QueryLanguage::ParQl,
-            other => {
-                return Err(parqtel_core::Error::Validation(format!(
-                    "unknown query language {other:?}; use promql or parql"
-                )))
-            }
-        };
-        if let Some(prev) = chosen.filter(|prev| *prev != lang) {
-            return Err(parqtel_core::Error::Validation(format!(
-                "conflicting query languages {} and {}; send one",
-                language_name(prev),
-                language_name(lang)
-            )));
-        }
-        chosen = Some(lang);
-    }
-    Ok(chosen.unwrap_or_default())
-}
-
-/// Reports the effective language on a response, success or error.
-pub(super) fn with_query_language(mut response: Response, lang: QueryLanguage) -> Response {
-    response.headers_mut().insert(
-        QUERY_LANGUAGE_HEADER,
-        HeaderValue::from_static(language_name(lang)),
-    );
-    response
 }

@@ -37,6 +37,13 @@ pub struct QueryConfig {
     /// Prometheus semantics default: 5 minutes.
     #[serde(default = "default_lookback_delta_ns")]
     pub lookback_delta_ns: i64,
+    /// Server default language for metric queries when a request names none.
+    #[serde(default)]
+    pub language: QueryLanguageSetting,
+    /// When false, request params, headers and route prefixes are ignored for
+    /// language selection and `language` always applies.
+    #[serde(default = "default_allow_language_override")]
+    pub allow_language_override: bool,
     /// Maximum number of blocks one query scans. Blocks past this limit are
     /// dropped from the result and reported as a truncation warning.
     #[serde(
@@ -211,6 +218,8 @@ impl Default for QueryConfig {
             max_pipeline_rows: default_max_pipeline_rows(),
             timeout_secs: 30,
             lookback_delta_ns: default_lookback_delta_ns(),
+            language: QueryLanguageSetting::default(),
+            allow_language_override: default_allow_language_override(),
             writer_endpoints: Vec::new(),
             internal_auth_token: None,
             writer_fanout_timeout_ms: default_writer_fanout_timeout_ms(),
@@ -219,6 +228,20 @@ impl Default for QueryConfig {
             compaction_scan_slots: default_compaction_scan_slots(),
         }
     }
+}
+
+fn default_allow_language_override() -> bool {
+    true
+}
+
+/// Metric query language the server uses by default. `parql` is the superset and
+/// the default; `promql` is strict Prometheus syntax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QueryLanguageSetting {
+    #[default]
+    Parql,
+    Promql,
 }
 
 #[cfg(test)]
@@ -264,6 +287,31 @@ mod tests {
         assert_eq!(parsed.max_scan_blocks, 1024);
         assert_eq!(parsed.compaction_scan_slots, 2);
         assert_eq!(parsed.max_concurrent_scans, expected);
+    }
+
+    #[test]
+    fn language_defaults_and_rejects_unknown_values() {
+        let defaults = QueryConfig::default();
+        assert_eq!(defaults.language, QueryLanguageSetting::Parql);
+        assert!(defaults.allow_language_override);
+
+        let parsed: QueryConfig = serde_json::from_str(
+            r#"{"max_series":1000,"max_samples_per_series":10000,"timeout_secs":30}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.language, QueryLanguageSetting::Parql);
+        assert!(parsed.allow_language_override);
+
+        let parsed: QueryConfig = serde_json::from_str(
+            r#"{"max_series":1000,"max_samples_per_series":10000,"timeout_secs":30,"language":"promql","allow_language_override":false}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.language, QueryLanguageSetting::Promql);
+        assert!(!parsed.allow_language_override);
+        assert!(serde_json::from_str::<QueryConfig>(
+            r#"{"max_series":1000,"max_samples_per_series":10000,"timeout_secs":30,"language":"sql"}"#
+        )
+        .is_err());
     }
 
     #[test]

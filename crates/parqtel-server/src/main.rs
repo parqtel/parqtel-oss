@@ -71,6 +71,9 @@ async fn main() -> anyhow::Result<()> {
         figment = figment.merge(Serialized::default("storage.data_dir", data_dir.clone()));
         figment = figment.merge(Serialized::default("logs.data_dir", data_dir.join("logs")));
     }
+    if let Some(language) = cli.query_language {
+        figment = figment.merge(Serialized::default("query.language", language));
+    }
     if let Some(level) = cli.log_level {
         figment = figment.merge(Serialized::default("telemetry.log_level", level));
     }

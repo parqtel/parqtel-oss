@@ -25,6 +25,15 @@ async fn setup_test_app() -> axum::Router {
     build_router(setup_test_state().await)
 }
 
+/// The test router with `[query]` language settings applied before the state is built.
+async fn setup_test_app_with_query(
+    configure: impl FnOnce(&mut parqtel_core::config::QueryConfig),
+) -> axum::Router {
+    let mut config = temp_config();
+    configure(&mut config.query);
+    build_router(setup_test_state_from(config).await)
+}
+
 #[cfg(test)]
 #[tokio::test(flavor = "current_thread")]
 async fn reader_router_omits_ingest_while_writer_serves_it() {
@@ -104,6 +113,25 @@ fn figment_env_selects_node_role() {
     let config: Config = figment.extract().unwrap();
     std::env::remove_var("PARQTEL__SERVER__ROLE");
     assert_eq!(config.server.role, parqtel_core::config::NodeRole::Reader);
+}
+
+#[test]
+fn figment_env_selects_query_language_and_override_policy() {
+    use figment::{
+        providers::{Env, Serialized},
+        Figment,
+    };
+    use parqtel_core::config::QueryLanguageSetting;
+
+    std::env::set_var("PARQTEL__QUERY__LANGUAGE", "promql");
+    std::env::set_var("PARQTEL__QUERY__ALLOW_LANGUAGE_OVERRIDE", "false");
+    let figment = Figment::from(Serialized::defaults(Config::default()))
+        .merge(Env::prefixed("PARQTEL__").split("__"));
+    let config: Config = figment.extract().unwrap();
+    std::env::remove_var("PARQTEL__QUERY__LANGUAGE");
+    std::env::remove_var("PARQTEL__QUERY__ALLOW_LANGUAGE_OVERRIDE");
+    assert_eq!(config.query.language, QueryLanguageSetting::Promql);
+    assert!(!config.query.allow_language_override);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1146,16 +1174,32 @@ async fn test_query_language_selection_and_strict_rejection() {
     let ld = urlencoding::encode(r#"label_del(up, "a", "b")"#).into_owned();
 
     // Default is ParQL; param, header and alias each select PromQL or ParQL.
-    let ok: [(String, Option<&str>, &str); 6] = [
+    let ok: [(String, Option<&str>, &str); 9] = [
         ("/api/v1/query?query=up".into(), None, "parql"),
         ("/api/v1/query?query=up&lang=promql".into(), None, "promql"),
         ("/api/v1/query?query=up".into(), Some("promql"), "promql"),
         ("/promql/api/v1/query?query=up".into(), None, "promql"),
         ("/parql/api/v1/query?query=up".into(), None, "parql"),
+        // A request param or header overrides the route pin.
+        (
+            "/promql/api/v1/query?query=up&lang=parql".into(),
+            None,
+            "parql",
+        ),
+        (
+            "/parql/api/v1/query?query=up".into(),
+            Some("promql"),
+            "promql",
+        ),
         (
             format!("/promql/api/v1/query_range?query=up&{range}"),
             None,
             "promql",
+        ),
+        (
+            "/parql/api/v1/query?query=up&lang=parql".into(),
+            Some("parql"),
+            "parql",
         ),
     ];
     for (uri, header, want) in ok {
@@ -1164,24 +1208,19 @@ async fn test_query_language_selection_and_strict_rejection() {
         assert_eq!(lang.as_deref(), Some(want), "{uri}");
     }
 
-    // Conflicts and unknown names are bad_data. Error responses report the route's language
-    // (the pin, or ParQL), because the request selected none.
-    let bad: [(String, Option<&str>, &str); 4] = [
-        (
-            "/promql/api/v1/query?query=up&lang=parql".into(),
-            None,
-            "promql",
-        ),
-        (
-            format!("/parql/api/v1/query_range?lang=promql&query=up&{range}"),
-            None,
-            "parql",
-        ),
+    // Param and header that disagree, or an unknown name, are bad_data. The error reports the
+    // route's language, or ParQL.
+    let bad: [(String, Option<&str>, &str); 3] = [
         ("/api/v1/query?query=up&lang=sql".into(), None, "parql"),
         (
             "/api/v1/query?query=up&lang=promql".into(),
             Some("parql"),
             "parql",
+        ),
+        (
+            "/promql/api/v1/query?query=up&lang=parql".into(),
+            Some("promql"),
+            "promql",
         ),
     ];
     for (uri, header, want) in bad {
@@ -1213,6 +1252,68 @@ async fn test_query_language_selection_and_strict_rejection() {
     }
     // The same expression is accepted by the default ParQL route.
     let (status, lang, body) = query_lang(&app, &format!("/api/v1/query?query={ld}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(lang.as_deref(), Some("parql"));
+}
+
+#[tokio::test]
+async fn test_query_language_configured_default_and_overrides() {
+    use parqtel_core::config::QueryLanguageSetting;
+
+    let app = setup_test_app_with_query(|q| q.language = QueryLanguageSetting::Promql).await;
+    let range = "start=0&end=100&step=10s";
+    for (uri, header, want) in [
+        ("/api/v1/query?query=up", None, "promql"),
+        ("/api/v1/query?query=up&lang=parql", None, "parql"),
+        ("/parql/api/v1/query?query=up", None, "parql"),
+        ("/promql/api/v1/query?query=up", Some("parql"), "parql"),
+        (
+            "/api/v1/query_range?query=up&start=0&end=100&step=10s",
+            None,
+            "promql",
+        ),
+    ] {
+        let (status, lang, body) = query_lang(&app, uri, header).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(lang.as_deref(), Some(want), "{uri}");
+    }
+    let (status, lang, body) = query_lang(
+        &app,
+        &format!("/promql/api/v1/query_range?query=up&lang=parql&{range}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(lang.as_deref(), Some("parql"));
+
+    let fixed = setup_test_app_with_query(|q| {
+        q.language = QueryLanguageSetting::Promql;
+        q.allow_language_override = false;
+    })
+    .await;
+    for (uri, header) in [
+        ("/api/v1/query?query=up&lang=parql", None),
+        ("/api/v1/query?query=up", Some("parql")),
+        ("/parql/api/v1/query?query=up", None),
+        ("/promql/api/v1/query?query=up&lang=parql", None),
+        ("/api/v1/query?query=up&lang=sql", None),
+        (
+            "/parql/api/v1/query_range?query=up&start=0&end=100&step=10s",
+            None,
+        ),
+    ] {
+        let (status, lang, body) = query_lang(&fixed, uri, header).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(lang.as_deref(), Some("promql"), "{uri}");
+    }
+
+    let fixed_parql = setup_test_app_with_query(|q| q.allow_language_override = false).await;
+    let (status, lang, body) = query_lang(
+        &fixed_parql,
+        "/promql/api/v1/query?query=up&lang=promql",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(lang.as_deref(), Some("parql"));
 }

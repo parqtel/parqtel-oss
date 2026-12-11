@@ -1,9 +1,9 @@
 //! Prometheus-compatible instant and range query endpoints.
 
 use super::common::{
-    effective_step, map_error, parse_step_duration, resolve_query_language, truncation_warnings,
-    with_query_language, with_truncation_header, PrometheusData, PrometheusResponse,
-    PrometheusResult,
+    effective_step, fallback_query_language, map_error, parse_step_duration,
+    resolve_query_language, truncation_warnings, with_query_language, with_truncation_header,
+    PrometheusData, PrometheusResponse, PrometheusResult,
 };
 use crate::state::AppState;
 use axum::{
@@ -26,7 +26,7 @@ pub struct InstantQuery {
     /// Per-request override for the instant-selector lookback, e.g. `1h`.
     /// Bounded to 30 days; absent uses `query.lookback_delta_ns`.
     pub lookback_delta: Option<String>,
-    /// `promql` or `parql`. Absent uses the route pin, then the header, then ParQL.
+    /// `promql` or `parql`. Absent uses the header, route prefix, then server default.
     pub lang: Option<String>,
 }
 
@@ -36,7 +36,7 @@ pub struct RangeQuery {
     pub start: f64,
     pub end: f64,
     pub step: String,
-    /// `promql` or `parql`. Absent uses the route pin, then the header, then ParQL.
+    /// `promql` or `parql`. Absent uses the header, route prefix, then server default.
     pub lang: Option<String>,
 }
 
@@ -117,7 +117,7 @@ fn render_range_result(
     with_truncation_header(response, truncated)
 }
 
-/// Handler for GET /api/v1/query (instant). ParQL unless `lang` or the header says otherwise.
+/// Handler for GET /api/v1/query (instant).
 pub async fn query_instant(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -126,7 +126,7 @@ pub async fn query_instant(
     instant_in(state, None, &headers, params).await
 }
 
-/// Handler for GET /promql/api/v1/query. Rejects `lang` or header values naming ParQL.
+/// Handler for GET /promql/api/v1/query. Request language overrides the route.
 pub async fn query_instant_promql(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -135,7 +135,7 @@ pub async fn query_instant_promql(
     instant_in(state, Some(QueryLanguage::PromQl), &headers, params).await
 }
 
-/// Handler for GET /parql/api/v1/query. Rejects `lang` or header values naming PromQL.
+/// Handler for GET /parql/api/v1/query. Request language overrides the route.
 pub async fn query_instant_parql(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -151,9 +151,12 @@ async fn instant_in(
     params: Result<Query<InstantQuery>, QueryRejection>,
 ) -> Response {
     let lang_param = params.as_ref().ok().and_then(|Query(p)| p.lang.as_deref());
-    let lang = match resolve_query_language(pinned, lang_param, headers) {
+    let query_config = &state.inner.config.query;
+    let lang = match resolve_query_language(query_config, pinned, lang_param, headers) {
         Ok(lang) => lang,
-        Err(e) => return with_query_language(map_error(e), pinned.unwrap_or_default()),
+        Err(e) => {
+            return with_query_language(map_error(e), fallback_query_language(query_config, pinned))
+        }
     };
     let Query(params) = match params {
         Ok(q) => q,
@@ -330,7 +333,7 @@ async fn instant_query(state: AppState, lang: QueryLanguage, params: InstantQuer
     }
 }
 
-/// Handler for GET /api/v1/query_range. ParQL unless `lang` or the header says otherwise.
+/// Handler for GET /api/v1/query_range.
 pub async fn query_range(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -339,7 +342,7 @@ pub async fn query_range(
     range_in(state, None, &headers, params).await
 }
 
-/// Handler for GET /promql/api/v1/query_range. Rejects `lang` or header values naming ParQL.
+/// Handler for GET /promql/api/v1/query_range. Request language overrides the route.
 pub async fn query_range_promql(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -348,7 +351,7 @@ pub async fn query_range_promql(
     range_in(state, Some(QueryLanguage::PromQl), &headers, params).await
 }
 
-/// Handler for GET /parql/api/v1/query_range. Rejects `lang` or header values naming PromQL.
+/// Handler for GET /parql/api/v1/query_range. Request language overrides the route.
 pub async fn query_range_parql(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -364,9 +367,12 @@ async fn range_in(
     params: Result<Query<RangeQuery>, QueryRejection>,
 ) -> Response {
     let lang_param = params.as_ref().ok().and_then(|Query(p)| p.lang.as_deref());
-    let lang = match resolve_query_language(pinned, lang_param, headers) {
+    let query_config = &state.inner.config.query;
+    let lang = match resolve_query_language(query_config, pinned, lang_param, headers) {
         Ok(lang) => lang,
-        Err(e) => return with_query_language(map_error(e), pinned.unwrap_or_default()),
+        Err(e) => {
+            return with_query_language(map_error(e), fallback_query_language(query_config, pinned))
+        }
     };
     let Query(params) = match params {
         Ok(q) => q,

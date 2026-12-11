@@ -26,6 +26,10 @@ pub(crate) struct Cli {
     #[arg(long, global = true, env = "PARQTEL_ROLE", value_parser = ["all", "writer", "reader", "compactor"])]
     pub(crate) role: Option<String>,
 
+    /// Default metric query language: parql | promql (overrides [query] language)
+    #[arg(long, global = true, value_parser = ["parql", "promql"])]
+    pub(crate) query_language: Option<String>,
+
     /// Cross-node identity for the shared block catalog (default: HOSTNAME)
     #[arg(long, global = true, env = "PARQTEL_NODE_ID")]
     pub(crate) node_id: Option<String>,
@@ -87,5 +91,13 @@ mod tests {
         assert_eq!(cli.role.as_deref(), Some("writer"));
         assert_eq!(cli.node_id.as_deref(), Some("writer-1"));
         assert!(matches!(cli.command, Some(Commands::Serve)));
+    }
+
+    #[test]
+    fn query_language_flag_is_global_and_validated() {
+        let cli = Cli::try_parse_from(["parqtel", "serve", "--query-language", "promql"])
+            .expect("query language parses after serve");
+        assert_eq!(cli.query_language.as_deref(), Some("promql"));
+        assert!(Cli::try_parse_from(["parqtel", "--query-language", "sql", "serve"]).is_err());
     }
 }

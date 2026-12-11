@@ -24,11 +24,16 @@ Prometheus. See the [parity matrix](../compat/promql-parity.md) for current gaps
 ### Select a metrics query language
 
 `/api/v1/query` and `/api/v1/query_range` default to `parql` for existing
-dashboards. Set `lang=promql` or `lang=parql` in the query string, send
-`X-Parqtel-Query-Language: promql` (or `parql`), or use the pinned
-`/promql/api/v1/query` and `/parql/api/v1/query` routes (also available for
-`query_range`). All supplied selectors must agree; unknown or conflicting
-values return HTTP 400 with `errorType: bad_data`. Responses include
+dashboards unless `[query] language = "promql"` (or
+`PARQTEL__QUERY__LANGUAGE=promql` / `parqtel --query-language promql serve`)
+sets a different server default. Use `lang=promql` or `lang=parql` in the query
+string, send `X-Parqtel-Query-Language: promql` (or `parql`), or use
+`/promql/api/v1/query` and `/parql/api/v1/query` (also available for
+`query_range`). Request param and header override the route; when neither is
+supplied, the route overrides the server default. Unknown values or disagreeing
+param/header values return HTTP 400 with `errorType: bad_data`.
+`query.allow_language_override = false` ignores request and route selectors
+and always uses the server default. Responses include
 `X-Parqtel-Query-Language` with the effective mode.
 
 `promql` rejects known ParQL-only syntax before query execution; it is not yet

@@ -450,6 +450,8 @@ and traces.
 | `query.max_pipeline_rows` | Integer | `250000` | Maximum rows one ParqtelQL pipeline may materialize, and spans a `correlate traces` stage may load. A pipeline over the budget fails with HTTP 400 instead of aggregating a partial set; filter right after `fetch` or narrow the range. Must be greater than 0. |
 | `query.timeout_secs` | Integer | `30` | Scan-endpoint timeout. Ingest is excluded. |
 | `query.lookback_delta_ns` | Integer | `300000000000` | Instant-query lookback (5 minutes). |
+| `query.language` | String | `parql` | Default language for metrics instant/range queries: `parql` or `promql`. Set via `PARQTEL__QUERY__LANGUAGE` or `--query-language` (CLI wins over environment and TOML). |
+| `query.allow_language_override` | Boolean | `true` | Allow request param/header and route-prefix language selection. When false, all metrics queries use `query.language` regardless of selectors. |
 | `query.footer_cache_bytes` | Integer | `201326592` | Process-wide LRU budget for cached block footers and indexes; must be greater than 0. |
 | `query.max_scan_blocks` | Integer | `1024` | Maximum blocks scanned per query metric. A scan that hits the cap returns `"warnings": ["scan truncated to N of M blocks"]` and the response header `X-Parqtel-Truncated: true`; must be greater than 0. |
 | `query.max_concurrent_scans` | Integer | CPU count, capped at 8 | Query scan admission limit, shared by all query paths. Must be greater than 0. Fixed at startup; a second install is ignored. |
