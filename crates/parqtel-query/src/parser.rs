@@ -12,7 +12,7 @@
 //! ```
 
 use crate::ast::*;
-use crate::lang::QueryLanguage;
+use crate::lang::{Arg, QueryLanguage};
 use crate::matcher::parse_selector;
 use parqtel_core::{Error, Result};
 
@@ -885,6 +885,9 @@ impl<'a> Parser<'a> {
             }
         }
         check_arity(&name, args.len())?;
+        if self.lang == QueryLanguage::PromQl {
+            check_instant_args(&name, &args)?;
+        }
         Ok(Expr::Call(CallExpr { name, args }))
     }
 
@@ -935,6 +938,9 @@ impl<'a> Parser<'a> {
                     "{name}() takes 2 arguments (param, expression), got {}",
                     args.len()
                 )));
+            }
+            if self.lang == QueryLanguage::PromQl {
+                check_agg_param(op, &name, &args[0])?;
             }
             param = Some(Box::new(args.remove(0)));
         } else if args.len() != 1 {
@@ -1018,6 +1024,60 @@ fn arity_range(name: &str, got: usize) -> Option<String> {
         Some(max) if got > max => Some(format!("expected at most {max}")),
         _ => None,
     }
+}
+
+/// Strips grouping parens so `(x[5m])` is judged like `x[5m]`.
+fn unparen(mut e: &Expr) -> &Expr {
+    while let Expr::Paren(inner) = e {
+        e = inner;
+    }
+    e
+}
+
+/// PromQL only: a range vector or subquery where the registry wants an instant
+/// vector, as in `abs(x[5m])`. A zero range is the parser's `offset`-only shape.
+fn check_instant_args(name: &str, args: &[Expr]) -> Result<()> {
+    let Some(spec) = crate::lang::lookup(name) else {
+        return Ok(());
+    };
+    for (i, a) in args.iter().enumerate() {
+        let slot = if spec.variadic == 0 {
+            i
+        } else {
+            i.min(spec.args.len() - 1)
+        };
+        if spec.args.get(slot) == Some(&Arg::Vector)
+            && matches!(unparen(a), Expr::Range(r) if r.range_ns != 0)
+        {
+            return Err(Error::Validation(format!(
+                "expected type instant vector in call to function \"{name}\", got range vector"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// PromQL only: `topk`, `bottomk` and `quantile` take a scalar first argument,
+/// `count_values` a string. `(param, expr)` order mistakes land here.
+fn check_agg_param(op: AggregationOp, name: &str, param: &Expr) -> Result<()> {
+    fn is_scalar(e: &Expr) -> bool {
+        match unparen(e) {
+            Expr::Number(_) => true,
+            Expr::Binary(b) => is_scalar(&b.lhs) && is_scalar(&b.rhs),
+            Expr::Call(c) => matches!(c.name.as_str(), "time" | "scalar" | "pi"),
+            _ => false,
+        }
+    }
+    let (ok, want) = match op {
+        AggregationOp::CountValues => (matches!(unparen(param), Expr::Str(_)), "string"),
+        _ => (is_scalar(param), "scalar"),
+    };
+    if ok {
+        return Ok(());
+    }
+    Err(Error::Validation(format!(
+        "unexpected type in aggregation {name:?}, expected {want} parameter"
+    )))
 }
 
 fn agg_op_from_name(name: &str) -> Option<AggregationOp> {

@@ -637,3 +637,48 @@ fn offset_parses_onto_selector_and_range() {
         assert!(err.contains("expected duration after offset"), "{err}");
     }
 }
+
+#[test]
+fn promql_rejects_range_arg_for_instant_vector_param() {
+    for q in [
+        "abs(x[5m])",
+        "ceil(x[5m])",
+        "floor((x[5m]))",
+        "round(x[5m], 1)",
+    ] {
+        let err = parse_expr_in(q, QueryLanguage::PromQl)
+            .expect_err(q)
+            .to_string();
+        assert!(err.contains("expected type instant vector"), "{q}: {err}");
+        assert!(parse_expr_in(q, QueryLanguage::ParQl).is_ok(), "{q}");
+    }
+    // Matrix parameters still take ranges; instant vectors take selectors.
+    for q in ["rate(x[5m])", "abs(x)", "abs(rate(x[5m]))"] {
+        assert!(parse_expr_in(q, QueryLanguage::PromQl).is_ok(), "{q}");
+    }
+}
+
+#[test]
+fn promql_requires_scalar_aggregation_param() {
+    for q in [
+        "topk(x, 2)",
+        "bottomk(x, 2)",
+        "quantile(x, x)",
+        "count_values(1, x)",
+    ] {
+        let err = parse_expr_in(q, QueryLanguage::PromQl)
+            .expect_err(q)
+            .to_string();
+        assert!(err.contains("aggregation"), "{q}: {err}");
+        assert!(parse_expr_in(q, QueryLanguage::ParQl).is_ok(), "{q}");
+    }
+    for q in [
+        "topk(2, x)",
+        "topk(1 + 1, x)",
+        "topk(scalar(y), x)",
+        "quantile(0.5, x)",
+        "count_values(\"v\", x)",
+    ] {
+        assert!(parse_expr_in(q, QueryLanguage::PromQl).is_ok(), "{q}");
+    }
+}
