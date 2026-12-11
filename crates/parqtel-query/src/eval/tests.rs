@@ -1318,3 +1318,34 @@ fn bare_smoothed_selector_matches_upstream() {
     assert!((at(5) - 1.5).abs() < 1e-9, "at 5s = {}", at(5));
     assert!((at(10) - 2.0).abs() < 1e-9, "at 10s = {}", at(10));
 }
+
+/// Upstream subquery.test (`load 10s`, `metric_total 1 2`): stepped subqueries sample each step.
+#[test]
+fn stepped_subquery_over_selector_matches_upstream() {
+    let labels =
+        LabelSet::try_from_iter(vec![("__name__".to_string(), "metric_total".to_string())])
+            .unwrap();
+    let points: Vec<(i64, f64)> = vec![(0, 1.0), (10_000_000_000, 2.0)];
+    let mut data = SeriesData::new();
+    data.insert(
+        "metric_total".into(),
+        vec![(crate::ast::shared_labels(labels), points)],
+    );
+    let sum = |q: &str| {
+        let expr = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
+        let ctx = EvalContext {
+            ts_ns: 10_000_000_000,
+            range_ns: 0,
+            offset_ns: 0,
+            subquery_step_ns: None,
+        };
+        let v = Evaluator::new(&data).eval(&expr, ctx).unwrap();
+        v.series.first().map(|(_, x)| *x).unwrap_or(f64::NAN)
+    };
+    assert!((sum("sum_over_time(metric_total[50s:10s])") - 3.0).abs() < 1e-9);
+    assert!(
+        (sum("sum_over_time(metric_total[50s:5s])") - 4.0).abs() < 1e-9,
+        "5s step = {}",
+        sum("sum_over_time(metric_total[50s:5s])")
+    );
+}

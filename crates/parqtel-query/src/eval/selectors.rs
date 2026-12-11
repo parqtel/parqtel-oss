@@ -98,8 +98,10 @@ impl<'a> Evaluator<'a> {
         let window_start = window_end - r.range_ns - back;
         let window_end = window_end + fwd;
         let mut out = Vec::new();
+        // A stepped range is a subquery: sample the inner expression at each step,
+        // even when the inner expression is a plain selector.
         match &*r.expr {
-            Expr::Selector(sel) => {
+            Expr::Selector(sel) if r.step_ns.is_none() => {
                 let Some(name) = &sel.metric_name else {
                     return Ok(out);
                 };
@@ -144,7 +146,8 @@ impl<'a> Evaluator<'a> {
                     u64,
                     (crate::ast::SharedLabels, Vec<crate::models::Sample>),
                 > = std::collections::HashMap::new();
-                let mut ts = window_start + step;
+                // Prometheus aligns subquery steps to multiples of the step, not to the window start.
+                let mut ts = (window_start.div_euclid(step) + 1) * step;
                 while ts <= window_end {
                     sub_ctx.ts_ns = ts;
                     let iv = self.eval(inner, sub_ctx)?;
