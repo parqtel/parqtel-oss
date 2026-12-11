@@ -1,0 +1,566 @@
+//! Runs selected statements from the pinned upstream Prometheus `promqltest` corpus against an
+//! isolated Parqtel server. Upstream expectations are the oracle, so no Prometheus container runs.
+//!
+//! Supported: `load <step>` with plain series items (`v`, `_`, `vxN`, `v+dxN`, `v-dxN`),
+//! `eval[_fail] instant [at <dur>] <query>` and `eval range from ... to ... step ... <query>`,
+//! with finite float vector/matrix expectations. Unsupported fixture encodings (native
+//! histograms, stale markers, quoted UTF-8 names, NaN/Inf load samples) and unsupported
+//! assertions (annotations, strings, scalars) are SKIP with a reason.
+//! For `eval_fail` only the presence of an error is compared; `expected_fail_*` text is ignored.
+//!
+//! Time: upstream starts at Unix 0, which Parqtel rejects, so upstream time `t` maps to `T0 + t`.
+
+use crate::{fixture::T0, loader, normalise, oracle};
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::{json, Map, Value};
+use std::{collections::BTreeSet, fmt::Write, path::Path, process::Command, time::Duration};
+
+pub const PINNED_COMMIT: &str = "e2e28adeee2c5883d000fc82aca6008cfbf7e96d";
+pub const SOURCE: &str = "prometheus v3.16.0 promql/promqltest/testdata";
+
+/// Selected statements: (test file, 1-based line of the eval command).
+pub const SELECTED: &[(&str, usize)] = &[("selectors.test", 7), ("selectors.test", 45), ("selectors.test", 51), ("operators.test", 997), ("operators.test", 1006)];
+
+/// Known deviations keyed `file:line`, each with its rationale. An entry that starts passing fails the run.
+const KNOWN: &[(&str, &str)] = &[
+    ("selectors.test:7", "rate() retains __name__ in Parqtel, unlike Prometheus"),
+    ("operators.test:997", "range query returns no series for two finite samples at the evaluation boundaries"),
+    ("operators.test:1006", "unary negation of two overlapping series does not report duplicate output labelsets"),
+];
+
+type Labels = Vec<(String, String)>;
+type Samples = Vec<Option<f64>>;
+
+#[derive(Default)]
+struct Block {
+    taint: Option<String>,
+    loads: Vec<Load>,
+    evals: Vec<(usize, Result<Eval, String>)>,
+}
+
+struct Load {
+    step_s: i64,
+    series: Vec<Series>,
+}
+
+struct Series {
+    name: String,
+    labels: Labels,
+    samples: Samples,
+}
+
+struct Eval {
+    query: String,
+    at_s: i64,
+    range: Option<(i64, i64, i64)>,
+    expect: Expect,
+}
+
+enum Expect {
+    Error,
+    Vector(Vec<(Labels, Samples)>),
+}
+
+enum Outcome {
+    Pass,
+    Fail(String),
+    KnownFail(String),
+    Skip(String),
+}
+
+fn selected(file: &str, line: usize) -> bool {
+    SELECTED.iter().any(|(f, l)| *f == file && *l == line)
+}
+
+/// Command keywords match as whole first tokens, so a metric named `loadavg` is still a series line.
+fn is_command(line: &str) -> bool {
+    line == "clear" || matches!(line.split_whitespace().next(), Some("load" | "load_with_nhcb" | "eval" | "eval_fail" | "eval_warn" | "eval_info" | "eval_ordered"))
+}
+
+fn parse(text: &str) -> Vec<Block> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut blocks = Vec::new();
+    let mut cur = Block::default();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        i += 1;
+        let lineno = i;
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut body = Vec::new();
+        while i < lines.len() {
+            let b = lines[i].trim();
+            if b.is_empty() || b.starts_with('#') || is_command(b) {
+                break;
+            }
+            body.push(b);
+            i += 1;
+        }
+        let word = line.split_whitespace().next().unwrap_or_default();
+        if line == "clear" {
+            blocks.push(std::mem::take(&mut cur));
+        } else if word.starts_with("load") {
+            match parse_load(line, &body) {
+                Ok(load) => cur.loads.push(load),
+                Err(e) => taint(&mut cur, format!("line {lineno}: {e:#}")),
+            }
+        } else if word.starts_with("eval") {
+            cur.evals.push((lineno, parse_eval(line, &body).map_err(|e| format!("line {lineno}: {e:#}"))));
+        } else {
+            taint(&mut cur, format!("line {lineno}: unsupported command"));
+        }
+    }
+    blocks.push(cur);
+    blocks
+}
+
+fn taint(block: &mut Block, reason: String) {
+    if block.taint.is_none() {
+        block.taint = Some(reason);
+    }
+}
+
+fn parse_load(head: &str, body: &[&str]) -> Result<Load> {
+    let (kw, step) = head.split_once(char::is_whitespace).unwrap_or((head, ""));
+    if kw != "load" {
+        bail!("{kw} is not supported");
+    }
+    let step_s = duration_s(step.trim())?;
+    if step_s <= 0 {
+        bail!("load step must be positive");
+    }
+    let mut series = Vec::new();
+    for line in body {
+        let s = parse_series(line).with_context(|| format!("load series {line:?}"))?;
+        if s.name.is_empty() {
+            bail!("load series without a metric name: {line:?}");
+        }
+        if s.samples.iter().flatten().any(|v| !v.is_finite()) {
+            bail!("NaN or Inf sample: OTLP JSON cannot encode it");
+        }
+        series.push(s);
+    }
+    Ok(Load { step_s, series })
+}
+
+fn parse_eval(head: &str, body: &[&str]) -> Result<Eval> {
+    let (kw, rest) = head.split_once(char::is_whitespace).unwrap_or((head, ""));
+    let mut fail = match kw {
+        "eval" => false,
+        "eval_fail" => true,
+        other => bail!("eval modifier {other:?} is not supported"),
+    };
+    let rest = rest.trim_start();
+    let (at_s, range, query) = if let Some(rest) = rest.strip_prefix("instant") {
+        let rest = rest.trim_start();
+        match rest.strip_prefix("at ") {
+            Some(after) => {
+                let (at, q) = after.trim_start().split_once(char::is_whitespace).ok_or_else(|| anyhow!("eval has no query"))?;
+                (duration_s(at)?, None, q.trim())
+            }
+            None => (0, None, rest),
+        }
+    } else if let Some(rest) = rest.strip_prefix("range from ") {
+        let (from, rest) = rest.split_once(" to ").ok_or_else(|| anyhow!("range has no to"))?;
+        let (to, rest) = rest.split_once(" step ").ok_or_else(|| anyhow!("range has no step"))?;
+        let (step, query) = rest.split_once(char::is_whitespace).ok_or_else(|| anyhow!("range has no query"))?;
+        let (from, to, step) = (duration_s(from)?, duration_s(to)?, duration_s(step)?);
+        if step <= 0 || to < from {
+            bail!("invalid range bounds or step");
+        }
+        (to, Some((from, to, step)), query.trim())
+    } else {
+        bail!("only instant and range evals are supported");
+    };
+    if query.is_empty() {
+        bail!("eval has no query");
+    }
+    fail |= body.contains(&"expect fail");
+    if fail {
+        return Ok(Eval { query: query.into(), at_s, range, expect: Expect::Error });
+    }
+    let mut vector = Vec::new();
+    for l in body {
+        if l.starts_with("expect") {
+            bail!("{l:?} is not compared");
+        }
+        if l.parse::<f64>().is_ok() {
+            bail!("scalar expectation is not run");
+        }
+        let s = parse_series(l).with_context(|| format!("expectation {l:?}"))?;
+        if (range.is_none() && !matches!(s.samples.as_slice(), [Some(_)]))
+            || range.is_some_and(|(from, to, step)| s.samples.len() != ((to - from) / step + 1) as usize)
+        {
+            bail!("expectation {l:?} has the wrong number of values");
+        }
+        if s.samples.iter().flatten().any(|v| !v.is_finite()) {
+            bail!("non-finite expectation is not compared");
+        }
+        let mut labels = s.labels;
+        if !s.name.is_empty() {
+            labels.push(("__name__".into(), s.name));
+        }
+        vector.push((labels, s.samples));
+    }
+    Ok(Eval { query: query.into(), at_s, range, expect: Expect::Vector(vector) })
+}
+
+fn is_name(s: &str) -> bool {
+    let mut c = s.chars();
+    matches!(c.next(), Some(f) if f.is_ascii_alphabetic() || f == '_')
+        && c.all(|f| f.is_ascii_alphanumeric() || f == '_')
+}
+
+fn duration_s(s: &str) -> Result<i64> {
+    let ms = duration_ms(s)?;
+    if ms % 1000 != 0 {
+        bail!("duration {s:?} is not whole seconds");
+    }
+    Ok(ms / 1000)
+}
+
+fn duration_ms(s: &str) -> Result<i64> {
+    if s == "0" {
+        return Ok(0);
+    }
+    let mut rest = s;
+    let mut total = 0;
+    if rest.is_empty() {
+        bail!("empty duration");
+    }
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        if digits == 0 {
+            bail!("bad duration {s:?}");
+        }
+        let n: i64 = rest[..digits].parse()?;
+        let after = &rest[digits..];
+        let unit_len = after.find(|c: char| c.is_ascii_digit()).unwrap_or(after.len());
+        let (unit, tail) = after.split_at(unit_len);
+        total += n * match unit {
+            "ms" => 1,
+            "s" => 1_000,
+            "m" => 60_000,
+            "h" => 3_600_000,
+            "d" => 86_400_000,
+            "w" => 604_800_000,
+            other => bail!("unknown duration unit {other:?} in {s:?}"),
+        };
+        rest = tail;
+    }
+    Ok(total)
+}
+
+/// `name{labels} items...` → name, labels (no `__name__`), and the expanded samples.
+fn parse_series(line: &str) -> Result<Series> {
+    let name_end = line.find(|c: char| c == '{' || c.is_whitespace()).unwrap_or(line.len());
+    let (name, mut rest) = line.split_at(name_end);
+    if !name.is_empty() && !is_name(name) {
+        bail!("metric name {name:?} needs quoted UTF-8 syntax, which is not supported");
+    }
+    let mut labels = Labels::new();
+    if let Some(body) = rest.strip_prefix('{') {
+        let (pairs, after) = parse_labels(body)?;
+        labels = pairs;
+        rest = after;
+    }
+    let mut samples = Vec::new();
+    for item in rest.split_whitespace() {
+        samples.extend(expand_item(item)?);
+    }
+    Ok(Series { name: name.to_string(), labels, samples })
+}
+
+/// Parses `k="v", ...}` after the opening brace. Returns the pairs and the text after `}`.
+fn parse_labels(body: &str) -> Result<(Labels, &str)> {
+    let mut out = Labels::new();
+    let mut s = body;
+    loop {
+        s = s.trim_start();
+        if let Some(after) = s.strip_prefix('}') {
+            return Ok((out, after));
+        }
+        let (key, after_key) = s.split_once('=').ok_or_else(|| anyhow!("label matcher without '='"))?;
+        let key = key.trim();
+        if !is_name(key) {
+            bail!("label name {key:?} needs quoted UTF-8 syntax, which is not supported");
+        }
+        let value = after_key.trim_start();
+        if !value.starts_with('"') {
+            bail!("label {key} value is not quoted");
+        }
+        let end = quoted_end(value)?;
+        let v: String = serde_json::from_str(&value[..end])?;
+        out.push((key.to_string(), v));
+        s = value[end..].trim_start().trim_start_matches(',');
+    }
+}
+
+/// Byte index just past the closing quote of the string that starts at `s[0]`.
+fn quoted_end(s: &str) -> Result<usize> {
+    let mut escaped = false;
+    for (i, c) in s.char_indices().skip(1) {
+        match (escaped, c) {
+            (true, _) => escaped = false,
+            (false, '\\') => escaped = true,
+            (false, '"') => return Ok(i + 1),
+            _ => {}
+        }
+    }
+    bail!("unterminated label value")
+}
+
+/// One series item, expanded to one sample per step. Mirrors upstream `series_item`:
+/// `_` omitted, `_xN` N omitted, `v` one sample, `vxN` N+1 copies, `v+dxN` / `v-dxN` a run.
+fn expand_item(item: &str) -> Result<Samples> {
+    if item == "_" {
+        return Ok(vec![None]);
+    }
+    if let Some(n) = item.strip_prefix("_x") {
+        return Ok(vec![None; count(n)?]);
+    }
+    let (body, reps) = match item.rsplit_once('x') {
+        Some((body, n)) => (body, Some(count(n)?)),
+        None => (item, None),
+    };
+    // A sign right after an exponent letter belongs to the number, not to a step.
+    let bytes = body.as_bytes();
+    let split = (1..bytes.len()).find(|&i| matches!(bytes[i], b'+' | b'-') && !matches!(bytes[i - 1], b'e' | b'E'));
+    let (base, step) = match split {
+        Some(i) => (num(&body[..i])?, Some(num(&body[i..])?)),
+        None => (num(body)?, None),
+    };
+    match (reps, step) {
+        (None, None) => Ok(vec![Some(base)]),
+        (Some(n), step) => Ok((0..=n).map(|k| Some(base + step.unwrap_or(0.0) * k as f64)).collect()),
+        (None, Some(_)) => bail!("step item {item:?} needs a repeat count"),
+    }
+}
+
+fn count(s: &str) -> Result<usize> {
+    s.parse::<usize>().map_err(|_| anyhow!("invalid repeat count {s:?}"))
+}
+
+fn num(s: &str) -> Result<f64> {
+    s.parse::<f64>().map_err(|_| anyhow!("invalid number {s:?}"))
+}
+
+/// Upstream samples → OpenMetrics text for `loader::load`. Omitted samples produce no line.
+fn openmetrics(loads: &[Load]) -> String {
+    let mut out = String::new();
+    for load in loads {
+        for s in &load.series {
+            let labels: Vec<String> = s.labels.iter().map(|(k, v)| format!("{k}={}", json!(v))).collect();
+            for (i, v) in s.samples.iter().enumerate() {
+                let Some(v) = v else { continue };
+                let ts = T0 + i as i64 * load.step_s;
+                let _ = writeln!(out, "{}{{{}}} {v} {ts}.000", s.name, labels.join(","));
+            }
+        }
+    }
+    out
+}
+
+fn start_loaded(bin: &Path, http: &reqwest::blocking::Client, loads: &[Load]) -> Result<loader::Server> {
+    let server = loader::Server::start(bin)?;
+    loader::load(http, &server.base, &openmetrics(loads))?;
+    Ok(server)
+}
+
+/// `Ok(None)` when the result matches the upstream expectation, else a description of the mismatch.
+fn judge(http: &reqwest::blocking::Client, base: &str, e: &Eval) -> Result<Option<String>> {
+    let at = T0 + e.at_s;
+    let (endpoint, params) = match e.range {
+        Some((from, to, step)) => ("query_range", vec![
+            ("query", e.query.clone()), ("start", (T0 + from).to_string()),
+            ("end", (T0 + to).to_string()), ("step", step.to_string()),
+        ]),
+        None => ("query", vec![("query", e.query.clone()), ("time", at.to_string())]),
+    };
+    let got = oracle::api(http, base, endpoint, &params)?;
+    match &e.expect {
+        Expect::Error => Ok((got["status"] != "error").then(|| format!("expected a query error, got status {}", got["status"]))),
+        Expect::Vector(series) => {
+            let result: Vec<Value> = series.iter().map(|(labels, samples)| {
+                let metric: Map<String, Value> = labels.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+                if let Some((from, _, step)) = e.range {
+                    let values: Vec<Value> = samples.iter().enumerate().filter_map(|(i, v)| {
+                        v.map(|v| json!([T0 + from + i as i64 * step, v.to_string()]))
+                    }).collect();
+                    json!({"metric": metric, "values": values})
+                } else {
+                    json!({"metric": metric, "value": [at, samples[0].map(|v| v.to_string()).unwrap_or_default()]})
+                }
+            }).collect();
+            let rt = if e.range.is_some() { "matrix" } else { "vector" };
+            let want = normalise::normalise(&json!({"status": "success", "data": {"resultType": rt, "result": result}}), false)?;
+            let got = normalise::normalise(&got, false)?;
+            Ok(normalise::compare(&want, &got).err())
+        }
+    }
+}
+
+fn apply_known(id: &str, outcome: Outcome) -> Outcome {
+    let Some((_, why)) = KNOWN.iter().find(|(k, _)| *k == id) else {
+        return outcome;
+    };
+    match outcome {
+        Outcome::Fail(d) => Outcome::KnownFail(format!("{why}: {d}")),
+        Outcome::Pass => Outcome::Fail(format!("allowlisted case now passes; remove its KNOWN entry ({why})")),
+        skip @ (Outcome::Skip(_) | Outcome::KnownFail(_)) => skip,
+    }
+}
+
+/// Runs the selected statements against fresh isolated servers. `checkout` must be the pinned Prometheus tree.
+pub fn run(bin: &Path, checkout: &Path) -> Result<()> {
+    let bin = bin.canonicalize().with_context(|| format!("Parqtel binary {}", bin.display()))?;
+    let head = Command::new("git").arg("-C").arg(checkout).args(["rev-parse", "HEAD"]).output().context("reading the upstream checkout")?;
+    let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    if head != PINNED_COMMIT {
+        bail!("{} is at {head}; expected pinned {PINNED_COMMIT}", checkout.display());
+    }
+    let testdata = checkout.join("promql/promqltest/testdata");
+    let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(30)).build()?;
+    let files: BTreeSet<&str> = SELECTED.iter().map(|(f, _)| *f).collect();
+    let mut rows: Vec<(String, Outcome)> = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(testdata.join(file)).with_context(|| format!("reading {file}"))?;
+        for block in parse(&text) {
+            let wanted: Vec<&(usize, Result<Eval, String>)> = block.evals.iter().filter(|(line, _)| selected(file, *line)).collect();
+            let mut server: Option<loader::Server> = None;
+            for (line, case) in wanted {
+                let id = format!("{file}:{line}");
+                let outcome = match (&block.taint, case) {
+                    (Some(t), _) => Outcome::Skip(t.clone()),
+                    (None, Err(reason)) => Outcome::Skip(reason.clone()),
+                    (None, Ok(e)) => {
+                        if server.is_none() {
+                            server = Some(start_loaded(&bin, &http, &block.loads)?);
+                        }
+                        let base = server.as_ref().map(|s| s.base.clone()).context("isolated server")?;
+                        match judge(&http, &base, e)? {
+                            None => Outcome::Pass,
+                            Some(d) => Outcome::Fail(d),
+                        }
+                    }
+                };
+                rows.push((id.clone(), apply_known(&id, outcome)));
+            }
+        }
+    }
+    if rows.len() != SELECTED.len() {
+        bail!("selected upstream case missing: found {} of {}", rows.len(), SELECTED.len());
+    }
+    let (mut pass, mut fail, mut skip, mut unexpected) = (0, 0, 0, 0);
+    for (id, outcome) in &rows {
+        match outcome {
+            Outcome::Pass => {
+                pass += 1;
+                println!("{id:<22} PASS");
+            }
+            Outcome::Fail(d) => {
+                fail += 1;
+                unexpected += 1;
+                println!("{id:<22} FAIL {d}");
+            }
+            Outcome::KnownFail(d) => {
+                fail += 1;
+                println!("{id:<22} FAIL KNOWN {d}");
+            }
+            Outcome::Skip(r) => {
+                skip += 1;
+                println!("{id:<22} SKIP {r}");
+            }
+        }
+    }
+    println!("PASS {pass} FAIL {fail} SKIP {skip} (of {}, {unexpected} unexpected) source: {SOURCE} {PINNED_COMMIT}", rows.len());
+    if unexpected > 0 {
+        bail!("{unexpected} unexpected upstream cases FAILED");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_series_items_like_upstream() -> Result<()> {
+        assert_eq!(expand_item("0+10x2")?, vec![Some(0.0), Some(10.0), Some(20.0)]);
+        assert_eq!(expand_item("1x2")?, vec![Some(1.0); 3]);
+        assert_eq!(expand_item("_x2")?, vec![None, None]);
+        assert_eq!(expand_item("_")?, vec![None]);
+        assert_eq!(expand_item("2e3")?, vec![Some(2000.0)]);
+        assert_eq!(expand_item("1e+3+1x1")?, vec![Some(1000.0), Some(1001.0)]);
+        assert!(expand_item("1+1").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn durations_follow_upstream_units() -> Result<()> {
+        assert_eq!(duration_s("8000s")?, 8000);
+        assert_eq!(duration_s("1m")?, 60);
+        assert_eq!(duration_s("0")?, 0);
+        assert!(duration_s("1500ms").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_quoted_labels_and_omitted_samples() -> Result<()> {
+        let s = parse_series("m{a=\"x, y\", b=\"z\"}\t1 _ 3")?;
+        assert_eq!(s.name, "m");
+        assert_eq!(s.labels, vec![("a".to_string(), "x, y".to_string()), ("b".to_string(), "z".to_string())]);
+        assert_eq!(s.samples, vec![Some(1.0), None, Some(3.0)]);
+        assert!(parse_series("\"http.server\"{a=\"b\"} 1").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn splits_blocks_and_taints_unsupported_loads() -> Result<()> {
+        let text = [
+            "load 10s",
+            "\tm{job=\"a\", instance=\"0\"}\t0+10x2 100+30x1",
+            "",
+            "eval instant at 8000s rate(m[1m])",
+            "\t{job=\"a\", instance=\"0\"} 1",
+            "",
+            "clear",
+            "",
+            "load_with_nhcb 1m",
+            "\th{a=\"b\"} 1",
+            "",
+            "eval instant at 0 h",
+            "clear",
+            "",
+            "eval_fail instant at 0 -{job=\"api\"}",
+        ]
+        .join("\n");
+        let blocks = parse(&text);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].loads[0].series[0].samples.len(), 5);
+        assert!(matches!(&blocks[0].evals[0].1, Ok(Eval { at_s: 8000, expect: Expect::Vector(v), .. }) if v.len() == 1));
+        assert!(blocks[1].taint.is_some());
+        assert!(matches!(&blocks[2].evals[0].1, Ok(Eval { expect: Expect::Error, .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_range_with_expected_step_values() -> Result<()> {
+        let e = parse_eval("eval range from 0 to 20m step 20m -{job=\"api\"}", &["{job=\"api\"} -2 -4"])?;
+        assert_eq!(e.range, Some((0, 1200, 1200)));
+        assert!(matches!(e.expect, Expect::Vector(v) if v.len() == 1 && v[0].1 == vec![Some(-2.0), Some(-4.0)]));
+        assert!(parse_eval("eval range from 0 to 20m step 20m m", &["m 1"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn openmetrics_skips_omitted_samples() {
+        let loads = vec![Load {
+            step_s: 10,
+            series: vec![Series { name: "m".into(), labels: vec![("a".into(), "x".into())], samples: vec![Some(1.0), None, Some(2.0)] }],
+        }];
+        assert_eq!(openmetrics(&loads), format!("m{{a=\"x\"}} 1 {T0}.000\nm{{a=\"x\"}} 2 {}.000\n", T0 + 20));
+    }
+}

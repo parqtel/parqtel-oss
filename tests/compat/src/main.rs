@@ -2,12 +2,15 @@
 //!   parqtel-compat gen                      write compat/fixtures/metrics.om
 //!   parqtel-compat run [--parqtel BASE_URL | --parqtel-bin PATH]
 //!     regenerate fixture, load an empty Parqtel instance if requested, and compare to oracle
+//!   parqtel-compat upstream BIN CHECKOUT     run selected pinned upstream .test assertions
 mod fixture;
 mod loader;
 mod normalise;
 mod oracle;
+mod upstream;
 
 use anyhow::{bail, Context, Result};
+use std::path::Path;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -220,7 +223,10 @@ fn run(parqtel: Option<String>, bin: Option<PathBuf>) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("gen") => gen().map(|_| ()),
+        Some("upstream") => match args.as_slice() {
+            [_, bin, checkout] => upstream::run(Path::new(bin), Path::new(checkout)),
+            _ => bail!("usage: parqtel-compat upstream BIN CHECKOUT"),
+        },
         Some("run") => {
             let (parqtel, bin) = match (args.get(1).map(String::as_str), args.get(2), args.get(3)) {
                 (Some("--parqtel"), Some(url), None) => (Some(url.trim_end_matches('/').to_string()), None),
@@ -230,6 +236,6 @@ fn main() -> Result<()> {
             };
             run(parqtel, bin)
         }
-        _ => bail!("usage: parqtel-compat gen | run [--parqtel BASE_URL | --parqtel-bin PATH]"),
+        _ => bail!("usage: parqtel-compat gen | run [--parqtel BASE_URL | --parqtel-bin PATH] | upstream BIN CHECKOUT"),
     }
 }
