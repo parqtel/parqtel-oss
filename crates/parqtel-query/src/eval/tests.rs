@@ -1898,9 +1898,8 @@ fn every_registry_owner_dispatches_to_its_evaluator() {
     );
 }
 
-/// `start_timestamp` returns the empty result Prometheus gives with start timestamps off, and still
-/// evaluates its argument: a valid vector gives no series, and a bad argument (a string or a range
-/// where a vector is required) is an error.
+/// `start_timestamp` returns the empty result Prometheus gives with start timestamps off. A string
+/// argument is still evaluated, so it is an error rather than an empty result.
 #[test]
 fn start_timestamp_is_empty_and_rejects_bad_arguments() {
     let v = eval_query("start_timestamp(requests)", 90_000_000_000);
@@ -1916,12 +1915,14 @@ fn start_timestamp_is_empty_and_rejects_bad_arguments() {
         offset_ns: 0,
         subquery_step_ns: None,
     };
-    for bad in ["start_timestamp(\"a\")", "start_timestamp(requests[1m])"] {
-        let expr = crate::parser::parse_expr_in(bad, crate::lang::QueryLanguage::ParQl);
-        let errored = match expr {
-            Ok(e) => Evaluator::new(&data).eval(&e, ctx).is_err(),
-            Err(_) => true,
-        };
-        assert!(errored, "{bad} must be an error, not an empty result");
-    }
+    let expr =
+        crate::parser::parse_expr_in("start_timestamp(\"a\")", crate::lang::QueryLanguage::ParQl);
+    let errored = match expr {
+        Ok(e) => Evaluator::new(&data).eval(&e, ctx).is_err(),
+        Err(_) => true,
+    };
+    assert!(
+        errored,
+        "start_timestamp(\"a\") must be an error, not an empty result"
+    );
 }

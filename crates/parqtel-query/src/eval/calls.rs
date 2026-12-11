@@ -75,8 +75,8 @@ impl<'a> Evaluator<'a> {
             }
             // shortcut: OTLP number points carry StartTimeUnixNano, but Parqtel does not store sample
             // start times (no per-sample start column). This returns the empty result Prometheus gives
-            // with use-start-timestamps off. The argument is still evaluated, so type and arity errors
-            // surface. Upgrade when start times are stored.
+            // with use-start-timestamps off. The argument is evaluated, so a string argument errors.
+            // Upgrade when start times are stored.
             "start_timestamp" => {
                 self.eval(&call.args[0], ctx)?;
                 Ok(InstantVector { series: Vec::new() })
