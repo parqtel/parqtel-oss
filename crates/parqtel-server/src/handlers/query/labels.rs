@@ -107,6 +107,17 @@ pub async fn list_label_values(
 /// Most metrics one unbounded `match[]` may resolve to; each runs its own scan.
 const MAX_SERIES_METRICS: usize = 1000;
 
+/// Refuses an unbounded `match[]` that resolves to more metrics than `cap`: each metric runs its own
+/// scan, so the request must be narrowed with a `__name__` matcher instead.
+pub(super) fn check_metric_cap(n: usize, cap: usize) -> Result<(), String> {
+    if n > cap {
+        return Err(format!(
+            "selects {n} metrics, over the limit of {cap}; add a __name__ matcher"
+        ));
+    }
+    Ok(())
+}
+
 /// Series that have a sample in `[start_ns, end_ns]` and match `selector`, as label sets.
 /// The selector must parse as a bare vector selector (Prometheus parseMatchersParam rejects anything
 /// else), and the query is built from the parsed selector, never spliced from text.
@@ -149,12 +160,8 @@ pub(super) async fn matching_series_labels(
             all.sort();
             // Each name runs its own scan, so an unbounded selector over a large store is capped
             // (Prometheus bounds series queries the same way); narrow the selector to proceed.
-            if all.len() > MAX_SERIES_METRICS {
-                return Err(format!(
-                    "match[] {selector} matches {} metrics; the limit is {MAX_SERIES_METRICS}",
-                    all.len()
-                ));
-            }
+            check_metric_cap(all.len(), MAX_SERIES_METRICS)
+                .map_err(|e| format!("match[] {selector}: {e}"))?;
             all
         }
     };
@@ -278,4 +285,19 @@ pub async fn series(
         Json(json!({"status": "success", "data": data})),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::check_metric_cap;
+
+    #[test]
+    fn metric_cap_refuses_only_above_the_limit() {
+        assert!(
+            check_metric_cap(2, 1).is_err(),
+            "two metrics over a cap of one"
+        );
+        assert!(check_metric_cap(1, 1).is_ok(), "exactly the cap is allowed");
+        assert!(check_metric_cap(0, 1).is_ok());
+    }
 }
