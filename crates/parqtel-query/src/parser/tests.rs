@@ -920,3 +920,12 @@ fn offset_accepts_query_context_functions() {
     };
     assert_eq!(off, Some(60_000_000_000));
 }
+
+#[test]
+fn promql_rejects_unquoted_dotted_metric_name() {
+    let err = parse_expr_in("foo.bar", QueryLanguage::PromQl)
+        .expect_err("dotted metric")
+        .to_string();
+    assert!(err.contains("ParQL extension"), "{err}");
+    assert!(parse_expr_in("foo.bar", QueryLanguage::ParQl).is_ok());
+}

@@ -1069,7 +1069,10 @@ impl<'a> Parser<'a> {
                         let brace_src = self.capture_braces()?;
                         parse_selector(&format!("{}{}", name, brace_src))?
                     }
-                    _ => (Some(name.clone()), Vec::new()),
+                    _ => {
+                        self.check_metric_name(&name)?;
+                        (Some(name.clone()), Vec::new())
+                    }
                 };
                 let offset_ns = self.parse_offset_opt()?;
                 let modifier = self.parse_range_modifier()?;
@@ -1106,6 +1109,17 @@ impl<'a> Parser<'a> {
             ))),
             None => Ok(()),
         }
+    }
+
+    /// Rejects an unquoted metric name containing `.` in PromQL mode. Prometheus lexes `.`
+    /// in identifiers only with the UTF-8 name extension, so `foo.bar` is not a metric name.
+    fn check_metric_name(&self, name: &str) -> Result<()> {
+        if self.lang == QueryLanguage::PromQl && name.contains('.') {
+            return Err(Error::Validation(format!(
+                "unquoted metric name {name:?} is a ParQL extension; quote it, e.g. {{__name__=\"{name}\"}}"
+            )));
+        }
+        Ok(())
     }
 
     /// Rejects an unquoted label name containing `.` in PromQL mode.
