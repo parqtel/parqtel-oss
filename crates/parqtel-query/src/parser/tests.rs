@@ -1060,3 +1060,12 @@ fn offset_bare_number_keeps_its_fraction() {
         other => panic!("not a selector: {other:?}"),
     }
 }
+
+#[test]
+fn window_free_negative_offset_step_is_pending() {
+    let e = parse_expr_in("cpu offset -step()", QueryLanguage::PromQl).expect("parses");
+    match e {
+        Expr::Selector(s) => assert!(matches!(s.offset_ns, Some(Dur::Pending(_)))),
+        other => panic!("not a selector: {other:?}"),
+    }
+}
