@@ -858,3 +858,23 @@ fn nameless_selector_requires_a_non_empty_matcher_in_promql() {
     assert!(parse_expr_in("{}", QueryLanguage::PromQl).is_err());
     assert!(parse_expr_in(r#"{a=~".*"}"#, QueryLanguage::PromQl).is_err());
 }
+
+/// `step()` and `range()` in a duration resolve against the query window, case-insensitively.
+/// Without a window they are an error; `step()` is 0 for an instant query (start == end).
+#[test]
+fn query_context_duration_functions_resolve_against_the_window() {
+    let win = (50_000_000_000_i64, 60_000_000_000_i64, 10_000_000_000_i64);
+    let range_of = |q: &str, w: (i64, i64, i64)| -> i64 {
+        match parse_expr_ctx(q, QueryLanguage::PromQl, w).unwrap() {
+            Expr::Range(r) => r.range_ns,
+            other => panic!("not a range: {other:?}"),
+        }
+    };
+    assert_eq!(range_of("x[step()]", win), 10_000_000_000);
+    assert_eq!(range_of("x[STep()+1ms]", win), 10_001_000_000);
+    assert_eq!(range_of("x[range()]", win), 10_000_000_000);
+    assert_eq!(range_of("x[(step())+1]", win), 11_000_000_000);
+    // Instant query: start == end, so step() is 0 and range() is 0.
+    assert_eq!(range_of("x[range()+5s]", (7, 7, 0)), 5_000_000_000);
+    assert!(parse_expr_in("x[step()]", QueryLanguage::PromQl).is_err());
+}

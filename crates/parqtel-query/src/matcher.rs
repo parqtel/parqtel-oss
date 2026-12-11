@@ -509,13 +509,21 @@ pub fn needs_ast(query: &str) -> bool {
 /// [`needs_ast`] for a query parsed in `lang` (PromQL accepts negative offsets).
 pub fn needs_ast_in(query: &str, lang: crate::lang::QueryLanguage) -> bool {
     match crate::parser::parse_expr_in(query, lang) {
-        // PromQL bare selectors need lookback semantics, which only the AST
-        // path applies; the legacy plan averages samples inside each step.
-        Ok(crate::ast::Expr::Selector(_)) if lang == crate::lang::QueryLanguage::PromQl => true,
-        Ok(expr) => ast_is_complex(&expr),
+        Ok(expr) => needs_ast_expr(&expr, lang),
         // Parse failures fall back to the legacy parser for its
         // historically-precise error messages.
         Err(_) => false,
+    }
+}
+
+/// Whether an already-parsed expression must take the AST path (see [`needs_ast_in`]). Callers
+/// that parse with a query window use this, since a context-free re-parse rejects `step()`.
+pub fn needs_ast_expr(expr: &crate::ast::Expr, lang: crate::lang::QueryLanguage) -> bool {
+    match expr {
+        // PromQL bare selectors need lookback semantics, which only the AST
+        // path applies; the legacy plan averages samples inside each step.
+        crate::ast::Expr::Selector(_) if lang == crate::lang::QueryLanguage::PromQl => true,
+        expr => ast_is_complex(expr),
     }
 }
 

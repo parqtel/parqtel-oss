@@ -325,6 +325,9 @@ pub struct Parser<'a> {
     tok: Option<Tok>,
     peeked: Option<Tok>,
     lang: QueryLanguage,
+    /// Query window `(start_ns, end_ns, step_ns)` for `step()` / `range()` in durations.
+    /// `None` when the caller has no query window; those atoms then error.
+    query_ctx: Option<(i64, i64, i64)>,
 }
 
 /// Parses a full expression into an AST in the ParQL dialect (the default).
@@ -337,11 +340,26 @@ pub fn parse_expr(query: &str) -> Result<Expr> {
 /// `PromQl` fails with a Prometheus-style message for ParQL-only constructs.
 /// `ParQl` accepts every PromQL expression with the same AST.
 pub fn parse_expr_in(query: &str, lang: QueryLanguage) -> Result<Expr> {
+    parse_expr_with(query, lang, None)
+}
+
+/// Like [`parse_expr_in`], with the query window `(start_ns, end_ns, step_ns)` that resolves
+/// `step()` and `range()` inside duration expressions (`[step()]`, `offset (range()/2)`).
+pub fn parse_expr_ctx(query: &str, lang: QueryLanguage, window: (i64, i64, i64)) -> Result<Expr> {
+    parse_expr_with(query, lang, Some(window))
+}
+
+fn parse_expr_with(
+    query: &str,
+    lang: QueryLanguage,
+    query_ctx: Option<(i64, i64, i64)>,
+) -> Result<Expr> {
     let mut p = Parser {
         lexer: Lexer::new(query),
         tok: None,
         peeked: None,
         lang,
+        query_ctx,
     };
     p.advance()?;
     let e = p.parse_binary(0)?;
@@ -768,6 +786,12 @@ impl<'a> Parser<'a> {
         Ok(base)
     }
 
+    /// `step` or `range` (case-insensitive) followed by `(`: a query-context duration atom.
+    fn is_query_ctx_fn(&mut self, name: &str) -> bool {
+        let named = name.eq_ignore_ascii_case("step") || name.eq_ignore_ascii_case("range");
+        named && matches!(self.peek_next(), Ok(Some(Tok::LParen)))
+    }
+
     fn dur_atom(&mut self) -> Result<f64> {
         match self.tok.clone() {
             Some(Tok::LParen) => {
@@ -783,6 +807,27 @@ impl<'a> Parser<'a> {
             Some(Tok::Number(n)) => {
                 self.advance()?;
                 Ok(n)
+            }
+            Some(Tok::Ident(s)) if self.is_query_ctx_fn(&s) => {
+                self.advance()?;
+                self.expect(&Tok::LParen)?;
+                self.expect(&Tok::RParen)?;
+                let Some((start, end, step)) = self.query_ctx else {
+                    return Err(Error::Validation(format!(
+                        "{s}() in a duration needs a query window"
+                    )));
+                };
+                // Prometheus: step is 0 for an instant query (start == end), range is end - start.
+                let ns = if s.eq_ignore_ascii_case("step") {
+                    if start == end {
+                        0
+                    } else {
+                        step
+                    }
+                } else {
+                    end - start
+                };
+                Ok(ns as f64 / 1e9)
             }
             Some(Tok::Ident(s)) => {
                 self.advance()?;

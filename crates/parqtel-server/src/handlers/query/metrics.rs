@@ -13,7 +13,6 @@ use axum::{
     Json,
 };
 use parqtel_query::lang::QueryLanguage;
-use parqtel_query::parser::parse_expr_in;
 use parqtel_query::{parse_query, AggregationOp, QueryPlan};
 use serde::Deserialize;
 use serde_json::json;
@@ -223,15 +222,33 @@ async fn instant_query(state: AppState, lang: QueryLanguage, params: InstantQuer
     // PromQL is validated by the strict parser before either engine is picked, so the
     // legacy parser never sees a query the strict grammar rejects. ParQL keeps its
     // existing parse, which runs only on the AST branch.
+    let instant_ns = (now * 1_000_000_000.0) as i64;
     let strict_expr = match lang {
-        QueryLanguage::PromQl => match parse_expr_in(&params.query, lang) {
+        QueryLanguage::PromQl => match parqtel_query::parser::parse_expr_ctx(
+            &params.query,
+            lang,
+            (instant_ns, instant_ns, 0),
+        ) {
             Ok(e) => Some(e),
             Err(e) => return map_error(e),
         },
         QueryLanguage::ParQl => None,
     };
-    if parqtel_query::needs_ast_in(&params.query, lang) {
-        let expr = match strict_expr.map_or_else(|| parse_expr_in(&params.query, lang), Ok) {
+    let needs_ast_instant = match &strict_expr {
+        Some(e) => parqtel_query::needs_ast_expr(e, lang),
+        None => parqtel_query::needs_ast_in(&params.query, lang),
+    };
+    if needs_ast_instant {
+        let expr = match strict_expr.map_or_else(
+            || {
+                parqtel_query::parser::parse_expr_ctx(
+                    &params.query,
+                    lang,
+                    (instant_ns, instant_ns, 0),
+                )
+            },
+            Ok,
+        ) {
             Ok(e) => e,
             Err(e) => return map_error(e),
         };
@@ -476,15 +493,31 @@ async fn range_query(state: AppState, lang: QueryLanguage, params: RangeQuery) -
     let beyond_legacy = end_ns - start_ns > 30 * 86_400_000_000_000
         || (cfg.rollup.enabled && start_ns < now_ns.saturating_sub(retention_ns));
     let strict_expr = match lang {
-        QueryLanguage::PromQl => match parse_expr_in(&params.query, lang) {
+        QueryLanguage::PromQl => match parqtel_query::parser::parse_expr_ctx(
+            &params.query,
+            lang,
+            (start_ns, end_ns, step_ns),
+        ) {
             Ok(e) => Some(e),
             Err(e) => return map_error(e),
         },
         QueryLanguage::ParQl => None,
     };
-    let needs_ast = parqtel_query::needs_ast_in(&params.query, lang);
+    let needs_ast = match &strict_expr {
+        Some(e) => parqtel_query::needs_ast_expr(e, lang),
+        None => parqtel_query::needs_ast_in(&params.query, lang),
+    };
     let ast = if needs_ast || beyond_legacy {
-        match strict_expr.map_or_else(|| parse_expr_in(&params.query, lang), Ok) {
+        match strict_expr.map_or_else(
+            || {
+                parqtel_query::parser::parse_expr_ctx(
+                    &params.query,
+                    lang,
+                    (start_ns, end_ns, step_ns),
+                )
+            },
+            Ok,
+        ) {
             Ok(e) => Some(e),
             Err(e) if needs_ast => return map_error(e),
             Err(_) => None,
@@ -626,7 +659,9 @@ mod tests {
 
     #[test]
     fn only_scalar_and_time_calls_are_scalar_exprs() {
-        let is = |q: &str| is_scalar_expr(&parse_expr_in(q, QueryLanguage::PromQl).unwrap());
+        let is = |q: &str| {
+            is_scalar_expr(&parqtel_query::parser::parse_expr_in(q, QueryLanguage::PromQl).unwrap())
+        };
         assert!(is("time()"));
         assert!(is("scalar(up)"));
         assert!(is("(scalar(up))"));
