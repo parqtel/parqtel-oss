@@ -1721,3 +1721,38 @@ fn computed_scalar_params_match_their_literal_values() {
         "holt_winters {hw} != DES {des_literal}"
     );
 }
+
+/// A stale marker (Prometheus `StaleNaN`) as the latest sample ends the series: no point at or
+/// after it, while a real sample at the same step is selected.
+#[test]
+fn stale_marker_ends_instant_series() {
+    const M: i64 = 60_000_000_000;
+    let ls = LabelSet::try_from_iter(vec![("service".to_string(), "a".to_string())]).unwrap();
+    let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+    let ctx = EvalContext {
+        ts_ns: 10 * M,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let eval_with = |points: Vec<(i64, f64)>| {
+        let mut data = SeriesData::new();
+        data.insert(
+            "g".into(),
+            vec![(crate::ast::shared_labels(ls.clone()), points)],
+        );
+        let e = crate::parser::parse_expr("g").unwrap();
+        Evaluator::new(&data).eval(&e, ctx).unwrap()
+    };
+    // Real sample at 8m, stale marker at 9m: the stale marker is the latest, so no point.
+    let v = eval_with(vec![(8 * M, 1.0), (9 * M, stale)]);
+    assert!(
+        v.series.is_empty(),
+        "stale marker must end the series, got {:?}",
+        v.series
+    );
+    // Real sample at 9m (no marker): selected.
+    let v = eval_with(vec![(8 * M, 1.0), (9 * M, 2.0)]);
+    assert_eq!(v.series.len(), 1);
+    assert_eq!(v.series[0].1, 2.0);
+}

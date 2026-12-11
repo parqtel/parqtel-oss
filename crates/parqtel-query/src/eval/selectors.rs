@@ -6,6 +6,12 @@ use parqtel_core::{Error, Result};
 
 /// The newest sample a series' rollup buckets can show at or before `at`, with
 /// the width of its bucket: a bucket keeps only its first and last sample.
+/// Prometheus's stale marker (`model/value` `StaleNaN`): a NaN with this exact bit pattern ends a
+/// series at its timestamp. Remote-write keeps these bits, so the lookback sees them unchanged.
+fn is_stale(v: f64) -> bool {
+    v.to_bits() == 0x7ff0_0000_0000_0002
+}
+
 fn rolled_sample_at(buckets: &[RolledBucket], at: i64) -> Option<(i64, f64, i64)> {
     let mut idx = buckets.partition_point(|b| b.bucket.ts <= at);
     while idx > 0 {
@@ -84,8 +90,10 @@ impl<'a> Evaluator<'a> {
                 // Instant selector: last sample within lookback ending at ts.
                 let shifted = ctx.ts_ns - ctx.offset_ns - sel.offset_ns.unwrap_or(0);
                 let idx = points.partition_point(|(t, _)| *t <= shifted);
-                let mut best =
-                    (idx > 0 && points[idx - 1].0 > shifted - lookback).then(|| points[idx - 1]);
+                // A stale marker as the latest sample ends the series: no point until the next sample.
+                let mut best = (idx > 0 && points[idx - 1].0 > shifted - lookback)
+                    .then(|| points[idx - 1])
+                    .filter(|&(_, v)| !is_stale(v));
                 // Smoothed selectors interpolate linearly between the surrounding samples
                 // at the evaluation time (Prometheus smoothed; experimental).
                 if sel.modifier == Some(crate::ast::RangeModifier::Smoothed) {
