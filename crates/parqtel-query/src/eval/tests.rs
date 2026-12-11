@@ -1668,16 +1668,56 @@ fn scalar_phi_is_evaluated_at_the_step_not_the_pinned_at() {
 #[test]
 fn computed_scalar_params_match_their_literal_values() {
     let t = 95_000_000_000;
+    // predict_linear: a computed horizon equals its literal form.
     let literal = scalar("predict_linear(requests[1m], 60)", t);
     let computed = scalar("predict_linear(requests[1m], 2*30)", t);
     assert!(
         (computed - literal).abs() < 1e-9,
         "computed {computed} != literal {literal}"
     );
-    let des_literal = scalar("double_exponential_smoothing(requests[1m], 0.5, 0.2)", t);
-    let des_computed = scalar("double_exponential_smoothing(requests[1m], 1/2, 0.1*2)", t);
+    // double_exponential_smoothing: a computed factor equals its literal, and the factors matter.
+    // `requests` is linear, so smoothing is insensitive to its factors there; use a series that
+    // bends so the output depends on sf and tf.
+    let mut data = SeriesData::new();
+    let lbl = LabelSet::try_from_iter(vec![("__name__".to_string(), "bent".to_string())]).unwrap();
+    let vals = [1.0, 2.0, 4.0, 8.0, 3.0, 9.0, 2.0, 7.0];
+    let pts: Vec<(i64, f64)> = vals
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (i as i64 * 10_000_000_000, *v))
+        .collect();
+    data.insert("bent".into(), vec![(crate::ast::shared_labels(lbl), pts)]);
+    let des = |q: &str| {
+        // holt_winters is a ParQL extension; the DES name is valid in both modes.
+        let lang = if q.starts_with("holt_winters") {
+            crate::lang::QueryLanguage::ParQl
+        } else {
+            crate::lang::QueryLanguage::PromQl
+        };
+        let expr = crate::parser::parse_expr_in(q, lang).unwrap();
+        let ctx = EvalContext {
+            ts_ns: 70_000_000_000,
+            range_ns: 0,
+            offset_ns: 0,
+            subquery_step_ns: None,
+        };
+        Evaluator::new(&data).eval(&expr, ctx).unwrap().series[0].1
+    };
+    let des_literal = des("double_exponential_smoothing(bent[1m], 0.5, 0.2)");
+    let des_default_like = des("double_exponential_smoothing(bent[1m], 0.1, 0.3)");
+    assert_ne!(
+        des_literal, des_default_like,
+        "factors must change the output on this series"
+    );
+    let des_computed = des("double_exponential_smoothing(bent[1m], 1/2, 0.1*2)");
     assert!(
         (des_computed - des_literal).abs() < 1e-9,
         "des computed {des_computed} != literal {des_literal}"
+    );
+    // holt_winters is the ParQL alias of the same function and must read its factors too.
+    let hw = des("holt_winters(bent[1m], 0.5, 0.2)");
+    assert!(
+        (hw - des_literal).abs() < 1e-9,
+        "holt_winters {hw} != DES {des_literal}"
     );
 }

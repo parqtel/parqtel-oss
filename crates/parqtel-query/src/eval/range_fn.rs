@@ -516,6 +516,32 @@ impl<'a> Evaluator<'a> {
             return Ok(InstantVector::default());
         }
 
+        // Scalar parameters are evaluated once per step, at the step time (not the @ pin).
+        // quantile_over_time reads φ first; predict_linear reads the horizon second;
+        // double_exponential_smoothing reads sf and tf after the range.
+        let scalars: Vec<f64> = match name {
+            "quantile_over_time" => call
+                .args
+                .first()
+                .map(|a| self.eval_scalar(a, step_ctx))
+                .transpose()?
+                .into_iter()
+                .collect(),
+            "predict_linear" => call
+                .args
+                .get(1)
+                .map(|a| self.eval_scalar(a, step_ctx))
+                .transpose()?
+                .into_iter()
+                .collect(),
+            "double_exponential_smoothing" | "holt_winters" => call
+                .args
+                .iter()
+                .filter(|a| !matches!(a, Expr::Range(_)))
+                .map(|a| self.eval_scalar(a, step_ctx))
+                .collect::<Result<Vec<f64>>>()?,
+            _ => Vec::new(),
+        };
         let mut out = Vec::with_capacity(windows.len());
         for (labels, samples) in windows {
             let mut vals: Vec<(i64, f64)> =
@@ -533,32 +559,6 @@ impl<'a> Evaluator<'a> {
                 }
                 vals.drain(..boundary.saturating_sub(1));
             }
-            // Scalar parameters are evaluated once per step, at the step time (not the @ pin).
-            // quantile_over_time reads φ first; predict_linear reads the horizon second;
-            // double_exponential_smoothing reads sf and tf after the range.
-            let scalars: Vec<f64> = match name {
-                "quantile_over_time" => call
-                    .args
-                    .first()
-                    .map(|a| self.eval_scalar(a, step_ctx))
-                    .transpose()?
-                    .into_iter()
-                    .collect(),
-                "predict_linear" => call
-                    .args
-                    .get(1)
-                    .map(|a| self.eval_scalar(a, step_ctx))
-                    .transpose()?
-                    .into_iter()
-                    .collect(),
-                "double_exponential_smoothing" => call
-                    .args
-                    .iter()
-                    .filter(|a| !matches!(a, Expr::Range(_)))
-                    .map(|a| self.eval_scalar(a, step_ctx))
-                    .collect::<Result<Vec<f64>>>()?,
-                _ => Vec::new(),
-            };
             let val = apply_range_fn(name, &vals, call, ctx, self.lookback_ns, &scalars)?;
             if let Some(v) = val {
                 out.push((labels, v));
