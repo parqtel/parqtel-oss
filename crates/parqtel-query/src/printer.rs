@@ -15,7 +15,7 @@ impl Expr {
             Expr::Selector(sel) => {
                 let modifier = modifier_text(sel.modifier.as_ref());
                 let at = at_text(sel.at_ns.as_ref());
-                let offset = offset_text(sel.offset_ns.as_ref().map_or(0, |d| d.ns_or(0)));
+                let offset = offset_text(sel.offset_ns.as_ref());
                 format!("{}{modifier}{at}{offset}", selector_text(sel))
             }
             Expr::Paren(e) => format!("({})", e.to_promql()),
@@ -48,7 +48,7 @@ impl Expr {
 fn range_text(r: &RangeExpr) -> String {
     let range = dur_text(&r.range_ns);
     let at = at_text(r.at_ns.as_ref());
-    let offset = offset_text(r.offset_ns.ns_or(0));
+    let offset = offset_text(Some(&r.offset_ns));
     match &r.step_ns {
         // Subquery: the step sits inside the bracket and the modifiers follow it.
         Some(step) => format!(
@@ -94,7 +94,7 @@ fn dur_expr_text(e: &crate::ast::DurExpr) -> String {
         DurExpr::Range => "range()".into(),
         DurExpr::MinOf(a, b) => format!("min_of({}, {})", dur_expr_text(a), dur_expr_text(b)),
         DurExpr::MaxOf(a, b) => format!("max_of({}, {})", dur_expr_text(a), dur_expr_text(b)),
-        DurExpr::Unary(DurUnary::Pos, x) => format!("+{}", dur_expr_text(x)),
+        DurExpr::Unary(DurUnary::Pos, x) => dur_expr_text(x),
         DurExpr::Unary(DurUnary::Neg, x) => format!("-{}", dur_expr_text(x)),
         DurExpr::Binary(op, a, b) => {
             let sym = match op {
@@ -130,12 +130,12 @@ fn at_text(at: Option<&AtTime>) -> String {
     }
 }
 
-/// ` offset <d>` or ` offset -<d>`; a zero offset prints nothing (pinned).
-fn offset_text(offset_ns: i64) -> String {
-    match offset_ns {
-        0 => String::new(),
-        n if n > 0 => format!(" offset {}", duration_text(n)),
-        n => format!(" offset -{}", duration_text(-n)),
+/// ` offset <d>` through `dur_text`, so a source tree or a pending offset prints as written;
+/// a resolved zero offset prints nothing (pinned).
+fn offset_text(offset: Option<&Dur>) -> String {
+    match offset {
+        Some(Dur::Resolved { ns: 0, .. }) | None => String::new(),
+        Some(d) => format!(" offset {}", dur_text(d)),
     }
 }
 

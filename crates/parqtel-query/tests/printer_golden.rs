@@ -19,25 +19,7 @@ struct Case {
 }
 
 /// Inputs that still diverge from Prometheus, with the reason each is open.
-const KNOWN_DIVERGENT: &[(&str, &str)] = &[
-    ("foo offset step()", "AST-DURATION"),
-    ("foo offset -step()", "AST-DURATION"),
-    ("foo offset (step())", "AST-DURATION"),
-    ("foo offset -(step())", "AST-DURATION"),
-    ("foo offset +(5)", "AST-DURATION"),
-    ("foo offset -(5)", "AST-DURATION"),
-    ("foo offset (5)", "AST-DURATION"),
-    ("foo offset (5m)", "AST-DURATION"),
-    ("foo offset +min_of(10s, 20s)", "AST-DURATION"),
-    ("foo offset -min_of(10s, 20s)", "AST-DURATION"),
-    (
-        "foo offset -min_of(10s, +max_of(step() ^ 2, 2))",
-        "AST-DURATION",
-    ),
-    ("foo[200-min_of(-step()^+step(),1)]", "AST-DURATION"),
-    ("foo offset range()", "AST-DURATION"),
-    ("foo offset -range()", "AST-DURATION"),
-];
+const KNOWN_DIVERGENT: &[(&str, &str)] = &[];
 
 /// Canonical output for an input, or the parse error text.
 fn printed(input: &str) -> Result<String, String> {
