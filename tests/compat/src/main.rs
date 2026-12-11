@@ -293,8 +293,9 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("upstream") => match args.as_slice() {
-            [_, bin, checkout] => upstream::run(Path::new(bin), Path::new(checkout)),
-            _ => bail!("usage: parqtel-compat upstream BIN CHECKOUT"),
+            [_, bin, checkout] => upstream::run(Path::new(bin), Path::new(checkout), false),
+            [_, bin, checkout, flag] if flag == "--all" => upstream::run(Path::new(bin), Path::new(checkout), true),
+            _ => bail!("usage: parqtel-compat upstream BIN CHECKOUT [--all]"),
         },
         Some("run") => {
             let (parqtel, bin) = match (args.get(1).map(String::as_str), args.get(2), args.get(3)) {

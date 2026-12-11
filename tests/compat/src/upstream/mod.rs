@@ -413,7 +413,7 @@ fn apply_known(id: &str, outcome: Outcome) -> Outcome {
 }
 
 /// Runs the selected statements against fresh isolated servers. `checkout` must be the pinned Prometheus tree.
-pub fn run(bin: &Path, checkout: &Path) -> Result<()> {
+pub fn run(bin: &Path, checkout: &Path, all: bool) -> Result<()> {
     let bin = bin.canonicalize().with_context(|| format!("Parqtel binary {}", bin.display()))?;
     let head = Command::new("git").arg("-C").arg(checkout).args(["rev-parse", "HEAD"]).output().context("reading the upstream checkout")?;
     let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
@@ -422,12 +422,20 @@ pub fn run(bin: &Path, checkout: &Path) -> Result<()> {
     }
     let testdata = checkout.join("promql/promqltest/testdata");
     let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(30)).build()?;
-    let files: BTreeSet<&str> = SELECTED.iter().map(|(f, _)| *f).collect();
+    let files: BTreeSet<&str> = if all {
+        std::fs::read_dir(&testdata)?
+            .filter_map(|e| e.ok().and_then(|e| e.file_name().into_string().ok()))
+            .filter(|n| n.ends_with(".test"))
+            .map(|n| Box::leak(n.into_boxed_str()) as &str)
+            .collect()
+    } else {
+        SELECTED.iter().map(|(f, _)| *f).collect()
+    };
     let mut rows: Vec<(String, Outcome)> = Vec::new();
     for file in files {
         let text = std::fs::read_to_string(testdata.join(file)).with_context(|| format!("reading {file}"))?;
         for block in parse(&text) {
-            let wanted: Vec<&(usize, Result<Eval, String>)> = block.evals.iter().filter(|(line, _)| selected(file, *line)).collect();
+            let wanted: Vec<&(usize, Result<Eval, String>)> = block.evals.iter().filter(|(line, _)| all || selected(file, *line)).collect();
             let mut server: Option<loader::Server> = None;
             for (line, case) in wanted {
                 let id = format!("{file}:{line}");
@@ -449,7 +457,7 @@ pub fn run(bin: &Path, checkout: &Path) -> Result<()> {
             }
         }
     }
-    if rows.len() != SELECTED.len() {
+    if !all && rows.len() != SELECTED.len() {
         bail!("selected upstream case missing: found {} of {}", rows.len(), SELECTED.len());
     }
     let (mut pass, mut fail, mut skip, mut unexpected) = (0, 0, 0, 0);
