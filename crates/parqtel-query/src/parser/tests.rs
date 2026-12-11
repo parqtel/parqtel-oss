@@ -928,4 +928,9 @@ fn promql_rejects_unquoted_dotted_metric_name() {
         .to_string();
     assert!(err.contains("ParQL extension"), "{err}");
     assert!(parse_expr_in("foo.bar", QueryLanguage::ParQl).is_ok());
+    // The braces form takes another path; it must be rejected too.
+    let err = parse_expr_in("foo.bar{a=\"b\"}", QueryLanguage::PromQl)
+        .expect_err("dotted metric with braces")
+        .to_string();
+    assert!(err.contains("ParQL extension"), "{err}");
 }

@@ -1063,16 +1063,14 @@ impl<'a> Parser<'a> {
             // Selector with braces: `name{...}` or bare `name`
             _ => {
                 // Bare selector without braces — validate matchers empty.
+                self.check_metric_name(&name)?;
                 let (metric, matchers) = match self.tok {
                     Some(Tok::LBrace) => {
                         // Reuse the matcher parser on the brace section.
                         let brace_src = self.capture_braces()?;
                         parse_selector(&format!("{}{}", name, brace_src))?
                     }
-                    _ => {
-                        self.check_metric_name(&name)?;
-                        (Some(name.clone()), Vec::new())
-                    }
+                    _ => (Some(name.clone()), Vec::new()),
                 };
                 let offset_ns = self.parse_offset_opt()?;
                 let modifier = self.parse_range_modifier()?;
