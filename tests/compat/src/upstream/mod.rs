@@ -409,15 +409,47 @@ fn unshift_absolute_time(
     }
 }
 
+/// Shifts each literal `@ <time>` in a query by `T0`. Upstream reads `@ <n>` as an absolute Unix
+/// time, and Parqtel runs at `T0`, so a literal time must move with it. `@ start()`, `@ end()`
+/// and every other token are left alone.
+fn shift_at_literals(query: &str) -> String {
+    let mut out = String::with_capacity(query.len());
+    let mut rest = query;
+    while let Some(i) = rest.find('@') {
+        out.push_str(&rest[..i + 1]);
+        rest = &rest[i + 1..];
+        let trimmed = rest.trim_start();
+        let ws = rest.len() - trimmed.len();
+        let lit_len = trimmed
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+            .unwrap_or(trimmed.len());
+        let lit = &trimmed[..lit_len];
+        let numeric_or_duration = lit.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '-')
+            && lit.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+        if numeric_or_duration {
+            let secs = lit.parse::<f64>().ok().or_else(|| duration_ms(lit).ok().map(|ms| ms as f64 / 1000.0));
+            if let Some(secs) = secs {
+                out.push_str(&rest[..ws]);
+                out.push_str(&format!("{}", T0 as f64 + secs));
+                rest = &trimmed[lit_len..];
+                continue;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// `Ok(None)` when the result matches the upstream expectation, else a description of the mismatch.
 fn judge(http: &reqwest::blocking::Client, base: &str, e: &Eval) -> Result<Option<String>> {
+    let query = shift_at_literals(&e.query);
     let at = T0 + e.at_s;
     let (endpoint, params) = match e.range {
         Some((from, to, step)) => ("query_range", vec![
-            ("query", e.query.clone()), ("start", (T0 + from).to_string()),
+            ("query", query.clone()), ("start", (T0 + from).to_string()),
             ("end", (T0 + to).to_string()), ("step", step.to_string()),
         ]),
-        None => ("query", vec![("query", e.query.clone()), ("time", at.to_string())]),
+        None => ("query", vec![("query", query.clone()), ("time", at.to_string())]),
     };
     // The upstream suite is a PromQL oracle: score Parqtel in strict mode when asked.
     let mut params = params;
@@ -576,6 +608,17 @@ mod tests {
         assert_eq!(expand_item("1e+3+1x1")?, vec![Some(1000.0), Some(1001.0)]);
         assert!(expand_item("1+1").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn at_literals_shift_by_t0_and_keep_start_end() {
+        let t0 = T0 as f64;
+        assert_eq!(shift_at_literals("metric @ 11"), format!("metric @ {}", t0 + 11.0));
+        assert_eq!(shift_at_literals("metric @ 2m"), format!("metric @ {}", t0 + 120.0));
+        assert_eq!(shift_at_literals("metric @ -10"), format!("metric @ {}", t0 - 10.0));
+        assert_eq!(shift_at_literals("metric @ start()"), "metric @ start()");
+        assert_eq!(shift_at_literals("metric @ end()"), "metric @ end()");
+        assert_eq!(shift_at_literals("rate(x[5m])"), "rate(x[5m])");
     }
 
     #[test]
