@@ -2,8 +2,8 @@
 
 use super::series::{
     apply_post_processing, at_bounds, build_limited_series_data, collect_metric_refs,
-    evaluate_steps_to_series, max_range_ns, metric_usage, offset_reach, series_filter,
-    series_selector, union_series_filter, v_to_f64,
+    evaluate_steps_to_series, max_range_ns, metric_usage, offset_reach, reads_lookback_past_range,
+    series_filter, series_selector, union_series_filter, v_to_f64,
 };
 use super::QueryExecutor;
 use crate::matcher::{selector_key, SelectorMembers};
@@ -105,6 +105,10 @@ impl QueryExecutor {
             let mut pad = max_range.max(60_000_000_000);
             if reach_back > 0 {
                 pad = pad.max(self.lookback_ns).saturating_add(reach_back);
+            }
+            // `anchored` / `smoothed` read the sample one lookback before the window.
+            if reads_lookback_past_range(expr) {
+                pad = pad.saturating_add(self.lookback_ns);
             }
             let (at_lo, at_hi) = at_bounds(expr).unwrap_or((start_ns, end_ns));
             let scan_start = start_ns.min(at_lo).saturating_sub(pad);

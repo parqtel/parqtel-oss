@@ -587,6 +587,30 @@ pub(super) fn at_bounds(expr: &crate::ast::Expr) -> Option<(i64, i64)> {
     }
 }
 
+/// Whether any range in the tree is `anchored` or `smoothed`. Those read one
+/// lookback delta before the window, so the scan must start that much earlier.
+pub(super) fn reads_lookback_past_range(expr: &crate::ast::Expr) -> bool {
+    use crate::ast::{Expr, RangeModifier};
+    match expr {
+        Expr::Range(r) => {
+            matches!(
+                r.modifier,
+                Some(RangeModifier::Anchored | RangeModifier::Smoothed)
+            ) || reads_lookback_past_range(&r.expr)
+        }
+        Expr::Paren(e) => reads_lookback_past_range(e),
+        Expr::Call(c) => c.args.iter().any(reads_lookback_past_range),
+        Expr::Aggregation(a) => {
+            a.param
+                .as_ref()
+                .is_some_and(|p| reads_lookback_past_range(p))
+                || reads_lookback_past_range(&a.expr)
+        }
+        Expr::Binary(b) => reads_lookback_past_range(&b.lhs) || reads_lookback_past_range(&b.rhs),
+        Expr::Number(_) | Expr::Str(_) | Expr::Selector(_) => false,
+    }
+}
+
 /// Largest [range] duration in the tree (scan lookback padding).
 pub(super) fn max_range_ns(expr: &crate::ast::Expr) -> i64 {
     use crate::ast::Expr;

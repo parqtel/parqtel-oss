@@ -521,7 +521,17 @@ impl<'a> Evaluator<'a> {
 
         let mut out = Vec::with_capacity(windows.len());
         for (labels, samples) in windows {
-            let vals: Vec<(i64, f64)> = samples.iter().map(|s| (s.timestamp_ns, s.value)).collect();
+            let mut vals: Vec<(i64, f64)> =
+                samples.iter().map(|s| (s.timestamp_ns, s.value)).collect();
+            // `changes` / `resets` anchored: keep the last sample at or before the plain
+            // window start, then every sample after it (Prometheus pickFirstSampleIndices).
+            if range_expr.modifier == Some(crate::ast::RangeModifier::Anchored)
+                && matches!(name, "changes" | "resets")
+            {
+                let plain_start = ctx.ts_ns - ctx.offset_ns - range_expr.range_ns;
+                let boundary = vals.partition_point(|(t, _)| *t <= plain_start);
+                vals.drain(..boundary.saturating_sub(1));
+            }
             let phi = match (name, call.args.first()) {
                 ("quantile_over_time", Some(arg)) => Some(self.eval_scalar(arg, ctx)?),
                 _ => None,
