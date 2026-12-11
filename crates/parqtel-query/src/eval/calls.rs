@@ -55,12 +55,15 @@ impl<'a> Evaluator<'a> {
         crate::parser::check_arity(&call.name, call.args.len())?;
         // Range functions take a RangeExpr arg.
         if let Some((fn_range, fn_name)) = range_fn_args(call) {
+            // The `@` pins the range argument only. The scalar parameter (quantile's φ) is
+            // evaluated at the step time, as in Prometheus.
+            let step_ctx = ctx;
             let ctx = ctx.at(self.resolve_at(fn_range.at_ns, ctx.ts_ns));
             let ctx = EvalContext {
                 offset_ns: ctx.offset_ns + fn_range.offset_ns,
                 ..ctx
             };
-            return self.eval_range_fn(&fn_name, fn_range, call, ctx);
+            return self.eval_range_fn(&fn_name, fn_range, call, ctx, step_ctx);
         }
         match call.name.as_str() {
             // Instant transforms applied per-series.

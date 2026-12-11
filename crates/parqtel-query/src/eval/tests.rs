@@ -1617,3 +1617,48 @@ fn instant_lookback_is_left_open_for_float_and_histogram() {
         );
     }
 }
+
+/// Upstream at_modifier.test:224: φ = scalar(arg) is evaluated at the step time, while the range
+/// is pinned to `@ 2m`. arg is 0 at t=0 (quantile 1), so the step-time φ gives 1, not the pinned 4.
+#[test]
+fn scalar_phi_is_evaluated_at_the_step_not_the_pinned_at() {
+    let mut data = SeriesData::new();
+    let lbl =
+        |n: &str| LabelSet::try_from_iter(vec![("__name__".to_string(), n.to_string())]).unwrap();
+    let arg: Vec<(i64, f64)> = [0.0, 0.5, 1.0, 0.75]
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (i as i64 * 30_000_000_000, *v))
+        .collect();
+    let metric: Vec<(i64, f64)> = [1.0, 2.0, 3.0, 4.0, 5.0]
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (i as i64 * 30_000_000_000, *v))
+        .collect();
+    data.insert(
+        "arg".into(),
+        vec![(crate::ast::shared_labels(lbl("arg")), arg)],
+    );
+    data.insert(
+        "metric".into(),
+        vec![(crate::ast::shared_labels(lbl("metric")), metric)],
+    );
+    let expr = crate::parser::parse_expr_in(
+        "quantile_over_time(scalar(arg), metric[2m1s] @ 2m)",
+        crate::lang::QueryLanguage::PromQl,
+    )
+    .unwrap();
+    let ctx = EvalContext {
+        ts_ns: 0,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let v = Evaluator::new(&data).eval(&expr, ctx).unwrap();
+    assert_eq!(v.series.len(), 1);
+    assert!(
+        (v.series[0].1 - 1.0).abs() < 1e-9,
+        "phi must use the step time: got {}",
+        v.series[0].1
+    );
+}

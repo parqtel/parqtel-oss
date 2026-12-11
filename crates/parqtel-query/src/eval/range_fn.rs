@@ -487,6 +487,7 @@ impl<'a> Evaluator<'a> {
         range_expr: &RangeExpr,
         call: &CallExpr,
         ctx: EvalContext,
+        step_ctx: EvalContext,
     ) -> Result<InstantVector> {
         if let (Some(rolled), Expr::Selector(sel)) = (self.rolled, &*range_expr.expr) {
             if let Some(metric) = sel
@@ -542,7 +543,7 @@ impl<'a> Evaluator<'a> {
                 vals.drain(..boundary.saturating_sub(1));
             }
             let phi = match (name, call.args.first()) {
-                ("quantile_over_time", Some(arg)) => Some(self.eval_scalar(arg, ctx)?),
+                ("quantile_over_time", Some(arg)) => Some(self.eval_scalar(arg, step_ctx)?),
                 _ => None,
             };
             let val = apply_range_fn(name, &vals, call, ctx, self.lookback_ns, phi)?;
