@@ -269,21 +269,6 @@ fn linear_regression(vals: &[(i64, f64)]) -> (f64, f64) {
     )
 }
 
-/// Range functions a rollup bucket can answer exactly: they only need the
-/// count, sum, extremes, first/last sample and counter increase of a window.
-pub const ROLLUP_FNS: [&str; 10] = [
-    "sum_over_time",
-    "count_over_time",
-    "avg_over_time",
-    "min_over_time",
-    "max_over_time",
-    "last_over_time",
-    "present_over_time",
-    "rate",
-    "increase",
-    "delta",
-];
-
 /// The one-sample part holding the sample at `end`, from the bucket that starts there.
 /// The midpoint rule never selects that bucket, so the endpoint is added here, once.
 fn rolled_end_sample(
@@ -346,7 +331,7 @@ impl<'a> Evaluator<'a> {
         rolled: &crate::ast::RollupData,
     ) -> Result<InstantVector> {
         use parqtel_core::storage::rollup::Bucket;
-        if !ROLLUP_FNS.contains(&name) {
+        if !crate::lang::is_rollup(name) {
             return Err(Error::Validation(format!(
                 "{name}() cannot be computed from rollups"
             )));
@@ -462,5 +447,22 @@ impl<'a> Evaluator<'a> {
             }
         }
         Ok(InstantVector { series: out })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::apply_bucket_fn;
+    use crate::lang::generated::FUNCTIONS;
+    use parqtel_core::storage::rollup::Bucket;
+
+    /// Every registry row flagged `rollup` must be answerable from a bucket.
+    #[test]
+    fn rollup_flag_matches_bucket_implementation() {
+        let bucket = Bucket::from_samples(0, &[(0, 1.0), (10, 2.0), (20, 4.0)]).unwrap();
+        for f in FUNCTIONS.iter().filter(|f| f.rollup) {
+            assert!(apply_bucket_fn(f.name, &bucket).is_some(), "{}", f.name);
+        }
     }
 }

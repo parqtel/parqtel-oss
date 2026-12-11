@@ -65,3 +65,8 @@ pub fn lookup(name: &str) -> Option<&'static FunctionSpec> {
         .ok()
         .map(|i| &super::generated::FUNCTIONS[i])
 }
+
+/// True when the rollup tier can answer the range function `name` exactly.
+pub fn is_rollup(name: &str) -> bool {
+    lookup(name).is_some_and(|f| f.rollup)
+}

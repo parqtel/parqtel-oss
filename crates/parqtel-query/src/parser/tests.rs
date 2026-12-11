@@ -590,7 +590,13 @@ fn promql_bare_number_range_matches_unit_range() {
     let unit = parse_expr_in("rate(x[5m])", QueryLanguage::PromQl).expect("unit");
     assert_eq!(format!("{bare:?}"), format!("{unit:?}"));
     let sub = parse_expr_in("x[1.5]", QueryLanguage::PromQl).expect("fractional");
-    assert!(matches!(sub, Expr::Range(RangeExpr { range_ns: 1_500_000_000, .. })));
+    assert!(matches!(
+        sub,
+        Expr::Range(RangeExpr {
+            range_ns: 1_500_000_000,
+            ..
+        })
+    ));
 }
 
 #[test]

@@ -505,9 +505,7 @@ fn collect_usage(
                         if let Expr::Selector(s) = &*r.expr {
                             if let Some(name) = &s.metric_name {
                                 let u = out.entry(name.clone()).or_default();
-                                if crate::eval::ROLLUP_FNS.contains(&c.name.as_str())
-                                    && !inside_subquery
-                                {
+                                if crate::lang::is_rollup(&c.name) && !inside_subquery {
                                     u.min_range_ns = if u.min_range_ns == 0 {
                                         r.range_ns
                                     } else {

@@ -578,7 +578,7 @@ impl<'a> Parser<'a> {
             // Prometheus reads a bare number as seconds and rejects `[0]`.
             Some(Tok::Number(n)) if self.lang == QueryLanguage::PromQl => {
                 self.advance()?;
-                if !(n > 0.0) {
+                if n <= 0.0 || n.is_nan() {
                     return Err(Error::Validation("duration must be greater than 0".into()));
                 }
                 if n > (i64::MAX as f64) / 1e9 {

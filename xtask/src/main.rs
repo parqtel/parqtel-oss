@@ -13,11 +13,13 @@ const REGISTRY: &str = "crates/parqtel-query/src/lang/functions.yaml";
 const OUTPUT: &str = "crates/parqtel-query/src/lang/generated.rs";
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Registry {
     functions: Vec<Function>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Function {
     name: String,
     args: Vec<String>,

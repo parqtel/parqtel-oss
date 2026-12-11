@@ -8,4 +8,4 @@ pub mod mode;
 pub mod spec;
 
 pub use mode::QueryLanguage;
-pub use spec::{lookup, Arg, FunctionSpec, Mode, Owner};
+pub use spec::{is_rollup, lookup, Arg, FunctionSpec, Mode, Owner};

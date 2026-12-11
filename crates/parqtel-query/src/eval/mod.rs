@@ -14,7 +14,6 @@
 
 use crate::ast::*;
 use parqtel_core::{Error, LabelSet, Result};
-pub(crate) use range_fn::ROLLUP_FNS;
 
 mod aggregation;
 mod binary;
