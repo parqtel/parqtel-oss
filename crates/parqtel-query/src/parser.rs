@@ -651,7 +651,8 @@ impl<'a> Parser<'a> {
 
     /// The timestamp after `@`: a possibly signed number of seconds, in ns.
     /// `start()` and `end()` need the query bounds and are not supported.
-    fn parse_at_time(&mut self) -> Result<i64> {
+    fn parse_at_time(&mut self) -> Result<crate::ast::AtTime> {
+        use crate::ast::AtTime;
         let sign = if self.tok == Some(Tok::Sub) {
             self.advance()?;
             -1.0
@@ -661,13 +662,29 @@ impl<'a> Parser<'a> {
         match self.tok.clone() {
             Some(Tok::Number(n)) if n.is_finite() => {
                 self.advance()?;
-                Ok((sign * n * 1e9).round() as i64)
+                Ok(AtTime::Fixed((sign * n * 1e9).round() as i64))
+            }
+            // `@ start()` / `@ end()`: the query window's bounds, resolved by the evaluator.
+            Some(Tok::Ident(s))
+                if self.lang == QueryLanguage::PromQl
+                    && sign > 0.0
+                    && (s.eq_ignore_ascii_case("start") || s.eq_ignore_ascii_case("end"))
+                    && matches!(self.peek_next(), Ok(Some(Tok::LParen))) =>
+            {
+                self.advance()?;
+                self.expect(&Tok::LParen)?;
+                self.expect(&Tok::RParen)?;
+                Ok(if s.eq_ignore_ascii_case("start") {
+                    AtTime::Start
+                } else {
+                    AtTime::End
+                })
             }
             // Prometheus accepts a whole-unit duration here and reads it as seconds (`@ 2m` is 120).
             Some(Tok::Ident(s)) => {
                 self.advance()?;
                 let ns = crate::matcher::parse_duration_str(&s)?;
-                Ok(sign as i64 * ns)
+                Ok(AtTime::Fixed(sign as i64 * ns))
             }
             other => Err(Error::Validation(format!(
                 "expected a timestamp in seconds after @, found {other:?}"

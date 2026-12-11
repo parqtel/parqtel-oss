@@ -64,7 +64,7 @@ impl<'a> Evaluator<'a> {
         sel: &SelectorExpr,
         ctx: EvalContext,
     ) -> Result<(InstantVector, Vec<i64>)> {
-        let ctx = ctx.at(sel.at_ns);
+        let ctx = ctx.at(self.resolve_at(sel.at_ns, ctx.ts_ns));
         let mut times: Vec<i64> = Vec::new();
         let mut out = Vec::new();
         // A nameless selector reads every stored metric its matchers accept; each one's series

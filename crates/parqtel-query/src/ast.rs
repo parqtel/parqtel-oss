@@ -38,8 +38,8 @@ pub struct SelectorExpr {
     pub matchers: Vec<crate::matcher::LabelMatcher>,
     /// `offset <d>` as written (`Some(0)` for `offset 0s`); negative looks forward.
     pub offset_ns: Option<i64>,
-    /// `@ <t>`: evaluate at this fixed time (ns) instead of the step time.
-    pub at_ns: Option<i64>,
+    /// `@ <t>`: evaluate at this time instead of the step time.
+    pub at_ns: Option<AtTime>,
     /// Experimental `anchored` / `smoothed` on a bare selector (PromQL only).
     pub modifier: Option<RangeModifier>,
 }
@@ -104,8 +104,8 @@ pub struct RangeExpr {
     pub step_ns: Option<i64>,
     /// `offset <d>` after the range; negative looks forward.
     pub offset_ns: i64,
-    /// `@ <t>`: evaluate at this fixed time (ns) instead of the step time.
-    pub at_ns: Option<i64>,
+    /// `@ <t>`: evaluate at this time instead of the step time.
+    pub at_ns: Option<AtTime>,
     /// Experimental window modifier after the range; `None` is the default extrapolated window.
     pub modifier: Option<RangeModifier>,
 }
@@ -214,6 +214,17 @@ impl InstantVector {
     pub fn is_empty(&self) -> bool {
         self.series.is_empty()
     }
+}
+
+/// The time an `@` modifier pins evaluation to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtTime {
+    /// A fixed timestamp in ns.
+    Fixed(i64),
+    /// `@ start()`: the query window's start, resolved by the evaluator.
+    Start,
+    /// `@ end()`: the query window's end, resolved by the evaluator.
+    End,
 }
 
 /// Evaluated range vector: per-series windows for a single step.

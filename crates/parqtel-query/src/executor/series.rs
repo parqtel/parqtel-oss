@@ -629,7 +629,11 @@ pub(super) fn at_bounds(expr: &crate::ast::Expr) -> Option<(i64, i64)> {
         (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
         (a, b) => a.or(b),
     };
-    let own = |t: Option<i64>| t.map(|t| (t, t));
+    // `@ start()` and `@ end()` sit inside the query window, which the scan already covers.
+    let own = |t: Option<crate::ast::AtTime>| match t {
+        Some(crate::ast::AtTime::Fixed(t)) => Some((t, t)),
+        _ => None,
+    };
     match expr {
         Expr::Selector(s) => own(s.at_ns),
         Expr::Range(r) => merge(own(r.at_ns), at_bounds(&r.expr)),

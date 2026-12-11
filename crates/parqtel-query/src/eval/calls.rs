@@ -15,7 +15,7 @@ impl<'a> Evaluator<'a> {
         sel: &SelectorExpr,
         ctx: EvalContext,
     ) -> Result<Vec<(crate::ast::SharedLabels, crate::ast::HistSample)>> {
-        let ctx = ctx.at(sel.at_ns);
+        let ctx = ctx.at(self.resolve_at(sel.at_ns, ctx.ts_ns));
         let out = Vec::new();
         let Some(name) = &sel.metric_name else {
             return Ok(out);
@@ -55,7 +55,7 @@ impl<'a> Evaluator<'a> {
         crate::parser::check_arity(&call.name, call.args.len())?;
         // Range functions take a RangeExpr arg.
         if let Some((fn_range, fn_name)) = range_fn_args(call) {
-            let ctx = ctx.at(fn_range.at_ns);
+            let ctx = ctx.at(self.resolve_at(fn_range.at_ns, ctx.ts_ns));
             let ctx = EvalContext {
                 offset_ns: ctx.offset_ns + fn_range.offset_ns,
                 ..ctx

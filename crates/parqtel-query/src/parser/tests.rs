@@ -232,14 +232,14 @@ fn at_modifier_pins_selector_time() {
         Expr::Selector(s) => (s.at_ns, s.offset_ns),
         other => panic!("not a selector: {other:?}"),
     };
-    assert_eq!(at("x @ 100"), (Some(100_000_000_000), None));
+    assert_eq!(at("x @ 100"), (Some(AtTime::Fixed(100_000_000_000)), None));
     assert_eq!(
         at("x @ 1.5 offset 5m"),
-        (Some(1_500_000_000), Some(300_000_000_000))
+        (Some(AtTime::Fixed(1_500_000_000)), Some(300_000_000_000))
     );
     assert_eq!(
         at("x offset 5m @ -10"),
-        (Some(-10_000_000_000), Some(300_000_000_000))
+        (Some(AtTime::Fixed(-10_000_000_000)), Some(300_000_000_000))
     );
     assert!(parse_expr("x @").is_err());
     assert!(parse_expr("x @ 1 @ 2").is_err());

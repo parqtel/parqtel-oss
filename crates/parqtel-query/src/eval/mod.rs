@@ -77,6 +77,17 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// Resolve an `@` time to a timestamp. `start()` and `end()` read the query window;
+    /// without one (a plain instant query) they are the evaluation time, as in Prometheus.
+    pub(super) fn resolve_at(&self, at: Option<crate::ast::AtTime>, ts_ns: i64) -> Option<i64> {
+        use crate::ast::AtTime;
+        match at? {
+            AtTime::Fixed(t) => Some(t),
+            AtTime::Start => Some(self.window.map_or(ts_ns, |(start, _, _)| start)),
+            AtTime::End => Some(self.window.map_or(ts_ns, |(_, end, _)| end)),
+        }
+    }
+
     /// Set the query window that `start()`, `end()`, `range()` and `step()` read.
     pub fn with_window(mut self, start_ns: i64, end_ns: i64, step_ns: i64) -> Self {
         self.window = Some((start_ns, end_ns, step_ns));
