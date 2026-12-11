@@ -248,11 +248,17 @@ fn at_modifier_pins_selector_time() {
     assert_eq!(at("x @ 100"), (Some(AtTime::Fixed(100_000_000_000)), None));
     assert_eq!(
         at("x @ 1.5 offset 5m"),
-        (Some(AtTime::Fixed(1_500_000_000)), Some(300_000_000_000))
+        (
+            Some(AtTime::Fixed(1_500_000_000)),
+            Some(Dur::resolved(300_000_000_000))
+        )
     );
     assert_eq!(
         at("x offset 5m @ -10"),
-        (Some(AtTime::Fixed(-10_000_000_000)), Some(300_000_000_000))
+        (
+            Some(AtTime::Fixed(-10_000_000_000)),
+            Some(Dur::resolved(300_000_000_000))
+        )
     );
     assert!(parse_expr("x @").is_err());
     assert!(parse_expr("x @ 1 @ 2").is_err());
@@ -623,7 +629,10 @@ fn promql_bare_number_range_matches_unit_range() {
     assert!(matches!(
         sub,
         Expr::Range(RangeExpr {
-            range_ns: 1_500_000_000,
+            range_ns: Dur::Resolved {
+                ns: 1_500_000_000,
+                ..
+            },
             ..
         })
     ));
@@ -646,19 +655,25 @@ fn offset_parses_onto_selector_and_range() {
     let Expr::Selector(s) = parse_expr_in("x offset 5m", QueryLanguage::PromQl).unwrap() else {
         panic!("selector expected");
     };
-    assert_eq!(s.offset_ns, Some(300_000_000_000));
+    assert_eq!(
+        s.offset_ns.as_ref().map(|d| d.ns().unwrap()),
+        Some(300_000_000_000)
+    );
     let Expr::Selector(s) = parse_expr_in("x offset -5m", QueryLanguage::PromQl).unwrap() else {
         panic!("selector expected");
     };
-    assert_eq!(s.offset_ns, Some(-300_000_000_000));
+    assert_eq!(
+        s.offset_ns.as_ref().map(|d| d.ns().unwrap()),
+        Some(-300_000_000_000)
+    );
     let Expr::Selector(s) = parse_expr_in("x offset 0s", QueryLanguage::PromQl).unwrap() else {
         panic!("selector expected");
     };
-    assert_eq!(s.offset_ns, Some(0));
+    assert_eq!(s.offset_ns.as_ref().map(|d| d.ns().unwrap()), Some(0));
     let Expr::Range(r) = parse_expr_in("x[5m] offset -1h", QueryLanguage::PromQl).unwrap() else {
         panic!("range expected");
     };
-    assert_eq!(r.offset_ns, -3_600_000_000_000);
+    assert_eq!(r.offset_ns.ns().unwrap(), -3_600_000_000_000);
     // ParQL keeps rejecting negative offsets.
     assert!(parse_expr("x offset -5m").is_err());
     // A missing duration is a parse error in both languages.
@@ -810,7 +825,7 @@ fn promql_duration_expression_in_range() {
         let Expr::Range(r) = &c.args[0] else {
             panic!("not a range: {q}")
         };
-        assert_eq!(r.range_ns, want, "{q}");
+        assert_eq!(r.range_ns.ns().unwrap(), want, "{q}");
     }
 }
 
@@ -881,7 +896,7 @@ fn query_context_duration_functions_resolve_against_the_window() {
     let win = (50_000_000_000_i64, 60_000_000_000_i64, 10_000_000_000_i64);
     let range_of = |q: &str, w: (i64, i64, i64)| -> i64 {
         match parse_expr_ctx(q, QueryLanguage::PromQl, w).unwrap() {
-            Expr::Range(r) => r.range_ns,
+            Expr::Range(r) => r.range_ns.ns().unwrap(),
             other => panic!("not a range: {other:?}"),
         }
     };
@@ -901,7 +916,7 @@ fn step_reports_requested_step_longer_than_range() {
     // Range 10s, requested step 30s.
     let win = (0_i64, 10_000_000_000_i64, 30_000_000_000_i64);
     let v = match parse_expr_ctx("x[step()]", QueryLanguage::PromQl, win).unwrap() {
-        Expr::Range(r) => r.range_ns,
+        Expr::Range(r) => r.range_ns.ns().unwrap(),
         other => panic!("not a range: {other:?}"),
     };
     assert_eq!(v, 30_000_000_000);
@@ -912,12 +927,12 @@ fn step_reports_requested_step_longer_than_range() {
 fn offset_accepts_query_context_functions() {
     let win = (0_i64, 60_000_000_000_i64, 10_000_000_000_i64);
     let off = match parse_expr_ctx("x offset step()", QueryLanguage::PromQl, win).unwrap() {
-        Expr::Selector(s) => s.offset_ns,
+        Expr::Selector(s) => s.offset_ns.map(|d| d.ns().unwrap()),
         other => panic!("not a selector: {other:?}"),
     };
     assert_eq!(off, Some(10_000_000_000));
     let off = match parse_expr_ctx("x offset range()", QueryLanguage::PromQl, win).unwrap() {
-        Expr::Selector(s) => s.offset_ns,
+        Expr::Selector(s) => s.offset_ns.map(|d| d.ns().unwrap()),
         other => panic!("not a selector: {other:?}"),
     };
     assert_eq!(off, Some(60_000_000_000));

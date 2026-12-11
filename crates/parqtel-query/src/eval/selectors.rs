@@ -88,7 +88,14 @@ impl<'a> Evaluator<'a> {
                     continue;
                 }
                 // Instant selector: last sample within lookback ending at ts.
-                let shifted = ctx.ts_ns - ctx.offset_ns - sel.offset_ns.unwrap_or(0);
+                let shifted = ctx.ts_ns
+                    - ctx.offset_ns
+                    - sel
+                        .offset_ns
+                        .as_ref()
+                        .map(Dur::ns)
+                        .transpose()?
+                        .unwrap_or(0);
                 let idx = points.partition_point(|(t, _)| *t <= shifted);
                 // A stale marker as the latest sample ends the series: no point until the next sample.
                 let mut best = (idx > 0 && points[idx - 1].0 > shifted - lookback)
@@ -150,7 +157,7 @@ impl<'a> Evaluator<'a> {
             Some(crate::ast::RangeModifier::Smoothed) => (self.lookback_ns, self.lookback_ns),
             None => (0, 0),
         };
-        let window_start = window_end - r.range_ns - back;
+        let window_start = window_end - r.range_ns.ns()? - back;
         let window_end = window_end + fwd;
         let mut out = Vec::new();
         // A stepped range is a subquery: sample the inner expression at each step,
@@ -195,7 +202,12 @@ impl<'a> Evaluator<'a> {
             // Subqueries: evaluate the inner expression at every sub-step
             // and collect the per-step instant vectors as synthetic samples.
             inner => {
-                let step = r.step_ns.unwrap_or(60_000_000_000); // default 1m
+                let step = r
+                    .step_ns
+                    .as_ref()
+                    .map(Dur::ns)
+                    .transpose()?
+                    .unwrap_or(60_000_000_000); // default 1m
                 let mut sub_ctx = ctx;
                 sub_ctx.subquery_step_ns = Some(step);
                 // Inner steps are already shifted by this window's offset.

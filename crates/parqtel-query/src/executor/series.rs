@@ -616,10 +616,11 @@ pub(super) fn offset_reach(expr: &crate::ast::Expr) -> (i64, i64) {
     let widen = |a: (i64, i64), b: (i64, i64)| (a.0.max(b.0), a.1.max(b.1));
     let step = |o: i64| (o.max(0), o.saturating_neg().max(0));
     match expr {
-        Expr::Selector(s) => step(s.offset_ns.unwrap_or(0)),
+        // Planner padding: runs after `resolve_durations`, so a `Pending` here under-pads only.
+        Expr::Selector(s) => step(s.offset_ns.as_ref().map_or(0, |d| d.ns_or(0))),
         Expr::Range(r) => {
             let (b, f) = offset_reach(&r.expr);
-            let (ob, of) = step(r.offset_ns);
+            let (ob, of) = step(r.offset_ns.ns_or(0));
             (b.saturating_add(ob), f.saturating_add(of))
         }
         Expr::Paren(e) | Expr::Unary(_, e) => offset_reach(e),
@@ -688,7 +689,8 @@ pub(super) fn range_modifier_in(
 pub(super) fn max_range_ns(expr: &crate::ast::Expr) -> i64 {
     use crate::ast::Expr;
     match expr {
-        Expr::Range(r) => r.range_ns.max(max_range_ns(&r.expr)),
+        // Planner padding: runs after `resolve_durations` (see `offset_reach`).
+        Expr::Range(r) => r.range_ns.ns_or(0).max(max_range_ns(&r.expr)),
         Expr::Paren(e) | Expr::Unary(_, e) => max_range_ns(e),
         Expr::Call(c) => c.args.iter().map(max_range_ns).max().unwrap_or(0),
         Expr::Aggregation(a) => {
@@ -741,10 +743,12 @@ fn collect_usage(
                             if let Some(name) = &s.metric_name {
                                 let u = out.entry(name.clone()).or_default();
                                 if crate::lang::is_rollup(&c.name) && !inside_subquery {
+                                    // Planner input: runs after `resolve_durations`.
+                                    let range = r.range_ns.ns_or(0);
                                     u.min_range_ns = if u.min_range_ns == 0 {
-                                        r.range_ns
+                                        range
                                     } else {
-                                        u.min_range_ns.min(r.range_ns)
+                                        u.min_range_ns.min(range)
                                     };
                                 } else {
                                     u.raw_only = true;

@@ -28,7 +28,14 @@ impl<'a> Evaluator<'a> {
         };
         let lookback = ctx.range_ns.max(self.lookback_ns);
         let mut found = Vec::new();
-        let shifted = ctx.ts_ns - ctx.offset_ns - sel.offset_ns.unwrap_or(0);
+        let shifted = ctx.ts_ns
+            - ctx.offset_ns
+            - sel
+                .offset_ns
+                .as_ref()
+                .map(Dur::ns)
+                .transpose()?
+                .unwrap_or(0);
         let kept = self.kept_series(sel, name);
         for (labels, samples) in series {
             if !Self::selects(sel, kept, labels, name) {
@@ -60,7 +67,7 @@ impl<'a> Evaluator<'a> {
             let step_ctx = ctx;
             let ctx = ctx.at(self.resolve_at(fn_range.at_ns, ctx.ts_ns));
             let ctx = EvalContext {
-                offset_ns: ctx.offset_ns + fn_range.offset_ns,
+                offset_ns: ctx.offset_ns + fn_range.offset_ns.ns()?,
                 ..ctx
             };
             return self.eval_range_fn(&fn_name, fn_range, call, ctx, step_ctx);

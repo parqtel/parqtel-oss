@@ -556,7 +556,10 @@ fn ast_is_complex(expr: &crate::ast::Expr) -> bool {
             c.args.iter().any(|a| match a {
                 Expr::Selector(s) => s.offset_ns.is_some() || s.at_ns.is_some(),
                 Expr::Range(r) => {
-                    r.offset_ns != 0 || r.at_ns.is_some() || !matches!(&*r.expr, Expr::Selector(_))
+                    // A window-dependent offset is not literal zero: it takes the AST path.
+                    !matches!(r.offset_ns, crate::ast::Dur::Resolved { ns: 0, .. })
+                        || r.at_ns.is_some()
+                        || !matches!(&*r.expr, Expr::Selector(_))
                 }
                 _ => true,
             })
@@ -571,7 +574,12 @@ fn ast_is_complex(expr: &crate::ast::Expr) -> bool {
             // aggregation semantics for both grouping positions.
             true
         }
-        Expr::Range(r) => r.offset_ns != 0 || r.at_ns.is_some() || ast_is_complex(&r.expr),
+        // A window-dependent offset is not literal zero: it takes the AST path.
+        Expr::Range(r) => {
+            !matches!(r.offset_ns, crate::ast::Dur::Resolved { ns: 0, .. })
+                || r.at_ns.is_some()
+                || ast_is_complex(&r.expr)
+        }
         // The legacy plan has no time shift or pinned time.
         Expr::Selector(s) => s.offset_ns.is_some() || s.at_ns.is_some(),
         Expr::Number(_) | Expr::Str(_) => false,

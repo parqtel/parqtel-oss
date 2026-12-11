@@ -2,7 +2,7 @@
 //! (promql/parser/printer.go). Printing then re-parsing gives the same text, which the tests check.
 
 use crate::ast::{
-    AggregationExpr, AggregationOp, AtTime, BinaryOp, CallExpr, Expr, FillValues, Grouping,
+    AggregationExpr, AggregationOp, AtTime, BinaryOp, CallExpr, Dur, Expr, FillValues, Grouping,
     MatchCardinality, RangeExpr, RangeModifier, SelectorExpr, VectorMatch,
 };
 
@@ -15,7 +15,7 @@ impl Expr {
             Expr::Selector(sel) => {
                 let modifier = modifier_text(sel.modifier.as_ref());
                 let at = at_text(sel.at_ns.as_ref());
-                let offset = offset_text(sel.offset_ns.unwrap_or(0));
+                let offset = offset_text(sel.offset_ns.as_ref().map_or(0, |d| d.ns_or(0)));
                 format!("{}{modifier}{at}{offset}", selector_text(sel))
             }
             Expr::Paren(e) => format!("({})", e.to_promql()),
@@ -46,20 +46,68 @@ impl Expr {
 /// `expr[duration]` or subquery `expr[duration:step]`, with the modifiers the pinned printer
 /// writes after the bracket: `anchored`/`smoothed`, then `@`, then `offset`.
 fn range_text(r: &RangeExpr) -> String {
-    let range = duration_text(r.range_ns);
+    let range = dur_text(&r.range_ns);
     let at = at_text(r.at_ns.as_ref());
-    let offset = offset_text(r.offset_ns);
-    match r.step_ns {
+    let offset = offset_text(r.offset_ns.ns_or(0));
+    match &r.step_ns {
         // Subquery: the step sits inside the bracket and the modifiers follow it.
         Some(step) => format!(
             "{}[{range}:{}]{at}{offset}",
             r.expr.to_promql(),
-            duration_text(step)
+            dur_text(step)
         ),
         None => {
             let modifier = modifier_text(r.modifier.as_ref());
             format!("{}[{range}]{modifier}{at}{offset}", r.expr.to_promql())
         }
+    }
+}
+
+/// A duration slot as PromQL text. A slot that kept its source tree prints the tree; otherwise
+/// the resolved nanoseconds print through `model.Duration`. A `Pending` slot prints its tree,
+/// so the printer never needs the query window.
+fn dur_text(d: &Dur) -> String {
+    match d {
+        Dur::Resolved {
+            src: Some(tree), ..
+        }
+        | Dur::Pending(tree) => dur_expr_text(tree),
+        Dur::Resolved { ns, src: None } => duration_text(*ns),
+    }
+}
+
+/// A duration expression as PromQL text. Duration literals print through `duration_text`
+/// (`90m` is `1h30m`), bare numbers through `format_number`, and the operators keep their
+/// source spacing and parentheses.
+fn dur_expr_text(e: &crate::ast::DurExpr) -> String {
+    use crate::ast::{DurBinary, DurExpr, DurUnary};
+    match e {
+        DurExpr::Num {
+            secs,
+            is_duration: true,
+        } => duration_text((secs * 1e9).round() as i64),
+        DurExpr::Num {
+            secs,
+            is_duration: false,
+        } => format_number(*secs),
+        DurExpr::Step => "step()".into(),
+        DurExpr::Range => "range()".into(),
+        DurExpr::MinOf(a, b) => format!("min_of({}, {})", dur_expr_text(a), dur_expr_text(b)),
+        DurExpr::MaxOf(a, b) => format!("max_of({}, {})", dur_expr_text(a), dur_expr_text(b)),
+        DurExpr::Unary(DurUnary::Pos, x) => format!("+{}", dur_expr_text(x)),
+        DurExpr::Unary(DurUnary::Neg, x) => format!("-{}", dur_expr_text(x)),
+        DurExpr::Binary(op, a, b) => {
+            let sym = match op {
+                DurBinary::Add => "+",
+                DurBinary::Sub => "-",
+                DurBinary::Mul => "*",
+                DurBinary::Div => "/",
+                DurBinary::Mod => "%",
+                DurBinary::Pow => "^",
+            };
+            format!("{} {sym} {}", dur_expr_text(a), dur_expr_text(b))
+        }
+        DurExpr::Paren(x) => format!("({})", dur_expr_text(x)),
     }
 }
 

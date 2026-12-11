@@ -46,7 +46,7 @@ pub struct SelectorExpr {
     pub metric_name: Option<String>,
     pub matchers: Vec<crate::matcher::LabelMatcher>,
     /// `offset <d>` as written (`Some(0)` for `offset 0s`); negative looks forward.
-    pub offset_ns: Option<i64>,
+    pub offset_ns: Option<Dur>,
     /// `@ <t>`: evaluate at this time instead of the step time.
     pub at_ns: Option<AtTime>,
     /// Experimental `anchored` / `smoothed` on a bare selector (PromQL only).
@@ -107,12 +107,12 @@ pub enum RangeModifier {
 #[derive(Debug, Clone)]
 pub struct RangeExpr {
     pub expr: Box<Expr>,
-    /// Window duration in nanoseconds.
-    pub range_ns: i64,
+    /// Window duration.
+    pub range_ns: Dur,
     /// Subquery resolution step (None = plain range selector).
-    pub step_ns: Option<i64>,
+    pub step_ns: Option<Dur>,
     /// `offset <d>` after the range; negative looks forward.
-    pub offset_ns: i64,
+    pub offset_ns: Dur,
     /// `@ <t>`: evaluate at this time instead of the step time.
     pub at_ns: Option<AtTime>,
     /// Experimental window modifier after the range; `None` is the default extrapolated window.
@@ -420,4 +420,135 @@ pub mod keywords {
         "group",
     ];
     pub const MATCH_KEYWORDS: &[&str] = &["on", "ignoring", "group_left", "group_right", "bool"];
+}
+
+/// A duration slot: resolved nanoseconds, or the source tree waiting for a query window.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Dur {
+    /// Nanoseconds ready to evaluate. `src` keeps the source tree when the parser had one, so
+    /// the printer can reproduce `(5m)` or `min_of(10s, 20s)` rather than the resolved value.
+    Resolved { ns: i64, src: Option<DurExpr> },
+    /// Depends on the query window (`step()`/`range()`); resolved by `resolve_durations`.
+    Pending(DurExpr),
+}
+
+impl Dur {
+    /// A plain resolved duration with no source tree.
+    pub fn resolved(ns: i64) -> Self {
+        Dur::Resolved { ns, src: None }
+    }
+
+    /// The nanoseconds. An unresolved slot is an error: the entry point skipped `resolve_durations`.
+    pub fn ns(&self) -> parqtel_core::Result<i64> {
+        match self {
+            Dur::Resolved { ns, .. } => Ok(*ns),
+            Dur::Pending(_) => Err(parqtel_core::Error::Validation(
+                "duration needs a query window before evaluation".into(),
+            )),
+        }
+    }
+
+    /// The nanoseconds for planner padding, where an unresolved slot contributes nothing. The
+    /// planner runs after `resolve_durations`, so this path only sees a `Pending` if a caller
+    /// skipped resolution; the scan then under-pads instead of panicking.
+    pub fn ns_or(&self, default: i64) -> i64 {
+        match self {
+            Dur::Resolved { ns, .. } => *ns,
+            Dur::Pending(_) => default,
+        }
+    }
+}
+
+/// A duration expression kept as written, so the printer can reproduce its source form.
+/// Evaluation follows Prometheus `evaluateDurationExpr` (promql/durations.go): values are seconds.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DurExpr {
+    /// A literal. `is_duration` marks a duration literal (`90m`), which prints through
+    /// `model.Duration`; a bare number prints with FormatFloat (Prometheus ast.go NumberLiteral).
+    Num {
+        secs: f64,
+        is_duration: bool,
+    },
+    /// `step()`: the query step, zero for an instant query.
+    Step,
+    /// `range()`: the query range (end - start).
+    Range,
+    /// `min_of(a, b)` / `max_of(a, b)`.
+    MinOf(Box<DurExpr>, Box<DurExpr>),
+    MaxOf(Box<DurExpr>, Box<DurExpr>),
+    /// `+x` / `-x`.
+    Unary(DurUnary, Box<DurExpr>),
+    /// `a op b` for the arithmetic operators, in source order.
+    Binary(DurBinary, Box<DurExpr>, Box<DurExpr>),
+    /// `( ... )`, kept so the printer reproduces the parentheses.
+    Paren(Box<DurExpr>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurUnary {
+    Pos,
+    Neg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurBinary {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+}
+
+/// The query window a duration expression resolves against (nanoseconds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurWindow {
+    pub start_ns: i64,
+    pub end_ns: i64,
+    pub step_ns: i64,
+}
+
+impl DurExpr {
+    /// Evaluate to seconds, as Prometheus `evaluateDurationExpr` does. Division and modulo by
+    /// zero are errors. A non-finite result is left to the caller, which range-checks it.
+    pub fn eval(&self, w: DurWindow) -> Result<f64, String> {
+        Ok(match self {
+            DurExpr::Num { secs, .. } => *secs,
+            // Prometheus: step is zero for an instant query (start == end).
+            DurExpr::Step => {
+                if w.start_ns == w.end_ns {
+                    0.0
+                } else {
+                    w.step_ns as f64 / 1e9
+                }
+            }
+            DurExpr::Range => (w.end_ns - w.start_ns) as f64 / 1e9,
+            DurExpr::MinOf(a, b) => a.eval(w)?.min(b.eval(w)?),
+            DurExpr::MaxOf(a, b) => a.eval(w)?.max(b.eval(w)?),
+            DurExpr::Unary(DurUnary::Pos, e) => e.eval(w)?,
+            DurExpr::Unary(DurUnary::Neg, e) => -e.eval(w)?,
+            DurExpr::Binary(op, a, b) => {
+                let (l, r) = (a.eval(w)?, b.eval(w)?);
+                match op {
+                    DurBinary::Add => l + r,
+                    DurBinary::Sub => l - r,
+                    DurBinary::Mul => l * r,
+                    DurBinary::Div => {
+                        if r == 0.0 {
+                            return Err("division by zero".into());
+                        }
+                        l / r
+                    }
+                    DurBinary::Mod => {
+                        if r == 0.0 {
+                            return Err("modulo by zero".into());
+                        }
+                        l % r
+                    }
+                    DurBinary::Pow => l.powf(r),
+                }
+            }
+            DurExpr::Paren(e) => e.eval(w)?,
+        })
+    }
 }

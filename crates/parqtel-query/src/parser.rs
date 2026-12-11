@@ -439,6 +439,26 @@ pub struct Parser<'a> {
 }
 
 /// Parses a full expression into an AST in the ParQL dialect (the default).
+/// Whether a duration tree reads the query window (`step()`/`range()`).
+fn tree_needs_window(e: &DurExpr) -> bool {
+    match e {
+        DurExpr::Step | DurExpr::Range => true,
+        DurExpr::Num { .. } => false,
+        DurExpr::Paren(x) | DurExpr::Unary(_, x) => tree_needs_window(x),
+        DurExpr::MinOf(a, b) | DurExpr::MaxOf(a, b) | DurExpr::Binary(_, a, b) => {
+            tree_needs_window(a) || tree_needs_window(b)
+        }
+    }
+}
+
+/// Seconds to nanoseconds, with the range check Prometheus applies to a duration.
+fn dur_secs_to_ns(secs: f64) -> Result<i64> {
+    if !secs.is_finite() {
+        return Err(Error::Validation("duration out of range".into()));
+    }
+    secs_to_ns(secs)
+}
+
 pub fn parse_expr(query: &str) -> Result<Expr> {
     parse_expr_in(query, QueryLanguage::ParQl)
 }
@@ -728,9 +748,9 @@ impl<'a> Parser<'a> {
                     let modifier = self.parse_range_modifier()?;
                     e = Expr::Range(RangeExpr {
                         expr: Box::new(e),
-                        range_ns,
-                        step_ns,
-                        offset_ns,
+                        range_ns: Dur::resolved(range_ns),
+                        step_ns: step_ns.map(Dur::resolved),
+                        offset_ns: Dur::resolved(offset_ns),
                         at_ns: None,
                         modifier,
                     });
@@ -741,14 +761,14 @@ impl<'a> Parser<'a> {
                     let offset_ns = self.parse_offset()?;
                     e = match e {
                         Expr::Range(mut r) if r.step_ns.is_none() => {
-                            r.offset_ns = offset_ns;
+                            r.offset_ns = Dur::resolved(offset_ns);
                             Expr::Range(r)
                         }
                         other => Expr::Range(RangeExpr {
                             expr: Box::new(other),
-                            range_ns: 0,
+                            range_ns: Dur::resolved(0),
                             step_ns: None,
-                            offset_ns,
+                            offset_ns: Dur::resolved(offset_ns),
                             at_ns: None,
                             modifier: None,
                         }),
@@ -762,11 +782,11 @@ impl<'a> Parser<'a> {
                     match &mut e {
                         Expr::Selector(s) if s.at_ns.is_none() => {
                             s.at_ns = Some(at);
-                            s.offset_ns = offset.or(s.offset_ns);
+                            s.offset_ns = offset.map(Dur::resolved).or(s.offset_ns.clone());
                         }
                         Expr::Range(r) if r.at_ns.is_none() => {
                             r.at_ns = Some(at);
-                            r.offset_ns = offset.unwrap_or(r.offset_ns);
+                            r.offset_ns = offset.map_or(r.offset_ns.clone(), Dur::resolved);
                         }
                         _ => return Err(Error::Validation(
                             "@ modifier must follow a selector, range or subquery, and appear once"
@@ -881,65 +901,111 @@ impl<'a> Parser<'a> {
     /// Duration arithmetic inside `[...]` (Prometheus `duration_expr`): `+ - * / % ^`
     /// with unary sign and parentheses. Operands are seconds (`f64`); the result is
     /// converted to nanoseconds once.
-    fn parse_duration_expr(&mut self) -> Result<i64> {
-        let secs = self.dur_add()?;
-        if !secs.is_finite() {
-            return Err(Error::Validation("duration out of range".into()));
+    /// Nanoseconds for a duration tree read at an offset gate. A tree that needs the window errors
+    /// when no window is present, as the slot parser does.
+    fn dur_ns_or_window_error(&self, tree: &DurExpr) -> Result<i64> {
+        match self.dur_window_eval(tree)? {
+            Some(ns) => Ok(ns),
+            None => Err(Error::Validation(
+                "step()/range() in a duration needs a query window".into(),
+            )),
         }
-        secs_to_ns(secs)
     }
 
-    fn dur_add(&mut self) -> Result<f64> {
+    /// The nanoseconds of a duration expression, for callers that store a plain value. Errors
+    /// when the expression depends on a query window that is not present.
+    fn parse_duration_expr(&mut self) -> Result<i64> {
+        match self.parse_duration_slot()? {
+            Dur::Resolved { ns, .. } => Ok(ns),
+            Dur::Pending(_) => Err(Error::Validation(
+                "step()/range() in a duration needs a query window".into(),
+            )),
+        }
+    }
+
+    /// A duration expression: its source tree and its resolved nanoseconds. The nanoseconds
+    /// come from `DurExpr::eval` against the query window. Without a window, `step()`/`range()`
+    /// make the tree `Pending` and the nanoseconds are not available yet.
+    fn parse_duration_slot(&mut self) -> Result<Dur> {
+        let tree = self.dur_add()?;
+        match self.dur_window_eval(&tree)? {
+            Some(ns) => Ok(Dur::Resolved {
+                ns,
+                src: Some(tree),
+            }),
+            None => Ok(Dur::Pending(tree)),
+        }
+    }
+
+    /// Evaluate a duration tree against the query window, or `None` when there is no window and
+    /// the tree depends on it.
+    fn dur_window_eval(&self, tree: &DurExpr) -> Result<Option<i64>> {
+        let Some((start, end, step)) = self.query_ctx else {
+            if tree_needs_window(tree) {
+                return Ok(None);
+            }
+            return dur_secs_to_ns(
+                tree.eval(DurWindow {
+                    start_ns: 0,
+                    end_ns: 0,
+                    step_ns: 0,
+                })
+                .map_err(Error::Validation)?,
+            )
+            .map(Some);
+        };
+        let w = DurWindow {
+            start_ns: start,
+            end_ns: end,
+            step_ns: step,
+        };
+        dur_secs_to_ns(tree.eval(w).map_err(Error::Validation)?).map(Some)
+    }
+
+    fn dur_add(&mut self) -> Result<DurExpr> {
         let mut acc = self.dur_mul()?;
         loop {
             match self.tok {
                 Some(Tok::Add) => {
                     self.advance()?;
-                    acc += self.dur_mul()?;
+                    let rhs = self.dur_mul()?;
+                    acc = DurExpr::Binary(DurBinary::Add, Box::new(acc), Box::new(rhs));
                 }
                 Some(Tok::Sub) => {
                     self.advance()?;
-                    acc -= self.dur_mul()?;
+                    let rhs = self.dur_mul()?;
+                    acc = DurExpr::Binary(DurBinary::Sub, Box::new(acc), Box::new(rhs));
                 }
                 _ => return Ok(acc),
             }
         }
     }
 
-    fn dur_mul(&mut self) -> Result<f64> {
+    fn dur_mul(&mut self) -> Result<DurExpr> {
         let mut acc = self.dur_pow()?;
         loop {
-            match self.tok {
-                Some(Tok::Mul) => {
-                    self.advance()?;
-                    acc *= self.dur_pow()?;
-                }
-                Some(Tok::Div) => {
-                    self.advance()?;
-                    let d = self.dur_pow()?;
-                    if d == 0.0 {
-                        return Err(Error::Validation("division by zero".into()));
-                    }
-                    acc /= d;
-                }
-                Some(Tok::Mod) => {
-                    self.advance()?;
-                    let d = self.dur_pow()?;
-                    if d == 0.0 {
-                        return Err(Error::Validation("modulo by zero".into()));
-                    }
-                    acc %= d;
-                }
+            let op = match self.tok {
+                Some(Tok::Mul) => DurBinary::Mul,
+                Some(Tok::Div) => DurBinary::Div,
+                Some(Tok::Mod) => DurBinary::Mod,
                 _ => return Ok(acc),
-            }
+            };
+            self.advance()?;
+            let rhs = self.dur_pow()?;
+            acc = DurExpr::Binary(op, Box::new(acc), Box::new(rhs));
         }
     }
 
-    fn dur_pow(&mut self) -> Result<f64> {
+    fn dur_pow(&mut self) -> Result<DurExpr> {
         let base = self.dur_atom()?;
         if self.tok == Some(Tok::Pow) {
             self.advance()?;
-            return Ok(base.powf(self.dur_pow()?));
+            let exp = self.dur_pow()?;
+            return Ok(DurExpr::Binary(
+                DurBinary::Pow,
+                Box::new(base),
+                Box::new(exp),
+            ));
         }
         Ok(base)
     }
@@ -952,22 +1018,29 @@ impl<'a> Parser<'a> {
         named && matches!(self.peek_next(), Ok(Some(Tok::LParen)))
     }
 
-    fn dur_atom(&mut self) -> Result<f64> {
+    fn dur_atom(&mut self) -> Result<DurExpr> {
         match self.tok.clone() {
             Some(Tok::LParen) => {
                 self.advance()?;
                 let v = self.dur_add()?;
                 self.expect(&Tok::RParen)?;
-                Ok(v)
+                Ok(DurExpr::Paren(Box::new(v)))
             }
             // Prometheus: unary minus binds looser than `^`, so `-2^2` is -(2^2).
             Some(Tok::Sub) => {
                 self.advance()?;
-                Ok(-self.dur_pow()?)
+                Ok(DurExpr::Unary(DurUnary::Neg, Box::new(self.dur_pow()?)))
+            }
+            Some(Tok::Add) => {
+                self.advance()?;
+                Ok(DurExpr::Unary(DurUnary::Pos, Box::new(self.dur_pow()?)))
             }
             Some(Tok::Number(n)) => {
                 self.advance()?;
-                Ok(n)
+                Ok(DurExpr::Num {
+                    secs: n,
+                    is_duration: false,
+                })
             }
             Some(Tok::Ident(s))
                 if s.eq_ignore_ascii_case("min_of") || s.eq_ignore_ascii_case("max_of") =>
@@ -979,32 +1052,29 @@ impl<'a> Parser<'a> {
                 self.expect(&Tok::Comma)?;
                 let b = self.dur_add()?;
                 self.expect(&Tok::RParen)?;
-                Ok(if is_min { a.min(b) } else { a.max(b) })
+                Ok(if is_min {
+                    DurExpr::MinOf(Box::new(a), Box::new(b))
+                } else {
+                    DurExpr::MaxOf(Box::new(a), Box::new(b))
+                })
             }
             Some(Tok::Ident(s)) if self.is_query_ctx_fn(&s) => {
                 self.advance()?;
                 self.expect(&Tok::LParen)?;
                 self.expect(&Tok::RParen)?;
-                let Some((start, end, step)) = self.query_ctx else {
-                    return Err(Error::Validation(format!(
-                        "{s}() in a duration needs a query window"
-                    )));
-                };
-                // Prometheus: step is 0 for an instant query (start == end), range is end - start.
-                let ns = if s.eq_ignore_ascii_case("step") {
-                    if start == end {
-                        0
-                    } else {
-                        step
-                    }
+                Ok(if s.eq_ignore_ascii_case("step") {
+                    DurExpr::Step
                 } else {
-                    end - start
-                };
-                Ok(ns as f64 / 1e9)
+                    DurExpr::Range
+                })
             }
             Some(Tok::Ident(s)) => {
                 self.advance()?;
-                Ok(crate::matcher::parse_duration_str(&s)? as f64 / 1e9)
+                let ns = crate::matcher::parse_duration_str(&s)?;
+                Ok(DurExpr::Num {
+                    secs: ns as f64 / 1e9,
+                    is_duration: true,
+                })
             }
             other => Err(Error::Validation(format!(
                 "expected duration, found {other:?}"
@@ -1099,8 +1169,8 @@ impl<'a> Parser<'a> {
             Some(Tok::Ident(s))
                 if self.lang == QueryLanguage::PromQl && self.is_query_ctx_fn(&s) =>
             {
-                let secs = self.dur_atom()?;
-                secs_to_ns(secs)?
+                let tree = self.dur_atom()?;
+                self.dur_ns_or_window_error(&tree)?
             }
             Some(Tok::Ident(s)) => {
                 self.advance()?;
@@ -1113,7 +1183,8 @@ impl<'a> Parser<'a> {
             // A parenthesised duration: `offset (20*(…) + 8000ms)`. Only the group binds;
             // a following `+8000` is a vector-level operator, not part of the offset.
             Some(Tok::LParen) if self.lang == QueryLanguage::PromQl => {
-                secs_to_ns(self.dur_atom()?)?
+                let tree = self.dur_atom()?;
+                self.dur_ns_or_window_error(&tree)?
             }
             Some(Tok::Eof) | None => {
                 return Err(Error::Validation(format!(
@@ -1164,7 +1235,7 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Selector(SelectorExpr {
                     metric_name: metric,
                     matchers,
-                    offset_ns,
+                    offset_ns: offset_ns.map(Dur::resolved),
                     at_ns: None,
                     modifier,
                 }))
@@ -1228,7 +1299,7 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Selector(SelectorExpr {
                     metric_name: metric,
                     matchers,
-                    offset_ns,
+                    offset_ns: offset_ns.map(Dur::resolved),
                     at_ns: None,
                     modifier,
                 }))
@@ -1564,7 +1635,8 @@ fn check_instant_args(name: &str, args: &[Expr]) -> Result<()> {
             i.min(spec.args.len() - 1)
         };
         if spec.args.get(slot) == Some(&Arg::Vector)
-            && matches!(unparen(a), Expr::Range(r) if r.range_ns != 0)
+            // A parse-time range is always resolved (it comes from `parse_bracket`), so `ns_or` is exact.
+            && matches!(unparen(a), Expr::Range(r) if r.range_ns.ns_or(0) != 0)
         {
             return Err(Error::Validation(format!(
                 "expected type instant vector in call to function \"{name}\", got range vector"

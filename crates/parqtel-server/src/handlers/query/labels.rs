@@ -313,9 +313,9 @@ pub(super) async fn matching_series_labels(
             name: "last_over_time".into(),
             args: vec![Expr::Range(RangeExpr {
                 expr: Box::new(Expr::Selector(per_metric)),
-                range_ns: window_ns,
+                range_ns: parqtel_query::ast::Dur::resolved(window_ns),
                 step_ns: None,
-                offset_ns: 0,
+                offset_ns: parqtel_query::ast::Dur::resolved(0),
                 at_ns: None,
                 modifier: None,
             })],

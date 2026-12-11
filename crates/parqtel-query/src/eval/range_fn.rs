@@ -100,7 +100,7 @@ fn apply_range_fn(
         return Ok(None);
     }
     let result = match name {
-        "rate" => extrapolated_val(vals, _call, ctx, true, true, lookback_ns).unwrap_or(f64::NAN),
+        "rate" => extrapolated_val(vals, _call, ctx, true, true, lookback_ns)?.unwrap_or(f64::NAN),
         "irate" => {
             if vals.len() < 2 {
                 return Ok(None);
@@ -118,10 +118,10 @@ fn apply_range_fn(
             dv / dt
         }
         "increase" => {
-            extrapolated_val(vals, _call, ctx, true, false, lookback_ns).unwrap_or(f64::NAN)
+            extrapolated_val(vals, _call, ctx, true, false, lookback_ns)?.unwrap_or(f64::NAN)
         }
         "delta" => {
-            extrapolated_val(vals, _call, ctx, false, false, lookback_ns).unwrap_or(f64::NAN)
+            extrapolated_val(vals, _call, ctx, false, false, lookback_ns)?.unwrap_or(f64::NAN)
         }
         "idelta" => {
             // Last sample minus the one before it (counter resets
@@ -277,12 +277,14 @@ fn extrapolated_val(
     counter: bool,
     rate: bool,
     lookback_ns: i64,
-) -> Option<f64> {
-    let range_expr = call.args.iter().find_map(|a| match a {
+) -> Result<Option<f64>> {
+    let Some(range_expr) = call.args.iter().find_map(|a| match a {
         Expr::Range(r) => Some(r),
         _ => None,
-    })?;
-    let range = range_expr.range_ns;
+    }) else {
+        return Ok(None);
+    };
+    let range = range_expr.range_ns.ns()?;
     let anchored = range_expr.modifier == Some(crate::ast::RangeModifier::Anchored);
     let smoothed = range_expr.modifier == Some(crate::ast::RangeModifier::Smoothed);
     let end = ctx.ts_ns - ctx.offset_ns;
@@ -294,7 +296,11 @@ fn extrapolated_val(
         end - range
     };
     let vals = &vals[vals.partition_point(|(t, _)| *t <= start)..];
-    let (&(first_ts, first_value), &(last_ts, last_value)) = (vals.first()?, vals.last()?);
+    let (Some(&(first_ts, first_value)), Some(&(last_ts, last_value))) =
+        (vals.first(), vals.last())
+    else {
+        return Ok(None);
+    };
     let mut change = last_value - first_value;
     if counter {
         for pair in vals.windows(2) {
@@ -319,7 +325,7 @@ fn extrapolated_val(
         // Prometheus emits no series when the last sample at or before the right edge
         // is not after the range start (extendedRate: f[lastSampleIndex].T <= rangeStart).
         if !all.iter().any(|(t, _)| *t > mint) || !all.iter().any(|(t, _)| *t <= maxt) {
-            return None;
+            return Ok(None);
         }
         let before = all.iter().rev().find(|(t, _)| *t <= mint).copied();
         let after = all.iter().find(|(t, _)| *t > mint).copied();
@@ -327,14 +333,14 @@ fn extrapolated_val(
             (Some(b), Some(a)) if b.0 != mint => (mint, interp(b, a, mint)),
             (Some(b), _) => (mint, b.1),
             (None, Some(a)) => (mint, a.1),
-            (None, None) => return None,
+            (None, None) => return Ok(None),
         };
         let le = all.iter().rev().find(|(t, _)| *t <= maxt).copied();
         let gt = all.iter().find(|(t, _)| *t > maxt).copied();
         let right = match (le, gt) {
             (Some(l), Some(g)) if l.0 != maxt => (maxt, interp(l, g, maxt)),
             (Some(l), _) => (maxt, l.1),
-            (None, _) => return None,
+            (None, _) => return Ok(None),
         };
         let mut seq = vec![left];
         seq.extend(all.iter().copied().filter(|(t, _)| *t > mint && *t < maxt));
@@ -345,7 +351,7 @@ fn extrapolated_val(
             inc += if counter && d < 0.0 { pair[1].1 } else { d };
         }
         let span = (seq[seq.len() - 1].0 - seq[0].0) as f64 / 1e9;
-        return Some(if rate { inc / span } else { inc });
+        return Ok(Some(if rate { inc / span } else { inc }));
     }
     if anchored {
         // Prometheus anchors the left boundary on the last sample at or before the
@@ -359,7 +365,7 @@ fn extrapolated_val(
         }
         pts.extend_from_slice(&vals[boundary..]);
         if pts.len() < 2 {
-            return Some(0.0);
+            return Ok(Some(0.0));
         }
         let mut inc = 0.0;
         for pair in pts.windows(2) {
@@ -367,9 +373,9 @@ fn extrapolated_val(
             inc += if counter && d < 0.0 { pair[1].1 } else { d };
         }
         let span = (pts[pts.len() - 1].0 - pts[0].0) as f64 / 1e9;
-        return Some(if rate { inc / span } else { inc });
+        return Ok(Some(if rate { inc / span } else { inc }));
     }
-    crate::aggregation::extrapolated_change(
+    Ok(crate::aggregation::extrapolated_change(
         first_ts,
         first_value,
         last_ts,
@@ -379,7 +385,7 @@ fn extrapolated_val(
         end,
         counter,
         rate,
-    )
+    ))
 }
 
 /// Ordinary least squares over (t_seconds, value) for predict_linear.
@@ -503,7 +509,7 @@ impl<'a> Evaluator<'a> {
             ));
         }
         let window_end = ctx.ts_ns - ctx.offset_ns;
-        let window_start = window_end - range_expr.range_ns;
+        let window_start = window_end - range_expr.range_ns.ns()?;
         let mut out = Vec::new();
         let kept = self.kept_series(sel, metric);
         for ((labels, points), buckets) in series.iter().zip(all_buckets) {
@@ -636,7 +642,7 @@ impl<'a> Evaluator<'a> {
             if range_expr.modifier == Some(crate::ast::RangeModifier::Anchored)
                 && matches!(name, "changes" | "resets")
             {
-                let plain_start = ctx.ts_ns - ctx.offset_ns - range_expr.range_ns;
+                let plain_start = ctx.ts_ns - ctx.offset_ns - range_expr.range_ns.ns()?;
                 let boundary = vals.partition_point(|(t, _)| *t <= plain_start);
                 // Nothing strictly after the plain start: Prometheus emits no series.
                 if boundary == vals.len() {
