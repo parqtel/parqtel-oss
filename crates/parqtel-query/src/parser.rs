@@ -651,7 +651,9 @@ impl<'a> Parser<'a> {
         let mut step_ns: Option<i64> = None;
         match self.tok.clone() {
             // Prometheus reads a bare number as seconds and rejects `[0]`.
-            Some(Tok::Number(_) | Tok::LParen) if self.lang == QueryLanguage::PromQl => {
+            Some(Tok::Number(_) | Tok::LParen | Tok::Sub | Tok::Add)
+                if self.lang == QueryLanguage::PromQl =>
+            {
                 let d = self.parse_duration_expr()?;
                 if d <= 0 {
                     return Err(Error::Validation("duration must be greater than 0".into()));
@@ -677,7 +679,10 @@ impl<'a> Parser<'a> {
         if self.tok == Some(Tok::Colon) {
             self.advance()?; // consume ':'
                              // optional step
-            if matches!(self.tok, Some(Tok::Ident(_))) {
+            if matches!(
+                self.tok,
+                Some(Tok::Ident(_) | Tok::Number(_) | Tok::LParen | Tok::Sub | Tok::Add)
+            ) {
                 step_ns = Some(self.parse_duration_expr()?);
             }
         }
@@ -864,6 +869,10 @@ impl<'a> Parser<'a> {
             Some(Tok::Number(n)) => {
                 self.advance()?;
                 (n as i64) * 1_000_000_000
+            }
+            // A parenthesised duration expression: `offset (20*(…) + 8000ms)`.
+            Some(Tok::LParen) if self.lang == QueryLanguage::PromQl => {
+                self.parse_duration_expr()?
             }
             other => {
                 return Err(Error::Validation(format!(
