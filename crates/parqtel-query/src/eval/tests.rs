@@ -67,21 +67,44 @@ fn fn_trig_family() {
     assert!((scalar("sin(requests)", t) - 9.0f64.sin()).abs() < 1e-9);
     assert!((scalar("cos(requests)", t) - 9.0f64.cos()).abs() < 1e-9);
     assert!((scalar("tan(requests)", t) - 9.0f64.tan()).abs() < 1e-9);
-    // asin(9)/acos(9) are NaN → NaN-valued series are dropped
-    // (Prometheus: no sample rather than a NaN output).
+    // asin(9)/acos(9) are NaN; Prometheus keeps the sample as NaN.
     let v = eval_query("asin(requests)", t);
-    assert!(v.series.is_empty(), "asin(9)=NaN drops series");
+    assert_eq!(v.series.len(), 2, "asin(9)=NaN keeps series");
+    assert!(v.series.iter().all(|(_, x)| x.is_nan()));
+    assert_eq!(
+        v.series
+            .iter()
+            .map(|(l, _)| l.get("service"))
+            .collect::<Vec<_>>(),
+        [Some("a"), Some("b")]
+    );
     let v = eval_query("acos(requests)", t);
-    assert!(v.series.is_empty(), "acos(9)=NaN drops series");
+    assert_eq!(v.series.len(), 2, "acos(9)=NaN keeps series");
+    assert!(v.series.iter().all(|(_, x)| x.is_nan()));
+    assert_eq!(
+        v.series
+            .iter()
+            .map(|(l, _)| l.get("service"))
+            .collect::<Vec<_>>(),
+        [Some("a"), Some("b")]
+    );
     assert!((scalar("atan(requests)", t) - 9.0f64.atan()).abs() < 1e-9);
     assert!((scalar("sinh(requests)", t) - 9.0f64.sinh()).abs() < 1e-9);
     assert!((scalar("cosh(requests)", t) - 9.0f64.cosh()).abs() < 1e-9);
     assert!((scalar("tanh(requests)", t) - 9.0f64.tanh()).abs() < 1e-9);
     assert!((scalar("asinh(requests)", t) - 9.0f64.asinh()).abs() < 1e-9);
     assert!((scalar("acosh(requests)", t) - 9.0f64.acosh()).abs() < 1e-9);
-    // atanh(9) is NaN (|x|>1) → series dropped.
+    // atanh(9) is NaN (|x|>1) and the series stays.
     let v = eval_query("atanh(requests)", t);
-    assert!(v.series.is_empty(), "atanh(9)=NaN drops series");
+    assert_eq!(v.series.len(), 2, "atanh(9)=NaN keeps series");
+    assert!(v.series.iter().all(|(_, x)| x.is_nan()));
+    assert_eq!(
+        v.series
+            .iter()
+            .map(|(l, _)| l.get("service"))
+            .collect::<Vec<_>>(),
+        [Some("a"), Some("b")]
+    );
     // deg/rad round-trip: 9 rad → deg → rad == 9.
     assert!((scalar("rad(deg(requests))", t) - 9.0).abs() < 1e-9);
 }

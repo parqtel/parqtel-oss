@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
+use crate::executor::series::evaluate_steps_to_series;
 
 /// Grouping must merge a series arriving through different label handles,
 /// order series deterministically, sort samples within a series, count what
@@ -82,4 +83,67 @@ fn test_v_to_f64() {
         v_to_f64(&parqtel_core::MetricValue::summary(1, 55.0, vec![])),
         55.0
     );
+}
+
+/// Prometheus keeps `__name__` through `topk`/`bottomk`, `label_replace`,
+/// `label_join` and `sort*`, and drops it for every other function. `sort`
+/// must also keep its value order, which the fingerprint-keyed fold lost.
+#[test]
+fn test_ast_result_keeps_metric_name_only_where_prometheus_does() {
+    let mk = |host: &str| {
+        crate::ast::shared_labels(LabelSet::try_from_iter(vec![("host", host)]).unwrap())
+    };
+    let mut data = crate::ast::SeriesData::default();
+    data.insert(
+        "temp".into(),
+        vec![
+            (mk("a"), vec![(0, 30.0)]),
+            (mk("b"), vec![(0, 10.0)]),
+            (mk("c"), vec![(0, 20.0)]),
+        ],
+    );
+    let run = |q: &str| {
+        evaluate_steps_to_series(
+            &crate::parser::parse_expr(q).unwrap(),
+            &data,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            300_000_000_000,
+            (0, 1, 1),
+        )
+        .unwrap()
+    };
+    let hosts = |q: &str| -> Vec<String> {
+        run(q)
+            .iter()
+            .map(|s| s.labels.get("host").unwrap().to_string())
+            .collect()
+    };
+
+    for q in [
+        "temp",
+        "topk(2, temp)",
+        "bottomk(2, temp)",
+        r#"label_replace(temp, "h", "$1", "host", "(.*)")"#,
+        r#"label_join(temp, "h", "-", "host")"#,
+        "sort(temp)",
+        "sort_desc(temp)",
+    ] {
+        let out = run(q);
+        assert!(!out.is_empty(), "{q}");
+        for s in out {
+            assert_eq!(s.labels.get("__name__"), Some("temp"), "{q}");
+        }
+    }
+    // Controls: functions that drop the name.
+    for q in ["abs(temp)", "topk(2, abs(temp))"] {
+        let out = run(q);
+        assert!(!out.is_empty(), "{q}");
+        for s in out {
+            assert!(s.labels.get("__name__").is_none(), "{q}");
+        }
+    }
+    assert_eq!(hosts("sort(temp)"), ["b", "c", "a"]);
+    assert_eq!(hosts("sort_desc(temp)"), ["a", "c", "b"]);
 }

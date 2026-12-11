@@ -42,21 +42,10 @@ pub(super) fn math_fn(name: &str, x: f64) -> f64 {
 }
 
 pub(super) fn map_values(v: InstantVector, f: impl Fn(f64) -> f64) -> InstantVector {
-    // Prometheus drops series whose function result is NaN (e.g.
-    // ln(-1), asin(2)) rather than emitting a NaN sample.
+    // NaN and infinities are valid samples in Prometheus (ln(-1) is NaN,
+    // ln(0) is -Inf), so they are kept, not dropped.
     InstantVector {
-        series: v
-            .series
-            .into_iter()
-            .filter_map(|(l, x)| {
-                let y = f(x);
-                if y.is_nan() {
-                    None
-                } else {
-                    Some((l, y))
-                }
-            })
-            .collect(),
+        series: v.series.into_iter().map(|(l, x)| (l, f(x))).collect(),
     }
 }
 
@@ -139,5 +128,26 @@ pub(super) fn fmt_num(v: f64) -> String {
         format!("{}", v as i64)
     } else {
         v.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::shared_labels;
+    use parqtel_core::LabelSet;
+
+    #[test]
+    fn map_values_keeps_nan_and_infinite_results() {
+        let v = InstantVector {
+            series: vec![
+                (shared_labels(LabelSet::default()), -1.0),
+                (shared_labels(LabelSet::default()), 0.0),
+            ],
+        };
+        let out = map_values(v, |x| math_fn("ln", x));
+        assert_eq!(out.series.len(), 2);
+        assert!(out.series[0].1.is_nan());
+        assert_eq!(out.series[1].1, f64::NEG_INFINITY);
     }
 }

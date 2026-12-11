@@ -368,7 +368,11 @@ pub(super) fn evaluate_steps_to_series(
     // 1 000 series, on top of the output itself. Streaming makes peak memory
     // one step's vector, so O(series) rather than O(steps x series).
     use std::collections::BTreeMap;
+    let kept_name = retained_name(expr);
+    let sorted = is_sort(expr);
     let mut out_series: BTreeMap<u64, TimeSeries> = BTreeMap::new();
+    // First-appearance order of each series; only `sort*` output reads it.
+    let mut order: Vec<u64> = Vec::new();
     eval.eval_steps_into(expr, start_ns, end_ns, step, |ts, iv| {
         for (labels, value) in &iv.series {
             // Hashed from the label *contents*, not cached by Arc address: the
@@ -377,9 +381,14 @@ pub(super) fn evaluate_steps_to_series(
             // pointer-keyed cache would return a stale fingerprint and merge
             // two distinct series.
             let fp = labels.fingerprint();
-            let ts_entry = out_series.entry(fp).or_insert_with(|| TimeSeries {
-                labels: strip_metric_name(labels),
-                samples: Vec::new(),
+            let ts_entry = out_series.entry(fp).or_insert_with(|| {
+                if sorted {
+                    order.push(fp);
+                }
+                TimeSeries {
+                    labels: output_labels(labels, kept_name),
+                    samples: Vec::new(),
+                }
             });
             ts_entry.samples.push(crate::models::Sample {
                 timestamp_ns: ts,
@@ -390,7 +399,66 @@ pub(super) fn evaluate_steps_to_series(
         // step is evaluated.
         Ok(())
     })?;
+    if sorted {
+        return Ok(order
+            .into_iter()
+            .filter_map(|fp| out_series.remove(&fp))
+            .collect());
+    }
     Ok(out_series.into_values().collect())
+}
+
+/// The metric name Prometheus keeps on the result of `expr`, if any.
+///
+/// Stored series carry no `__name__` label (the metric name is the series
+/// key), so a kept name is re-attached from the selector. Prometheus keeps it
+/// through a selector and through `label_replace`, `label_join`, `sort*` and
+/// `topk`/`bottomk`; every other function, aggregation or operator drops it.
+fn retained_name(expr: &crate::ast::Expr) -> Option<&str> {
+    use crate::ast::{AggregationOp, Expr};
+    match expr {
+        Expr::Selector(s) => s.metric_name.as_deref(),
+        Expr::Paren(e) => retained_name(e),
+        Expr::Call(c)
+            if matches!(
+                c.name.as_str(),
+                "label_replace"
+                    | "label_join"
+                    | "sort"
+                    | "sort_desc"
+                    | "sort_by_label"
+                    | "sort_by_label_desc"
+            ) =>
+        {
+            c.args.first().and_then(retained_name)
+        }
+        Expr::Aggregation(a) if matches!(a.op, AggregationOp::TopK | AggregationOp::BottomK) => {
+            retained_name(&a.expr)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `expr` ends in a `sort*` call, whose result order is part of the answer.
+fn is_sort(expr: &crate::ast::Expr) -> bool {
+    match expr {
+        crate::ast::Expr::Paren(e) => is_sort(e),
+        crate::ast::Expr::Call(c) => matches!(
+            c.name.as_str(),
+            "sort" | "sort_desc" | "sort_by_label" | "sort_by_label_desc"
+        ),
+        _ => false,
+    }
+}
+
+/// Result labels: the retained metric name when `name` is set (unless the
+/// labels already name one, e.g. a `label_replace` onto `__name__`), else none.
+fn output_labels(labels: &LabelSet, name: Option<&str>) -> LabelSet {
+    match name {
+        Some(n) if labels.get("__name__").is_none() => labels.with("__name__", n),
+        Some(_) => labels.clone(),
+        None => strip_metric_name(labels),
+    }
 }
 
 /// The value of a `service.name` equality selector, when the query has one.
