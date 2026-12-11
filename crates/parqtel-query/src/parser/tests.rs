@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
+use crate::lang::QueryLanguage;
 
 fn assert_parses(q: &str) -> Expr {
     parse_expr(q).unwrap_or_else(|e| panic!("{q:?} failed: {e}"))
@@ -306,5 +307,279 @@ fn valid_arity_forms_still_parse() {
         "unknown_fn(1, 2, 3)",
     ] {
         assert_parses(q);
+    }
+}
+
+#[test]
+fn promql_rejects_parql_only_functions() {
+    for q in [
+        "label_del(x, \"a\")",
+        "atan2(y, x)",
+        "holt_winters(x[5m], 0.5, 0.5)",
+    ] {
+        let err = parse_expr_in(q, QueryLanguage::PromQl)
+            .expect_err(q)
+            .to_string();
+        assert!(err.contains("ParQL extension"), "{q}: {err}");
+    }
+}
+
+#[test]
+fn promql_gates_experimental_functions() {
+    let err = parse_expr_in("mad_over_time(x[5m])", QueryLanguage::PromQl)
+        .expect_err("gated")
+        .to_string();
+    assert!(err.contains("experimental"), "{err}");
+    // The ParQL dialect accepts the same call.
+    assert!(parse_expr_in("mad_over_time(x[5m])", QueryLanguage::ParQl).is_ok());
+}
+
+#[test]
+fn promql_rejects_unknown_functions_at_parse_time() {
+    let err = parse_expr_in("unknown_fn(1)", QueryLanguage::PromQl)
+        .expect_err("unknown")
+        .to_string();
+    assert!(err.contains("unknown function"), "{err}");
+    // ParQL keeps deferring unknown names to evaluation.
+    assert!(parse_expr("unknown_fn(1)").is_ok());
+}
+
+#[test]
+fn promql_accepts_valid_promql_with_the_parql_ast() {
+    for q in [
+        "rate(http_requests_total[5m])",
+        "sum by (job) (rate(x[5m]))",
+        "quantile_over_time(0.9, x[5m])",
+        "double_exponential_smoothing(x[5m], 0.1, 0.3)",
+        "x offset 5m",
+        "count_values(\"v\", x)",
+    ] {
+        let strict = parse_expr_in(q, QueryLanguage::PromQl);
+        assert!(strict.is_ok(), "{q}: {:?}", strict.err());
+        assert!(parse_expr(q).is_ok(), "{q} rejected by parql");
+    }
+}
+
+/// Deterministic PRNG (SplitMix64) so the property test needs no extra dependency.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
+        xs[(self.next() % xs.len() as u64) as usize]
+    }
+}
+
+/// Builds a random PromQL expression from a grammar all parqtel and Prometheus accept.
+/// Depth-limited, so every case parses in bounded time.
+fn gen_promql(rng: &mut Rng, depth: u32) -> String {
+    let metrics = ["up", "http_requests_total", "cpu_usage", "node_load1"];
+    let labels = ["job=\"api\"", "code=~\"5..\"", "env!=\"dev\""];
+    if depth == 0 || rng.next().is_multiple_of(3) {
+        let m = rng.pick(&metrics);
+        return match rng.next() % 3 {
+            0 => m.to_string(),
+            1 => format!("{m}{{{}}}", rng.pick(&labels)),
+            _ => format!("{m}{{{}}} offset {}m", rng.pick(&labels), rng.next() % 9),
+        };
+    }
+    match rng.next() % 6 {
+        0 => {
+            let f = rng.pick(&["rate", "increase", "delta", "irate", "idelta"]);
+            format!("{f}({}[{}m])", metric_sel(rng), 1 + rng.next() % 9)
+        }
+        1 => {
+            let a = gen_promql(rng, depth - 1);
+            let b = gen_promql(rng, depth - 1);
+            let op = rng.pick(&["+", "-", "*", "/", "and", "or", "unless"]);
+            format!("({a}) {op} ({b})")
+        }
+        2 => {
+            let agg = rng.pick(&["sum", "avg", "min", "max", "count"]);
+            let inner = gen_promql(rng, depth - 1);
+            match rng.next() % 2 {
+                0 => format!("{agg} by (job) ({inner})"),
+                _ => format!("{agg} without (instance) ({inner})"),
+            }
+        }
+        3 => format!("abs({})", gen_promql(rng, depth - 1)),
+        4 => format!("clamp({}, 0, 10)", gen_promql(rng, depth - 1)),
+        _ => format!("quantile_over_time(0.9, {}[5m])", metric_sel(rng)),
+    }
+}
+
+fn metric_sel(rng: &mut Rng) -> String {
+    let metrics = ["http_requests_total", "cpu_usage", "node_load1"];
+    let labels = ["job=\"api\"", "code=~\"5..\""];
+    format!("{}{{{}}}", rng.pick(&metrics), rng.pick(&labels))
+}
+
+#[test]
+fn every_generated_promql_query_is_accepted_by_both_modes() {
+    // The brief's invariant (S3): parql accepts every PromQL query, with the same AST.
+    let mut rng = Rng(0x5eed_1234_abcd_0001);
+    let mut checked = 0usize;
+    while checked < 10_000 {
+        let q = gen_promql(&mut rng, 3);
+        let strict = parse_expr_in(&q, QueryLanguage::PromQl);
+        let parql = parse_expr_in(&q, QueryLanguage::ParQl);
+        assert!(
+            strict.is_ok(),
+            "promql rejected valid query {q:?}: {:?}",
+            strict.err()
+        );
+        assert!(
+            parql.is_ok(),
+            "parql rejected valid query {q:?}: {:?}",
+            parql.err()
+        );
+        assert_eq!(
+            format!("{:?}", strict.unwrap_or(Expr::Number(0.0))),
+            format!("{:?}", parql.unwrap_or(Expr::Number(0.0))),
+            "AST differs between modes for {q:?}"
+        );
+        checked += 1;
+    }
+}
+
+#[test]
+fn promql_rejects_unquoted_dotted_label_names() {
+    let err = parse_expr_in(
+        r#"http_requests_total{service.name="api"}"#,
+        QueryLanguage::PromQl,
+    )
+    .expect_err("dotted name")
+    .to_string();
+    assert!(err.contains("ParQL extension"), "{err}");
+    assert!(parse_expr_in(
+        r#"http_requests_total{"service.name"="api"}"#,
+        QueryLanguage::PromQl
+    )
+    .is_ok());
+    // ParQL keeps accepting the unquoted form.
+    assert!(parse_expr(r#"http_requests_total{service.name="api"}"#).is_ok());
+}
+
+/// Default ParQL verdicts captured from the parser before the language registry landed.
+/// Any change to these means legacy ParQL behavior moved.
+#[test]
+fn parql_default_verdicts_match_pre_registry_baseline() {
+    let cases: &[(&str, bool)] = &[
+        ("up", true),
+        ("http_requests_total{job=\"api\",code=~\"5..\"}", true),
+        ("rate(http_requests_total[5m])", true),
+        ("sum by (job) (rate(http_requests_total[5m]))", true),
+        (
+            "sum(rate(http_requests_total[5m])) without (instance)",
+            true,
+        ),
+        ("topk(3, sum by (job) (rate(x[1m])))", true),
+        (
+            "histogram_quantile(0.9, sum by (le) (rate(http_request_duration_seconds_bucket[5m])))",
+            true,
+        ),
+        ("rate(x[5m] offset 1h)", true),
+        ("x offset 5m", true),
+        ("rate(x[5m] offset -1h)", false),
+        ("x @ 1700000000", false),
+        ("x @ start()", false),
+        ("rate(x[5m] @ end())", false),
+        ("rate(x[5m:1m])", true),
+        ("max_over_time(rate(x[5m])[30m:1m])", true),
+        ("rate(x[5m])[30m:]", true),
+        ("x[5m:1m] offset 10m", true),
+        ("a / on(job) group_left b", true),
+        ("a and on() b", true),
+        ("a or ignoring(le) b", true),
+        ("a > bool 2", true),
+        ("2 ^ 3 ^ 2", true),
+        ("-x", true),
+        ("x * (2 + 3)", true),
+        ("x * scalar(sum(x))", true),
+        ("predict_linear(x[1h], 4*3600)", true),
+        ("quantile_over_time(0.9, x[5m])", true),
+        (
+            "label_replace(up, \"dst\", \"$1\", \"src\", \"(.*)\")",
+            true,
+        ),
+        ("count_values(\"v\", x)", true),
+        ("time() - x", true),
+        ("{__name__=~\"a|b\"}", false),
+        ("{\"service.name\"=\"api\"}", false),
+        ("{__name__=\"x\", \"dotted.label\"=\"y\"}", false),
+        ("http_requests_total{service.name=\"api\"}", true),
+        ("sum(x by (job))", false),
+        ("label_del(x, \"instance\")", true),
+        ("atan2(y, x)", true),
+        ("y atan2 x", false),
+        ("rate(x[300])", false),
+        ("1e3 + 0x1F", false),
+        ("up # trailing comment", false),
+        ("holt_winters(x[1h], 0.5, 0.5)", true),
+        ("double_exponential_smoothing(x[1h], 0.5, 0.5)", true),
+        ("mad_over_time(x[5m])", true),
+        ("info(up)", true),
+        ("x[5m]", true),
+        ("sum(", false),
+        ("rate(x)", true),
+        ("up{job=}", true),
+        ("foo bar", false),
+        ("sum by (job) (rate(x[5m]))", true),
+        ("sum(x) by (job)", true),
+        ("sum(x) without (job, instance)", true),
+        ("topk(3, sum by (job) (rate(x[1m])))", true),
+        ("quantile(0.9, x)", true),
+        ("count_values(\"v\", x)", true),
+        (
+            "histogram_quantile(0.9, sum by (le) (rate(h_bucket[5m])))",
+            true,
+        ),
+        (
+            "label_replace(up, \"dst\", \"$1\", \"src\", \"(.*)\")",
+            true,
+        ),
+        ("label_join(x, \"a\", \"-\", \"b\", \"c\")", true),
+        ("label_del(x, \"a\", \"b\")", true),
+        ("sort_by_label(x, \"a\", \"b\")", true),
+        ("clamp(x, 1, 2)", true),
+        ("round(x, 5)", true),
+        ("round(x)", true),
+        ("predict_linear(x[5m], 60)", true),
+        ("holt_winters(x[5m])", true),
+        ("double_exponential_smoothing(x[5m], 0.1, 0.3)", true),
+        ("rate(x[1h30m])", true),
+        ("rate(x[250ms])", true),
+        ("x offset 5m", true),
+        ("x offset -5m", false),
+        ("rate(x[5m] offset 1h)", true),
+        ("time() - x", true),
+        ("-x", true),
+        ("+x", true),
+        ("a / on(job) group_left(z) b", true),
+        ("a and on() b", true),
+        ("a > bool 2", true),
+        ("x[5m:1m]", true),
+        ("max_over_time(rate(x[5m])[30m:1m])", true),
+        ("atan2(y, x)", true),
+        ("y atan2 x", false),
+        ("absent_over_time(nonexistent{env=\"prod\"}[5m])", true),
+        ("vector(1)", true),
+        ("scalar(sum(x))", true),
+        ("timestamp(x)", true),
+        ("abs()", false),
+        ("clamp(x)", false),
+        ("pi(1)", false),
+        ("foo()", true),
+        ("foo bar", false),
+        ("sum(", false),
+    ];
+    for (q, accepted) in cases {
+        let got = parse_expr(q).is_ok();
+        assert_eq!(got, *accepted, "verdict changed for {q:?}");
     }
 }

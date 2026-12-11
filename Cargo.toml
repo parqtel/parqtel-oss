@@ -8,6 +8,7 @@ members = [
     "crates/parqtel-server",
     "crates/parqtel-mcp-core",
     "crates/parqtel-mcp-parqtel",
+    "xtask",
 ]
 resolver = "2"
 

@@ -12,6 +12,7 @@
 //! ```
 
 use crate::ast::*;
+use crate::lang::QueryLanguage;
 use crate::matcher::parse_selector;
 use parqtel_core::{Error, Result};
 
@@ -323,14 +324,24 @@ pub struct Parser<'a> {
     lexer: Lexer<'a>,
     tok: Option<Tok>,
     peeked: Option<Tok>,
+    lang: QueryLanguage,
 }
 
-/// Parses a full expression into an AST.
+/// Parses a full expression into an AST in the ParQL dialect (the default).
 pub fn parse_expr(query: &str) -> Result<Expr> {
+    parse_expr_in(query, QueryLanguage::ParQl)
+}
+
+/// Parses a full expression, rejecting syntax and functions `lang` does not accept.
+///
+/// `PromQl` fails with a Prometheus-style message for ParQL-only constructs.
+/// `ParQl` accepts every PromQL expression with the same AST.
+pub fn parse_expr_in(query: &str, lang: QueryLanguage) -> Result<Expr> {
     let mut p = Parser {
         lexer: Lexer::new(query),
         tok: None,
         peeked: None,
+        lang,
     };
     p.advance()?;
     let e = p.parse_binary(0)?;
@@ -484,6 +495,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(Tok::Comma) => self.advance()?,
                 Some(Tok::Ident(l)) => {
+                    self.check_label_name(&l)?;
                     self.advance()?;
                     labels.push(l)
                 }
@@ -726,6 +738,42 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Rejects a function name the active language does not define.
+    ///
+    /// Unknown names pass in ParQL, which keeps today's behavior: the evaluator
+    /// reports them. PromQL errors at parse time, as Prometheus does.
+    fn check_function_allowed(&self, name: &str) -> Result<()> {
+        if self.lang.accepts_function(name) {
+            return Ok(());
+        }
+        match crate::lang::lookup(name) {
+            Some(spec) if spec.experimental && self.lang == QueryLanguage::PromQl => {
+                Err(Error::Validation(format!(
+                    "{name}() is experimental and must be enabled with --enable-feature=promql-experimental-functions"
+                )))
+            }
+            Some(_) => Err(Error::Validation(format!(
+                "{name} is a ParQL extension; use the parql language"
+            ))),
+            None if self.lang == QueryLanguage::PromQl => Err(Error::Validation(format!(
+                "unknown function with name {name:?}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Rejects an unquoted label name containing `.` in PromQL mode.
+    ///
+    /// Prometheus 3.16 accepts dotted names only when quoted (`{"service.name"="x"}`).
+    fn check_label_name(&self, name: &str) -> Result<()> {
+        if self.lang == QueryLanguage::PromQl && name.contains('.') {
+            return Err(Error::Validation(format!(
+                "unquoted label name {name:?} is a ParQL extension; quote it, e.g. {{\"{name}\"=...}}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Capture `{...}` raw text and consume the tokens (for the legacy
     /// selector parser). Returns e.g. `{a="b",c=~"d"}` including braces.
     fn capture_braces(&mut self) -> Result<String> {
@@ -778,6 +826,7 @@ impl<'a> Parser<'a> {
                     self.advance()?
                 }
                 Some(Tok::Ident(s)) => {
+                    self.check_label_name(&s)?;
                     out.push_str(&s);
                     self.advance()?
                 }
@@ -796,6 +845,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_call(&mut self, name: String) -> Result<Expr> {
+        self.check_function_allowed(&name)?;
         let mut args = Vec::new();
         if self.tok == Some(Tok::RParen) {
             self.advance()?;
@@ -934,43 +984,23 @@ pub(crate) fn is_arity_error(e: &Error) -> bool {
 }
 
 /// `Some("expected ...")` describing the violated bound, `None` when `got` is valid.
+/// Bounds come from the generated registry; unknown names have no bound here.
 fn arity_range(name: &str, got: usize) -> Option<String> {
-    // (min, max); `usize::MAX` marks a variadic tail.
-    let (min, max) = match name {
-        "abs" | "ceil" | "floor" | "sqrt" | "exp" | "ln" | "log2" | "log10" | "sgn" | "sin"
-        | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "asinh"
-        | "acosh" | "atanh" | "deg" | "rad" | "scalar" | "vector" | "absent" | "timestamp"
-        | "sort" | "sort_desc" | "histogram_count" | "histogram_sum" | "histogram_avg"
-        | "histogram_stddev" | "histogram_stdvar" | "rate" | "irate" | "increase" | "delta"
-        | "idelta" | "changes" | "resets" | "deriv" | "avg_over_time" | "min_over_time"
-        | "max_over_time" | "sum_over_time" | "count_over_time" | "last_over_time"
-        | "present_over_time" | "stddev_over_time" | "stdvar_over_time" | "mad_over_time"
-        | "absent_over_time" => (1, 1),
-        "pi" | "time" => (0, 0),
-        "round" => (1, 2),
-        "minute" | "hour" | "day_of_week" | "day_of_month" | "day_of_month_iso" | "day_of_year"
-        | "days_in_month" | "month" | "year" => (0, 1),
-        "atan2" | "clamp_min" | "clamp_max" | "histogram_quantile" | "quantile_over_time"
-        | "predict_linear" => (2, 2),
-        "clamp" | "histogram_fraction" => (3, 3),
-        "label_replace" => (5, 5),
-        "label_join" => (3, usize::MAX),
-        "label_del" => (1, usize::MAX),
-        "sort_by_label" | "sort_by_label_desc" => (2, usize::MAX),
-        // Smoothing and trend factors default to 0.1 and 0.3.
-        "double_exponential_smoothing" | "holt_winters" => (1, 3),
-        _ => return None,
-    };
-    if min == max && got != min {
-        return Some(format!("expected {min}"));
+    let spec = crate::lang::lookup(name)?;
+    let (min, max) = spec.arity();
+    if let Some(max) = max.filter(|&m| m == min) {
+        if got != max {
+            return Some(format!("expected {max}"));
+        }
+        return None;
     }
     if got < min {
         return Some(format!("expected at least {min}"));
     }
-    if got > max {
-        return Some(format!("expected at most {max}"));
+    match max {
+        Some(max) if got > max => Some(format!("expected at most {max}")),
+        _ => None,
     }
-    None
 }
 
 fn agg_op_from_name(name: &str) -> Option<AggregationOp> {
