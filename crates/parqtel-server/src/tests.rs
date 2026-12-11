@@ -3414,3 +3414,43 @@ async fn label_values_and_name_route_honour_repeated_match() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"], serde_json::json!(["cpu"]), "{body}");
 }
+
+/// A malformed `start` is a 400 `bad_data` on every match[] endpoint (Prometheus rejects it); it is not
+/// silently treated as 0. The shared parser is the one place this is decided.
+#[tokio::test]
+async fn malformed_match_time_is_bad_data_on_every_match_endpoint() {
+    let app = setup_test_app().await;
+    for uri in [
+        "/api/v1/series?match%5B%5D=cpu&start=abc",
+        "/api/v1/label/host/values?match%5B%5D=cpu&start=abc",
+        "/api/v1/label/__name__/values?match%5B%5D=cpu&start=abc",
+    ] {
+        let (status, body) = range_json(&app, uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["errorType"], "bad_data", "{uri}: {body}");
+    }
+}
+
+/// The scrape- and alert-model endpoints answer 501 with the Prometheus error envelope and a reason,
+/// not 404, so a client knows the endpoint exists and is not supported.
+#[tokio::test]
+async fn scrape_model_endpoints_answer_501_with_a_reason() {
+    let app = setup_test_app().await;
+    for uri in [
+        "/api/v1/targets",
+        "/api/v1/targets/metadata",
+        "/api/v1/scrape_pools",
+        "/api/v1/alertmanagers",
+        "/api/v1/status/walreplay",
+        "/api/v1/status/tsdb",
+    ] {
+        let (status, body) = range_json(&app, uri).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{uri}: {body}");
+        assert_eq!(body["status"], "error", "{uri}: {body}");
+        assert_eq!(body["errorType"], "unavailable", "{uri}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("not supported"),
+            "{uri}: {body}"
+        );
+    }
+}

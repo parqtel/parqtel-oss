@@ -11,6 +11,39 @@ use axum::{
 use serde_json::json;
 
 /// Handler for GET /api/v1/label/__name__/values.
+/// Parses the Prometheus `match[]`, `start` and `end` parameters from the raw query and form-body pairs
+/// (repeated keys kept). A malformed time is a `bad_data` error, as Prometheus rejects it; missing times
+/// default to the full range `[0, now]`.
+pub(super) fn parse_match_params(
+    pairs: &[(String, String)],
+) -> Result<(Vec<String>, i64, i64), String> {
+    let matchers: Vec<String> = pairs
+        .iter()
+        .filter(|(k, _)| k == "match[]")
+        .map(|(_, v)| v.clone())
+        .collect();
+    let find = |key: &str| {
+        pairs
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    };
+    let time = |key: &str| -> Result<Option<i64>, String> {
+        match find(key) {
+            None => Ok(None),
+            Some(v) => v
+                .parse::<f64>()
+                .map(|secs| Some((secs * 1e9) as i64))
+                .map_err(|_| format!("invalid parameter {key}: {v}")),
+        }
+    };
+    let now_ns = (chrono::Utc::now().timestamp() as f64 * 1e9) as i64;
+    let start_ns = time("start")?.unwrap_or(0);
+    let end_ns = time("end")?.unwrap_or(now_ns);
+    Ok((matchers, start_ns, end_ns))
+}
+
 pub async fn list_metric_names(
     State(state): State<AppState>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
@@ -20,28 +53,17 @@ pub async fn list_metric_names(
     let pairs: Vec<(String, String)> = form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
-    let matchers: Vec<String> = pairs
-        .iter()
-        .filter(|(k, _)| k == "match[]")
-        .map(|(_, v)| v.clone())
-        .collect();
+    let (matchers, start_ns, end_ns) = match parse_match_params(&pairs) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"status": "error", "errorType": "bad_data", "error": e})),
+            )
+                .into_response()
+        }
+    };
     if !matchers.is_empty() {
-        let find = |key: &str| {
-            pairs
-                .iter()
-                .rev()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.clone())
-        };
-        let now_ns = (chrono::Utc::now().timestamp() as f64 * 1e9) as i64;
-        let start_ns = find("start")
-            .and_then(|v| v.parse::<f64>().ok())
-            .map(|s| (s * 1e9) as i64)
-            .unwrap_or(0);
-        let end_ns = find("end")
-            .and_then(|v| v.parse::<f64>().ok())
-            .map(|e| (e * 1e9) as i64)
-            .unwrap_or(now_ns);
         let mut names = std::collections::BTreeSet::new();
         for m in &matchers {
             match matching_series_labels(&state, m, start_ns, end_ns).await {
@@ -71,12 +93,20 @@ pub async fn list_metric_names(
         )
             .into_response();
     }
-    let names = state.inner.query_executor.list_metrics().await;
+    // Sorted, as Prometheus lists them; the store's set has no order.
+    let mut names: Vec<String> = state
+        .inner
+        .query_executor
+        .list_metrics()
+        .await
+        .into_iter()
+        .collect();
+    names.sort();
     (
         StatusCode::OK,
         Json(PrometheusResponse {
             status: "success".into(),
-            data: names.into_iter().collect::<Vec<_>>(),
+            data: names,
             warnings: Vec::new(),
         }),
     )
@@ -344,11 +374,10 @@ pub async fn series(
     if method == axum::http::Method::POST {
         pairs.extend(form_urlencoded::parse(&body).map(|(k, v)| (k.into_owned(), v.into_owned())));
     }
-    let matchers: Vec<String> = pairs
-        .iter()
-        .filter(|(k, _)| k == "match[]")
-        .map(|(_, v)| v.clone())
-        .collect();
+    let (matchers, start_ns, end_ns) = match parse_match_params(&pairs) {
+        Ok(p) => p,
+        Err(e) => return bad(e),
+    };
     if matchers.is_empty() {
         return bad("no match[] parameter provided".into());
     }
@@ -359,19 +388,6 @@ pub async fn series(
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.clone())
     };
-    let num = |key: &str| -> Result<Option<f64>, String> {
-        match find(key) {
-            None => Ok(None),
-            Some(v) => v
-                .parse::<f64>()
-                .map(Some)
-                .map_err(|_| format!("invalid {key}: {v}")),
-        }
-    };
-    let (start, end) = match (num("start"), num("end")) {
-        (Ok(s), Ok(e)) => (s, e),
-        (Err(e), _) | (_, Err(e)) => return bad(e),
-    };
     let limit = match find("limit") {
         None => None,
         Some(v) => match v.parse::<usize>() {
@@ -379,9 +395,6 @@ pub async fn series(
             Err(_) => return bad(format!("invalid limit: {v}")),
         },
     };
-    let now_ns = (chrono::Utc::now().timestamp() as f64 * 1e9) as i64;
-    let start_ns = start.map(|s| (s * 1e9) as i64).unwrap_or(0);
-    let end_ns = end.map(|e| (e * 1e9) as i64).unwrap_or(now_ns);
     // One label map per distinct series; BTreeSet dedupes series matched by several selectors.
     let mut seen: std::collections::BTreeSet<Vec<(String, String)>> =
         std::collections::BTreeSet::new();

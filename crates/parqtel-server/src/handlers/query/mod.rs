@@ -17,6 +17,7 @@ mod searches;
 mod status;
 mod stream;
 mod traces;
+mod unsupported;
 
 pub use labels::{list_label_names, list_label_values, list_metric_names, series};
 pub use logs::{list_log_field_values, list_log_fields, query_logs, query_logs_count};
@@ -29,3 +30,4 @@ pub use searches::{create_saved_search, delete_saved_search, list_saved_searches
 pub use status::{features, status_buildinfo};
 pub use stream::stream_logs;
 pub use traces::{correlate, search_traces};
+pub use unsupported::{alertmanagers, scrape_pools, targets, targets_metadata, tsdb, walreplay};

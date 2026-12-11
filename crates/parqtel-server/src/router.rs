@@ -206,6 +206,16 @@ pub fn build_router(state: AppState) -> Router {
                 get(handlers::query::status_buildinfo),
             )
             .route("/api/v1/features", get(handlers::query::features))
+            // Scrape- and alert-model endpoints Parqtel does not have: explicit 501 with the reason.
+            .route("/api/v1/targets", get(handlers::query::targets))
+            .route(
+                "/api/v1/targets/metadata",
+                get(handlers::query::targets_metadata),
+            )
+            .route("/api/v1/scrape_pools", get(handlers::query::scrape_pools))
+            .route("/api/v1/alertmanagers", get(handlers::query::alertmanagers))
+            .route("/api/v1/status/walreplay", get(handlers::query::walreplay))
+            .route("/api/v1/status/tsdb", get(handlers::query::tsdb))
             .route(
                 "/api/v1/series",
                 get(handlers::query::series).post(handlers::query::series),
