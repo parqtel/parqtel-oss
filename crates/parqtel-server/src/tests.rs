@@ -99,6 +99,65 @@ async fn reader_router_omits_ingest_while_writer_serves_it() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
+/// `query.experimental_functions` reaches the instant handler's PromQL parse: with it off,
+/// `info(...)` is a parse error; with it on, the parse succeeds (the query then runs against the
+/// empty store, so the body is a success either way once parsed).
+#[tokio::test]
+async fn experimental_setting_gates_promql_instant_queries() {
+    for (on, expect_error) in [(false, true), (true, false)] {
+        let mut config = temp_config();
+        config.query.experimental_functions = on;
+        let router = build_router(setup_test_state_from(config).await);
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/query?query=info(up)&lang=promql")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let is_error = body["status"] == "error";
+        assert_eq!(
+            is_error, expect_error,
+            "experimental_functions={on}: expected error={expect_error}, body={body}"
+        );
+    }
+}
+
+/// The `anchored` range modifier reaches the range handler's PromQL parse through the same
+/// setting: off, the query is an error; on, it parses.
+#[tokio::test]
+async fn experimental_setting_gates_promql_range_modifiers() {
+    for (on, expect_error) in [(false, true), (true, false)] {
+        let mut config = temp_config();
+        config.query.experimental_functions = on;
+        let router = build_router(setup_test_state_from(config).await);
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/query_range?query=rate(up%5B5m%5D%20anchored)&start=0&end=60&step=15&lang=promql")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let is_error = body["status"] == "error";
+        assert_eq!(
+            is_error, expect_error,
+            "experimental_functions={on}: expected error={expect_error}, body={body}"
+        );
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn figment_env_selects_node_role() {

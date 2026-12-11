@@ -665,6 +665,21 @@ mod tests {
         assert_eq!(v["data"]["result"], json!([1.5, "21.5"]));
     }
 
+    /// The instant and range handlers parse PromQL with the config's experimental setting
+    /// through `parse_expr_experimental_ctx`. Off, an experimental function and an `anchored`
+    /// modifier are rejected; on, both parse.
+    #[test]
+    fn promql_handlers_gate_experimental_functions_by_config() {
+        use parqtel_query::parser::parse_expr_experimental_ctx;
+        let window = (1_500_000_000, 1_500_000_000, 0);
+        let parse =
+            |q: &str, on: bool| parse_expr_experimental_ctx(q, QueryLanguage::PromQl, window, on);
+        assert!(parse("info(up)", false).is_err());
+        assert!(parse("info(up)", true).is_ok());
+        assert!(parse("rate(up[5m] anchored)", false).is_err());
+        assert!(parse("rate(up[5m] anchored)", true).is_ok());
+    }
+
     #[test]
     fn only_scalar_and_time_calls_are_scalar_exprs() {
         let is = |q: &str| {
