@@ -616,15 +616,12 @@ impl<'a> Parser<'a> {
         let mut step_ns: Option<i64> = None;
         match self.tok.clone() {
             // Prometheus reads a bare number as seconds and rejects `[0]`.
-            Some(Tok::Number(n)) if self.lang == QueryLanguage::PromQl => {
-                self.advance()?;
-                if n <= 0.0 || n.is_nan() {
+            Some(Tok::Number(_) | Tok::LParen) if self.lang == QueryLanguage::PromQl => {
+                let d = self.parse_duration_expr()?;
+                if d <= 0 {
                     return Err(Error::Validation("duration must be greater than 0".into()));
                 }
-                if n > (i64::MAX as f64) / 1e9 {
-                    return Err(Error::Validation("duration out of range".into()));
-                }
-                range_ns = Some((n * 1e9).round() as i64);
+                range_ns = Some(d);
             }
             Some(Tok::Number(0.0)) => {
                 // `[:step]`? no — zero-range is invalid; read as duration 0
@@ -632,7 +629,7 @@ impl<'a> Parser<'a> {
                 range_ns = Some(0);
             }
             Some(Tok::Ident(_)) => {
-                let d = self.parse_duration()?;
+                let d = self.parse_duration_expr()?;
                 range_ns = Some(d);
             }
             Some(Tok::Colon) => {}
@@ -646,7 +643,7 @@ impl<'a> Parser<'a> {
             self.advance()?; // consume ':'
                              // optional step
             if matches!(self.tok, Some(Tok::Ident(_))) {
-                step_ns = Some(self.parse_duration()?);
+                step_ns = Some(self.parse_duration_expr()?);
             }
         }
         self.expect(&Tok::RBracket)?;
@@ -659,20 +656,95 @@ impl<'a> Parser<'a> {
         Ok((range, step_ns))
     }
 
-    fn parse_duration(&mut self) -> Result<i64> {
-        // Durations lex as Ident ("5m") or Number+Ident ("300" then "s")?
-        // Our lexer eats digits into Number; "5m" lexes as Number(5) then
-        // Ident("m") only when adjacent. Simplest: parse a duration token
-        // as either Ident("5m") or Number followed by Ident unit.
+    /// Duration arithmetic inside `[...]` (Prometheus `duration_expr`): `+ - * / % ^`
+    /// with unary sign and parentheses. Operands are seconds (`f64`); the result is
+    /// converted to nanoseconds once.
+    fn parse_duration_expr(&mut self) -> Result<i64> {
+        let secs = self.dur_add()?;
+        if !secs.is_finite() {
+            return Err(Error::Validation("duration out of range".into()));
+        }
+        let ns = secs * 1e9;
+        if ns > i64::MAX as f64 || ns < i64::MIN as f64 {
+            return Err(Error::Validation("duration out of range".into()));
+        }
+        Ok(ns.round() as i64)
+    }
+
+    fn dur_add(&mut self) -> Result<f64> {
+        let mut acc = self.dur_mul()?;
+        loop {
+            match self.tok {
+                Some(Tok::Add) => {
+                    self.advance()?;
+                    acc += self.dur_mul()?;
+                }
+                Some(Tok::Sub) => {
+                    self.advance()?;
+                    acc -= self.dur_mul()?;
+                }
+                _ => return Ok(acc),
+            }
+        }
+    }
+
+    fn dur_mul(&mut self) -> Result<f64> {
+        let mut acc = self.dur_pow()?;
+        loop {
+            match self.tok {
+                Some(Tok::Mul) => {
+                    self.advance()?;
+                    acc *= self.dur_pow()?;
+                }
+                Some(Tok::Div) => {
+                    self.advance()?;
+                    let d = self.dur_pow()?;
+                    if d == 0.0 {
+                        return Err(Error::Validation("division by zero".into()));
+                    }
+                    acc /= d;
+                }
+                Some(Tok::Mod) => {
+                    self.advance()?;
+                    let d = self.dur_pow()?;
+                    if d == 0.0 {
+                        return Err(Error::Validation("modulo by zero".into()));
+                    }
+                    acc %= d;
+                }
+                _ => return Ok(acc),
+            }
+        }
+    }
+
+    fn dur_pow(&mut self) -> Result<f64> {
+        let base = self.dur_atom()?;
+        if self.tok == Some(Tok::Pow) {
+            self.advance()?;
+            return Ok(base.powf(self.dur_pow()?));
+        }
+        Ok(base)
+    }
+
+    fn dur_atom(&mut self) -> Result<f64> {
         match self.tok.clone() {
-            Some(Tok::Ident(s)) => {
+            Some(Tok::LParen) => {
                 self.advance()?;
-                crate::matcher::parse_duration_str(&s)
+                let v = self.dur_add()?;
+                self.expect(&Tok::RParen)?;
+                Ok(v)
+            }
+            Some(Tok::Sub) => {
+                self.advance()?;
+                Ok(-self.dur_atom()?)
             }
             Some(Tok::Number(n)) => {
                 self.advance()?;
-                // bare number = seconds
-                Ok((n as i64) * 1_000_000_000)
+                Ok(n)
+            }
+            Some(Tok::Ident(s)) => {
+                self.advance()?;
+                Ok(crate::matcher::parse_duration_str(&s)? as f64 / 1e9)
             }
             other => Err(Error::Validation(format!(
                 "expected duration, found {other:?}"

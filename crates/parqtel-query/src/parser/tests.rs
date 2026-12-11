@@ -777,3 +777,24 @@ fn range_modifiers_are_promql_only() {
         );
     }
 }
+
+/// Prometheus duration expressions inside `[...]` evaluate to nanoseconds.
+#[test]
+fn promql_duration_expression_in_range() {
+    let min = 60_000_000_000_i64;
+    for (q, want) in [
+        ("changes(http_requests[26m+4m])", 30 * min),
+        ("changes(http_requests[60*30])", 1800 * 1_000_000_000),
+        ("changes(http_requests[2m*15])", 30 * min),
+        ("changes(http_requests[(2m+1m)*2])", 6 * min),
+    ] {
+        let e = parse_expr_in(q, QueryLanguage::PromQl).unwrap();
+        let Expr::Call(c) = e else {
+            panic!("not a call: {q}")
+        };
+        let Expr::Range(r) = &c.args[0] else {
+            panic!("not a range: {q}")
+        };
+        assert_eq!(r.range_ns, want, "{q}");
+    }
+}
