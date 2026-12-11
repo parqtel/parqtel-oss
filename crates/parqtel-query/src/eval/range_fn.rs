@@ -218,7 +218,15 @@ fn extrapolated_val(
         }
     }
     crate::aggregation::extrapolated_change(
-        first_ts, first_value, last_ts, vals.len(), change, start, end, counter, rate,
+        first_ts,
+        first_value,
+        last_ts,
+        vals.len(),
+        change,
+        start,
+        end,
+        counter,
+        rate,
     )
 }
 
@@ -457,7 +465,11 @@ mod tests {
     fn rollup_flag_matches_bucket_implementation() {
         let bucket = Bucket::from_samples(0, &[(0, 1.0), (10, 2.0), (20, 4.0)]).unwrap();
         for f in FUNCTIONS.iter().filter(|f| f.rollup) {
-            assert!(apply_bucket_fn(f.name, &bucket, 0, 20).is_some(), "{}", f.name);
+            assert!(
+                apply_bucket_fn(f.name, &bucket, 0, 20).is_some(),
+                "{}",
+                f.name
+            );
         }
     }
 }

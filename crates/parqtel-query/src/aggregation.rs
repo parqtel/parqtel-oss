@@ -377,8 +377,14 @@ fn downsample_impl(
                                     }
                                 }
                                 extrapolated_change(
-                                    first.0, first_value, last.0, window.len(), change,
-                                    window_start, current, op != AggregationOp::Delta,
+                                    first.0,
+                                    first_value,
+                                    last.0,
+                                    window.len(),
+                                    change,
+                                    window_start,
+                                    current,
+                                    op != AggregationOp::Delta,
                                     op == AggregationOp::Rate,
                                 )
                             }
@@ -446,6 +452,7 @@ pub(crate) fn extrapolated_change(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod extrapolation_tests {
     use super::extrapolated_change;
     const S: i64 = 1_000_000_000;
@@ -453,11 +460,22 @@ mod extrapolation_tests {
     #[test]
     fn threshold_zero_point_and_single_sample() {
         // Exactly 110% of average spacing is capped to half a spacing.
-        assert_eq!(extrapolated_change(0, 100.0, 30*S, 4, 30.0, -11*S, 30*S, false, false), Some(35.0));
-        assert_eq!(extrapolated_change(0, 100.0, 30*S, 4, 30.0, -10*S, 30*S, false, false), Some(40.0));
+        assert_eq!(
+            extrapolated_change(0, 100.0, 30 * S, 4, 30.0, -11 * S, 30 * S, false, false),
+            Some(35.0)
+        );
+        assert_eq!(
+            extrapolated_change(0, 100.0, 30 * S, 4, 30.0, -10 * S, 30 * S, false, false),
+            Some(40.0)
+        );
         // A counter starting at one cannot extrapolate below zero.
-        assert!(matches!(extrapolated_change(0, 1.0, 30*S, 4, 30.0, -5*S, 30*S, true, false), Some(v) if (v - 31.0).abs() < 1e-12));
-        assert_eq!(extrapolated_change(0, 5.0, 0, 1, 0.0, -60*S, 0, true, true), None);
+        assert!(
+            matches!(extrapolated_change(0, 1.0, 30*S, 4, 30.0, -5*S, 30*S, true, false), Some(v) if (v - 31.0).abs() < 1e-12)
+        );
+        assert_eq!(
+            extrapolated_change(0, 5.0, 0, 1, 0.0, -60 * S, 0, true, true),
+            None
+        );
     }
 }
 
