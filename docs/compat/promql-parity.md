@@ -195,7 +195,7 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `kw.ignoring` | modifier | stable | PARTIAL | P1 | W2 | 0 | 0/1 | Arithmetic matching ignores the listed labels. Set operators ignore ignoring() (VM12). Same missing cardinality validation as on. |
 | `kw.offset` | modifier | stable | PARTIAL | P0 | W2 | 2 | 1/0 | offset 0 is correct (NM2). A nonzero offset on an instant selector and on a range both shift the window; the offset inside [range] is app... |
 | `kw.on` | modifier | stable | PARTIAL | P1 | W2 | 0 | 3/10 | Matching and label projection for one-to-one work (VM7, VM8). Many-to-one without group_left is not rejected: `a * on(k) b` emits both ma... |
-| `kw.smoothed` | modifier | stable | PARTIAL | P1 | W5 | 0 | 0/0 | Parsed and evaluated; most upstream smoothed statements pass. Open: bare-selector interpolation at 407 and @ with smoothed at 446. Native... |
+| `kw.smoothed` | modifier | stable | PARTIAL | P1 | W5 | 0 | 0/0 | Parsed, interpolated and now scanned for bare selectors. Not OK: no differential query uses smoothed. Native-histogram smoothed statement... |
 | `kw.without` | modifier | stable | VERIFY | P1 | W2 | 1 | 0/1 | Same caveat as by. Grouping projection drops __name__ (aggregation.rs:59). DS3 disagrees because of duplicate-series handling in the foll... |
 | `mod.at` | modifier | stable | PARTIAL | P0 | W2 | 2 | 0/1 | @ <t>, @ start() and @ end() parse and evaluate. Still failing: scalar(arg) inside a range function pinned to @ (at_modifier:224-239, 283... |
 | `op.add` | binary_op | stable | VERIFY | P1 | W2 | 1 | 5/2 | Precedence 4, left-associative. Vector-scalar and one-to-one vector cases agree in the catalog. |
