@@ -50,14 +50,14 @@ match on both commits.
 
 | Query | Series | Base p50 us | Now p50 us | p50 ratio | Base p99 us | Now p99 us | p99 ratio |
 |---|---|---|---|---|---|---|---|
-| selector | 200 | 3 | 6 | 2.0x | 3 | 7 | 2.3x |
-| selector_named | 40 | 4 | 5 | 1.2x | 4 | 5 | 1.2x |
-| rate | 200 | 27 | 49 | 1.8x | 30 | 52 | 1.8x |
-| increase | 200 | 28 | 48 | 1.7x | 31 | 52 | 1.7x |
-| sum_rate | 5 | 37 | 65 | 1.8x | 40 | 72 | 1.8x |
-| topk | 10 | 32 | 54 | 1.7x | 34 | 58 | 1.7x |
-| binary_on | 200 | 110 | 180 | 1.6x | 128 | 202 | 1.6x |
-| avg_over_time | 200 | 26 | 41 | 1.6x | 28 | 43 | 1.5x |
+| selector | 200 | 3 | 5 | 1.7x | 3 | 6 | 2.2x |
+| selector_named | 40 | 4 | 4 | 1.0x | 4 | 5 | 1.2x |
+| rate | 200 | 27 | 48 | 1.8x | 28 | 52 | 1.8x |
+| increase | 200 | 27 | 48 | 1.8x | 30 | 52 | 1.8x |
+| sum_rate | 5 | 37 | 65 | 1.8x | 40 | 70 | 1.8x |
+| topk | 10 | 32 | 53 | 1.7x | 34 | 56 | 1.7x |
+| binary_on | 200 | 110 | 174 | 1.6x | 127 | 197 | 1.6x |
+| avg_over_time | 200 | 26 | 41 | 1.6x | 28 | 44 | 1.6x |
 Every query is still over budget. This is an evaluator micro-benchmark, not an end-to-end server number.
 
 Fixed so far: `ad9f22b` stamps `__name__` once per query instead of copying every series' labels at every
@@ -88,8 +88,8 @@ of `rate` and a `drop_name` flag on `InstantVector` cannot close the gap alone.
 `[...]`, bare-number ranges in ParQL.
 
 ## Open
-1. Server path: OTLP histograms have no `_bucket/_sum/_count` series (decision pending: resolve at selector time
-   plus a warning, materialize at ingest, or warn only).
+1. (Resolved) Server path: OTLP explicit-bucket histograms now also ingest as `_bucket{le}`, `_sum`, `_count`
+   series (decision: materialize at ingest). Histograms stored before the change are not backfilled.
 2. Default ParQL mode serves plain-selector range queries through the legacy plan, which averages each step window (SAL*). `rate`-family queries do not use it; their range-tail cases (LG1-LG7) agree with Prometheus on the AST path.
 3. `limitk` and `limit_ratio` are implemented. 4 `limit.test` statements still differ because `and` drops native-histogram series.
 4. Rollup NaN in min/max.

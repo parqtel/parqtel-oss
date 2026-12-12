@@ -72,11 +72,12 @@ Measured by `compat/harness` against Prometheus v3.16.0; each is a row left at V
 - Rollup-served `min_over_time` / `max_over_time` on windows containing NaN: rollup buckets fold
   min/max with `f64::min`/`max`, which discards NaN, so a NaN-only window gives +/-Inf from rollups and NaN
   from raw samples. Real deviation, fix needs a NaN flag in the stored bucket.
-- OTLP explicit-bucket histograms are stored as one series under the base name. Prometheus's OTLP
-  receiver also exposes `X_bucket{le}`, `X_sum` and `X_count`; selecting those names returns an
-  empty success here, so `histogram_quantile(q, sum by (le) (rate(X_bucket[5m])))` returns nothing.
-  Classic `_bucket` series ingested as gauges with an `le` label work, including `{__name__=~"..._bucket"}`.
-  Real parity gap; fix options are tracked in the final report.
+- OTLP explicit-bucket histograms are stored as one series under the base name, and ingest also writes the
+  classic `X_bucket{le}` (cumulative, `+Inf` last), `X_sum` and `X_count` series, as Prometheus's OTLP
+  receiver exposes them, so `histogram_quantile(q, sum by (le) (rate(X_bucket[5m])))` and
+  `{__name__=~".*_bucket"}` return data. The cost is about one extra stored series per bucket per histogram
+  data point. Data ingested before this change has no classic series and is not backfilled. Exponential
+  (native) histograms are unchanged.
 
 ## `start_timestamp` is unmeasured
 
