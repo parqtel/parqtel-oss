@@ -133,6 +133,7 @@ pub(crate) fn v_to_f64(v: &parqtel_core::MetricValue) -> f64 {
         parqtel_core::MetricValue::Int(i) => *i as f64,
         parqtel_core::MetricValue::Histogram(h) => h.sum,
         parqtel_core::MetricValue::Summary(s) => s.sum,
+        parqtel_core::MetricValue::NativeHistogram(h) => h.sum,
     }
 }
 

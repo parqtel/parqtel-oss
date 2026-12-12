@@ -236,4 +236,86 @@ mod tests {
             other => panic!("expected Histogram value, got {other:?}"),
         }
     }
+
+    #[test]
+    fn test_decode_exponential_histogram_proto() {
+        use crate::otel::metrics::v1::{
+            exponential_histogram_data_point::Buckets, metric::Data, ExponentialHistogram,
+            ExponentialHistogramDataPoint, Metric as PM, ResourceMetrics, ScopeMetrics,
+        };
+        let point = ExponentialHistogramDataPoint {
+            time_unix_nano: 1000,
+            count: 9,
+            sum: Some(6.5),
+            scale: 1,
+            zero_count: 1,
+            zero_threshold: 0.25,
+            positive: Some(Buckets {
+                offset: 2,
+                bucket_counts: vec![3, 0, 4],
+            }),
+            negative: Some(Buckets {
+                offset: -2,
+                bucket_counts: vec![1, 0],
+            }),
+            ..Default::default()
+        };
+        let req = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![PM {
+                        name: "requests".into(),
+                        data: Some(Data::ExponentialHistogram(ExponentialHistogram {
+                            data_points: vec![point],
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let metrics = OtlpDecoder::decode_metrics(req).unwrap();
+        assert_eq!(metrics[0].kind, parqtel_core::MetricKind::Histogram);
+        let parqtel_core::MetricValue::NativeHistogram(h) = &metrics[0].data_points[0].value else {
+            panic!("expected native histogram");
+        };
+        assert_eq!((h.schema, h.count, h.sum, h.zero_count), (1, 9.0, 6.5, 1.0));
+        assert_eq!(h.zero_threshold, 1e-128);
+        assert_eq!(h.positive, vec![(3, 3.0), (5, 4.0)]);
+        assert_eq!(h.negative, vec![(-1, 1.0)]);
+    }
+
+    #[test]
+    fn test_decode_exponential_histogram_json_and_downscale() {
+        let json = serde_json::json!({
+            "resource_metrics": [{
+                "scope_metrics": [{"metrics": [{
+                    "name": "requests",
+                    "exponential_histogram": {"data_points": [{
+                        "time_unix_nano": "1000", "scale": 10, "count": "9",
+                        "sum": 6.5, "zero_count": "1", "zero_threshold": 0.25,
+                        "positive": {"offset": 0, "bucket_counts": ["1", "2", "3", "0", "1"]},
+                        "negative": {"offset": -2, "bucket_counts": ["1", "0"]}
+                    }]}
+                }]}]
+            }]
+        });
+        let metrics = OtlpDecoder::decode_metrics_json(json).unwrap();
+        let parqtel_core::MetricValue::NativeHistogram(h) = &metrics[0].data_points[0].value else {
+            panic!("expected native histogram");
+        };
+        assert_eq!(h.schema, 8);
+        assert_eq!(h.positive, vec![(1, 6.0), (2, 1.0)]);
+        assert_eq!(h.negative, vec![(0, 1.0)]);
+        assert_eq!(h.zero_count, 1.0);
+        let bad = serde_json::json!({"resourceMetrics":[{"scopeMetrics":[{"metrics":[
+            {"name":"bad","exponentialHistogram":{"dataPoints":[{"timeUnixNano":"1000","scale":-5}]}}
+        ]}]}]});
+        assert!(matches!(
+            OtlpDecoder::decode_metrics_json(bad),
+            Err(parqtel_core::Error::Validation(_))
+        ));
+    }
 }

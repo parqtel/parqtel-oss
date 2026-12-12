@@ -1,11 +1,19 @@
 use super::common::{json_attrs_to_labels, kv_labels, parse_json_timestamp};
 use crate::otel::collector::metrics::v1::ExportMetricsServiceRequest;
 use crate::otel::metrics::v1::{
-    metric::Data, number_data_point, HistogramDataPoint as ProtoHistogramDataPoint,
-    Metric as ProtoMetric, NumberDataPoint as ProtoNumberDataPoint,
-    SummaryDataPoint as ProtoSummaryDataPoint,
+    metric::Data, number_data_point, ExponentialHistogramDataPoint as ProtoExpDataPoint,
+    HistogramDataPoint as ProtoHistogramDataPoint, Metric as ProtoMetric,
+    NumberDataPoint as ProtoNumberDataPoint, SummaryDataPoint as ProtoSummaryDataPoint,
 };
-use parqtel_core::{DataPoint, Error, LabelSet, Metric, MetricKind, MetricValue, Result};
+use parqtel_core::{
+    DataPoint, Error, LabelSet, Metric, MetricKind, MetricValue, NativeHistogramValue, Result,
+};
+
+/// Prometheus native histogram schema range for exponential buckets.
+const EXP_SCHEMA_MIN: i32 = -4;
+const EXP_SCHEMA_MAX: i32 = 8;
+/// Zero bucket width Prometheus's OTLP translator uses; the OTLP zero_threshold is ignored.
+const PROM_ZERO_THRESHOLD: f64 = 1e-128;
 
 pub(crate) fn decode_metrics(request: ExportMetricsServiceRequest) -> Result<Vec<Metric>> {
     let mut metrics = Vec::new();
@@ -60,20 +68,24 @@ pub(crate) fn decode_metrics_json(json: serde_json::Value) -> Result<Vec<Metric>
                         let data_source = m.get("data").unwrap_or(m);
 
                         let kinds = [
-                            ("gauge", MetricKind::Gauge),
-                            ("sum", MetricKind::Sum),
-                            ("histogram", MetricKind::Histogram),
-                            ("summary", MetricKind::Summary),
+                            ("gauge", MetricKind::Gauge, false),
+                            ("sum", MetricKind::Sum, false),
+                            ("histogram", MetricKind::Histogram, false),
+                            ("exponentialHistogram", MetricKind::Histogram, true),
+                            ("exponential_histogram", MetricKind::Histogram, true),
+                            ("summary", MetricKind::Summary, false),
                         ];
-                        for (key, kind) in kinds {
+                        for (key, kind, exponential) in kinds {
                             if let Some(section) = data_source.get(key) {
                                 if let Some(dps) = section
                                     .get("data_points")
                                     .or(section.get("dataPoints"))
                                     .and_then(|v| v.as_array())
                                 {
-                                    let points: Result<Vec<_>> =
-                                        dps.iter().map(json_dp_to_point).collect();
+                                    let points: Result<Vec<_>> = dps
+                                        .iter()
+                                        .map(|dp| json_dp_to_point(dp, exponential))
+                                        .collect();
                                     metrics.push(Metric {
                                         name: name.clone(),
                                         description: "".into(),
@@ -120,6 +132,10 @@ fn convert_metric(proto: ProtoMetric, resource_attributes: LabelSet) -> Result<M
         Some(Data::Histogram(hist)) => (
             MetricKind::Histogram,
             convert_histogram_data_points(hist.data_points)?,
+        ),
+        Some(Data::ExponentialHistogram(hist)) => (
+            MetricKind::Histogram,
+            convert_exponential_data_points(hist.data_points)?,
         ),
         Some(Data::Summary(summary)) => (
             MetricKind::Summary,
@@ -175,6 +191,32 @@ fn convert_histogram_data_points(protos: Vec<ProtoHistogramDataPoint>) -> Result
         .collect()
 }
 
+fn convert_exponential_data_points(protos: Vec<ProtoExpDataPoint>) -> Result<Vec<DataPoint>> {
+    protos
+        .into_iter()
+        .map(|proto| {
+            let positive = proto.positive.unwrap_or_default();
+            let negative = proto.negative.unwrap_or_default();
+            let value = native_histogram_value(
+                i64::from(proto.scale),
+                proto.count,
+                proto.sum.unwrap_or(0.0),
+                proto.zero_count,
+                ExpBuckets {
+                    offset: i64::from(positive.offset),
+                    counts: &positive.bucket_counts,
+                },
+                ExpBuckets {
+                    offset: i64::from(negative.offset),
+                    counts: &negative.bucket_counts,
+                },
+            )?;
+            let labels = kv_labels(&proto.attributes)?;
+            DataPoint::new(proto.time_unix_nano as i64, value, labels)
+        })
+        .collect()
+}
+
 fn convert_summary_data_points(protos: Vec<ProtoSummaryDataPoint>) -> Result<Vec<DataPoint>> {
     protos
         .into_iter()
@@ -191,11 +233,13 @@ fn convert_summary_data_points(protos: Vec<ProtoSummaryDataPoint>) -> Result<Vec
         .collect()
 }
 
-fn json_dp_to_point(dp: &serde_json::Value) -> Result<DataPoint> {
+fn json_dp_to_point(dp: &serde_json::Value, exponential: bool) -> Result<DataPoint> {
     let ts = parse_json_timestamp(dp.get("time_unix_nano").or(dp.get("timeUnixNano")))?;
     // Histogram data points carry count/sum/bucket_counts/explicit_bounds
     // (snake or camel keys); number points carry as_double/as_int.
-    let value = if dp.get("bucket_counts").is_some() || dp.get("bucketCounts").is_some() {
+    let value = if exponential {
+        json_exp_value(dp)?
+    } else if dp.get("bucket_counts").is_some() || dp.get("bucketCounts").is_some() {
         json_hist_value(dp)
     } else {
         let source = dp.get("value").unwrap_or(dp);
@@ -264,5 +308,110 @@ fn json_hist_value(dp: &serde_json::Value) -> MetricValue {
         dp.get("max").and_then(num_f64),
         boundaries,
         counts,
+    )
+}
+
+/// OTLP bucket run: `counts[i]` is the count of OTLP bucket index `offset + i`.
+struct ExpBuckets<'a> {
+    offset: i64,
+    counts: &'a [u64],
+}
+
+/// Builds a native histogram from OTLP exponential buckets the way Prometheus's OTLP translator
+/// does: OTLP index `k` becomes Prometheus index `k + 1`, scales above 8 merge
+/// `2^(scale - 8)` buckets, and scales below -4 are rejected.
+fn native_histogram_value(
+    scale: i64,
+    count: u64,
+    sum: f64,
+    zero_count: u64,
+    positive: ExpBuckets<'_>,
+    negative: ExpBuckets<'_>,
+) -> Result<MetricValue> {
+    if scale < i64::from(EXP_SCHEMA_MIN) {
+        return Err(Error::Validation(format!(
+            "exponential histogram scale must be >= {EXP_SCHEMA_MIN}, was {scale}"
+        )));
+    }
+    let scale_down = (scale - i64::from(EXP_SCHEMA_MAX)).clamp(0, 63) as u32;
+    Ok(MetricValue::NativeHistogram(Box::new(
+        NativeHistogramValue {
+            count: count as f64,
+            sum,
+            schema: scale.min(i64::from(EXP_SCHEMA_MAX)) as i32,
+            zero_threshold: PROM_ZERO_THRESHOLD,
+            zero_count: zero_count as f64,
+            positive: prom_buckets(positive, scale_down)?,
+            negative: prom_buckets(negative, scale_down)?,
+        },
+    )))
+}
+
+fn prom_buckets(buckets: ExpBuckets<'_>, scale_down: u32) -> Result<Vec<(i32, f64)>> {
+    let mut out: Vec<(i32, f64)> = Vec::new();
+    for (i, &c) in buckets.counts.iter().enumerate() {
+        if c == 0 {
+            continue;
+        }
+        let index = (buckets.offset.saturating_add(i as i64) >> scale_down).saturating_add(1);
+        let index = i32::try_from(index).map_err(|_| {
+            Error::Validation("exponential histogram bucket index out of range".into())
+        })?;
+        match out.last_mut() {
+            Some((last, n)) if *last == index => *n += c as f64,
+            _ => out.push((index, c as f64)),
+        }
+    }
+    Ok(out)
+}
+
+fn json_u64(v: &serde_json::Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+}
+
+fn json_i64(v: &serde_json::Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+}
+
+fn json_f64(v: &serde_json::Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+}
+
+/// Builds a native histogram from an OTLP/JSON exponential histogram data point
+/// (accepts snake_case and camelCase field names).
+fn json_exp_value(dp: &serde_json::Value) -> Result<MetricValue> {
+    let buckets = |v: Option<&serde_json::Value>| -> (i64, Vec<u64>) {
+        let offset = v
+            .and_then(|b| b.get("offset"))
+            .and_then(json_i64)
+            .unwrap_or(0);
+        let counts = v
+            .and_then(|b| b.get("bucketCounts").or_else(|| b.get("bucket_counts")))
+            .and_then(|a| a.as_array())
+            .map(|a| a.iter().map(|c| json_u64(c).unwrap_or(0)).collect())
+            .unwrap_or_default();
+        (offset, counts)
+    };
+    let (pos_offset, pos_counts) = buckets(dp.get("positive"));
+    let (neg_offset, neg_counts) = buckets(dp.get("negative"));
+    native_histogram_value(
+        dp.get("scale").and_then(json_i64).unwrap_or(0),
+        dp.get("count").and_then(json_u64).unwrap_or(0),
+        dp.get("sum").and_then(json_f64).unwrap_or(0.0),
+        dp.get("zeroCount")
+            .or_else(|| dp.get("zero_count"))
+            .and_then(json_u64)
+            .unwrap_or(0),
+        ExpBuckets {
+            offset: pos_offset,
+            counts: &pos_counts,
+        },
+        ExpBuckets {
+            offset: neg_offset,
+            counts: &neg_counts,
+        },
     )
 }
