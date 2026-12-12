@@ -15,40 +15,49 @@ build cannot reach a registry or the release page.
 
 Numbers returned by metric queries change in the places below. Dashboards, recording rules and alerts that read
 these values will see different results after upgrading, and alert thresholds tuned on the old values may need
-retuning. There is no `query.legacy_semantics` switch: it was proposed (ADR-0006) and not built, so there is no
-setting that restores the old numbers. Pin the previous release if you depend on them.
+retuning. There is no `query.legacy_semantics` switch: it was proposed (ADR-0006) and not built, so no setting
+restores the old numbers. Pin the previous release if you depend on them.
 
-One measured run on a gauge series `10, 20, 30, 5, 15, 25, 35, 45` at 10 s spacing (one reset), ingested live and
-queried over `[1m]` a few seconds after the last sample, so the exact figures move with the query time. The point is
-the direction and size of the change:
+Measured by running the same data and queries on the v0.5.1 server, on this build, and on Prometheus v3.16.0
+(default query language of each server). The series are a counter `10, 20, 30, 5, 15, 25, 35, 45` (one reset) and a
+gauge `1, 2, 3, NaN, 5, 6, 7, 8`, 10 s apart, queried over `[1m]` 8 s after the last sample:
 
-| Query | v0.5.1 | now |
-|---|---|---|
-| `rate(m[1m])` | `45` | `0.83` |
-| `increase(m[1m])` | `45` | `50` |
-| `delta(m[1m])` | `45` | `54` |
-| `timestamp(m)` | the evaluation time | the newest sample's time, about 4 s earlier |
+| Query | v0.5.1 | now | Prometheus v3.16.0 |
+|---|---|---|---|
+| `rate(ctr[1m])` | `45` | `0.9` | `0.9` |
+| `increase(ctr[1m])` | `45` | `54` | `54` |
+| `delta(gg[1m])` | `8` | `6` | `6` |
+| `deriv(ctr[1m])` | `0.3` | `0.5` | `0.5` |
+| `sum_over_time(gg[1m])` | no result | `NaN` | `NaN` |
+| `avg_over_time(gg[1m])` | no result | `NaN` | `NaN` |
+| `timestamp(ctr)` | the evaluation time | the newest sample's time | the newest sample's time |
 
-- `rate`, `increase` and `delta` extrapolate to the window edges like Prometheus, and `rate` is per second. The v0.5.1
-  `rate` returned the raw increase, not a per-second value.
+`idelta`, `max_over_time` and `min_over_time` returned the same value as Prometheus on this data in both versions
+(`10`, `8`, `3`), so they are not listed as changes.
+
+- `rate`, `increase` and `delta` extrapolate to the window edges like Prometheus, and `rate` is per second. In
+  v0.5.1 `rate` returned the raw increase, the same number as `increase`.
+- A NaN sample now flows through `sum_over_time` and `avg_over_time`, as in Prometheus. v0.5.1 dropped it, and
+  returned no result for this window.
 - `timestamp()` returns the time of the series' newest sample, not the evaluation time.
-- `idelta` and `deriv` follow Prometheus (last two samples; least-squares slope), and `label_join` with an empty
-  result deletes the label. Their old and new values were not measured here; see commits `c8d77fa` and `32d71ea`.
-- NaN samples are kept in `min_over_time`, `max_over_time` and the rest of the `_over_time` family, and a NaN sample
-  makes `mad_over_time` NaN, as in Prometheus. These were not measured here; see `e7f5a42` and `5a4dacd`.
-- `histogram_quantile` skips a series whose `le` label is missing or malformed instead of failing.
-- `limit_ratio` keeps the series Prometheus keeps: it hashes labels with xxh64 like Prometheus's default build, so a
-  given ratio selects a different subset than before. `limitk` and `limit_ratio` now keep `__name__`.
-- Set operators and `count`/`group` over them count native-histogram series.
+- `mad_over_time` is NaN when the window holds a NaN, and `label_join` with an empty result deletes the label
+  (commits `e7f5a42`, `c8d77fa`). Not measured here.
+- `histogram_quantile` skips a series whose `le` label is missing or malformed instead of failing (`7944602`).
+  Not measured here.
+- Set operators, and `count`/`group` over them, count native-histogram series.
 - OTLP explicit-bucket histograms are also stored as `<name>_bucket{le}`, `<name>_sum` and `<name>_count`, so
-  `rate(x_bucket[5m])` and regex `__name__` selectors on those names return data. This adds about one stored series
-  per bucket per histogram point; turn it off with `ingest.classic_histogram_series = false`. Histograms ingested
-  before the upgrade are not backfilled.
-- Evaluator speed: range queries run 1.2x to 1.6x the v0.5.1 time on the in-process benchmark, with the extrapolation
-  above as the largest part. See `compat/FINAL_REPORT.md`, section S5.
+  `rate(x_bucket[5m])` and a regex `__name__` selector on those names return data. This adds about one stored
+  series per bucket per histogram point, from this release on and with no backfill. Turn it off with
+  `ingest.classic_histogram_series = false`.
+- New: `query.language` (`parql` by default, which keeps the v0.5.1 dialect, or `promql`), a per-request override, and
+  `allow_language_override`. v0.5.1 had no such setting.
 
-The parity status, measured gaps and accepted deviations are in `compat/FINAL_REPORT.md` and
-`compat/KNOWN_DEVIATIONS.md`.
+New in this release, not a change: `limitk` and `limit_ratio` (experimental functions, off by default).
+`limit_ratio` selects the series Prometheus selects, by hashing labels with xxh64 like its default build.
+
+Evaluator speed: range queries run 1.2x to 1.6x the v0.5.1 time on the in-process benchmark, with the extrapolation
+above as the largest part. See `compat/FINAL_REPORT.md`, section S5. The parity status, measured gaps and accepted
+deviations are in `compat/FINAL_REPORT.md` and `compat/KNOWN_DEVIATIONS.md`.
 
 <!-- changelog:auto-start -->
 _No unreleased changes._

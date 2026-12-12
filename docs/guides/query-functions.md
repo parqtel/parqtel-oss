@@ -75,7 +75,7 @@ stdvar(cpu_usage)
 
 ### quantile / count_values
 
-`quantile(φ, v)` is the φ-quantile of the values of each group. `count_values("label", v)` returns one series per distinct value, with the value in `label` and the number of series holding it. `quantile` honors `by`/`without`; `count_values` always counts across all input series.
+`quantile(φ, v)` is the φ-quantile of the values of each group. `count_values("label", v)` returns one series per distinct value in each group, with the value in `label` and the number of series holding it. Both honor `by`/`without`: `count_values by (g) ("v", x)` counts per `g`.
 
 ```
 quantile(0.99, http_request_duration_ms)
@@ -240,7 +240,7 @@ curl "http://localhost:9090/api/v1/query?query=topk(5,%20http_requests_total)"
 
 ## Grouping Clauses
 
-`by` and `without` collapse the label space before aggregating. They apply to `sum`, `avg`, `min`, `max`, `count`, `group`, `stddev` and `stdvar`. They are accepted but have no effect on `topk`, `bottomk`, `quantile` and `count_values`.
+`by` and `without` collapse the label space before aggregating. They apply to every aggregation, including `topk`, `bottomk`, `quantile` and `count_values`.
 
 ### by
 
