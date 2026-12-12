@@ -1,5 +1,5 @@
 {
-  "parqtel": "http://127.0.0.1:59738",
+  "parqtel": "isolated parqtel server, lang=promql",
   "prometheus": "v3.16.0",
   "results": [
     {
@@ -40,6 +40,16 @@
       "ordered": false,
       "parqtel": "PASS",
       "query": "irate(http_requests_total[2m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "idelta",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "idelta(http_requests_total[2m])",
       "verdict": "PASS"
     },
     {
@@ -567,7 +577,7 @@
       "oracle_status": "success",
       "ordered": false,
       "parqtel": "SKIP",
-      "query": "{\"http.server.duration\",\"région\"=\"île-de-France\"}",
+      "query": "{\"http.server.duration\",\"r\u00e9gion\"=\"\u00eele-de-France\"}",
       "verdict": "SKIP"
     },
     {

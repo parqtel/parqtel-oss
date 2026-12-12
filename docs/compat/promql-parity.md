@@ -16,8 +16,8 @@ Catalog verdicts (`compat/research/semantics-catalog.md`) are evaluator-level re
 
 | status | P0 | P1 | P2 | total |
 |---|---|---|---|---|
-| OK | 24 | 80 | 2 | 106 |
-| PARTIAL | 0 | 1 | 0 | 1 |
+| OK | 24 | 81 | 2 | 107 |
+| PARTIAL | 0 | 0 | 0 | 0 |
 | MISSING | 0 | 7 | 16 | 23 |
 | EXT | 0 | 0 | 6 | 6 |
 | VERIFY | 4 | 1 | 3 | 8 |
@@ -31,7 +31,7 @@ Catalog verdicts (`compat/research/semantics-catalog.md`) are evaluator-level re
 | aggregation | 14 | 12 | 0 | 2 | 0 | 0 | 0 |
 | binary_op | 18 | 15 | 0 | 3 | 0 | 0 | 0 |
 | extension | 7 | 0 | 0 | 0 | 6 | 1 | 0 |
-| function | 91 | 68 | 1 | 15 | 0 | 7 | 0 |
+| function | 91 | 69 | 0 | 15 | 0 | 7 | 0 |
 | modifier | 14 | 11 | 0 | 3 | 0 | 0 | 0 |
 
 ## Top gaps (ranked)
@@ -51,15 +51,15 @@ Ranked by priority, then status (MISSING, PARTIAL, VERIFY, UNAUDITED), then the 
 | 9 | `op.atan2` | P1 | MISSING | W2 | 0 | Only the function form atan2(v, s) exists (calls.rs:71). No infix token or precedence entry in op_precedence, so `a atan2 b` fails with trailing tokens. |
 | 10 | `op.trim_lower` | P1 | MISSING | W5 | 0 | Prometheus v3.16.0 histogram trim operators (generated_parser.y:298-299). Source grep only; not executed. |
 | 11 | `op.trim_upper` | P1 | MISSING | W5 | 0 | Prometheus v3.16.0 histogram trim operators (generated_parser.y:298-299). Source grep only; not executed. |
-| 12 | `fn.idelta` | P1 | PARTIAL | W3 | 0 | IR4 and IR5 agree. IR3 disagrees (3 vs -6): Prometheus idelta does not apply reset correction, so it can be negative. parqtel substitutes lv on a decrease at :70-74. |
-| 13 | `fn.irate` | P1 | VERIFY | W3 | 2 | range.json says OK, but catalog cases disagree with Prometheus: LG2, LG7 |
-| 14 | `agg.limit_ratio` | P2 | MISSING | W5 | 0 | Same as limitk: not in agg_op_from_name, so it reaches the 'unknown function' error. |
-| 15 | `agg.limitk` | P2 | MISSING | W5 | 0 | Not in agg_op_from_name. Parses as a plain call, then fails in eval with 'unknown function'. |
-| 16 | `fn.end` | P2 | MISSING | W5 | 0 | Not a parqtel function. Falls to the unknown-function error at calls.rs:291-293. |
-| 17 | `fn.histogram_quantiles` | P2 | MISSING | W4 | 0 | No implementation and no catalog case. Experimental in v3.16.0: the production-default engine used for the catalog (experimental functions off) rejects it at parse time with 'function "histogram_quantiles" is not enabled' (generated_parser.y.go:1533), so it is absent from the default Prometheus surface as well. |
-| 18 | `fn.info` | P2 | MISSING | W5 | 0 | crates/parqtel-query/src/eval/calls.rs:292 |
-| 19 | `fn.integral` | P2 | MISSING | W5 | 0 | Not a parqtel function. Falls to calls.rs:291-293. |
-| 20 | `fn.max_of` | P2 | MISSING | W5 | 0 | Not a parqtel function. Falls to calls.rs:291-293. |
+| 12 | `fn.irate` | P1 | VERIFY | W3 | 2 | range.json says OK, but catalog cases disagree with Prometheus: LG2, LG7 |
+| 13 | `agg.limit_ratio` | P2 | MISSING | W5 | 0 | Same as limitk: not in agg_op_from_name, so it reaches the 'unknown function' error. |
+| 14 | `agg.limitk` | P2 | MISSING | W5 | 0 | Not in agg_op_from_name. Parses as a plain call, then fails in eval with 'unknown function'. |
+| 15 | `fn.end` | P2 | MISSING | W5 | 0 | Not a parqtel function. Falls to the unknown-function error at calls.rs:291-293. |
+| 16 | `fn.histogram_quantiles` | P2 | MISSING | W4 | 0 | No implementation and no catalog case. Experimental in v3.16.0: the production-default engine used for the catalog (experimental functions off) rejects it at parse time with 'function "histogram_quantiles" is not enabled' (generated_parser.y.go:1533), so it is absent from the default Prometheus surface as well. |
+| 17 | `fn.info` | P2 | MISSING | W5 | 0 | crates/parqtel-query/src/eval/calls.rs:292 |
+| 18 | `fn.integral` | P2 | MISSING | W5 | 0 | Not a parqtel function. Falls to calls.rs:291-293. |
+| 19 | `fn.max_of` | P2 | MISSING | W5 | 0 | Not a parqtel function. Falls to calls.rs:291-293. |
+| 20 | `fn.min_of` | P2 | MISSING | W5 | 0 | Not a parqtel function. Falls to calls.rs:291-293. |
 
 ## Gate (G1)
 
@@ -132,7 +132,7 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `fn.histogram_stdvar` | function | stable | OK | P1 | W4 | 0 | 0/0 | Same implementation and the same divergences as histogram_stddev: mean from bucket midpoints instead of Sum/Count, +Inf bucket skipped, d... |
 | `fn.histogram_sum` | function | stable | OK | P0 | W4 | 0 | 0/0 | Value semantics match. Divergence is the selector-only argument: histogram_sum(rate(h[5m])) and histogram_sum(sum(h)) fail in parqtel, wh... |
 | `fn.hour` | function | stable | OK | P1 | W2 | 1 | 1/0 | Logic matches. No catalog case. |
-| `fn.idelta` | function | stable | PARTIAL | P1 | W3 | 0 | 3/0 | IR4 and IR5 agree. IR3 disagrees (3 vs -6): Prometheus idelta does not apply reset correction, so it can be negative. parqtel substitutes... |
+| `fn.idelta` | function | stable | OK | P1 | W3 | 1 | 3/0 | IR1-IR5 agree with Prometheus v3.16.0 after c8d77fa removed the counter-reset correction. |
 | `fn.increase` | function | stable | VERIFY | P0 | W3 | 3 | 7/3 | RX2 and AN3 agree. RX3 disagrees (30 vs 31.0): no extrapolation to window edges. Several others also disagree; LG cases are the legacy path. |
 | `fn.info` | function | experimental | MISSING | P2 | W5 | 0 | 0/0 |  |
 | `fn.integral` | function | experimental | MISSING | P2 | W5 | 0 | 0/0 | Not a parqtel function. Falls to calls.rs:291-293. |

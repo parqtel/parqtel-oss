@@ -88,7 +88,7 @@ count_values("value", up)
 
 Operate on the raw samples inside the `[range]` window that ends at each evaluation step.
 
-**Range syntax.** A duration is one or more `number+unit` parts using `ms`, `s`, `m`, `h`, `d` or `w`, for example `5m`, `1h30m`, `250ms`, `2d`. A bare number of seconds (`[300]`) works only on the legacy path for a plain `rate`/`irate`/`increase`/`delta` over one selector; use a unit everywhere else.
+**Range syntax.** A duration is one or more `number+unit` parts using `ms`, `s`, `m`, `h`, `d` or `w`, for example `5m`, `1h30m`, `250ms`, `2d`. A bare number of seconds (`[300]`) and duration expressions (`[2*1h]`) are accepted in both `promql` and `parql` modes.
 
 **Subqueries.** `expr[range:step]` evaluates `expr` at every `step` inside `range`, for example `max_over_time(rate(http_requests_total[1m])[10m:1m])`. The step defaults to 1 minute. A subquery is only valid as the argument of a range function.
 

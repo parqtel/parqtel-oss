@@ -107,17 +107,19 @@
     "note": "NM5 observed the unsupported-range-function error. Function is not in ROLLUP_FNS either (range_fn.rs:274-285)."
   },
   "fn.idelta": {
-    "status": "PARTIAL",
+    "status": "OK",
     "evidence": [
-      "crates/parqtel-query/src/eval/range_fn.rs:60-75 lv>=pv ? lv-pv : lv",
-      "crates/parqtel-query/src/eval/range_fn.rs:68-69 unused pt/lt bindings"
+      "crates/parqtel-query/src/eval/range_fn.rs:185 idelta is last minus previous, negative after a reset (instantValue isRate=false)",
+      "crates/parqtel-query/src/eval/tests.rs deriv_and_over_time_functions_return_nan_samples_like_prometheus pins IR3 (-6)"
     ],
     "catalog_cases": [
+      "IR1",
+      "IR2",
       "IR3",
       "IR4",
       "IR5"
     ],
-    "note": "IR4 and IR5 agree. IR3 disagrees (3 vs -6): Prometheus idelta does not apply reset correction, so it can be negative. parqtel substitutes lv on a decrease at :70-74."
+    "note": "IR1-IR5 agree with Prometheus v3.16.0 after c8d77fa removed the counter-reset correction."
   },
   "fn.increase": {
     "status": "PARTIAL",

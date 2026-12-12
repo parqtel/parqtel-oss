@@ -42,32 +42,66 @@ fn names(key: &str) -> Vec<String> {
         .collect()
 }
 
-/// S4: every function and aggregator Prometheus pins is implemented or named in KNOWN_DEVIATIONS.md.
-#[test]
-fn every_pinned_prometheus_name_is_implemented_or_documented() {
-    let mut gaps = Vec::new();
-    for f in names("functions") {
-        let ok = lookup(&f).is_some_and(|s| s.modes.contains(&Mode::PromQl));
-        if !ok && !DEVIATIONS.contains(&format!("`{f}`")) {
-            gaps.push(f);
-        }
-    }
-    for a in names("aggregators") {
+/// Names a `## ` heading of KNOWN_DEVIATIONS.md puts in backticks. Body text mentions `rate`, `sum`
+/// and the like in passing, so only headings count as documenting a gap.
+fn documented_gaps() -> Vec<String> {
+    DEVIATIONS
+        .lines()
+        .filter(|l| l.starts_with("## "))
+        .flat_map(|l| {
+            l.split('`')
+                .skip(1)
+                .step_by(2)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Pinned functions and aggregators the registry and parser do not accept in PromQL mode.
+fn unimplemented_names(functions: &[String], aggregators: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = functions
+        .iter()
+        .filter(|f| !lookup(f).is_some_and(|s| s.modes.contains(&Mode::PromQl)))
+        .cloned()
+        .collect();
+    for a in aggregators {
         let q = match a.as_str() {
             "topk" | "bottomk" | "limitk" | "limit_ratio" | "quantile" => format!("{a}(1, x)"),
             "count_values" => "count_values(\"v\", x)".to_owned(),
             _ => format!("{a}(x)"),
         };
-        if parse_expr_in(&q, QueryLanguage::PromQl).is_err()
-            && !DEVIATIONS.contains(&format!("`{a}`"))
-        {
-            gaps.push(a);
+        if parse_expr_in(&q, QueryLanguage::PromQl).is_err() {
+            out.push(a.clone());
         }
     }
+    out
+}
+
+/// S4: every function and aggregator Prometheus pins is implemented or named in a KNOWN_DEVIATIONS.md heading.
+#[test]
+fn every_pinned_prometheus_name_is_implemented_or_documented() {
+    let documented = documented_gaps();
+    let gaps: Vec<_> = unimplemented_names(&names("functions"), &names("aggregators"))
+        .into_iter()
+        .filter(|n| !documented.contains(n))
+        .collect();
     assert!(
         gaps.is_empty(),
-        "neither implemented nor in KNOWN_DEVIATIONS.md: {gaps:?}"
+        "neither implemented nor in a KNOWN_DEVIATIONS.md heading: {gaps:?}"
     );
+}
+
+#[test]
+fn s4_check_flags_a_name_that_is_neither_implemented_nor_documented() {
+    let missing = unimplemented_names(
+        &["no_such_function".to_owned()],
+        &["no_such_agg".to_owned()],
+    );
+    assert_eq!(missing, ["no_such_function", "no_such_agg"]);
+    assert!(!documented_gaps().contains(&"no_such_function".to_owned()));
+    // `rate` appears in body text; that must not count as documenting a gap.
+    assert!(!documented_gaps().contains(&"rate".to_owned()));
 }
 
 /// S3: a query PromQL accepts parses identically under ParQL.
@@ -94,6 +128,62 @@ fn parql_accepts_every_valid_promql_query_with_same_tree() {
         bad.join("\n")
     );
     assert!(accepted > 50, "corpus too small: {accepted}");
+}
+
+/// S3: the PromQL tree and the ParQL tree of one query evaluate to the same series, or both error.
+#[test]
+fn parql_and_promql_trees_evaluate_to_the_same_result() {
+    const S: i64 = 1_000_000_000;
+    let ctx = EvalContext {
+        ts_ns: 100 * S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let mut compared = 0;
+    for q in corpus() {
+        let (Ok(p), Ok(l)) = (
+            parse_expr_in(&q, QueryLanguage::PromQl),
+            parse_expr_in(&q, QueryLanguage::ParQl),
+        ) else {
+            continue;
+        };
+        // One fixture per query: two series under every identifier-like word of the query.
+        let mut data = SeriesData::new();
+        for w in q.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':')) {
+            if w.is_empty() || w.starts_with(|c: char| c.is_ascii_digit()) {
+                continue;
+            }
+            let series = (0..2)
+                .map(|i| {
+                    let ls = shared_labels(
+                        LabelSet::try_from_iter(vec![("job".to_string(), format!("j{i}"))])
+                            .unwrap(),
+                    );
+                    (
+                        ls,
+                        (0..=10)
+                            .map(|t| (t * 10 * S, (t * (i + 1)) as f64))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            data.insert(w.to_owned(), series);
+        }
+        let ev = Evaluator::new(&data);
+        let norm = |r: parqtel_core::Result<parqtel_query::ast::InstantVector>| {
+            r.map(|v| {
+                let mut s: Vec<String> =
+                    v.series.iter().map(|(l, x)| format!("{l:?}={x}")).collect();
+                s.sort();
+                s
+            })
+            .map_err(|_| ())
+        };
+        assert_eq!(norm(ev.eval(&p, ctx)), norm(ev.eval(&l, ctx)), "{q}");
+        compared += 1;
+    }
+    assert!(compared > 50, "corpus too small: {compared}");
 }
 
 /// S3: every ParQL-only function parses under ParQL and is rejected under PromQL.

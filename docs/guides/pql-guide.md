@@ -64,9 +64,8 @@ delta(memory_usage[10m])                 # raw difference (gauges)
 ```
 
 Ranges combine `ms`, `s`, `m`, `h`, `d` and `w` units: `5m`, `1h30m`, `2d`,
-`250ms`. In `promql` mode, bare seconds such as `[300]` work in range
-selectors; the default `parql` path supports them only for a plain
-`rate`/`irate`/`increase`/`delta` over one selector.
+`250ms`. A bare number of seconds such as `[300]` and duration
+expressions such as `[2*1h]` work in range selectors in both modes.
 Counter resets inside a window are handled **per-segment** (multi-reset
 safe). `rate` divides the increase between the first and last sample by the
 time between them; it does not extrapolate to the window edges.

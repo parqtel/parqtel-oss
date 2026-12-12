@@ -44,6 +44,7 @@ fn corpus() -> Vec<Q> {
         q("rate_reset", r#"rate(http_requests_total{job="api",instance="i-0",code="200"}[10m])"#),
         q("increase_reset", r#"increase(http_requests_total{instance="i-0"}[10m])"#),
         q("irate", "irate(http_requests_total[2m])"),
+        q("idelta", "idelta(http_requests_total[2m])"),
         q("resets", "resets(http_requests_total[30m])"),
         q("verify_asinh", "asinh(node_temperature_celsius)"),
         q("verify_atan", "atan(node_temperature_celsius)"),
