@@ -93,14 +93,14 @@ fn rewrite_call(c: &CallExpr, refused: &mut Vec<String>, experimental: &mut Vec<
         // `atan2(y, x)` becomes the infix form `y atan2 x` when the operands are a vector and a
         // scalar. The infix form is the only one PromQL accepts.
         "atan2" if args.len() == 2 => match <[Expr; 2]>::try_from(args) {
-            Ok([y, x]) => Expr::Binary(BinaryExpr {
+            Ok([y, x]) => Expr::Paren(Box::new(Expr::Binary(BinaryExpr {
                 op: BinaryOp::Atan2,
-                lhs: Box::new(y),
-                rhs: Box::new(x),
+                lhs: Box::new(paren_if_binary(y)),
+                rhs: Box::new(paren_if_binary(x)),
                 matching: None,
                 return_bool: false,
                 fill: Default::default(),
-            }),
+            }))),
             Err(args) => Expr::Call(CallExpr {
                 name: c.name.clone(),
                 args,
@@ -117,6 +117,15 @@ fn rewrite_call(c: &CallExpr, refused: &mut Vec<String>, experimental: &mut Vec<
                 args,
             })
         }
+    }
+}
+
+/// Wraps a binary operand in parentheses. The printer never adds them, so without this an infix
+/// `atan2` operand that is `a + b` would re-parse with `atan2` binding tighter than `+`.
+fn paren_if_binary(e: Expr) -> Expr {
+    match e {
+        Expr::Binary(_) => Expr::Paren(Box::new(e)),
+        other => other,
     }
 }
 
@@ -152,8 +161,25 @@ mod tests {
     #[test]
     fn atan2_call_becomes_infix_operator() {
         let t = translate_parql_to_promql("atan2(x, 2)").unwrap();
-        assert_eq!(t.promql, "x atan2 2");
+        assert_eq!(t.promql, "(x atan2 2)");
         assert!(t.experimental.is_empty());
+    }
+
+    /// The printed output must re-parse to the grouping the ParQL input meant, not to a tighter
+    /// `atan2` precedence. Each case checks the re-parsed PromQL text.
+    #[test]
+    fn atan2_output_reparses_with_its_grouping() {
+        for (parql, want) in [
+            ("atan2(a + b, 2)", "((a + b) atan2 2)"),
+            ("atan2(x, 2) ^ 2", "(x atan2 2) ^ 2"),
+        ] {
+            let out = translate_parql_to_promql(parql).unwrap().promql;
+            assert_eq!(out, want, "printed form for {parql}");
+            let reparsed = parse_expr_in(&out, crate::lang::QueryLanguage::PromQl)
+                .expect("translated output parses as PromQL")
+                .to_promql();
+            assert_eq!(reparsed, want, "re-parse of {parql}");
+        }
     }
 
     #[test]
