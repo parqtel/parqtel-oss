@@ -159,6 +159,40 @@ impl<'a> Evaluator<'a> {
                     series.push((crate::ast::SharedLabels::clone(labels), qv));
                 }
             }
+            AggregationOp::LimitK => {
+                let k = param.unwrap_or(1.0);
+                if k.is_nan() {
+                    return Err(Error::Validation("Parameter value is NaN".into()));
+                }
+                // engine.go aggregationK: the first k series of each group in input order; k < 1 is empty.
+                let n = if k < 1.0 { 0 } else { k as usize };
+                for (_, mut members) in groups {
+                    members.truncate(n);
+                    series.extend(members);
+                }
+            }
+            AggregationOp::LimitRatio => {
+                let r = param.unwrap_or(1.0);
+                if r.is_nan() {
+                    return Err(Error::Validation("Ratio value is NaN".into()));
+                }
+                let r = r.clamp(-1.0, 1.0);
+                for (_, members) in groups {
+                    for (labels, v) in members {
+                        // HashRatioSampler: a stable per-label-set offset in [0, 1]. Prometheus hashes the
+                        // encoded labels with xxhash; the choice is internal, only stability and spread matter.
+                        let offset = labels.fingerprint() as f64 / u64::MAX as f64;
+                        let keep = if r >= 0.0 {
+                            offset < r
+                        } else {
+                            offset >= 1.0 + r
+                        };
+                        if keep {
+                            series.push((labels, v));
+                        }
+                    }
+                }
+            }
             _ => {
                 let n = param.unwrap_or(1.0) as usize;
                 for (_, mut members) in groups {
@@ -181,7 +215,13 @@ impl<'a> Evaluator<'a> {
         // count and group read only sample presence, so a selector's native histogram samples
         // count as samples too (the float vector does not carry them).
         let v = match (&*agg.expr, agg.op) {
-            (Expr::Selector(sel), AggregationOp::Count | AggregationOp::Group) => {
+            (
+                Expr::Selector(sel),
+                AggregationOp::Count
+                | AggregationOp::Group
+                | AggregationOp::LimitK
+                | AggregationOp::LimitRatio,
+            ) => {
                 let mut v = v;
                 let seen: std::collections::HashSet<u64> =
                     v.series.iter().map(|(l, _)| l.fingerprint()).collect();
@@ -196,7 +236,11 @@ impl<'a> Evaluator<'a> {
         };
         if matches!(
             agg.op,
-            AggregationOp::TopK | AggregationOp::BottomK | AggregationOp::Quantile
+            AggregationOp::TopK
+                | AggregationOp::BottomK
+                | AggregationOp::Quantile
+                | AggregationOp::LimitK
+                | AggregationOp::LimitRatio
         ) {
             return self.eval_ranked_aggregation(agg, v, ctx);
         }
@@ -342,7 +386,11 @@ impl<'a> Evaluator<'a> {
                     })
                 }
                 AggregationOp::CountValues => None, // param-label based; rare, not yet supported
-                AggregationOp::TopK | AggregationOp::BottomK | AggregationOp::Quantile => None, // dispatched above
+                AggregationOp::TopK
+                | AggregationOp::BottomK
+                | AggregationOp::Quantile
+                | AggregationOp::LimitK
+                | AggregationOp::LimitRatio => None, // dispatched above
             };
             if let Some(r) = result {
                 let labels = if drop_name_groups.contains(key) {

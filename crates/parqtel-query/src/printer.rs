@@ -247,6 +247,8 @@ fn aggregation_text(a: &AggregationExpr) -> String {
         AggregationOp::BottomK => "bottomk",
         AggregationOp::Quantile => "quantile",
         AggregationOp::Group => "group",
+        AggregationOp::LimitK => "limitk",
+        AggregationOp::LimitRatio => "limit_ratio",
     };
     let grouping = match &a.grouping {
         Grouping::None => String::new(),

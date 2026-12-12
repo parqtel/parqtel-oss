@@ -110,6 +110,8 @@ fn aggregation_head(a: &crate::ast::AggregationExpr) -> String {
         AggregationOp::Quantile => "quantile",
         AggregationOp::CountValues => "count_values",
         AggregationOp::Group => "group",
+        AggregationOp::LimitK => "limitk",
+        AggregationOp::LimitRatio => "limit_ratio",
     };
     let labels = match &a.grouping {
         Grouping::None => return op.to_string(),
@@ -129,6 +131,8 @@ fn takes_param(op: AggregationOp) -> bool {
             | AggregationOp::BottomK
             | AggregationOp::CountValues
             | AggregationOp::Quantile
+            | AggregationOp::LimitK
+            | AggregationOp::LimitRatio
     )
 }
 

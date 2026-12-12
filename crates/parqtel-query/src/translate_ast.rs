@@ -78,6 +78,8 @@ fn aggregation_op(op: AggregationOp) -> &'static str {
         AggregationOp::Quantile => "quantile",
         AggregationOp::CountValues => "count_values",
         AggregationOp::Group => "group",
+        AggregationOp::LimitK => "limitk",
+        AggregationOp::LimitRatio => "limit_ratio",
     }
 }
 

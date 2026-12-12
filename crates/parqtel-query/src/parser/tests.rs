@@ -1344,3 +1344,25 @@ fn duration_expression_truncates_but_literal_rounds() {
     assert_eq!(range_ns("x[1.0009]"), 1_000_900_000);
     assert_eq!(range_ns("x[(1.0009 + 0)]"), 1_000_000_000);
 }
+
+#[test]
+fn limitk_and_limit_ratio_need_experimental_functions_in_promql_mode() {
+    for q in [
+        "limitk(1, x)",
+        "limit_ratio(0.5, x)",
+        "limitk by (a) (1, x)",
+    ] {
+        let err = parse_expr_experimental(q, QueryLanguage::PromQl, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("is experimental and must be enabled"),
+            "{q}: {err}"
+        );
+        assert!(
+            parse_expr_experimental(q, QueryLanguage::PromQl, true).is_ok(),
+            "{q}"
+        );
+        assert!(parse_expr_in(q, QueryLanguage::ParQl).is_ok(), "{q}");
+    }
+}

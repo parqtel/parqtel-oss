@@ -1717,6 +1717,15 @@ impl<'a> Parser<'a> {
         name: String,
         grouping: Grouping,
     ) -> Result<Expr> {
+        // parse.go:504: limitk and limit_ratio are experimental aggregations.
+        if matches!(op, AggregationOp::LimitK | AggregationOp::LimitRatio)
+            && self.lang == QueryLanguage::PromQl
+            && !self.experimental
+        {
+            return Err(Error::Validation(format!(
+                "{name}() is experimental and must be enabled with --enable-feature=promql-experimental-functions"
+            )));
+        }
         // Optional param (topk N, quantile φ, count_values "label")
         let mut param: Option<Box<Expr>> = None;
         let mut args = Vec::new();
@@ -1747,6 +1756,8 @@ impl<'a> Parser<'a> {
                 | AggregationOp::BottomK
                 | AggregationOp::Quantile
                 | AggregationOp::CountValues
+                | AggregationOp::LimitK
+                | AggregationOp::LimitRatio
         ) {
             if args.len() != 2 {
                 return Err(Error::Validation(format!(
@@ -1995,6 +2006,8 @@ fn agg_op_from_name(name: &str) -> Option<AggregationOp> {
         "bottomk" => AggregationOp::BottomK,
         "quantile" => AggregationOp::Quantile,
         "group" => AggregationOp::Group,
+        "limitk" => AggregationOp::LimitK,
+        "limit_ratio" => AggregationOp::LimitRatio,
         _ => return None,
     })
 }

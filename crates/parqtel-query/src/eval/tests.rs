@@ -3405,3 +3405,49 @@ fn histogram_range_functions_apply_the_range_offset_once() {
     assert_eq!(at("resets(h[15s] offset 10s)"), Some(0.0));
     assert_eq!(at("resets(h[25s] offset 10s)"), Some(1.0));
 }
+
+#[test]
+fn limitk_and_limit_ratio_select_series_per_group() {
+    const S: i64 = 1_000_000_000;
+    let mut data = SeriesData::new();
+    let series = (0..8)
+        .map(|i| {
+            let g = if i < 3 { "a" } else { "b" };
+            let ls = crate::ast::shared_labels(
+                LabelSet::try_from_iter(vec![
+                    ("g".to_string(), g.to_string()),
+                    ("i".to_string(), i.to_string()),
+                ])
+                .unwrap(),
+            );
+            (ls, vec![(0, i as f64), (10 * S, i as f64)])
+        })
+        .collect();
+    data.insert("m".into(), series);
+    let ev = Evaluator::new(&data);
+    let ctx = EvalContext {
+        ts_ns: 10 * S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let n = |q: &str| {
+        ev.eval(&crate::parser::parse_expr(q).unwrap(), ctx)
+            .map(|v| v.series.len())
+    };
+    assert_eq!(n("limitk(0, m)").unwrap(), 0);
+    assert_eq!(n("limitk(-1, m)").unwrap(), 0);
+    assert_eq!(n("limitk(2, m)").unwrap(), 2);
+    assert_eq!(n("limitk by (g) (2, m)").unwrap(), 4);
+    assert_eq!(n("limitk(100, m)").unwrap(), 8);
+    assert_eq!(n("limit_ratio(0, m)").unwrap(), 0);
+    assert_eq!(n("limit_ratio(1, m)").unwrap(), 8);
+    assert_eq!(n("limit_ratio(-1, m)").unwrap(), 8);
+    assert_eq!(n("limit_ratio(1.5, m)").unwrap(), 8);
+    // r and -(1-r) partition the series.
+    assert_eq!(
+        n("limit_ratio(0.3, m)").unwrap() + n("limit_ratio(-0.7, m)").unwrap(),
+        8
+    );
+    assert!(n("limitk(scalar(vector(nan)), m)").is_err());
+}

@@ -75,6 +75,8 @@ pub enum AggregationOp {
     BottomK,
     Quantile,
     Group,
+    LimitK,
+    LimitRatio,
 }
 
 /// `sum by (l1, l2) (...)` grouping modifier.
