@@ -55,18 +55,27 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    /// The stored series' labels with `__name__` set to `name`, built once per query per series.
+    /// The stored series' labels with `__name__` set to `name`, built once per query per series. The
+    /// caller holds the metric's cache map for the whole series loop, so there is one lock per metric.
     fn named_labels(
-        &self,
+        cache: &mut std::collections::HashMap<
+            usize,
+            (crate::ast::SharedLabels, crate::ast::SharedLabels),
+        >,
         labels: &crate::ast::SharedLabels,
         name: &str,
     ) -> crate::ast::SharedLabels {
-        let key = (std::sync::Arc::as_ptr(labels) as usize, name.to_owned());
-        let mut cache = self.named_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let key = std::sync::Arc::as_ptr(labels) as usize;
         std::sync::Arc::clone(
-            cache
+            &cache
                 .entry(key)
-                .or_insert_with(|| crate::ast::shared_labels(labels.with("__name__", name))),
+                .or_insert_with(|| {
+                    (
+                        std::sync::Arc::clone(labels),
+                        crate::ast::shared_labels(labels.with("__name__", name)),
+                    )
+                })
+                .1,
         )
     }
 
@@ -98,6 +107,11 @@ impl<'a> Evaluator<'a> {
             let lookback = ctx.range_ns.max(self.lookback_ns);
             let rolled = self.rolled.and_then(|r| r.get(name));
             let kept = self.kept_series(sel, name);
+            let mut named = self.named_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !named.contains_key(name) {
+                named.insert(name.to_owned(), Default::default());
+            }
+            let named = named.get_mut(name).expect("inserted above");
             for (i, (labels, points)) in series.iter().enumerate() {
                 if !Self::selects(sel, kept, labels, name) {
                     continue;
@@ -146,7 +160,7 @@ impl<'a> Evaluator<'a> {
                 if let Some((t, v)) = best {
                     // Every selector's series carry the metric name they read (stored labels do not),
                     // so an aggregation can group on __name__ (sum by (__name__)).
-                    let labels = self.named_labels(labels, name);
+                    let labels = Self::named_labels(named, labels, name);
                     out.push((labels, v));
                     times.push(t);
                 }
@@ -187,6 +201,11 @@ impl<'a> Evaluator<'a> {
                         continue;
                     };
                     let kept = self.kept_series(sel, name);
+                    let mut named = self.named_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if !named.contains_key(name) {
+                        named.insert(name.to_owned(), Default::default());
+                    }
+                    let named = named.get_mut(name).expect("inserted above");
                     for (labels, points) in series {
                         if !Self::selects(sel, kept, labels, name) {
                             continue;
@@ -203,7 +222,7 @@ impl<'a> Evaluator<'a> {
                             })
                             .collect();
                         if !samples.is_empty() {
-                            let labels = self.named_labels(labels, name);
+                            let labels = Self::named_labels(named, labels, name);
                             out.push((labels, samples));
                         }
                     }

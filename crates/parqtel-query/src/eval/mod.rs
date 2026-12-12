@@ -24,6 +24,14 @@ mod hist;
 mod range_fn;
 mod selectors;
 
+/// Stamped label sets per metric name, then per stored set. The inner key is the stored `Arc`'s address;
+/// the value keeps that `Arc` alive next to its stamped set, so the address cannot be reused by another
+/// set while the entry exists. A lookup by `&str` allocates nothing; a miss allocates the name once.
+pub(super) type NamedCache = std::collections::HashMap<
+    String,
+    std::collections::HashMap<usize, (crate::ast::SharedLabels, crate::ast::SharedLabels)>,
+>;
+
 /// Evaluates an expression tree against pre-loaded series data.
 pub struct Evaluator<'a> {
     data: &'a SeriesData,
@@ -47,10 +55,9 @@ pub struct Evaluator<'a> {
     /// allocations it avoids.
     pub(super) group_cache:
         std::sync::Mutex<std::collections::HashMap<u64, crate::ast::SharedLabels>>,
-    /// The `__name__`-stamped label set of each stored series, keyed by the stored `Arc`'s address and
-    /// the metric name, so a series is stamped once per query rather than once per evaluation step.
-    pub(super) named_cache:
-        std::sync::Mutex<std::collections::HashMap<(usize, String), crate::ast::SharedLabels>>,
+    /// The `__name__`-stamped label set of each stored series, so a series is stamped once per query rather
+    /// than once per evaluation step. See [`NamedCache`].
+    pub(super) named_cache: std::sync::Mutex<NamedCache>,
     /// The drop-name-marked label set per distinct input set, keyed by the input set's fingerprint.
     pub(super) drop_cache:
         std::sync::Mutex<std::collections::HashMap<u64, crate::ast::SharedLabels>>,
@@ -213,7 +220,10 @@ impl<'a> Evaluator<'a> {
     /// Entries held by the per-query label caches (stamped, drop-marked). Test hook for growth checks.
     #[cfg(test)]
     pub(crate) fn label_cache_sizes(&self) -> (usize, usize) {
-        let named = self.named_cache.lock().map_or(0, |c| c.len());
+        let named = self
+            .named_cache
+            .lock()
+            .map_or(0, |c| c.values().map(|m| m.len()).sum());
         let dropped = self.drop_cache.lock().map_or(0, |c| c.len());
         (named, dropped)
     }

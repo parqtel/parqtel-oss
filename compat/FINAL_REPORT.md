@@ -50,23 +50,24 @@ match on both commits.
 
 | Query | Series | Base p50 us | Now p50 us | p50 ratio | Base p99 us | Now p99 us | p99 ratio |
 |---|---|---|---|---|---|---|---|
-| selector | 200 | 3 | 15 | 5.0x | 3 | 18 | 6.0x |
-| selector_named | 40 | 4 | 6 | 1.5x | 4 | 6 | 1.5x |
-| rate | 200 | 27 | 78 | 2.9x | 30 | 86 | 2.8x |
-| increase | 200 | 27 | 78 | 2.9x | 32 | 88 | 2.7x |
-| sum_rate | 5 | 37 | 94 | 2.5x | 42 | 108 | 2.6x |
-| topk | 10 | 32 | 82 | 2.6x | 40 | 94 | 2.3x |
-| binary_on | 200 | 110 | 332 | 3.0x | 128 | 360 | 2.8x |
-| avg_over_time | 200 | 26 | 70 | 2.7x | 29 | 81 | 2.8x |
-
+| selector | 200 | 3 | 6 | 2.2x | 3 | 7 | 2.3x |
+| selector_named | 40 | 4 | 5 | 1.2x | 4 | 5 | 1.2x |
+| rate | 200 | 27 | 71 | 2.6x | 29 | 80 | 2.8x |
+| increase | 200 | 27 | 70 | 2.6x | 31 | 81 | 2.6x |
+| sum_rate | 5 | 37 | 87 | 2.4x | 42 | 98 | 2.3x |
+| topk | 10 | 32 | 75 | 2.3x | 39 | 84 | 2.2x |
+| binary_on | 200 | 110 | 313 | 2.8x | 130 | 346 | 2.7x |
+| avg_over_time | 200 | 26 | 64 | 2.4x | 28 | 73 | 2.6x |
 Every query is over budget. This is an evaluator micro-benchmark, not an end-to-end server number.
 
 Fixed so far: `ad9f22b` stamps `__name__` once per query instead of copying every series' labels at every
 step (bare selector 12x to 5x). `1888dfd` does the same for the drop-name marker, keyed by label content
 so memory stays flat as steps grow (range queries from about 3.9x to about 2.9x).
 
-Remaining: a `String` allocation per `named_labels` lookup, a second per-window `Sample` to tuple copy in the
-range path, and `binary_on`, which has not been profiled. No profiler is installed on this host.
+The `named_cache` is now keyed by metric name then stored-set address, with one lock per metric, so a hit
+allocates nothing (bare selector 5.0x to 2.2x). Remaining: a second per-window `Sample` to tuple copy in the
+range path, and `binary_on` (2.9x, matching keys are rebuilt as sorted `Vec<(String, String)>` per series
+per step), which has not been profiled. No profiler is installed on this host.
 
 ## Fixed in this pass
 `mad_over_time` (a NaN sample makes the window NaN), `ts_of_first/last_over_time` (drop the metric name), `histogram_quantile` (a series with a missing or malformed `le` is skipped), `idelta` (no reset correction), `deriv` (least squares), `min/max_over_time` and the aggrOverTime family (NaN kept),
