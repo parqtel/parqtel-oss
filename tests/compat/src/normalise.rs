@@ -89,8 +89,28 @@ pub fn float_eq(a: f64, b: f64) -> bool {
     d <= ABS || d <= REL * a.abs().max(b.abs())
 }
 
+/// Upstream promqltest value check (util/almost.Equal with test.go `defaultEpsilon` 1e-6): relative
+/// to the sum of magnitudes, NaN equals NaN.
+pub fn almost_eq(a: f64, b: f64) -> bool {
+    const EPSILON: f64 = 1e-6;
+    if a.is_nan() && b.is_nan() || a == b {
+        return true;
+    }
+    let abs_sum = a.abs() + b.abs();
+    let diff = (a - b).abs();
+    if a == 0.0 || b == 0.0 || abs_sum < f64::MIN_POSITIVE {
+        return diff < EPSILON * f64::MIN_POSITIVE;
+    }
+    diff / abs_sum.min(f64::MAX) < EPSILON
+}
+
 /// `Ok(())` when equal, else a short reason naming the first difference.
 pub fn compare(want: &Norm, got: &Norm) -> Result<(), String> {
+    compare_with(want, got, float_eq)
+}
+
+/// [`compare`] with a caller-chosen value equality; timestamps still use [`float_eq`].
+pub fn compare_with(want: &Norm, got: &Norm, value_eq: fn(f64, f64) -> bool) -> Result<(), String> {
     if want.status != got.status {
         return Err(format!("status: want {} got {}", want.status, got.status));
     }
@@ -115,7 +135,7 @@ pub fn compare(want: &Norm, got: &Norm) -> Result<(), String> {
             return Err(format!("series {:?}: want {} points got {}", w.labels, w.points.len(), g.points.len()));
         }
         for (j, ((wt, wv), (gt, gv))) in w.points.iter().zip(&g.points).enumerate() {
-            if !float_eq(*wt, *gt) || !float_eq(*wv, *gv) {
+            if !float_eq(*wt, *gt) || !value_eq(*wv, *gv) {
                 return Err(format!("series {:?} point {j}: want ({wt}, {wv}) got ({gt}, {gv})", w.labels));
             }
         }
@@ -182,6 +202,11 @@ mod tests {
         assert!(!float_eq(0.0, 5e-12));
         assert!(!float_eq(f64::INFINITY, f64::NEG_INFINITY));
         assert!(!float_eq(f64::NAN, 0.0));
+        // Upstream almost.Equal: 1.189207 vs 1.189207115 is within 1e-6 of the magnitude sum.
+        assert!(almost_eq(1.189207, 1.189207115002721));
+        assert!(!almost_eq(1.0, 1.00001));
+        assert!(almost_eq(f64::NAN, f64::NAN));
+        assert!(!almost_eq(0.0, 1e-300));
     }
 
     #[test]

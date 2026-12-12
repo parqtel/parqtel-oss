@@ -23,8 +23,35 @@ pub const SELECTED: &[(&str, usize)] = &[("selectors.test", 7), ("selectors.test
 
 /// Known deviations keyed `file:line`, each with its rationale. An entry that starts passing fails the run.
 const KNOWN: &[(&str, &str)] = &[
+    ("limit.test:28", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:31", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:34", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:38", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:41", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:44", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:66", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:69", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:72", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:75", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:79", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:83", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:87", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:103", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:106", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:110", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:114", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:131", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:135", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:139", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:142", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:146", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:149", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:154", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:157", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:162", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("limit.test:173", "limitk() and limit_ratio() are not implemented in the engine (parser and evaluator) (compat/KNOWN_DEVIATIONS.md, limitk)"),
+    ("functions.test:1749", "year() with no argument reads the T0-shifted clock: upstream time 0 is 1970, the runner evaluates at T0 (2026)"),
     ("native_histograms.test:1240", "limitk() is not implemented in the engine (parser and evaluator), so count(limitk(1, metric)) fails (compat/KNOWN_DEVIATIONS.md, limitk)"),
-    ("trig_functions.test:38", "upstream expects sinh(10) = 11013.232920103324; the exact value is 11013.2328747033934 (40-digit decimal check), which the engine returns, so the expectation is about 4.5e-5 too large"),
     ("at_modifier.test:199", "time() in an @-modified subquery reads the shifted clock: upstream's unshifted time sums to about 2.9e3 and the engine's T0-shifted time multiplies that offset across the count, so the absolute-time sum cannot match"),
     ("at_modifier.test:203", "time() in an @-modified subquery reads the shifted clock: upstream's unshifted time sums to about 2.9e3 and the engine's T0-shifted time multiplies that offset across the count, so the absolute-time sum cannot match"),
     ("at_modifier.test:207", "timestamp() of an @-modified selector inside an @-modified subquery returns the shifted sample time, which is off by T0 from upstream's absolute time"),
@@ -64,26 +91,42 @@ struct Block {
 struct Load {
     step_ms: i64,
     series: Vec<Series>,
-    /// Native (custom-bucket) histogram series, sent over OTLP beside the float series.
+    /// Histogram series, sent over OTLP (custom buckets) or remote write (exponential).
     hist_series: Vec<HistSeries>,
 }
 
-/// One custom-bucket histogram series: per step, `None` where omitted.
+/// One histogram series: per step, `None` where omitted.
 #[derive(Clone)]
 struct HistSeries {
     name: String,
     labels: Labels,
-    samples: Vec<Option<NhcbSample>>,
+    samples: Vec<Option<HistSample>>,
 }
 
-/// One native histogram sample: `bounds` are the explicit upper bounds, `buckets` the per-bucket
-/// counts with the +Inf bucket last (`buckets.len() == bounds.len() + 1`).
+#[derive(Clone)]
+enum HistSample {
+    Custom(NhcbSample),
+    Exponential(ExpSample),
+}
+
+/// Custom-bucket sample: `buckets` includes the +Inf bucket after all `bounds`.
 #[derive(Clone)]
 struct NhcbSample {
     count: f64,
     sum: f64,
     bounds: Vec<f64>,
     buckets: Vec<f64>,
+}
+
+#[derive(Clone)]
+struct ExpSample {
+    schema: i32,
+    count: f64,
+    sum: f64,
+    zero_count: f64,
+    zero_threshold: f64,
+    positive: Vec<(i32, f64)>,
+    negative: Vec<(i32, f64)>,
 }
 
 #[derive(Clone)]
@@ -235,7 +278,7 @@ fn nhcb_from_buckets(series: &[Series]) -> Result<Vec<HistSeries>> {
                     // `_count` or `_sum` series is absent (histograms.test:8, :1100).
                     let count = totals.get(&(base.clone(), labels.clone(), "_count")).and_then(|c| c.get(i).copied().flatten()).unwrap_or(total);
                     let sum = totals.get(&(base.clone(), labels.clone(), "_sum")).and_then(|c| c.get(i).copied().flatten()).unwrap_or(0.0);
-                    samples.push(Some(NhcbSample { count, sum, bounds: bounds.clone(), buckets: per_bucket }));
+                    samples.push(Some(HistSample::Custom(NhcbSample { count, sum, bounds: bounds.clone(), buckets: per_bucket })));
                 }
                 _ => samples.push(None),
             }
@@ -492,64 +535,82 @@ fn split_items(rest: &str) -> Vec<String> {
     out
 }
 
-/// Expands one `{{schema:-53 sum:S count:C custom_values:[..] buckets:[..]}}` item, with an
-/// optional `xN` repeat. Only custom-bucket (schema -53) histograms are supported.
-fn expand_hist_item(item: &str) -> Result<Vec<Option<NhcbSample>>> {
+/// Expands a histogram item, including `{{base}}+{{increment}}xN` runs.
+fn expand_hist_item(item: &str) -> Result<Vec<Option<HistSample>>> {
     if item == "_" {
         return Ok(vec![None]);
     }
-    // `{{a}}+{{b}}xN`: the first histogram, then N steps of `b` added field by field.
+    if let Some(n) = item.strip_prefix("_x") {
+        return Ok(vec![None; count(n)?]);
+    }
     if let Some((first, rest)) = item.split_once("}}+{{") {
-        // `split_once` consumed the `}}` that closes the base and the `{{` that opens the step.
         let (step, n) = rest.rsplit_once("}}x").ok_or_else(|| anyhow!("histogram run {item:?} needs an xN repeat"))?;
-        let base_item = [first, "}}"].concat();
-        let step_item = ["{{", step, "}}"].concat();
-        let base = expand_hist_item(&base_item)?.into_iter().next().flatten().ok_or_else(|| anyhow!("empty histogram base"))?;
-        let inc = expand_hist_item(&step_item)?.into_iter().next().flatten().ok_or_else(|| anyhow!("empty histogram step"))?;
-        let n = count(n)?;
+        let base = parse_hist_item(&[first, "}}"].concat())?;
+        let inc = parse_hist_item(&["{{", step, "}}"].concat())?;
         let mut out = vec![Some(base.clone())];
         let mut cur = base;
-        for _ in 0..n {
+        for _ in 0..count(n)? {
             cur = add_hist(&cur, &inc)?;
             out.push(Some(cur.clone()));
         }
         return Ok(out);
     }
     let (body, reps) = match item.rsplit_once('x') {
-        Some((body, n)) if body.ends_with("}}") => (body, Some(count(n)?)),
-        _ => (item, None),
+        Some((body, n)) if body.ends_with("}}") => (body, count(n)? + 1),
+        _ => (item, 1),
     };
-    let inner = body
-        .strip_prefix("{{")
-        .and_then(|b| b.strip_suffix("}}"))
+    Ok(vec![Some(parse_hist_item(body)?); reps])
+}
+
+fn parse_hist_item(item: &str) -> Result<HistSample> {
+    let inner = item.strip_prefix("{{").and_then(|b| b.strip_suffix("}}"))
         .ok_or_else(|| anyhow!("histogram item {item:?} is not {{...}}"))?;
-    let (mut sum, mut count_v, mut bounds, mut buckets, mut schema) = (0.0, 0.0, Vec::new(), Vec::new(), None);
-    let mut offset = 0usize;
+    let (mut sum, mut count_v, mut bounds, mut buckets, mut negative) =
+        (0.0, 0.0, Vec::new(), Vec::new(), Vec::new());
+    let (mut schema, mut offset, mut n_offset) = (0, 0, 0);
+    let (mut zero_count, mut zero_threshold) = (0.0, 0.0);
     for field in split_fields(inner) {
         let (k, v) = field.split_once(':').ok_or_else(|| anyhow!("histogram field {field:?} has no ':'"))?;
         match k {
-            "schema" => schema = Some(v.parse::<i64>().with_context(|| format!("schema {v:?}"))?),
+            "schema" => schema = v.parse::<i32>().with_context(|| format!("schema {v:?}"))?,
             "sum" => sum = num(v)?,
             "count" => count_v = num(v)?,
+            "z_bucket" => zero_count = num(v)?,
+            "z_bucket_w" => zero_threshold = num(v)?,
             "custom_values" => bounds = parse_list(v)?,
             "buckets" => buckets = parse_list(v)?,
-            "offset" => offset = v.parse::<usize>().with_context(|| format!("offset {v:?}"))?,
+            "offset" => offset = v.parse::<i32>().with_context(|| format!("offset {v:?}"))?,
+            "n_buckets" => negative = parse_list(v)?,
+            "n_offset" => n_offset = v.parse::<i32>().with_context(|| format!("n_offset {v:?}"))?,
+            "counter_reset_hint" => bail!("counter_reset_hint is not supported (#122)"),
             other => bail!("histogram field {other:?} is not supported"),
         }
     }
-    if schema != Some(-53) {
-        bail!("only custom-bucket histograms (schema:-53) are supported");
+    if schema == -53 {
+        let offset = usize::try_from(offset).context("custom-bucket offset must be non-negative")?;
+        let total = bounds.len() + 1;
+        if offset + buckets.len() > total {
+            bail!("histogram span {offset}+{} overruns {total} buckets", buckets.len());
+        }
+        let mut full = vec![0.0; total];
+        full[offset..offset + buckets.len()].copy_from_slice(&buckets);
+        Ok(HistSample::Custom(NhcbSample { count: count_v, sum, bounds, buckets: full }))
+    } else {
+        if !(-4..=8).contains(&schema) || !bounds.is_empty() {
+            bail!("unsupported exponential histogram schema {schema} or custom bounds");
+        }
+        let indexed = |offset: i32, values: Vec<f64>| -> Result<Vec<(i32, f64)>> {
+            values.into_iter().enumerate().map(|(i, value)| {
+                let index = i32::try_from(i).ok().and_then(|i| offset.checked_add(i))
+                    .context("histogram bucket index out of range")?;
+                Ok((index, value))
+            }).collect()
+        };
+        Ok(HistSample::Exponential(ExpSample {
+            schema, count: count_v, sum, zero_count, zero_threshold,
+            positive: indexed(offset, buckets)?, negative: indexed(n_offset, negative)?,
+        }))
     }
-    // Upstream parse.go buildHistogramBucketsAndSpans: `buckets` is one span starting at `offset`
-    // (default 0); every other bucket, up to bounds+1 (the +Inf bucket), is zero.
-    let total = bounds.len() + 1;
-    if offset + buckets.len() > total {
-        bail!("histogram span {offset}+{} overruns {total} buckets", buckets.len());
-    }
-    let mut full = vec![0.0; total];
-    full[offset..offset + buckets.len()].copy_from_slice(&buckets);
-    let sample = Some(NhcbSample { count: count_v, sum, bounds, buckets: full });
-    Ok(vec![sample; reps.map_or(1, |n| n + 1)])
 }
 
 /// Splits histogram fields on whitespace, but not inside `[...]`, so `custom_values:[5 10]` stays whole.
@@ -571,17 +632,52 @@ fn split_fields(inner: &str) -> Vec<String> {
     out
 }
 
-/// Adds a histogram step to a histogram: counts, sum and per-bucket counts add; the bounds must match.
-fn add_hist(a: &NhcbSample, b: &NhcbSample) -> Result<NhcbSample> {
-    if a.bounds != b.bounds || a.buckets.len() != b.buckets.len() {
-        bail!("histogram step has different custom bounds");
+/// Adds a histogram increment, reconciling exponential buckets by index at the coarser schema.
+fn add_hist(a: &HistSample, b: &HistSample) -> Result<HistSample> {
+    match (a, b) {
+        (HistSample::Custom(a), HistSample::Custom(b)) => {
+            if a.bounds != b.bounds || a.buckets.len() != b.buckets.len() {
+                bail!("histogram step has different custom bounds");
+            }
+            Ok(HistSample::Custom(NhcbSample {
+                count: a.count + b.count,
+                sum: a.sum + b.sum,
+                bounds: a.bounds.clone(),
+                buckets: a.buckets.iter().zip(&b.buckets).map(|(x, y)| x + y).collect(),
+            }))
+        }
+        (HistSample::Exponential(a), HistSample::Exponential(b)) => {
+            if a.schema > b.schema {
+                bail!("cannot merge from schema {} to {}", b.schema, a.schema);
+            }
+            if a.zero_threshold != b.zero_threshold {
+                bail!("histogram step has different zero-bucket widths");
+            }
+            let merge = |left: &[(i32, f64)], right: &[(i32, f64)]| {
+                let mut buckets = std::collections::BTreeMap::new();
+                for &(idx, count) in left {
+                    *buckets.entry(idx).or_insert(0.0) += count;
+                }
+                for &(idx, count) in right {
+                    let shift = (b.schema - a.schema) as u32;
+                    // Prometheus's exponential bucket reduction rounds the upper index upward.
+                    let idx = if shift == 0 { idx } else { (idx - 1).div_euclid(1 << shift) + 1 };
+                    *buckets.entry(idx).or_insert(0.0) += count;
+                }
+                buckets.into_iter().collect()
+            };
+            Ok(HistSample::Exponential(ExpSample {
+                schema: a.schema,
+                count: a.count + b.count,
+                sum: a.sum + b.sum,
+                zero_count: a.zero_count + b.zero_count,
+                zero_threshold: a.zero_threshold,
+                positive: merge(&a.positive, &b.positive),
+                negative: merge(&a.negative, &b.negative),
+            }))
+        }
+        _ => bail!("histogram step mixes custom and exponential schemas"),
     }
-    Ok(NhcbSample {
-        count: a.count + b.count,
-        sum: a.sum + b.sum,
-        bounds: a.bounds.clone(),
-        buckets: a.buckets.iter().zip(&b.buckets).map(|(x, y)| x + y).collect(),
-    })
 }
 
 /// Parses `[a b c]` into floats.
@@ -676,6 +772,44 @@ fn label_bytes(name: &str, value: &str) -> Vec<u8> {
     label
 }
 
+fn field_double(tag: u8, value: f64, out: &mut Vec<u8>) {
+    out.push(tag);
+    out.extend_from_slice(&value.to_bits().to_le_bytes());
+}
+
+fn field_sint(tag: u8, value: i32, out: &mut Vec<u8>) {
+    out.push(tag);
+    varint((((value as i64) << 1) ^ ((value as i64) >> 31)) as u64, out);
+}
+
+/// Encodes a Prometheus float histogram, retaining the fixture's exact f64 count bits.
+fn exp_histogram_bytes(h: &ExpSample, timestamp: i64) -> Vec<u8> {
+    let mut out = Vec::new();
+    field_double(0x11, h.count, &mut out);
+    field_double(0x19, h.sum, &mut out);
+    field_sint(0x20, h.schema, &mut out);
+    field_double(0x29, h.zero_threshold, &mut out);
+    field_double(0x39, h.zero_count, &mut out);
+    for (buckets, span_tag, count_tag) in [
+        (&h.negative, 0x42, 0x52),
+        (&h.positive, 0x5a, 0x6a),
+    ] {
+        let mut cursor = 0i32;
+        for &(index, value) in buckets {
+            let mut span = Vec::new();
+            field_sint(0x08, index - cursor, &mut span);
+            span.push(0x10);
+            varint(1, &mut span);
+            field_len(span_tag, &span, &mut out);
+            field_len(count_tag, &value.to_bits().to_le_bytes(), &mut out);
+            cursor = index + 1;
+        }
+    }
+    out.push(0x78);
+    varint(timestamp as u64, &mut out);
+    out
+}
+
 /// Encodes the native histogram series as an OTLP/JSON `ExportMetricsServiceRequest`: one
 /// cumulative explicit-bucket histogram point per sample, on the same `T0` clock as remote-write.
 fn otlp_histogram_body(loads: &[Load]) -> Value {
@@ -683,7 +817,7 @@ fn otlp_histogram_body(loads: &[Load]) -> Value {
     for load in loads {
         for hs in &load.hist_series {
             for (i, sample) in hs.samples.iter().enumerate() {
-                let Some(h) = sample else { continue };
+                let Some(HistSample::Custom(h)) = sample else { continue };
                 let ts_ms = T0 * 1000 + i as i64 * load.step_ms;
                 let attributes: Vec<Value> = std::iter::once(("__name__", hs.name.as_str()))
                     .chain(hs.labels.iter().map(|(k, v)| (k.as_str(), v.as_str())))
@@ -709,6 +843,7 @@ fn otlp_histogram_body(loads: &[Load]) -> Value {
     json!({"resourceMetrics": [{"scopeMetrics": [{"metrics": metrics}]}]})
 }
 
+#[cfg(test)]
 /// Encodes the upstream loads as a snappy-compressed remote-write `WriteRequest`. Every
 /// omitted sample is skipped; NaN, +Inf and the stale marker are sent as their exact f64 bits,
 /// so non-finite values reach the server unchanged.
@@ -762,6 +897,30 @@ fn remote_write_chunks(loads: &[Load]) -> Result<Vec<(Vec<u8>, usize)>> {
                 sample.push(0x10);
                 varint(ts_ms as u64, &mut sample);
                 field_len(0x12, &sample, &mut series);
+                written += 1;
+            }
+            if written == 0 {
+                continue;
+            }
+            if points + written > 400 && points > 0 {
+                chunks.push((snap::raw::Encoder::new().compress_vec(&request)?, points));
+                request.clear();
+                points = 0;
+            }
+            field_len(0x0a, &series, &mut request);
+            points += written;
+        }
+        for hs in &load.hist_series {
+            let mut series = Vec::new();
+            field_len(0x0a, &label_bytes("__name__", &hs.name), &mut series);
+            for (k, v) in &hs.labels {
+                field_len(0x0a, &label_bytes(k, v), &mut series);
+            }
+            let mut written = 0usize;
+            for (i, sample) in hs.samples.iter().enumerate() {
+                let Some(HistSample::Exponential(h)) = sample else { continue };
+                let ts_ms = T0 * 1000 + i as i64 * load.step_ms;
+                field_len(0x22, &exp_histogram_bytes(h, ts_ms), &mut series);
                 written += 1;
             }
             if written == 0 {
@@ -960,12 +1119,12 @@ fn judge(http: &reqwest::blocking::Client, base: &str, e: &Eval) -> Result<Optio
             }
             let want = normalise::normalise(&json!({"status": "success", "data": {"resultType": rt, "result": result}}), e.ordered)?;
             let got = unshift_absolute_time(&e.query, &want, normalise::normalise(&got, e.ordered)?);
-            Ok(normalise::compare(&want, &got).err())
+            Ok(normalise::compare_with(&want, &got, normalise::almost_eq).err())
         }
         Expect::Scalar(v) => {
             let want = normalise::normalise(&json!({"status": "success", "data": {"resultType": "scalar", "result": [at, v.to_string()]}}), false)?;
             let got = unshift_absolute_time(&e.query, &want, normalise::normalise(&got, false)?);
-            Ok(normalise::compare(&want, &got).err())
+            Ok(normalise::compare_with(&want, &got, normalise::almost_eq).err())
         }
     }
 }
@@ -1209,7 +1368,7 @@ mod tests {
         let series = vec![mk("0.1", 1.0), mk("0.2", 1.0), mk("2e-1", 1.0), mk("2.0e-1", 1.0), mk("+Inf", 4.0)];
         let out = nhcb_from_buckets(&series)?;
         assert_eq!(out.len(), 1);
-        let s = out[0].samples[0].as_ref().context("ins1 step")?;
+        let HistSample::Custom(s) = out[0].samples[0].as_ref().context("ins1 step")? else { bail!("expected custom buckets") };
         assert_eq!(s.bounds, vec![0.1, 0.2], "equal le values collapse to one bound");
         assert_eq!(s.buckets, vec![1.0, 0.0, 3.0], "cumulative counts difference per bucket");
         assert_eq!(s.count, 4.0, "missing _count defaults to the +Inf total");
@@ -1224,16 +1383,41 @@ mod tests {
         let samples = expand_hist_item("{{schema:-53 sum:1 count:1 custom_values:[5 10] buckets:[1 0 0]}}+{{schema:-53 sum:1 count:1 custom_values:[5 10] buckets:[1 0 0]}}x7")?;
         assert_eq!(samples.len(), 8);
         for (i, s) in samples.iter().enumerate() {
-            let s = s.as_ref().context("custom_only sample is omitted")?;
+            let HistSample::Custom(s) = s.as_ref().context("custom_only sample is omitted")? else { bail!("expected custom buckets") };
             assert_eq!(s.count, (i + 1) as f64, "sample {i} count");
             assert_eq!(s.bounds, vec![5.0, 10.0]);
         }
         // A short bucket list is one span at offset 0; the rest of bounds+1 is zero (parse.go).
         let short = expand_hist_item("{{schema:-53 sum:1 count:1 custom_values:[5 10] buckets:[1]}}")?;
-        assert_eq!(short[0].as_ref().context("short span")?.buckets, vec![1.0, 0.0, 0.0]);
+        let HistSample::Custom(s) = short[0].as_ref().context("short span")? else { bail!("expected custom buckets") };
+        assert_eq!(s.buckets, vec![1.0, 0.0, 0.0]);
         // The real corpus literal from extended_vectors.test:605 must parse.
         let real = expand_hist_item("{{schema:-53 sum:1 count:1 custom_values:[5 10] buckets:[1]}}+{{schema:-53 sum:1 count:1 custom_values:[5 10] buckets:[1]}}x7")?;
         assert_eq!(real.len(), 8);
+        Ok(())
+    }
+
+    #[test]
+    fn exponential_item_maps_offsets_negative_buckets_and_zero_bucket() -> Result<()> {
+        let hist = parse_hist_series(
+            "requests{job=\"api\"} {{schema:2 sum:7.5 count:5 z_bucket:1 z_bucket_w:0.01 buckets:[1.5 0 2.5] offset:-2 n_buckets:[1] n_offset:3}}",
+        )?;
+        let HistSample::Exponential(s) = hist.samples[0].as_ref().context("missing sample")? else { bail!("expected exponential buckets") };
+        assert_eq!(hist.labels, vec![("job".into(), "api".into())]);
+        assert_eq!((s.schema, s.count, s.sum, s.zero_count, s.zero_threshold), (2, 5.0, 7.5, 1.0, 0.01));
+        assert_eq!(s.positive, vec![(-2, 1.5), (-1, 0.0), (0, 2.5)]);
+        assert_eq!(s.negative, vec![(3, 1.0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn exponential_run_adds_fractional_counts_by_index() -> Result<()> {
+        let samples = expand_hist_item("{{schema:0 sum:1 count:1.5 z_bucket:0.5 buckets:[1] offset:-1}}+{{sum:2 count:0.5 z_bucket:0.25 buckets:[0.25 0.25] offset:-1 n_buckets:[0.5] n_offset:2}}x2")?;
+        assert_eq!(samples.len(), 3);
+        let HistSample::Exponential(s) = samples[2].as_ref().context("missing sample")? else { bail!("expected exponential buckets") };
+        assert_eq!((s.count, s.sum, s.zero_count), (2.5, 5.0, 1.0));
+        assert_eq!(s.positive, vec![(-1, 1.5), (0, 0.5)]);
+        assert_eq!(s.negative, vec![(2, 1.0)]);
         Ok(())
     }
 

@@ -2,13 +2,14 @@
 
 Every upstream statement that still fails under `lang=promql` on the pinned
 Prometheus v3.16.0 corpus is listed here with its rationale. The strict upstream run
-(`tests/compat`, `upstream --all`) reports 0 unexpected failures: each of its 25 FAIL rows
+(`tests/compat`, `upstream --all`) reports 0 unexpected failures: each of its FAIL rows
 is a `KNOWN` entry in `tests/compat/src/upstream/mod.rs`, and an entry that starts passing
 fails the run.
 
 ## Open gap (not an exception): `limitk` and `limit_ratio`
 
-- Statements: `native_histograms.test:1240` (`count(limitk(1, metric))`).
+- Statements: `native_histograms.test:1240` (`count(limitk(1, metric))`) and 27 statements of
+  `limit.test` (lines 28-173).
 - Parqtel does not implement the experimental `limitk`/`limit_ratio` aggregations
   (neither the parser nor the evaluator knows them), so the query errors.
 - This is a real parity gap to implement, not a documented exception.
@@ -27,16 +28,11 @@ not product deviations.
   `subquery.test:170`, `:173`, `:176`, `:179`, `:182`, `:185`, `:189`.
 - `ts_of_min_over_time`/`ts_of_max_over_time` return the absolute sample time (`T0 + 30.159`, want
   `30.159`): `functions.test:1591`, `:1594`.
+- `year()` with no argument at upstream time 0 returns 2026, not 1970: `functions.test:1749`.
 - `3*time()^2` reaches about 9.4e18, beyond the `round()` tolerance: `functions.test:1458`.
 - `sin`/`cos` of `time()/60*2*pi()` take arguments near 1.85e8 rad, where float resolution (about
   3e-8) exceeds `round(..., 1e-14)`: `functions.test:1463`, `:1467`, `:1471`, `:1476`, `:1480`,
   `:1484`, `:1489`, `:1493`, `:1497`.
-
-## Upstream expectation error: `sinh(10)`
-
-- Statement: `trig_functions.test:38`.
-- Upstream expects `11013.232920103324`; the exact value is `11013.2328747033934` (40-digit decimal
-  check), which Parqtel returns. The expectation differs by about 4e-8 relative.
 
 ## Default-mode (ParQL) cases that fail by design
 
