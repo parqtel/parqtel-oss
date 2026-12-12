@@ -105,13 +105,13 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `fn.first_over_time` | function | stable | OK | P1 | W3 | 0 | 1/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |
 | `fn.floor` | function | stable | OK | P0 | W2 | 3 | 1/0 | Evaluator harness case VF_floor (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in t... |
 | `fn.histogram_avg` | function | stable | OK | P1 | W4 | 0 | 0/0 | Same selector-only restriction as histogram_count: histogram_avg(rate(h[5m])) or histogram_avg(sum(h)) is a Validation error in parqtel; ... |
-| `fn.histogram_count` | function | stable | OK | P0 | W4 | 0 | 0/0 | Value semantics match for explicit-bucket histograms. Divergence: only a bare selector is accepted (docs/guides/query-functions.md:182), ... |
+| `fn.histogram_count` | function | stable | OK | P0 | W4 | 1 | 0/0 | Value semantics match for explicit-bucket histograms. Divergence: only a bare selector is accepted (docs/guides/query-functions.md:182), ... |
 | `fn.histogram_fraction` | function | stable | OK | P1 | W4 | 0 | 0/0 | Finite-bound ranges inside the explicit buckets match the unit test. [SOURCE-READ] divergences: (1) selector-only third argument; (2) his... |
 | `fn.histogram_quantile` | function | stable | OK | P0 | W4 | 7 | 1/0 | AN4 agrees (series without an le label: both engines return an empty vector; the Prometheus warning text is not produced, catalog O-notes... |
 | `fn.histogram_quantiles` | function | experimental | OK | P2 | W4 | 1 | 1/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |
 | `fn.histogram_stddev` | function | stable | OK | P1 | W4 | 0 | 0/0 | [SOURCE-READ] Prometheus uses mean = Sum/Count and divides the weighted squared deviation by Count; parqtel centres on the bucket-midpoin... |
 | `fn.histogram_stdvar` | function | stable | OK | P1 | W4 | 0 | 0/0 | Same implementation and the same divergences as histogram_stddev: mean from bucket midpoints instead of Sum/Count, +Inf bucket skipped, d... |
-| `fn.histogram_sum` | function | stable | OK | P0 | W4 | 0 | 0/0 | Value semantics match. Divergence is the selector-only argument: histogram_sum(rate(h[5m])) and histogram_sum(sum(h)) fail in parqtel, wh... |
+| `fn.histogram_sum` | function | stable | OK | P0 | W4 | 1 | 0/0 | Value semantics match. Divergence is the selector-only argument: histogram_sum(rate(h[5m])) and histogram_sum(sum(h)) fail in parqtel, wh... |
 | `fn.hour` | function | stable | OK | P1 | W2 | 1 | 1/0 | Logic matches. No catalog case. |
 | `fn.idelta` | function | stable | OK | P1 | W3 | 1 | 3/0 | IR1-IR5 agree with Prometheus v3.16.0 after c8d77fa removed the counter-reset correction. |
 | `fn.increase` | function | stable | OK | P0 | W3 | 3 | 10/0 | RX2 and AN3 agree. RX3 disagrees (30 vs 31.0): no extrapolation to window edges. Several others also disagree; LG cases are the legacy path. |
@@ -122,7 +122,7 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `fn.label_replace` | function | stable | OK | P1 | W2 | 3 | 11/0 | Confirmed: unanchored regex (LR1-LR3 match a substring) and ${1} not expanded (LR6). Empty replacement keeps a="" instead of deleting the... |
 | `fn.last_over_time` | function | stable | OK | P1 | W3 | 0 | 1/0 | NM4 disagrees only on labels: values match, but __name__ is stripped (executor/series.rs:381). Not a value bug in this arm. |
 | `fn.ln` | function | stable | OK | P0 | W2 | 2 | 0/0 | ln(-1) is NaN and is dropped (functions.rs:51-57). Prometheus keeps the NaN sample. ln(0)=-Inf is kept in both. Source-derived; no catalo... |
-| `fn.log10` | function | stable | OK | P0 | W2 | 0 | 0/0 | Negative input gives NaN, which map_values drops; Prometheus keeps it. Source-derived; no catalog case. |
+| `fn.log10` | function | stable | OK | P0 | W2 | 1 | 0/0 | Negative input gives NaN, which map_values drops; Prometheus keeps it. Source-derived; no catalog case. |
 | `fn.log2` | function | stable | OK | P0 | W2 | 2 | 0/0 | Negative input gives NaN, which map_values drops; Prometheus keeps it. Source-derived; no catalog case. |
 | `fn.mad_over_time` | function | experimental | OK | P2 | W3 | 1 | 1/0 | Evaluator harness case VF_mad_over_time: Prometheus rejects mad_over_time because it is experimental and experimental functions are off (... |
 | `fn.max_of` | function | experimental | OK | P2 | W5 | 0 | 0/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |
@@ -132,23 +132,23 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `fn.minute` | function | stable | OK | P1 | W2 | 1 | 1/0 | Logic matches. No catalog case. |
 | `fn.month` | function | stable | OK | P1 | W2 | 1 | 1/0 | Logic matches. No catalog case. |
 | `fn.pi` | function | stable | OK | P1 | W2 | 1 | 1/0 | Code matches Prometheus, but no catalog case covers pi(). Not settled by the catalog. |
-| `fn.predict_linear` | function | stable | OK | P0 | W3 | 0 | 5/0 | PL1, PL2, PL3, PL5 agree. PL4 disagrees (30 vs 90) because 30+30 is not a literal and the horizon becomes 0. |
+| `fn.predict_linear` | function | stable | OK | P0 | W3 | 1 | 5/0 | PL1, PL2, PL3, PL5 agree. PL4 disagrees (30 vs 90) because 30+30 is not a literal and the horizon becomes 0. |
 | `fn.present_over_time` | function | stable | OK | P1 | W3 | 1 | 1/0 | Trivially implemented and unit-tested, but no catalog case. Cannot settle OK without one. |
-| `fn.quantile_over_time` | function | stable | OK | P0 | W3 | 0 | 0/0 | Known divergence: a non-literal phi (for example scalar(...)) yields an empty result, and phi outside [0,1] yields empty where Prometheus... |
+| `fn.quantile_over_time` | function | stable | OK | P0 | W3 | 1 | 0/0 | Known divergence: a non-literal phi (for example scalar(...)) yields an empty result, and phi outside [0,1] yields empty where Prometheus... |
 | `fn.rad` | function | stable | OK | P1 | W2 | 1 | 1/0 | Evaluator harness case VF_rad (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in the... |
 | `fn.range` | function | experimental | OK | P2 | W5 | 0 | 0/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |
-| `fn.rate` | function | stable | OK | P0 | W3 | 17 | 7/0 | RX1, RX7, RX8, NM6 agree. RX1 agrees, but the evaluator does not extrapolate: the expected value needs extrapolation and happens to match... |
+| `fn.rate` | function | stable | OK | P0 | W3 | 18 | 7/0 | RX1, RX7, RX8, NM6 agree. RX1 agrees, but the evaluator does not extrapolate: the expected value needs extrapolation and happens to match... |
 | `fn.resets` | function | stable | OK | P1 | W3 | 1 | 2/0 | CR2 and CR3 agree. NH8 is untested. |
-| `fn.round` | function | stable | OK | P0 | W2 | 0 | 0/0 | Parqtel computes (x/to).round()*to, which rounds ties away from zero. Prometheus computes floor(x*(1/to)+0.5)/(1/to), which rounds ties u... |
+| `fn.round` | function | stable | OK | P0 | W2 | 1 | 0/0 | Parqtel computes (x/to).round()*to, which rounds ties away from zero. Prometheus computes floor(x*(1/to)+0.5)/(1/to), which rounds ties u... |
 | `fn.scalar` | function | stable | OK | P0 | W2 | 2 | 3/0 | EV7 (absent series gives NaN) and EV8 agree. |
-| `fn.sgn` | function | stable | OK | P0 | W2 | 0 | 0/0 | Parqtel's else branch returns 0.0 for NaN input. Prometheus default branch returns v, so NaN stays NaN. Sign results agree for finite inp... |
+| `fn.sgn` | function | stable | OK | P0 | W2 | 1 | 0/0 | Parqtel's else branch returns 0.0 for NaN input. Prometheus default branch returns v, so NaN stays NaN. Sign results agree for finite inp... |
 | `fn.sin` | function | stable | OK | P1 | W2 | 1 | 1/0 | Evaluator harness case VF_sin (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in the... |
 | `fn.sinh` | function | stable | OK | P1 | W2 | 1 | 1/0 | Evaluator harness case VF_sinh (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in th... |
 | `fn.sort` | function | stable | OK | P1 | W2 | 1 | 1/0 | NM21 disagrees only because __name__ is dropped; the order is not tested. NaN compares as Equal, so NaN placement is not a stable total o... |
 | `fn.sort_by_label` | function | experimental | OK | P2 | W5 | 0 | 0/0 | Parqtel sorts by plain string order of the one label in args[1] (calls.rs:177, 181). Prometheus uses natural sort (natsort.Compare), acce... |
 | `fn.sort_by_label_desc` | function | experimental | OK | P2 | W5 | 0 | 0/0 | Same string-order and single-label divergence as sort_by_label. Ties keep input order (stable sort_by_key with Reverse on the label). Pro... |
 | `fn.sort_desc` | function | stable | OK | P1 | W2 | 1 | 0/0 | Shares the sort branch, so the NaN-as-Equal issue applies. No catalog case, so the name-dropping and NaN ordering are not checked against... |
-| `fn.sqrt` | function | stable | OK | P0 | W2 | 0 | 0/0 | sqrt(-1) is NaN. map_values drops NaN (functions.rs:51-57). Prometheus simpleFloatFunc appends f(el.F) without a NaN check, so it emits a... |
+| `fn.sqrt` | function | stable | OK | P0 | W2 | 1 | 0/0 | sqrt(-1) is NaN. map_values drops NaN (functions.rs:51-57). Prometheus simpleFloatFunc appends f(el.F) without a NaN check, so it emits a... |
 | `fn.start` | function | experimental | OK | P2 | W5 | 0 | 0/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |
 | `fn.start_timestamp` | function | experimental | VERIFY | P2 | W5 | 0 | 1/0 | Runs, but neither the OpenMetrics fixture nor the harness carries start timestamps, so the oracle and Parqtel both return empty. That is ... |
 | `fn.stddev_over_time` | function | stable | OK | P1 | W3 | 1 | 1/0 | Evaluator harness case VF_stddev_over_time: Prometheus keeps a NaN-valued series; parqtel omits it. Evaluator-level only; no HTTP differe... |
@@ -178,10 +178,10 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `kw.on` | modifier | stable | OK | P1 | W2 | 0 | 13/0 | Matching and label projection for one-to-one work (VM7, VM8). Many-to-one without group_left is not rejected: `a * on(k) b` emits both ma... |
 | `kw.smoothed` | modifier | stable | OK | P1 | W5 | 0 | 0/0 | Only open upstream item: extended_vectors.test:446 (metric @ 100 smoothed errors). Native-histogram smoothed statements (484+) are skippe... |
 | `kw.without` | modifier | stable | OK | P1 | W2 | 1 | 1/0 | Same caveat as by. Grouping projection drops __name__ (aggregation.rs:59). DS3 disagrees because of duplicate-series handling in the foll... |
-| `mod.at` | modifier | stable | OK | P0 | W2 | 2 | 1/0 | @ <t>, @ start() and @ end() parse and evaluate. Still failing: scalar(arg) inside a range function pinned to @ (at_modifier:224-239, 283... |
+| `mod.at` | modifier | stable | OK | P0 | W2 | 3 | 1/0 | @ <t>, @ start() and @ end() parse and evaluate. Still failing: scalar(arg) inside a range function pinned to @ (at_modifier:224-239, 283... |
 | `op.add` | binary_op | stable | OK | P1 | W2 | 1 | 7/0 | Precedence 4, left-associative. Vector-scalar and one-to-one vector cases agree in the catalog. |
 | `op.atan2` | binary_op | stable | OK | P1 | W2 | 0 | 0/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |
-| `op.div` | binary_op | stable | OK | P1 | W2 | 3 | 2/0 | Division by zero gives +Inf and NaN, both agreeing with Prometheus. |
+| `op.div` | binary_op | stable | OK | P1 | W2 | 4 | 2/0 | Division by zero gives +Inf and NaN, both agreeing with Prometheus. |
 | `op.eqlc` | binary_op | stable | OK | P1 | W2 | 0 | 4/0 | filter_cmp drops any kept value equal to 0 (binary.rs:22), so `z == 0` returns nothing where Prometheus returns 0 (NI11). Name stripping ... |
 | `op.gte` | binary_op | stable | OK | P1 | W2 | 0 | 0/0 | Same zero-value filter as ==. No catalog case. |
 | `op.gtr` | binary_op | stable | OK | P1 | W2 | 0 | 4/0 | NI12 disagrees (zero-value filter, binary.rs:22). NI16 (bool form) agrees. |
@@ -194,6 +194,6 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `op.mul` | binary_op | stable | OK | P1 | W2 | 9 | 6/0 | The operator is correct. The listed cases disagree on matching cardinality and label projection (see on, group_left), not on multiplication. |
 | `op.neq` | binary_op | stable | OK | P1 | W2 | 0 | 1/0 | Keeps __name__ differently from Prometheus (NI14, executor/series.rs:381). |
 | `op.pow` | binary_op | stable | OK | P1 | W2 | 0 | 0/0 | Precedence 6 is correct, but the right-hand side is parsed at prec+1 (parser.rs:444), which makes ^ left-associative. 2^3^2 gives 64; Pro... |
-| `op.sub` | binary_op | stable | OK | P1 | W2 | 1 | 0/0 | Binary subtraction has no direct catalog case. NM16 covers unary minus only. |
+| `op.sub` | binary_op | stable | OK | P1 | W2 | 2 | 0/0 | Binary subtraction has no direct catalog case. NM16 covers unary minus only. |
 | `op.trim_lower` | binary_op | stable | OK | P1 | W5 | 0 | 0/0 | Parses and evaluates on native and custom-bucket histograms. The earlier MISSING note came from a source grep. |
 | `op.trim_upper` | binary_op | stable | OK | P1 | W5 | 0 | 0/0 | Parses and evaluates on native and custom-bucket histograms. The earlier MISSING note came from a source grep. |

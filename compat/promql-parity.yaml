@@ -1565,7 +1565,8 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:623-626 unit test asserts 50
     - docs/guides/query-functions.md:182 documents plain-selector restriction
     - /tmp/prom promql/functions.go:2419-2423
-  tests: []
+  tests:
+  - p0_histogram_count
   upstream:
     pass: 60
     fail: 0
@@ -1786,7 +1787,8 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:628-630 unit test asserts 150
     - docs/guides/query-functions.md:182 documents plain-selector restriction
     - /tmp/prom promql/functions.go:2426-2430
-  tests: []
+  tests:
+  - p0_histogram_sum
   upstream:
     pass: 23
     fail: 0
@@ -2141,7 +2143,8 @@ rows:
     - crates/parqtel-query/src/eval/functions.rs:14
     - crates/parqtel-query/src/eval/functions.rs:51-57
     - /tmp/prom/promql/functions.go:2164-2166
-  tests: []
+  tests:
+  - p0_log10
   upstream:
     pass: 4
     fail: 0
@@ -2429,7 +2432,8 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:149-167 regression extrapolated to eval time
     - crates/parqtel-query/src/eval/range_fn.rs:156-159 horizon read only from a literal Number, else 0
-  tests: []
+  tests:
+  - p0_predict_linear
   upstream:
     pass: 1
     fail: 0
@@ -2491,7 +2495,8 @@ rows:
     - crates/parqtel-query/src/eval/range_fn.rs:76-88 sort + quantile_of
     - crates/parqtel-query/src/eval/range_fn.rs:78-81 phi read only from a literal Number, else None
     - crates/parqtel-query/src/eval/range_fn.rs:82-84 phi outside [0,1] returns None
-  tests: []
+  tests:
+  - p0_quantile_over_time
   upstream:
     pass: 8
     fail: 0
@@ -2589,6 +2594,7 @@ rows:
   - histogram_quantile_p50_inst
   - histogram_quantile_p90
   - histogram_quantile_p99
+  - p0_at_modifier
   - range_histogram_quantile
   - range_rate
   - range_sum_by
@@ -2664,7 +2670,8 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/calls.rs:78-86
     - /tmp/prom/promql/functions.go:1364-1376
-  tests: []
+  tests:
+  - p0_round
   upstream:
     pass: 14
     fail: 0
@@ -2722,7 +2729,8 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/functions.rs:31-39
     - /tmp/prom/promql/functions.go:2248-2259
-  tests: []
+  tests:
+  - p0_sgn
   upstream:
     pass: 1
     fail: 0
@@ -2927,7 +2935,8 @@ rows:
     - crates/parqtel-query/src/eval/functions.rs:49-57
     - /tmp/prom/promql/functions.go:2139-2141
     - /tmp/prom/promql/functions.go:2102-2116
-  tests: []
+  tests:
+  - p0_sqrt
   upstream:
     pass: 2
     fail: 0
@@ -3831,6 +3840,7 @@ rows:
   tests:
   - at_edge_before_data
   - at_happy
+  - p0_at_modifier
   upstream:
     pass: 98
     fail: 0
@@ -3923,6 +3933,7 @@ rows:
   - ceil_happy_fraction
   - exp_happy_scaled
   - floor_happy_fraction
+  - p0_round
   upstream:
     pass: 38
     fail: 0
@@ -4302,6 +4313,7 @@ rows:
     - crates/parqtel-query/src/eval/binary.rs:75
   tests:
   - abs_happy_offset
+  - p0_sgn
   upstream:
     pass: 51
     fail: 0

@@ -74,6 +74,96 @@
     },
     {
       "endpoint": "query",
+      "id": "p0_log10",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "log10(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "p0_sqrt",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "sqrt(node_temperature_celsius)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "p0_sgn",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "sgn(node_temperature_celsius - 25)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "p0_round",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "round(node_temperature_celsius / 7, 0.5)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "p0_predict_linear",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "predict_linear(node_temperature_celsius[10m], 300)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "p0_quantile_over_time",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "quantile_over_time(0.9, node_temperature_celsius[10m])",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "p0_at_modifier",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "rate(http_requests_total[5m] @ 1767226200)",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "p0_histogram_sum",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "histogram_sum(rpc_duration_seconds_bucket{job=\"api\",instance=\"i-0\"})",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
+      "id": "p0_histogram_count",
+      "oracle": "PASS",
+      "oracle_status": "success",
+      "ordered": false,
+      "parqtel": "PASS",
+      "query": "histogram_count(rpc_duration_seconds_bucket{job=\"api\",instance=\"i-0\"})",
+      "verdict": "PASS"
+    },
+    {
+      "endpoint": "query",
       "id": "verify_asinh",
       "oracle": "PASS",
       "oracle_status": "success",

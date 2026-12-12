@@ -22,11 +22,12 @@ Reproduce: `PARQTEL_COMPAT_LANG=promql parqtel-compat run --parqtel-bin target/d
 | Measure | Result | Note |
 |---|---|---|
 | S1 differential corpus, executed cases | 130 of 130 match the pinned oracle (100%) | 9 further experimental-function cases also match |
+| S1 P0 rows | all 28 P0 rows have at least one non-skipped differential PASS | 9 rows had none until `p0_*` cases were added (log10, sqrt, sgn, round, predict_linear, quantile_over_time, histogram_count, histogram_sum, `@`) |
 | S1 including SKIPs | 130 of 141 (92.2%) | 11 SKIP: NaN/Inf values (6), quoted UTF-8 names (4) and a quoted dotted label name (1) cannot cross the OTLP JSON path, so they are unmeasured, not passing |
 | S1 corpus size | 141 queries | below the size where 99.5% is statistically meaningful; one miss would read 99.3% |
 | S2 upstream promqltest | 1430 PASS, 28 FAIL, 976 SKIP of 2434 | all 28 FAILs are `KNOWN`; 98.1% of executed cases pass |
 
-S1 is met on executed cases and not demonstrated on the 11 skipped ones. The corpus is also the Parqtel-authored
+S1 is met on executed cases, including every P0 row, and not demonstrated on the 11 skipped ones. The corpus is also the Parqtel-authored
 set, not a sample of real dashboards, so 100% is a floor on those queries and no claim beyond them.
 
 ## Fixed in this pass
