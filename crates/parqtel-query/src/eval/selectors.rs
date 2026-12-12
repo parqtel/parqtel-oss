@@ -104,11 +104,8 @@ impl<'a> Evaluator<'a> {
             let lookback = ctx.range_ns.max(self.lookback_ns);
             let rolled = self.rolled.and_then(|r| r.get(name));
             let kept = self.kept_series(sel, name);
-            let mut named = self.named_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if !named.contains_key(name) {
-                named.insert(name.to_owned(), Default::default());
-            }
-            let named = named.get_mut(name).expect("inserted above");
+            let mut cache = self.named_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let named = cache.entry(name.to_owned()).or_default();
             out.reserve(series.len());
             times.reserve(series.len());
             for (i, (labels, points)) in series.iter().enumerate() {
@@ -200,11 +197,8 @@ impl<'a> Evaluator<'a> {
                         continue;
                     };
                     let kept = self.kept_series(sel, name);
-                    let mut named = self.named_cache.lock().unwrap_or_else(|e| e.into_inner());
-                    if !named.contains_key(name) {
-                        named.insert(name.to_owned(), Default::default());
-                    }
-                    let named = named.get_mut(name).expect("inserted above");
+                    let mut cache = self.named_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    let named = cache.entry(name.to_owned()).or_default();
                     for (labels, points) in series {
                         if !Self::selects(sel, kept, labels, name) {
                             continue;

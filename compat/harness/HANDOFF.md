@@ -39,7 +39,7 @@ After a catalog change run `python3 compat/scripts/build_parity_matrix.py` (Matr
 
 ## Cases
 
-191 total: the 165 original cases (unchanged ids and output) plus 26 `VF_<function>` cases in `cases/cases.py`, one per `status: VERIFY` row of `compat/promql-parity.yaml`: asinh, atan, cos, cosh, days_in_month, day_of_month, day_of_week, day_of_year, deg, exp, floor, hour, mad_over_time, min_over_time, minute, month, pi, present_over_time, rad, sin, sinh, stddev_over_time, stdvar_over_time, tan, tanh, year. Edges: NaN, +/-Inf, -0, overflow (`exp(710)`, `cosh(711)`), leap-day, century non-leap (2100), pre-1970 and pre-1900 timestamps, truncation of -0.5. 15 original cases (native histograms, stale markers) are Prometheus-only (`N/A`).
+191 total: the 165 original cases (unchanged ids and output) plus 26 `VF_<function>` cases in `compat/harness/cases/cases.py`, one per `status: VERIFY` row of `compat/promql-parity.yaml`: asinh, atan, cos, cosh, days_in_month, day_of_month, day_of_week, day_of_year, deg, exp, floor, hour, mad_over_time, min_over_time, minute, month, pi, present_over_time, rad, sin, sinh, stddev_over_time, stdvar_over_time, tan, tanh, year. Edges: NaN, +/-Inf, -0, overflow (`exp(710)`, `cosh(711)`), leap-day, century non-leap (2100), pre-1970 and pre-1900 timestamps, truncation of -0.5. 15 original cases (native histograms, stale markers) are Prometheus-only (`N/A`).
 
 ## Results (last run, `HARNESS_OUT=/tmp/parqtel-harness.cGwh3B`, `PROM_DIR` = existing v3.16.0 checkout)
 

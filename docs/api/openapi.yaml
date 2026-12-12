@@ -1727,6 +1727,426 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /promql/api/v1/query:
+    get:
+      tags: [Query]
+      summary: Instant query, PromQL language
+      operationId: queryInstantPromql
+      description: Same as `/api/v1/query` with the PromQL language forced for this request.
+      parameters:
+        - name: query
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: time
+          in: query
+          schema:
+            type: number
+        - name: lookback_delta
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Query result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PrometheusQueryResult"
+        "400":
+          description: Invalid query
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /parql/api/v1/query:
+    get:
+      tags: [Query]
+      summary: Instant query, ParQL language
+      operationId: queryInstantParql
+      description: Same as `/api/v1/query` with the ParQL language forced for this request.
+      parameters:
+        - name: query
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: time
+          in: query
+          schema:
+            type: number
+        - name: lookback_delta
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Query result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PrometheusQueryResult"
+        "400":
+          description: Invalid query
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /promql/api/v1/query_range:
+    get:
+      tags: [Query]
+      summary: Range query, PromQL language
+      operationId: queryRangePromql
+      description: Same as `/api/v1/query_range` with the PromQL language forced for this request.
+      parameters:
+        - name: query
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: start
+          in: query
+          required: true
+          schema:
+            type: number
+        - name: end
+          in: query
+          required: true
+          schema:
+            type: number
+        - name: step
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Range query result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PrometheusQueryResult"
+        "400":
+          description: Invalid parameters or query
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /parql/api/v1/query_range:
+    get:
+      tags: [Query]
+      summary: Range query, ParQL language
+      operationId: queryRangeParql
+      description: Same as `/api/v1/query_range` with the ParQL language forced for this request.
+      parameters:
+        - name: query
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: start
+          in: query
+          required: true
+          schema:
+            type: number
+        - name: end
+          in: query
+          required: true
+          schema:
+            type: number
+        - name: step
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Range query result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PrometheusQueryResult"
+        "400":
+          description: Invalid parameters or query
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/features:
+    get:
+      tags: [Query]
+      summary: Supported feature flags
+      operationId: features
+      description: Returns an empty `data` object. Parqtel advertises no optional Prometheus features.
+      responses:
+        "200":
+          description: Feature map (always empty)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [success]
+                  data:
+                    type: object
+                    additionalProperties: false
+
+  /api/v1/format_query:
+    get:
+      tags: [Query]
+      summary: Format a PromQL expression
+      operationId: formatQuery
+      description: Returns the canonical PromQL string for the expression, as Prometheus does. Also accepts POST form bodies.
+      parameters:
+        - name: query
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Formatted expression
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [success]
+                  data:
+                    type: string
+        "400":
+          description: Parse error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      tags: [Query]
+      summary: Format a PromQL expression (form body)
+      operationId: formatQueryPost
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [query]
+              properties:
+                query:
+                  type: string
+      responses:
+        "200":
+          description: Formatted expression
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [success]
+                  data:
+                    type: string
+
+  /api/v1/parse_query:
+    get:
+      tags: [Query]
+      summary: Parse a PromQL expression to its AST
+      operationId: parseQuery
+      description: Returns the expression as Prometheus's AST JSON representation. Also accepts POST form bodies.
+      parameters:
+        - name: query
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: AST representation
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [success]
+                  data:
+                    type: object
+                    additionalProperties: true
+        "400":
+          description: Parse error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      tags: [Query]
+      summary: Parse a PromQL expression to its AST (form body)
+      operationId: parseQueryPost
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [query]
+              properties:
+                query:
+                  type: string
+      responses:
+        "200":
+          description: AST representation
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [success]
+                  data:
+                    type: object
+                    additionalProperties: true
+
+  /api/v1/metadata:
+    get:
+      tags: [Query]
+      summary: Metric metadata
+      operationId: metricMetadata
+      description: Per-metric arrays of unique type, help and unit. Optional `limit`, `limit_per_metric` and `metric` filters. Also accepts POST form bodies.
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+        - name: limit_per_metric
+          in: query
+          schema:
+            type: integer
+        - name: metric
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Metadata by metric name
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [success]
+                  data:
+                    type: object
+                    additionalProperties:
+                      type: array
+                      items:
+                        type: object
+                        properties:
+                          type:
+                            type: string
+                          help:
+                            type: string
+                          unit:
+                            type: string
+
+  /api/v1/series:
+    get:
+      tags: [Query]
+      summary: Series matching selectors
+      operationId: series
+      description: Requires at least one `match[]`. Returns the label set of each matching series. Also accepts POST form bodies.
+      parameters:
+        - name: match[]
+          in: query
+          required: true
+          schema:
+            type: array
+            items:
+              type: string
+          style: form
+          explode: true
+        - name: start
+          in: query
+          schema:
+            type: number
+        - name: end
+          in: query
+          schema:
+            type: number
+        - name: limit
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Label sets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [success]
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties:
+                        type: string
+        "400":
+          description: Missing or malformed `match[]`, or invalid time bounds
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/status/buildinfo:
+    get:
+      tags: [Query]
+      summary: Build information
+      operationId: buildinfo
+      description: Reports the Parqtel version. The Prometheus-specific fields are empty strings because Parqtel does not record them at build time.
+      responses:
+        "200":
+          description: Build metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [success]
+                  data:
+                    type: object
+                    properties:
+                      version:
+                        type: string
+                      revision:
+                        type: string
+                      branch:
+                        type: string
+                      buildUser:
+                        type: string
+                      buildDate:
+                        type: string
+                      goVersion:
+                        type: string
+                      tags:
+                        type: string
+
   /api/v1/labels:
     get:
       tags: [Query]

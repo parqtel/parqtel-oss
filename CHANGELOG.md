@@ -60,7 +60,171 @@ above as the largest part. See `compat/FINAL_REPORT.md`, section S5. The parity 
 deviations are in `compat/FINAL_REPORT.md` and `compat/KNOWN_DEVIATIONS.md`.
 
 <!-- changelog:auto-start -->
-_No unreleased changes._
+#### Features
+
+- integrate W1 function registry and PromQL/ParQL parse modes
+- accept bare-number range in strict PromQL mode
+- route rollups through generated registry
+- select PromQL or ParQL on metric query routes
+- configure server language default and overrides
+- reject range args and non-scalar aggregation params in promql mode
+- support the @ modifier and scalar-call arithmetic
+- add query.experimental_functions flag, default false
+- parse anchored and smoothed range modifiers in promql
+- evaluate anchored range windows as Prometheus does
+- evaluate smoothed range windows as Prometheus does
+- accept Prometheus duration expressions in range and step
+- anchored and smoothed modifiers on bare selectors
+- evaluate first_over_time
+- add fill value pair to BinaryExpr
+- parse fill, fill_left and fill_right binary modifiers
+- evaluate fill, fill_left and fill_right on vector matches
+- start(), end(), range() and step() query-context scalars
+- info() enriches series from target_info-style metrics
+- step() and range() inside durations resolve against the query window
+- parse min_of() and max_of() duration atoms
+- min_of/max_of and unary plus in offset durations
+- @ start() and @ end() resolve against the query window
+- atan2 infix operator and backtick raw strings
+- gate experimental functions and range modifiers in PromQL mode
+- start_timestamp evaluates to empty, matching Prometheus default
+- ts_of_{first,last,max,min}_over_time return the sample timestamp
+- integral with the left, right and trapezoidal rules
+- max_of and min_of over two scalars, NaN-propagating
+- histogram_quantiles, one series per phi with the formatted label
+- /api/v1/series over execute_ast, with every repeated match[]
+- label/:name/values takes match[] and returns values from matched series
+- shared match parser, sorted __name__ listing, 501 for scrape-model endpoints
+- Unary AST node, canonical PromQL printer, parser fixes
+- resolve window-dependent durations at execution; source trees for duration expressions
+- translate parql expressions to promql where a lossless form exists
+- add the parql-to-promql translator module
+- lint promql reports constructs parql accepts but promql rejects
+- format_query, a port of prometheus prettier for aggregate and binary nodes
+- serve /api/v1/format_query with the prometheus envelope
+- serve /api/v1/parse_query and /api/v1/metadata
+- histogram-valued rate, increase, delta, sum and resets for native histograms
+- exponential native histogram value with lossless non-finite floats
+- OTLP ExponentialHistogram and remote-write native histograms
+- exponential native histograms and the PromQL parity fixes they exposed
+- add limitk and limit_ratio aggregations
+- expose explicit-bucket histograms as classic _bucket, _sum and _count series
+- make the classic histogram series a setting
+- generate the UI catalog, function reference and OpenAPI enum from the registry
+
+#### Bug Fixes
+
+- reject malformed function arity on both engines
+- drop metric name from legacy value transforms
+- preserve nonfinite samples and selected metric names
+- apply offset as a time shift on selectors and ranges
+- finish offset commit (formatter-split hunks, tests)
+- rate extrapolation and left-open range windows
+- group topk/bottomk/quantile by label and return +Inf for phi > 1
+- apply abs/ceil/floor on instant plans and histogram_quantile at phi=0
+- route PromQL bare selectors through the AST evaluator
+- return resultType scalar for scalar() and time() under lang=promql
+- accept case-insensitive aggregation keywords in promql
+- accept parenthesised string arguments
+- absent drops labels matched with contradictory equalities
+- accept @ durations and evaluate quantile phi as a scalar
+- sample stepped subqueries over selectors at aligned steps
+- keep __name__ through first_over_time and last_over_time
+- keep __name__ through filtering comparisons and set operators
+- round ties up as Prometheus does
+- evaluate range end step inclusively
+- read anchored lookback from the scan and anchor changes/resets
+- skip anchored changes/resets series with no sample after the window start
+- smoothed right-edge scan, smoothed empty-series rules, fill labels
+- smoothed omits series with no sample on one side of the window
+- project labels only for one-to-one; fill unmatched many-side series
+- fill unmatched one and many sides for group_left and group_right
+- unmatched group_left one-side fill keeps only the match-group labels
+- instant lookback is left-open, a sample exactly one lookback old is stale
+- histogram instant lookback is left-open, matching floats
+- label_replace and label_join match Prometheus anchoring and duplicate rules
+- compare labelsets exactly for the label_replace/label_join duplicate check
+- timestamp() returns the series' own sample time
+- timestamp() unwraps parentheses and its comments match the code
+- nameless PromQL selectors parse in primary position; info() keeps the base name
+- nameless selectors read every matching metric; per-step labelset collisions error
+- duration expressions in range, subquery step and offset
+- duration expressions truncate to whole milliseconds
+- fill-only series of a filtering comparison carry no metric name
+- without() grouping ignores the fill-origin marker
+- step()/range() in offset; step() reports the requested step
+- runtime step() reports the requested step, not the capped one
+- instant range() and step() are 0 (single-point window)
+- a parenthesised offset binds only the group
+- unary minus in durations binds looser than ^
+- reject an unquoted dotted metric name in PromQL mode
+- reject a dotted metric name with braces in PromQL mode
+- decode Go string escapes in string literals
+- legacy path rejects expressions that end mid-way
+- a bare smoothed or anchored selector widens its scan
+- a scalar parameter is evaluated at the step, not the pinned @
+- predict_linear and smoothing read computed scalar parameters
+- evaluate scalar parameters once per call; holt_winters reads its factors
+- accept Prometheus snappy remote-write; keep 415 for other routes
+- render sample values as Prometheus's HTTP API does
+- a stale marker ends an instant series
+- stale markers never enter range windows or smoothing
+- ts_of_first/last keep __name__; pin max/min ties and NaN seeds
+- max_of and min_of report resultType scalar in promql mode
+- histogram_quantiles reads native histograms; Go 'g' label formatting
+- Go shortest 'g' uses exponent form from exp 6, not 21
+- series keeps __name__, takes POST forms, validates match[]; add buildinfo and features
+- series reports each metric's own __name__ for nameless selectors
+- series caps unbounded selectors and includes a sample at start
+- label values read every param from the raw query; __name__ honours match[]
+- unsupported endpoints answer 500 as Prometheus does; label values uses the shared parser
+- validate resolved window durations; offset slots stay pending on the window
+- keep the fraction in a bare offset number
+- print offset source trees and drop unary plus in durations
+- parenthesise atan2 rewrites so precedence survives re-parse
+- parql accepts the offset forms promql accepts
+- lint reports anchored and smoothed as experimental, not syntax errors
+- lint's experimental middle step keeps the promql error when the walk names nothing
+- x[5m:] is a subquery with the default step, not a plain range
+- format_query follows the server language and experimental settings
+- Prometheus name, label and range semantics from upstream promqltest
+- integral keeps a NaN result from an Inf window
+- carry a drop-name marker so or and label funcs keep per-series names
+- merge drop-name markers across by-groups and keep or operands' names
+- unless keeps the lhs metric name like and
+- native and classic histogram_quantile parity fixes
+- resets() keeps float series beside native series of the same metric
+- resets() walks float and histogram samples of a series in time order
+- match Prometheus on idelta, deriv, NaN windows and empty label_join
+- finish idelta, deriv, NaN and label_join parity and format
+- ParQL accepts @ start()/end() and duration expressions in ranges
+- histogram_quantile skips series with a missing or malformed le
+- mad_over_time NaN window; ts_of_first/last_over_time drop the metric name
+- bound the drop-name label cache by content, not by input Arc
+- skip classic series for histograms with no bounds; harness flag per run
+- set operators count native-histogram series
+- count and group over a set operator count its native-histogram series
+- limitk and limit_ratio over a set operator keep its histogram series
+- limit_ratio keeps the series Prometheus keeps; limitk/limit_ratio keep __name__
+- limit_ratio hashes name-dropping inputs and nameless selectors like Prometheus
+
+#### Performance
+
+- cache __name__-stamped series labels per query; add evaluator micro-benchmark
+- cache drop-name-marked label sets per input set
+- look up stamped labels by metric name then address, one lock per metric
+- build each binary operand's match keys once
+- reuse one window buffer across a step's series
+- reserve each range window's samples up front
+- index vector-binary match keys with hash maps
+- reserve the instant selector's output; refresh S5 docs
+- use ahash for evaluator maps; resolve the range argument once per step
+- ahash for the aggregation group maps and the series-window map
+
+#### Refactoring
+
+- one ms-truncation helper for all duration seconds-to-ns paths
+- duration slots as Dur, DurExpr tree evaluator
 <!-- changelog:auto-end -->
 
 ## [0.5.1] - 2026-12-10

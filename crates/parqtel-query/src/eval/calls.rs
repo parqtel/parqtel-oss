@@ -53,19 +53,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    pub(super) fn hist_selector_windows(
-        &self,
-        sel: &SelectorExpr,
-        ctx: EvalContext,
-    ) -> Result<Vec<(crate::ast::SharedLabels, crate::ast::HistSample)>> {
-        Ok(self
-            .hist_selector_windows_named(sel, ctx)?
-            .into_iter()
-            .map(|(_, l, h)| (l, h))
-            .collect())
-    }
-
-    /// As [`Self::hist_selector_windows`], with the metric each series was read from. A histogram's stored labels
+    /// Like the windows of a histogram selector, with the metric each series was read from. A histogram's stored labels
     /// carry no `__name__`, so a caller that needs the full label set (a hash, say) stamps it from this name.
     pub(super) fn hist_selector_windows_named(
         &self,

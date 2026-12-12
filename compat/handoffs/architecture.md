@@ -17,7 +17,7 @@ No ADR is accepted. The switch and the registry do not exist in the code yet; ea
 
 ## Parser spike (ADR-2)
 
-- Corpus: 50 queries (`/tmp/parqtel-parser-spike/corpus50.txt`, reproduced in Appendix A).
+- Corpus: 50 queries (`corpus50.txt` in the parser-spike scratch directory, reproduced in Appendix A).
 - Oracle: Prometheus v3.16.0 `parser.NewParser(parser.Options{})`, built with GOTOOLCHAIN=go1.26.7 because the pinned `go.mod` requires Go 1.26.7.
 - Parqtel AST (`parse_expr`) agrees with Prometheus on 30 of 50 (9 accept-only-parqtel, 11 reject-only-parqtel).
 - Parqtel legacy (`parse_query`) agrees on 34 of 50 (12 accept-only-legacy, 4 reject-only-legacy).

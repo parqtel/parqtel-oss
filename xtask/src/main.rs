@@ -106,7 +106,6 @@ fn workspace_root() -> PathBuf {
 fn run_gen_functions(check: bool) -> Result<(), String> {
     let root = workspace_root();
     let yaml_path = root.join(REGISTRY);
-    let out_path = root.join(OUTPUT);
     let yaml = std::fs::read_to_string(&yaml_path)
         .map_err(|e| format!("read {}: {e}", yaml_path.display()))?;
     let reg: Registry =

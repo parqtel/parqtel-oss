@@ -3669,10 +3669,10 @@ fn limit_ratio_offset_matches_prometheus_label_hash() {
             ]),
             0.897171193763726,
         ),
-        (set(&[("a", "b")]), 0.88219858130364204),
+        (set(&[("a", "b")]), 0.882_198_581_303_642),
         (
             set(&[("__name__", "m"), ("long", &long)]),
-            0.74057344288375548,
+            0.7405734428837555,
         ),
     ];
     for (labels, want) in cases {
