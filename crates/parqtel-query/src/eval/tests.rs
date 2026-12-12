@@ -2311,3 +2311,32 @@ fn unary_minus_on_a_vector_applies_after_power() {
         assert_eq!(*a, *b);
     }
 }
+
+/// `x[1m:]` is a subquery with the default 1m step, not a plain `x[1m]` range: over a series
+/// sampled every 15s it must match the explicit `x[1m:1m]` form and differ from the raw range.
+#[test]
+fn subquery_with_omitted_step_uses_the_default_step() {
+    let labels = LabelSet::try_from_iter(vec![("__name__".to_string(), "x".to_string())]).unwrap();
+    let points: Vec<(i64, f64)> = (0..=8).map(|i| (i * 15_000_000_000, i as f64)).collect();
+    let mut data = SeriesData::new();
+    data.insert(
+        "x".into(),
+        vec![(crate::ast::shared_labels(labels), points)],
+    );
+    let eval_at = |q: &str| {
+        let expr = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
+        let ctx = EvalContext {
+            ts_ns: 120_000_000_000,
+            range_ns: 0,
+            offset_ns: 0,
+            subquery_step_ns: None,
+        };
+        let v = Evaluator::new(&data).eval(&expr, ctx).unwrap();
+        v.series.first().map(|(_, x)| *x).unwrap_or(f64::NAN)
+    };
+    let omitted = eval_at("count_over_time(x[1m:])");
+    let explicit = eval_at("count_over_time(x[1m:1m])");
+    let raw = eval_at("count_over_time(x[1m])");
+    assert_eq!(omitted, explicit, "x[1m:] must equal x[1m:1m]");
+    assert_ne!(omitted, raw, "x[1m:] must not be a plain range");
+}

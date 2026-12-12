@@ -45,16 +45,34 @@ impl Expr {
 
 /// `expr[duration]` or subquery `expr[duration:step]`, with the modifiers the pinned printer
 /// writes after the bracket: `anchored`/`smoothed`, then `@`, then `offset`.
+/// The `[range:step] @ t offset d` suffix of a subquery, as Prometheus `getSubqueryTimeSuffix`
+/// writes it. A subquery's inner expression is not part of the suffix.
+pub(crate) fn subquery_suffix(r: &RangeExpr) -> String {
+    let range = dur_text(&r.range_ns);
+    let at = at_text(r.at_ns.as_ref());
+    let offset = offset_text(Some(&r.offset_ns));
+    let step = subquery_step_text(r);
+    format!("[{range}:{step}]{at}{offset}")
+}
+
+/// The text after a subquery's colon: empty when the step was omitted (`[5m:]`), the step otherwise.
+fn subquery_step_text(r: &RangeExpr) -> String {
+    if r.subquery_omitted {
+        return String::new();
+    }
+    r.step_ns.as_ref().map(dur_text).unwrap_or_default()
+}
+
 fn range_text(r: &RangeExpr) -> String {
     let range = dur_text(&r.range_ns);
     let at = at_text(r.at_ns.as_ref());
     let offset = offset_text(Some(&r.offset_ns));
     match &r.step_ns {
         // Subquery: the step sits inside the bracket and the modifiers follow it.
-        Some(step) => format!(
+        Some(_) => format!(
             "{}[{range}:{}]{at}{offset}",
             r.expr.to_promql(),
-            dur_text(step)
+            subquery_step_text(r)
         ),
         None => {
             let modifier = modifier_text(r.modifier.as_ref());
@@ -437,6 +455,12 @@ mod tests {
     fn subquery_prints_step_inside_bracket() {
         assert_eq!(canon("max_over_time(x[1h:1m])"), "max_over_time(x[1h:1m])");
         round_trips("avg_over_time(rate(x[5m])[30m:1m] offset 10m)");
+        // `[5m:]` keeps its colon: the default step is a subquery, not a plain range.
+        assert_eq!(canon("x[5m:]"), "x[5m:]");
+        assert_eq!(
+            canon("x[5m:] @ start() offset 1m"),
+            "x[5m:] @ start() offset 1m"
+        );
     }
 
     #[test]

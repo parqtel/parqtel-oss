@@ -315,6 +315,7 @@ pub(super) async fn matching_series_labels(
                 expr: Box::new(Expr::Selector(per_metric)),
                 range_ns: parqtel_query::ast::Dur::resolved(window_ns),
                 step_ns: None,
+                subquery_omitted: false,
                 offset_ns: parqtel_query::ast::Dur::resolved(0),
                 at_ns: None,
                 modifier: None,

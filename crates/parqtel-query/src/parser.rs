@@ -743,13 +743,20 @@ impl<'a> Parser<'a> {
             match self.tok.clone() {
                 Some(Tok::LBracket) => {
                     self.advance()?;
-                    let (range_ns, step_ns) = self.parse_bracket()?;
+                    let (range_ns, step) = self.parse_bracket()?;
                     let offset_ns = self.parse_offset()?;
                     let modifier = self.parse_range_modifier()?;
+                    let (step_ns, subquery_omitted) = match step {
+                        SubqueryStep::None => (None, false),
+                        SubqueryStep::Explicit(s) => (Some(s), false),
+                        // `[5m:]`: the evaluator's default step (1m), with the omission recorded.
+                        SubqueryStep::Omitted => (Some(Dur::resolved(60_000_000_000)), true),
+                    };
                     e = Expr::Range(RangeExpr {
                         expr: Box::new(e),
                         range_ns,
                         step_ns,
+                        subquery_omitted,
                         offset_ns,
                         at_ns: None,
                         modifier,
@@ -768,6 +775,7 @@ impl<'a> Parser<'a> {
                             expr: Box::new(other),
                             range_ns: Dur::resolved(0),
                             step_ns: None,
+                            subquery_omitted: false,
                             offset_ns,
                             at_ns: None,
                             modifier: None,
@@ -847,7 +855,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses the inside of `[...]`: `5m`, `1h:30s` (subquery), or `:30s`.
-    fn parse_bracket(&mut self) -> Result<(Dur, Option<Dur>)> {
+    fn parse_bracket(&mut self) -> Result<(Dur, SubqueryStep)> {
         // Empty leading (subquery with default range handled by caller):
         let mut range_ns: Option<Dur> = None;
         let mut step_ns: Option<Dur> = None;
@@ -877,7 +885,9 @@ impl<'a> Parser<'a> {
                 )))
             }
         }
+        let mut colon_seen = false;
         if self.tok == Some(Tok::Colon) {
+            colon_seen = true;
             self.advance()?; // consume ':'
                              // optional step
             if matches!(
@@ -894,7 +904,12 @@ impl<'a> Parser<'a> {
             // requires a range for subqueries too.
             Error::Validation("missing range duration in [range:step]".into())
         })?;
-        Ok((range, step_ns))
+        let step = match (colon_seen, step_ns) {
+            (false, _) => SubqueryStep::None,
+            (true, Some(s)) => SubqueryStep::Explicit(s),
+            (true, None) => SubqueryStep::Omitted,
+        };
+        Ok((range, step))
     }
 
     /// A duration expression: its source tree and its resolved nanoseconds. The nanoseconds

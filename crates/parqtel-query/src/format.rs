@@ -49,6 +49,19 @@ fn pretty(e: &Expr, level: usize, max: usize) -> String {
                 indent(level)
             )
         }
+        Expr::Range(r) if r.step_ns.is_some() => {
+            // Go SubqueryExpr.Pretty: a subquery that fits prints unindented (no level prefix);
+            // one that does not fit lays out its inner expression at this level, then the suffix.
+            if needs_split(e, max) {
+                format!(
+                    "{}{}",
+                    pretty(&r.expr, level, max),
+                    crate::printer::subquery_suffix(r)
+                )
+            } else {
+                e.to_promql()
+            }
+        }
         Expr::Unary(op, x) => {
             // The unary operator takes the indent; its child is laid out without its own indent.
             let sign = match op {

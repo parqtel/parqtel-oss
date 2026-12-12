@@ -103,6 +103,17 @@ pub enum RangeModifier {
     Smoothed,
 }
 
+/// The step after a range's colon. `Omitted` is `[5m:]`: still a subquery, with the default step.
+#[derive(Debug, Clone)]
+pub enum SubqueryStep {
+    /// A plain range selector `[5m]`: no colon.
+    None,
+    /// A subquery with an explicit step, `[5m:1m]`.
+    Explicit(Dur),
+    /// A subquery whose step is omitted, `[5m:]`.
+    Omitted,
+}
+
 /// Range selector / subquery.
 #[derive(Debug, Clone)]
 pub struct RangeExpr {
@@ -111,6 +122,9 @@ pub struct RangeExpr {
     pub range_ns: Dur,
     /// Subquery resolution step (None = plain range selector).
     pub step_ns: Option<Dur>,
+    /// `[5m:]`: a subquery whose step was omitted. `step_ns` then holds the default step, and the
+    /// printer writes the omission back out.
+    pub subquery_omitted: bool,
     /// `offset <d>` after the range; negative looks forward.
     pub offset_ns: Dur,
     /// `@ <t>`: evaluate at this time instead of the step time.
