@@ -11,8 +11,11 @@ fails the run.
 - Fixed: a set operator's membership set includes the native-histogram series of each operand, and `count` /
   `group` over `and`, `or` and `unless` count the histogram series they keep, so `count(limitk(..) and http_requests)`
   and `count(m and m)` match Prometheus (the four `limit.test` cases pass).
-- Still wrong: the result of `and`, `or` and `unless` is a float vector, so `sum(m and m)` or a bare `m and m` does
-  not return a native-histogram series. Only `count` and `group` see them.
+- Still wrong: `eval` returns a float vector, so a top-level `m and m` and `sum(m and m)` carry only the float
+  series (measured: `sum(m and m)` is 1 for one float and one histogram series, where Prometheus sums both kinds).
+  `eval_hist_expr` does produce the histogram side of `and`, `or`, `unless` and `sum(m or m)` (1 series each in the
+  unit test), but nothing at the top level merges it into the result. `count`, `group`, `limitk` and `limit_ratio`
+  over a set operator do count the histogram series.
 - `limitk` and `limit_ratio` over a selector add each native-histogram series as a presence-only `1.0` entry, so
   `sum(limitk(10, m))` adds 1 for every histogram series. `count` and `group` are unaffected.
 

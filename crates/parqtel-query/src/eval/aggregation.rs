@@ -233,9 +233,13 @@ impl<'a> Evaluator<'a> {
                 v
             }
             // `count(a and b)`, `a or b`, `a unless b`: the histogram series the set operator keeps count too.
-            (Expr::Binary(b), AggregationOp::Count | AggregationOp::Group)
-                if matches!(b.op, BinaryOp::And | BinaryOp::Or | BinaryOp::Unless) =>
-            {
+            (
+                Expr::Binary(b),
+                AggregationOp::Count
+                | AggregationOp::Group
+                | AggregationOp::LimitK
+                | AggregationOp::LimitRatio,
+            ) if matches!(b.op, BinaryOp::And | BinaryOp::Or | BinaryOp::Unless) => {
                 let mut v = v;
                 if let Some(hists) = self.eval_hist_expr(&agg.expr, ctx)? {
                     let seen: std::collections::HashSet<u64> =

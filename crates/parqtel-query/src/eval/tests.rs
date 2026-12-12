@@ -3636,4 +3636,8 @@ fn set_operators_count_native_histogram_series() {
     // Known deviation (compat/KNOWN_DEVIATIONS.md): limitk adds each histogram series as a presence-only 1.0, so
     // `sum` reads it (Prometheus: 1).
     assert_eq!(count("sum(limitk(10, m))"), Some(2.0));
+    // limitk over a set operator keeps the histogram series the operator keeps.
+    assert_eq!(count("count(limitk(10, m and m))"), Some(2.0));
+    // The float vector of a set operator carries only the float series (the histogram travels apart).
+    assert_eq!(count("sum(m and m)"), Some(1.0));
 }
