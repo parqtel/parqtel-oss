@@ -71,16 +71,18 @@ to 1.8x); the vector-binary match-key maps were `BTreeMap`s of `Vec<(String, Str
 strings (now hash maps; `binary_on` 2.3x to 1.6x); the instant selector's output vectors had no reserve (bare
 selector 2.3x to 2.0x); and the std `SipHash` hasher dominated the same maps and the evaluator's label caches
 (now `ahash`, including the aggregation group maps; `binary_on` 1.6x to 1.3x, bare selector 2.0x to 1.3x). The range argument and its width are now
-resolved once per step instead of once per series.
+resolved once per step instead of once per series (measured separately: no change in `rate`, 44 us before and
+after).
 
 Floor and what remains (scratch build, `rate`, p50): swapping in baseline-style math (no extrapolation) gave 55 us
 against 66 us at that time, so Prometheus-correct extrapolation costs about 11 us per step, work the baseline never
 did. It cannot be removed without wrong answers, so 1.05x on `rate` needs the extrapolation itself to get faster.
 The bare `selector` row is now 1.3x.
 
-Decision pending (S5): accept the remaining 1.2x to 1.7x as a recorded breach (the user chose to keep optimizing; the range-argument
-hoist is done and moved `rate` by about 4 us). No design change is planned: the drop-name marker is about 12 us
-of `rate` and a `drop_name` flag on `InstantVector` cannot close the gap alone.
+Decision pending (S5): accept the remaining 1.2x to 1.6x as a recorded breach (the user chose to keep optimizing).
+The `ahash` switch took `rate` from 48 us to 44 us; hoisting the range argument out of the series loop was measured
+on its own and changed nothing (44 us before and after), so it is kept only because it removes repeated work. No
+design change is planned: the drop-name marker is about 12 us of `rate` and a `drop_name` flag on `InstantVector` cannot close the gap alone.
 
 ## Fixed in this pass
 `mad_over_time` (a NaN sample makes the window NaN), `ts_of_first/last_over_time` (drop the metric name), `histogram_quantile` (a series with a missing or malformed `le` is skipped), `idelta` (no reset correction), `deriv` (least squares), `min/max_over_time` and the aggrOverTime family (NaN kept),
