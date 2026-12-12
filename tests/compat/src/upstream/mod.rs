@@ -23,14 +23,7 @@ pub const SELECTED: &[(&str, usize)] = &[("selectors.test", 7), ("selectors.test
 
 /// Known deviations keyed `file:line`, each with its rationale. An entry that starts passing fails the run.
 const KNOWN: &[(&str, &str)] = &[
-    ("extended_vectors.test:607", "native histogram gap: the evaluator's instant vector carries floats only, so increase(... smoothed) over a native histogram has no histogram-valued result to pass on (compat/KNOWN_DEVIATIONS.md, histogram-valued vectors)"),
-    ("extended_vectors.test:610", "native histogram gap: the evaluator's instant vector carries floats only, so increase(... smoothed) over a native histogram has no histogram-valued result to pass on (compat/KNOWN_DEVIATIONS.md, histogram-valued vectors)"),
-    ("histograms.test:1087", "native histogram gap: the evaluator's instant vector carries floats only, so rate() over a mixed classic and native series has no histogram-valued result to pass on (compat/KNOWN_DEVIATIONS.md, histogram-valued vectors)"),
-    ("histograms.test:1149", "native histogram gap: the evaluator's instant vector carries floats only, so sum(rate()) over native histograms has no histogram-valued result to pass on (compat/KNOWN_DEVIATIONS.md, histogram-valued vectors)"),
-    ("histograms.test:1176", "native histogram gap: the evaluator's instant vector carries floats only, so resets() over a native histogram has no histogram-valued result to pass on (compat/KNOWN_DEVIATIONS.md, histogram-valued vectors)"),
-    ("histograms.test:1179", "native histogram gap: the evaluator's instant vector carries floats only, so increase() over a native histogram has no histogram-valued result to pass on (compat/KNOWN_DEVIATIONS.md, histogram-valued vectors)"),
-    ("histograms.test:1182", "native histogram gap: the evaluator's instant vector carries floats only, so increase() over a native histogram has no histogram-valued result to pass on (compat/KNOWN_DEVIATIONS.md, histogram-valued vectors)"),
-    ("native_histograms.test:1240", "native histogram gap: the evaluator's instant vector carries floats only, so limitk() over native histograms has no histogram-valued result to pass on (compat/KNOWN_DEVIATIONS.md, histogram-valued vectors)"),
+    ("native_histograms.test:1240", "limitk() is not implemented in the engine (parser and evaluator), so count(limitk(1, metric)) fails (compat/KNOWN_DEVIATIONS.md, limitk)"),
     ("trig_functions.test:38", "upstream expects sinh(10) = 11013.232920103324; the exact value is 11013.2328747033934 (40-digit decimal check), which the engine returns, so the expectation is about 4.5e-5 too large"),
     ("at_modifier.test:199", "time() in an @-modified subquery reads the shifted clock: upstream's unshifted time sums to about 2.9e3 and the engine's T0-shifted time multiplies that offset across the count, so the absolute-time sum cannot match"),
     ("at_modifier.test:203", "time() in an @-modified subquery reads the shifted clock: upstream's unshifted time sums to about 2.9e3 and the engine's T0-shifted time multiplies that offset across the count, so the absolute-time sum cannot match"),
@@ -215,16 +208,11 @@ fn nhcb_from_buckets(series: &[Series]) -> Result<Vec<HistSeries>> {
     let mut out = Vec::new();
     for ((base, labels), mut buckets) in groups {
         buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
-        // Equal `le` values are one bucket: upstream SetBucketCount overwrites by value, so the
-        // last series with a given bound wins (`0.2`, `2e-1`, `2.0e-1`; `+Inf` and `+inf`).
-        buckets.dedup_by(|later, kept| {
-            if later.0 == kept.0 {
-                *kept = later.clone();
-                true
-            } else {
-                false
-            }
-        });
+        // Equal `le` values are one bucket: upstream convertnhcb SetBucketCount ignores a duplicate
+        // bound, so the first series with it wins (`0.2`, `2e-1`, `2.0e-1`; `+Inf` and `+inf`).
+        buckets.dedup_by(|later, kept| later.0 == kept.0);
+        // Without a `+Inf` series the +Inf bucket is empty.
+        let has_inf = buckets.last().is_some_and(|(le, _)| le.is_infinite());
         let bounds: Vec<f64> = buckets.iter().filter(|(le, _)| le.is_finite()).map(|(le, _)| *le).collect();
         let steps = buckets.iter().map(|(_, s)| s.len()).min().unwrap_or(0);
         let mut samples = Vec::with_capacity(steps);
@@ -238,6 +226,9 @@ fn nhcb_from_buckets(series: &[Series]) -> Result<Vec<HistSeries>> {
                     for v in &c {
                         per_bucket.push(v - prev);
                         prev = *v;
+                    }
+                    if !has_inf {
+                        per_bucket.push(0.0);
                     }
                     let total = prev;
                     // Upstream TempHistogram defaults: count is the +Inf (total) bucket, sum is 0, when the

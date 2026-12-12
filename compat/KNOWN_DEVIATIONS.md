@@ -15,18 +15,12 @@ failures, and only the entries below have been investigated and classified.
   real parity gap to implement (modifier on `SelectorExpr`, evaluator path), not a
   documented exception. It is listed here so it is not mistaken for one.
 
-## Open gap (not an exception): histogram-valued vectors
+## Open gap (not an exception): `limitk` and `limit_ratio`
 
-- Statements: `extended_vectors.test:607`, `:610`; `histograms.test:1087`, `:1149`,
-  `:1176`, `:1179`, `:1182`; `native_histograms.test:1240`.
-- The evaluator's instant vector holds float values only. Functions whose result
-  is a native histogram (`rate`, `increase` including `smoothed`, `sum` over
-  histograms, `resets`, `limitk`) have nothing to hand to `histogram_count`,
-  `histogram_sum` or `histogram_quantile`, so these return an error or no series.
-- This is a real parity gap being implemented (histogram-valued vectors with
-  add, subtract and counter-reset handling), not a documented exception. Each
-  KNOWN entry is removed as its row starts passing; the gate fails a KNOWN row that
-  passes, so stale entries cannot stay.
+- Statements: `native_histograms.test:1240` (`count(limitk(1, metric))`).
+- Parqtel does not implement the experimental `limitk`/`limit_ratio` aggregations
+  (neither the parser nor the evaluator knows them), so the query errors.
+- This is a real parity gap to implement, not a documented exception.
 
 ## Harness: upstream `@` time base
 
