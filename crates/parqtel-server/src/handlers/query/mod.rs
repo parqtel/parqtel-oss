@@ -9,6 +9,7 @@
 //! - `common` holds the response envelope and the shared parsing helpers.
 
 pub(crate) mod common;
+mod format;
 mod labels;
 mod logs;
 mod metrics;
@@ -19,6 +20,7 @@ mod stream;
 mod traces;
 mod unsupported;
 
+pub use format::format_query;
 pub use labels::{list_label_names, list_label_values, list_metric_names, series};
 pub use logs::{list_log_field_values, list_log_fields, query_logs, query_logs_count};
 pub use metrics::{
