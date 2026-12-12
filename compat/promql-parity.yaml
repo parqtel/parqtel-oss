@@ -92,7 +92,7 @@ rows:
   - exp_limit_ratio_all
   - exp_limitk
   upstream:
-    pass: 31
+    pass: 35
     fail: 0
   catalog_cases:
     agrees:
@@ -175,7 +175,7 @@ rows:
   tests:
   - exp_limit_ratio_all
   upstream:
-    pass: 13
+    pass: 15
     fail: 0
   catalog_cases:
     agrees: []
@@ -204,7 +204,7 @@ rows:
   tests:
   - exp_limitk
   upstream:
-    pass: 11
+    pass: 13
     fail: 0
   catalog_cases:
     agrees: []
@@ -4051,7 +4051,7 @@ rows:
   tests:
   - exp_limit_ratio_all
   upstream:
-    pass: 30
+    pass: 34
     fail: 0
   catalog_cases:
     agrees:
