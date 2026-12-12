@@ -232,6 +232,22 @@ impl<'a> Evaluator<'a> {
                 }
                 v
             }
+            // `count(a and b)`, `a or b`, `a unless b`: the histogram series the set operator keeps count too.
+            (Expr::Binary(b), AggregationOp::Count | AggregationOp::Group)
+                if matches!(b.op, BinaryOp::And | BinaryOp::Or | BinaryOp::Unless) =>
+            {
+                let mut v = v;
+                if let Some(hists) = self.eval_hist_expr(&agg.expr, ctx)? {
+                    let seen: std::collections::HashSet<u64> =
+                        v.series.iter().map(|(l, _)| l.fingerprint()).collect();
+                    for (labels, _) in hists {
+                        if !seen.contains(&labels.fingerprint()) {
+                            v.series.push((labels, 1.0));
+                        }
+                    }
+                }
+                v
+            }
             _ => v,
         };
         if matches!(

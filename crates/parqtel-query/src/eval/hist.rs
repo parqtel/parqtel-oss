@@ -562,6 +562,32 @@ impl<'a> Evaluator<'a> {
                         .collect(),
                 ))
             }
+            // `a or b`: every left histogram, plus the right histograms whose match key the left side has
+            // neither as a float nor as a histogram (engine.go VectorOr).
+            Expr::Binary(b) if b.op == BinaryOp::Or => {
+                let left = self.eval_hist_expr(&b.lhs, ctx)?.unwrap_or_default();
+                let Some(right) = self.eval_hist_expr(&b.rhs, ctx)? else {
+                    return Ok(if left.is_empty() { None } else { Some(left) });
+                };
+                let vm = b
+                    .matching
+                    .as_ref()
+                    .map_or(VectorMatch::All, |(vm, _)| vm.clone());
+                let mut keys: std::collections::HashSet<Vec<(String, String)>> = self
+                    .eval(&b.lhs, ctx)?
+                    .series
+                    .iter()
+                    .map(|(l, _)| super::binary::match_key(&vm, l))
+                    .collect();
+                keys.extend(left.iter().map(|(l, _)| super::binary::match_key(&vm, l)));
+                let mut out = left;
+                out.extend(
+                    right
+                        .into_iter()
+                        .filter(|(l, _)| !keys.contains(&super::binary::match_key(&vm, l))),
+                );
+                Ok(Some(out))
+            }
             // `a == b`, `a != b` between histograms: keep the left histogram when the matched right
             // one is (un)equal (engine.go vectorElemBinop EQLC/NEQ, Equals on compacted histograms).
             Expr::Binary(b) if matches!(b.op, BinaryOp::Eq | BinaryOp::Ne) && !b.return_bool => {

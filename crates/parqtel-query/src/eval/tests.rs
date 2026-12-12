@@ -3629,10 +3629,11 @@ fn set_operators_count_native_histogram_series() {
     assert_eq!(count("count(limitk(10, m) and m)"), Some(2.0));
     // `unless` against a side holding both leaves nothing.
     assert_eq!(count("count(limitk(10, m) unless m)"), None);
-    // Known deviations (compat/KNOWN_DEVIATIONS.md): the result of a set operator is float-only, so a
-    // histogram on the left is not returned (Prometheus counts 2 for both), and limitk's presence-only
-    // placeholder for a histogram series reaches `sum` (Prometheus: 1).
-    assert_eq!(count("count(m and m)"), Some(1.0));
-    assert_eq!(count("count(m or m)"), Some(1.0));
+    // `count` over a set operator counts the histogram series it keeps (Prometheus: 2, none, 2).
+    assert_eq!(count("count(m and m)"), Some(2.0));
+    assert_eq!(count("count(m unless m)"), None);
+    assert_eq!(count("count(m or m)"), Some(2.0));
+    // Known deviation (compat/KNOWN_DEVIATIONS.md): limitk adds each histogram series as a presence-only 1.0, so
+    // `sum` reads it (Prometheus: 1).
     assert_eq!(count("sum(limitk(10, m))"), Some(2.0));
 }
