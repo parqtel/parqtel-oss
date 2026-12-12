@@ -131,7 +131,7 @@ Measured by `compat/harness` against Prometheus v3.16.0; each is a row left at V
   the harness do not carry. The oracle and Parqtel both return an empty result, so no case shows the
   function works. The row stays VERIFY until a case loads start timestamps.
 
-## S5 performance budget breached
+## S5 performance budget breached (accepted by the user)
 
 - Evaluator queries run 1.0x to 1.7x slower than the pre-program release `9d3d076` on the same micro-benchmark
   (`crates/parqtel-query/examples/bench_eval_paths.rs`; range queries 1.2x to 1.6x, binary 1.3x, bare selector
@@ -141,8 +141,8 @@ Measured by `compat/harness` against Prometheus v3.16.0; each is a row left at V
   not compute, and the rest is allocation and label work in the range path that profiling has not yet split
   further. Window `Vec` regrowth, string-keyed match-key maps and SipHash on the evaluator's maps, found by
   profiling, are fixed.
-- Trade-off: parity of name handling was chosen over latency. Not yet accepted as permanent; it is an open
-  breach, not an exception.
+- Trade-off: parity of name handling and of `rate` extrapolation was chosen over latency. The user accepted the
+  remaining 1.2x to 1.6x as a recorded breach; it is not an exception to the budget.
 
 ## Scrape- and alert-model API endpoints (unsupported)
 

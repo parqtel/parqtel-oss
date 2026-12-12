@@ -30,7 +30,7 @@ Reproduce: `PARQTEL_COMPAT_LANG=promql parqtel-compat run --parqtel-bin target/d
 S1 is met on executed cases, including every P0 row, and not demonstrated on the 11 skipped ones. The corpus is also the Parqtel-authored
 set, not a sample of real dashboards, so 100% is a floor on those queries and no claim beyond them.
 
-## S5: performance (not met)
+## S5: performance (not met; breach accepted by the user)
 
 Budget (spec 7.4): p50 instant-query regression <= 5%, p99 range-query regression <= 10%. Binary size and
 ingest were not measured.
@@ -79,10 +79,13 @@ against 66 us at that time, so Prometheus-correct extrapolation costs about 11 u
 did. It cannot be removed without wrong answers, so 1.05x on `rate` needs the extrapolation itself to get faster.
 The bare `selector` row is now 1.3x.
 
-Decision pending (S5): accept the remaining 1.2x to 1.6x as a recorded breach (the user chose to keep optimizing).
-The `ahash` switch took `rate` from 48 us to 44 us; hoisting the range argument out of the series loop was measured
-on its own and changed nothing (44 us before and after), so it is kept only because it removes repeated work. No
-design change is planned: the drop-name marker is about 12 us of `rate` and a `drop_name` flag on `InstantVector` cannot close the gap alone.
+Decision (S5): the user chose to keep optimizing, then to accept the remaining breach: range queries 1.2x to 1.6x,
+binary operators 1.3x and the bare selector 1.3x the v0.5.1 evaluator, against a budget of 1.05x p50 and 1.10x p99.
+About 11 us of the 44 us `rate` step is Prometheus-correct extrapolation that the baseline never computed, so 1.05x on
+`rate` is out of reach unless that extrapolation itself gets faster. The `ahash` switch took `rate` from 48 us to
+44 us; hoisting the range argument out of the series loop was measured on its own and changed nothing (44 us before
+and after), so it is kept only because it removes repeated work. No design change is planned: the drop-name marker is
+about 12 us of `rate`, and a `drop_name` flag on `InstantVector` cannot close the gap alone.
 
 ## Fixed in this pass
 `mad_over_time` (a NaN sample makes the window NaN), `ts_of_first/last_over_time` (drop the metric name), `histogram_quantile` (a series with a missing or malformed `le` is skipped), `idelta` (no reset correction), `deriv` (least squares), `min/max_over_time` and the aggrOverTime family (NaN kept),

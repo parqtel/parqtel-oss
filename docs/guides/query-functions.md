@@ -75,7 +75,7 @@ stdvar(cpu_usage)
 
 ### quantile / count_values
 
-`quantile(φ, v)` is the φ-quantile of the values of all series. `count_values("label", v)` returns one series per distinct value, with the value in `label` and the number of series holding it. **Both ignore `by`/`without`** and always aggregate across all input series.
+`quantile(φ, v)` is the φ-quantile of the values of each group. `count_values("label", v)` returns one series per distinct value, with the value in `label` and the number of series holding it. `quantile` honors `by`/`without`; `count_values` always counts across all input series.
 
 ```
 quantile(0.99, http_request_duration_ms)
@@ -143,7 +143,7 @@ Aggregate the samples of each series inside the window.
 | `last_over_time` | Newest sample |
 | `present_over_time` | `1` for every series that has samples |
 | `stddev_over_time`, `stdvar_over_time` | Population standard deviation and variance |
-| `quantile_over_time(φ, x[r])` | φ-quantile, `0 <= φ <= 1`; φ must be a number literal |
+| `quantile_over_time(φ, x[r])` | φ-quantile, `0 <= φ <= 1`; φ may be any scalar expression |
 | `mad_over_time` | Median absolute deviation |
 | `absent_over_time` | `1` (with the selector's equality labels) when no series has samples |
 
@@ -163,7 +163,7 @@ predict_linear(disk_free[1h], 14400)    # value 4h (14400 s) from the evaluation
 double_exponential_smoothing(trendy[1h], 0.1, 0.3)   # alias: holt_winters
 ```
 
-`predict_linear` takes its horizon, and `double_exponential_smoothing` its smoothing and trend factors, **as number literals**. An expression such as `4*3600` is not folded and is read as `0`. The factors default to `0.1` and `0.3` and are clamped to `[0, 1]`.
+`predict_linear` takes its horizon, and `double_exponential_smoothing` its smoothing and trend factors, as scalar expressions evaluated at each step. The factors default to `0.1` and `0.3` and are clamped to `[0, 1]`.
 
 ---
 
@@ -234,7 +234,7 @@ topk(5, sum by (service.name) (rate(http_requests_total[5m])))
 curl "http://localhost:9090/api/v1/query?query=topk(5,%20http_requests_total)"
 ```
 
-**`by`/`without` is ignored.** `topk(1, x) by (service)` returns one series overall, not one per service. Aggregate first, as in the last example, to rank groups.
+`by`/`without` ranks per group: `topk by (service) (1, x)` and `topk(1, x) by (service)` both return the top series of each service.
 
 ---
 
@@ -304,8 +304,8 @@ label_del(v, "label_1", "label_2")      # non-standard: removes the named labels
 Arithmetic `+ - * / % ^`, comparison `== != > < >= <=` (add `bool` to return `0`/`1` instead of filtering) and set operators `and`, `or`, `unless`. Precedence from high to low: `^`; `* / %`; `+ -`; comparisons; `and`, `unless`; `or`.
 
 - **Vector matching.** `on(labels)` and `ignoring(labels)` choose the matching labels. `group_left(extra)` and `group_right(extra)` allow many-to-one matching and must follow `on` or `ignoring`. With no modifier, series match on all labels except `__name__`. A one-to-one match with more than one candidate on the right is dropped. The result keeps the left-hand labels (or only the `on` labels) without `__name__`; `group_left` adds the listed labels from the right-hand side.
-- **Scalar operands must be number literals.** `2 * x` and `x > 5` work. `x * (2+3)` and `x * scalar(sum(x))` return nothing, because the right side is evaluated as a vector with no labels.
-- **Set operators ignore `on`/`ignoring`.** `and`, `or` and `unless` compare the full label sets of both sides.
+- **Scalar operands** may be any scalar expression: `2 * x`, `x > 5`, `x * (2+3)` and `x * scalar(sum(x))` all work.
+- **Set operators honor `on`/`ignoring`.** `and`, `or` and `unless` match on the labels the modifier names, or on the full label set without one.
 
 ```
 errors_total * on(service.name) group_left(team) team_info
@@ -439,19 +439,22 @@ complete list.
 
 ---
 
-## Not Yet Supported
+## Known Gaps
 
-- **`offset`.** The parser accepts `x offset 5m` and `x[5m] offset 1h` but the evaluator never applies the offset. A bare `x offset 5m` returns an error or no data, and `rate(x[5m] offset 1h)` returns the same values as `rate(x[5m])`. Query the earlier time range with `start`/`end` instead.
-- **`@` modifier** (`metric @ 100`): rejected by the parser. Use `time`/`start`/`end` on the query API.
-- **`timestamp()`** returns the evaluation timestamp for each present series, not the time of its last sample.
-- **Non-literal scalars in binary operators** (see [Binary Operators](#binary-operators)) and in `predict_linear`, `quantile_over_time` and `double_exponential_smoothing` arguments.
-- **`by`/`without` on `topk`, `bottomk`, `quantile` and `count_values`** is ignored.
-- **`on()`/`ignoring()` on `and`, `or`, `unless`** is ignored.
-- **`stddev`/`stdvar` of a one-series group** returns no sample instead of `0`.
-- **Binary `atan2`** (`y atan2 x`). The function form `atan2(v, x)` works.
-- **Newer Prometheus functions** such as `limitk`, `limit_ratio`, `first_over_time` and the `ts_of_*_over_time` family return an `unknown function` or `unsupported range function` error.
+The parity gaps that remain against Prometheus v3.16.0 are listed, with how each was measured, in
+[`compat/KNOWN_DEVIATIONS.md`](../../compat/KNOWN_DEVIATIONS.md). The main ones for a query author:
 
-Implemented: binary operators with `on()`/`ignoring()`/`group_left()`/`group_right()` matching and `bool`, the `_over_time` family, `predict_linear`, `deriv`, `idelta`, `absent`, `changes`, `resets`, the date function family, subqueries inside range functions, `label_replace`, `label_join` and the native-histogram functions.
+- **Bare set-operator results over native histograms.** `count`, `group`, `limitk` and `limit_ratio` over `and`, `or`
+  and `unless` count native-histogram series, but a bare `m and m` or `sum(m and m)` carries only the float series.
+- **`limitk` and `limit_ratio` over a native-histogram metric** add each histogram series as a presence-only `1`,
+  which `sum` then reads.
+- **`start_timestamp()`** is accepted, but the test harness cannot load start timestamps, so its results are unchecked.
+- **Performance.** Range queries run 1.2x to 1.6x the pre-1.0 evaluator on the same benchmark; see the S5 entry there.
+
+Offsets (`x offset 5m`, `rate(x[5m] offset 1h)`), the `@` modifier, `limitk`, `limit_ratio`, `first_over_time`, the
+`ts_of_*_over_time` family, `by`/`without` on `topk`, `bottomk` and `quantile`, `on()`/`ignoring()` on set operators,
+binary `atan2`, and non-literal scalar arguments (`x * (2+3)`, `x * scalar(sum(x))`, `predict_linear(x[1h], 4*3600)`)
+are supported. `timestamp(x)` returns the time of the series' newest sample.
 
 ## Querying past raw retention
 
