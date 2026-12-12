@@ -3539,3 +3539,54 @@ fn mad_over_time_is_nan_when_the_window_holds_a_nan() {
     assert_eq!(at("mad_over_time(clean[60s])"), Some(1.0));
     assert!(at("mad_over_time(dirty[60s])").unwrap().is_nan());
 }
+
+/// The per-query label caches key on label sets, so they must hold one entry per series however many
+/// steps run. A cache keyed on sets rebuilt at every step would grow with the step count.
+#[test]
+fn label_caches_do_not_grow_with_the_number_of_steps() {
+    const S: i64 = 1_000_000_000;
+    const SERIES: usize = 20;
+    let mut data = SeriesData::new();
+    let series = (0..SERIES)
+        .map(|i| {
+            let ls = crate::ast::shared_labels(
+                LabelSet::try_from_iter(vec![("i".to_string(), i.to_string())]).unwrap(),
+            );
+            (
+                ls,
+                (0..=1000)
+                    .map(|t| (t * S, (t * (i as i64 + 1)) as f64))
+                    .collect(),
+            )
+        })
+        .collect();
+    data.insert("c".into(), series);
+    for q in [
+        "c + on(i) c",
+        "rate(c[1m])",
+        "sum by (i) (rate(c[1m]))",
+        "-c",
+        "label_replace(c, \"d\", \"x\", \"i\", \".*\")",
+    ] {
+        let ev = Evaluator::new(&data);
+        let e = crate::parser::parse_expr(q).unwrap();
+        // A query can mark sets at several nodes (`sum by (i) (rate(..))` marks at rate and at sum), each
+        // a distinct set per series, so the bound is a few sets per series. Growth with the step count
+        // would be 941 times that.
+        let bound = 3 * SERIES;
+        ev.eval_steps_into(&e, 60 * S, 70 * S, S, |_, _| Ok(()))
+            .unwrap();
+        let short = ev.label_cache_sizes();
+        ev.eval_steps_into(&e, 60 * S, 1000 * S, S, |_, _| Ok(()))
+            .unwrap();
+        let long = ev.label_cache_sizes();
+        assert_eq!(
+            short, long,
+            "{q}: caches grew from {short:?} to {long:?} as steps went from 11 to 952"
+        );
+        assert!(
+            long.0 <= bound && long.1 <= bound,
+            "{q}: caches hold {long:?} entries, over {bound}"
+        );
+    }
+}

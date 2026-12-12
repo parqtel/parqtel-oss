@@ -51,11 +51,9 @@ pub struct Evaluator<'a> {
     /// the metric name, so a series is stamped once per query rather than once per evaluation step.
     pub(super) named_cache:
         std::sync::Mutex<std::collections::HashMap<(usize, String), crate::ast::SharedLabels>>,
-    /// The drop-name-marked label set per input set, keyed by the input `Arc`'s address. The entry keeps
-    /// the input `Arc` alive, so an address cannot be reused by another set while it is cached.
-    pub(super) drop_cache: std::sync::Mutex<
-        std::collections::HashMap<usize, (crate::ast::SharedLabels, crate::ast::SharedLabels)>,
-    >,
+    /// The drop-name-marked label set per distinct input set, keyed by the input set's fingerprint.
+    pub(super) drop_cache:
+        std::sync::Mutex<std::collections::HashMap<u64, crate::ast::SharedLabels>>,
     /// Query `(start, end, step)` in ns for `start()` / `end()` / `range()` / `step()`.
     /// `None` on the instant path, where start = end = the evaluation time.
     pub(super) window: Option<(i64, i64, i64)>,
@@ -212,6 +210,14 @@ impl<'a> Evaluator<'a> {
         Ok(out)
     }
 
+    /// Entries held by the per-query label caches (stamped, drop-marked). Test hook for growth checks.
+    #[cfg(test)]
+    pub(crate) fn label_cache_sizes(&self) -> (usize, usize) {
+        let named = self.named_cache.lock().map_or(0, |c| c.len());
+        let dropped = self.drop_cache.lock().map_or(0, |c| c.len());
+        (named, dropped)
+    }
+
     /// Evaluate an expression at one timestamp.
     pub fn eval(&self, expr: &Expr, ctx: EvalContext) -> Result<InstantVector> {
         let mut out = self.eval_node(expr, ctx)?;
@@ -221,17 +227,25 @@ impl<'a> Evaluator<'a> {
             crate::executor::series::name_rule(expr),
             crate::executor::series::NameRule::Drop
         ) {
-            // The marked set depends only on the input set, so each distinct set is built once per
-            // query; later steps clone the Arc.
+            // The marked set depends only on the input set's content, so each distinct set is built once
+            // per query. Keyed by fingerprint (a content hash), a set rebuilt at every step hits the same
+            // entry; the cache holds one marked set per distinct series, not one per step.
             let mut cache = self.drop_cache.lock().unwrap_or_else(|e| e.into_inner());
             for (labels, _) in &mut out.series {
-                let key = std::sync::Arc::as_ptr(labels) as usize;
+                let key = labels.fingerprint();
                 let marked = match cache.get(&key) {
-                    Some((src, marked)) if std::sync::Arc::ptr_eq(src, labels) => marked.clone(),
+                    // A fingerprint collision would reuse another set's marker; the content check rules it out.
+                    Some(m)
+                        if m.iter()
+                            .filter(|(k, _)| *k != DROP_NAME_LABEL)
+                            .eq(labels.iter()) =>
+                    {
+                        m.clone()
+                    }
                     _ => {
-                        let marked = crate::ast::shared_labels(labels.with(DROP_NAME_LABEL, "1"));
-                        cache.insert(key, (labels.clone(), marked.clone()));
-                        marked
+                        let m = crate::ast::shared_labels(labels.with(DROP_NAME_LABEL, "1"));
+                        cache.insert(key, m.clone());
+                        m
                     }
                 };
                 *labels = marked;
