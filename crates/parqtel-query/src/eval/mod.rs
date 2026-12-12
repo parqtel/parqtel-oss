@@ -51,6 +51,11 @@ pub struct Evaluator<'a> {
     /// the metric name, so a series is stamped once per query rather than once per evaluation step.
     pub(super) named_cache:
         std::sync::Mutex<std::collections::HashMap<(usize, String), crate::ast::SharedLabels>>,
+    /// The drop-name-marked label set per input set, keyed by the input `Arc`'s address. The entry keeps
+    /// the input `Arc` alive, so an address cannot be reused by another set while it is cached.
+    pub(super) drop_cache: std::sync::Mutex<
+        std::collections::HashMap<usize, (crate::ast::SharedLabels, crate::ast::SharedLabels)>,
+    >,
     /// Query `(start, end, step)` in ns for `start()` / `end()` / `range()` / `step()`.
     /// `None` on the instant path, where start = end = the evaluation time.
     pub(super) window: Option<(i64, i64, i64)>,
@@ -65,6 +70,7 @@ impl<'a> Evaluator<'a> {
             members: None,
             group_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             named_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            drop_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             lookback_ns: 5 * 60 * 1_000_000_000,
             window: None,
         }
@@ -79,6 +85,7 @@ impl<'a> Evaluator<'a> {
             members: None,
             group_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             named_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            drop_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             lookback_ns: lookback_ns.max(1),
             window: None,
         }
@@ -214,8 +221,20 @@ impl<'a> Evaluator<'a> {
             crate::executor::series::name_rule(expr),
             crate::executor::series::NameRule::Drop
         ) {
+            // The marked set depends only on the input set, so each distinct set is built once per
+            // query; later steps clone the Arc.
+            let mut cache = self.drop_cache.lock().unwrap_or_else(|e| e.into_inner());
             for (labels, _) in &mut out.series {
-                *labels = crate::ast::shared_labels(labels.with(DROP_NAME_LABEL, "1"));
+                let key = std::sync::Arc::as_ptr(labels) as usize;
+                let marked = match cache.get(&key) {
+                    Some((src, marked)) if std::sync::Arc::ptr_eq(src, labels) => marked.clone(),
+                    _ => {
+                        let marked = crate::ast::shared_labels(labels.with(DROP_NAME_LABEL, "1"));
+                        cache.insert(key, (labels.clone(), marked.clone()));
+                        marked
+                    }
+                };
+                *labels = marked;
             }
         }
         Ok(out)
