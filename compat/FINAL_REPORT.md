@@ -72,6 +72,20 @@ compared strings (now `HashMap`/`HashSet`, with the duplicate-group error and th
 order; `binary_on` 2.3x to 1.6x). No range query is above 1.8x. A full-precision floor remains: Prometheus-correct
 extrapolation costs about 11 us per `rate` step that the baseline never did.
 
+## Fixed in this pass
+`mad_over_time` (a NaN sample makes the window NaN), `ts_of_first/last_over_time` (drop the metric name), `histogram_quantile` (a series with a missing or malformed `le` is skipped), `idelta` (no reset correction), `deriv` (least squares), `min/max_over_time` and the aggrOverTime family (NaN kept),
+`label_join` (empty result deletes the label), ParQL now accepts `@ start()/end()` and duration expressions in
+`[...]`, bare-number ranges in ParQL.
+
+## Open
+1. Server path: OTLP histograms have no `_bucket/_sum/_count` series (decision pending: resolve at selector time
+   plus a warning, materialize at ingest, or warn only).
+2. Default ParQL mode serves plain-selector range queries through the legacy plan, which averages each step window (SAL*). `rate`-family queries do not use it; their range-tail cases (LG1-LG7) agree with Prometheus on the AST path.
+3. `limitk` and `limit_ratio` are implemented. 4 `limit.test` statements still differ because `and` drops native-histogram series.
+4. Rollup NaN in min/max.
+5. Matrix generator: upstream SKIPs are not recorded, so a row can reach OK while part of its behaviour is skipped.
+   `compat/fixtures/out/` is gitignored, so `--check` in CI needs those inputs regenerated or snapshotted.
+
 Semantics versus plumbing (scratch build, `rate`, p50): swapping in baseline-style math (no extrapolation) in the
 current evaluator gives 55 us against 66 us, so Prometheus-correct extrapolation costs about 11 us. Measured before the window and match-key fixes; most of the gap was evaluator overhead.
 
