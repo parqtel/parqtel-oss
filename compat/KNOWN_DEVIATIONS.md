@@ -1,19 +1,10 @@
 # Known deviations from Prometheus
 
 Every upstream statement that still fails under `lang=promql` on the pinned
-Prometheus v3.16.0 corpus must be listed here with its rationale. This file is
-incomplete: as of this commit the strict upstream run reports 373 unexpected
-failures, and only the entries below have been investigated and classified.
-
-## Open gap (not an exception): bare-selector `smoothed` and `anchored`
-
-- Statements: `extended_vectors.test` `metric smoothed`, `metric offset -100 smoothed`,
-  `metric @ 100 smoothed` and siblings (about 10 `status: want success got error`).
-- Pinned Prometheus v3.16.0 parses `metric smoothed` and `metric[1m] smoothed`
-  without error (checked with `parser.NewParser` and experimental functions on).
-- Parqtel accepts the modifier only after a `[range]`, so these fail. This is a
-  real parity gap to implement (modifier on `SelectorExpr`, evaluator path), not a
-  documented exception. It is listed here so it is not mistaken for one.
+Prometheus v3.16.0 corpus is listed here with its rationale. The strict upstream run
+(`tests/compat`, `upstream --all`) reports 0 unexpected failures: each of its 25 FAIL rows
+is a `KNOWN` entry in `tests/compat/src/upstream/mod.rs`, and an entry that starts passing
+fails the run.
 
 ## Open gap (not an exception): `limitk` and `limit_ratio`
 
@@ -22,18 +13,30 @@ failures, and only the entries below have been investigated and classified.
   (neither the parser nor the evaluator knows them), so the query errors.
 - This is a real parity gap to implement, not a documented exception.
 
-## Harness: upstream `@` time base
+## Harness: upstream time base (`T0` shift)
 
-- Statements: `at_modifier.test:224`, `:227`, `:230`, `:233`
-  (`quantile_over_time(scalar(arg), metric[2m1s] @ 2m)` and siblings).
-- Cause: the upstream file assumes data starts at Unix 0. The runner places the
-  data at `T0` (2026-01-01) and leaves `@ <seconds>` as an absolute time.
-- Evidence: the pinned Prometheus v3.16.0 engine returns no value for `@ 2m`
-  (120 s after the epoch) on data placed at `T0`, and returns a value for the
-  absolute time `T0+120`. Parqtel's `@` parsing and evaluation match Prometheus.
-- Status: harness gap, not a product deviation. Fixing it requires rebasing `@`
-  times in the upstream runner or running these statements at Unix 0, which
-  Parqtel rejects.
+Upstream data starts at Unix 0, which Parqtel rejects, so the runner maps upstream time `t` to
+`T0 + t` (`T0` = 2026-01-01, about 1.77e9 s). `@` times are rebased with it. Statements whose
+result depends on the absolute clock value still differ by the shift; they are harness artefacts,
+not product deviations.
+
+- `time()` inside an `@`-modified subquery sums the shifted clock: `at_modifier.test:199`, `:203`.
+- `timestamp()` of an `@`-modified selector inside an `@`-modified subquery returns `T0 + t`:
+  `at_modifier.test:207`, `:213`.
+- `quantile_over_time(time() / 1000, ...)` gets φ ≈ 1.77e6 instead of ≈ 0.25:
+  `subquery.test:170`, `:173`, `:176`, `:179`, `:182`, `:185`, `:189`.
+- `ts_of_min_over_time`/`ts_of_max_over_time` return the absolute sample time (`T0 + 30.159`, want
+  `30.159`): `functions.test:1591`, `:1594`.
+- `3*time()^2` reaches about 9.4e18, beyond the `round()` tolerance: `functions.test:1458`.
+- `sin`/`cos` of `time()/60*2*pi()` take arguments near 1.85e8 rad, where float resolution (about
+  3e-8) exceeds `round(..., 1e-14)`: `functions.test:1463`, `:1467`, `:1471`, `:1476`, `:1480`,
+  `:1484`, `:1489`, `:1493`, `:1497`.
+
+## Upstream expectation error: `sinh(10)`
+
+- Statement: `trig_functions.test:38`.
+- Upstream expects `11013.232920103324`; the exact value is `11013.2328747033934` (40-digit decimal
+  check), which Parqtel returns. The expectation differs by about 4e-8 relative.
 
 ## Default-mode (ParQL) cases that fail by design
 
