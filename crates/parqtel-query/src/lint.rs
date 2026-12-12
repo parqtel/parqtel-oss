@@ -6,7 +6,7 @@
 //! reported. If the walk finds nothing, the PromQL error itself is the finding, so a rejected
 //! query never looks clean. Names come from the registry and the AST, not a second list.
 
-use crate::ast::{CallExpr, Expr, Grouping, RangeExpr, SelectorExpr};
+use crate::ast::{CallExpr, Expr, Grouping, RangeExpr, RangeModifier, SelectorExpr};
 use crate::lang::{lookup, QueryLanguage};
 use crate::parser::parse_expr_experimental;
 
@@ -17,11 +17,20 @@ pub struct Finding(pub String);
 /// Lints `query` for PromQL. `Ok(findings)` is empty when PromQL accepts the query.
 /// `Err` is a syntax error that both modes reject.
 pub fn lint_promql(query: &str) -> Result<Vec<Finding>, String> {
-    // Experimental functions are off, as in Prometheus by default. They are reported below.
+    // Experimental functions and range modifiers are off, as in Prometheus by default.
     let promql_err = match parse_expr_experimental(query, QueryLanguage::PromQl, false) {
         Ok(_) => return Ok(Vec::new()),
         Err(e) => e.to_string(),
     };
+    // A query PromQL accepts only with experimental features on is an experimental finding, not
+    // a syntax error. The walk names each experimental construct it finds.
+    if let Ok(expr) = parse_expr_experimental(query, QueryLanguage::PromQl, true) {
+        let mut out = Vec::new();
+        walk(&expr, &mut out);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.dedup();
+        return Ok(out);
+    }
     let expr =
         parse_expr_experimental(query, QueryLanguage::ParQl, true).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
@@ -74,7 +83,20 @@ fn check_call(c: &CallExpr, out: &mut Vec<Finding>) {
     }
 }
 
+fn modifier_finding(m: &RangeModifier) -> Finding {
+    let name = match m {
+        RangeModifier::Anchored => "anchored",
+        RangeModifier::Smoothed => "smoothed",
+    };
+    Finding(format!(
+        "range modifier {name} is experimental in PromQL; needs --enable-feature=promql-experimental-functions"
+    ))
+}
+
 fn check_selector(s: &SelectorExpr, out: &mut Vec<Finding>) {
+    if let Some(m) = &s.modifier {
+        out.push(modifier_finding(m));
+    }
     if let Some(name) = &s.metric_name {
         if name.contains('.') {
             out.push(Finding(format!(
@@ -106,6 +128,9 @@ fn check_grouping(g: &Grouping, out: &mut Vec<Finding>) {
 }
 
 fn check_range(r: &RangeExpr, out: &mut Vec<Finding>) {
+    if let Some(m) = &r.modifier {
+        out.push(modifier_finding(m));
+    }
     walk(&r.expr, out);
 }
 
@@ -133,12 +158,12 @@ mod tests {
     }
 
     #[test]
-    fn query_rejected_with_no_named_construct_is_not_a_silent_pass() {
-        // ParQL rejects the range modifier; the walk names no construct, so the PromQL error stays.
-        let got = lint_promql("rate(x[5m] anchored)");
+    fn range_modifier_is_an_experimental_finding_not_a_syntax_error() {
+        let got = lint_promql("rate(x[5m] anchored)").unwrap();
         assert!(
-            got.is_err(),
-            "rejected in both modes is a syntax error, got {got:?}"
+            got.iter()
+                .any(|f| f.0.contains("anchored") && f.0.contains("experimental")),
+            "{got:?}"
         );
     }
 
