@@ -310,12 +310,18 @@ impl<'a> Evaluator<'a> {
         } else {
             (&rhs.series, "right")
         };
-        let mut one_index: BTreeMap<MatchKey, Vec<crate::ast::SharedLabels>> = BTreeMap::new();
-        for (labels, _) in one_side {
-            one_index
-                .entry(match_key(labels))
-                .or_default()
-                .push(labels.clone());
+        // Each operand's match keys are built once. The right operand's keys serve both the duplicate
+        // check (when it is the "one" side) and the index below.
+        let rhs_keys_vec: Vec<MatchKey> = rhs.series.iter().map(|(l, _)| match_key(l)).collect();
+        let lhs_keys_vec: Vec<MatchKey> = lhs.series.iter().map(|(l, _)| match_key(l)).collect();
+        let one_keys = if matches!(card, MatchCardinality::OneToMany(_)) {
+            &lhs_keys_vec
+        } else {
+            &rhs_keys_vec
+        };
+        let mut one_index: BTreeMap<&MatchKey, Vec<&crate::ast::SharedLabels>> = BTreeMap::new();
+        for ((labels, _), key) in one_side.iter().zip(one_keys) {
+            one_index.entry(key).or_default().push(labels);
         }
         for (key, group) in &one_index {
             if group.len() > 1 {
@@ -341,31 +347,25 @@ impl<'a> Evaluator<'a> {
                 )));
             }
         }
-        let mut rhs_index: BTreeMap<MatchKey, Matches> = BTreeMap::new();
-        for (labels, v) in rhs.series {
-            rhs_index
-                .entry(match_key(&labels))
-                .or_default()
-                .push((labels, v));
+        let mut rhs_index: BTreeMap<&MatchKey, Matches> = BTreeMap::new();
+        for ((labels, v), key) in rhs.series.into_iter().zip(&rhs_keys_vec) {
+            rhs_index.entry(key).or_default().push((labels, v));
         }
 
         let mut out = Vec::new();
-        let mut lhs_keys: std::collections::BTreeSet<MatchKey> = std::collections::BTreeSet::new();
         // Go engine.go:3940-3943: a second left series in a one-to-one group is "multiple matches", before the filter.
-        let mut matched_left: std::collections::BTreeSet<MatchKey> =
+        let mut matched_left: std::collections::BTreeSet<&MatchKey> =
             std::collections::BTreeSet::new();
-        for (llabels, lv) in lhs.series {
-            let key = match_key(&llabels);
+        for ((llabels, lv), key) in lhs.series.into_iter().zip(&lhs_keys_vec) {
             if matches!(card, MatchCardinality::OneToOne)
-                && rhs_index.contains_key(&key)
-                && !matched_left.insert(key.clone())
+                && rhs_index.contains_key(key)
+                && !matched_left.insert(key)
             {
                 return Err(Error::Validation(
                     "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)".into(),
                 ));
             }
-            lhs_keys.insert(key.clone());
-            let matches = rhs_index.get(&key);
+            let matches = rhs_index.get(key);
             match card {
                 MatchCardinality::OneToOne => {
                     if let Some(matches) = matches {
@@ -451,8 +451,9 @@ impl<'a> Evaluator<'a> {
             | MatchCardinality::OneToMany(_),
         ) = (b.fill.lhs, card)
         {
+            let lhs_key_set: std::collections::BTreeSet<&MatchKey> = lhs_keys_vec.iter().collect();
             for (key, matches) in &rhs_index {
-                if lhs_keys.contains(key) {
+                if lhs_key_set.contains(key) {
                     continue;
                 }
                 for (rlabels, rv) in matches {

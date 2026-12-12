@@ -56,7 +56,7 @@ match on both commits.
 | increase | 200 | 27 | 70 | 2.6x | 31 | 81 | 2.6x |
 | sum_rate | 5 | 37 | 87 | 2.4x | 42 | 98 | 2.3x |
 | topk | 10 | 32 | 75 | 2.3x | 39 | 84 | 2.2x |
-| binary_on | 200 | 110 | 313 | 2.8x | 130 | 346 | 2.7x |
+| binary_on | 200 | 110 | 257 | 2.3x | 128 | 284 | 2.2x |
 | avg_over_time | 200 | 26 | 64 | 2.4x | 28 | 73 | 2.6x |
 Every query is over budget. This is an evaluator micro-benchmark, not an end-to-end server number.
 
@@ -66,8 +66,8 @@ so memory stays flat as steps grow (range queries from about 3.9x to about 2.9x)
 
 The `named_cache` is now keyed by metric name then stored-set address, with one lock per metric, so a hit
 allocates nothing (bare selector 5.0x to 2.2x). Remaining: a second per-window `Sample` to tuple copy in the
-range path, and `binary_on` (2.9x, matching keys are rebuilt as sorted `Vec<(String, String)>` per series
-per step), which has not been profiled. No profiler is installed on this host.
+range path, and `binary_on` (2.3x; each operand's match keys are now built once, but they are still
+sorted `Vec<(String, String)>` per series per step). No profiler is installed on this host.
 
 ## Fixed in this pass
 `mad_over_time` (a NaN sample makes the window NaN), `ts_of_first/last_over_time` (drop the metric name), `histogram_quantile` (a series with a missing or malformed `le` is skipped), `idelta` (no reset correction), `deriv` (least squares), `min/max_over_time` and the aggrOverTime family (NaN kept),
