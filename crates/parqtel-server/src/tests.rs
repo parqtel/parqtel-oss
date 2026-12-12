@@ -3463,3 +3463,147 @@ async fn scrape_model_endpoints_answer_500_unavailable_with_a_reason() {
         );
     }
 }
+
+/// Drives `/api/v1/format_query` and returns the parsed JSON body.
+async fn format_query_body(
+    router: axum::Router,
+    request: Request<Body>,
+) -> (axum::http::StatusCode, Value) {
+    let response = router.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn format_query_get_returns_the_canonical_form() {
+    let router = setup_test_app().await;
+    let (status, body) = format_query_body(
+        router,
+        Request::builder()
+            .uri("/api/v1/format_query?query=sum%20by(job,foo)%20(rate(x%5B5m%5D))")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "success");
+    assert_eq!(body["data"], "sum by (job, foo) (rate(x[5m]))");
+}
+
+#[tokio::test]
+async fn format_query_post_form_value_wins_over_the_url_query() {
+    let router = setup_test_app().await;
+    let (status, body) = format_query_body(
+        router,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/format_query?query=up")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("query=up%7Bjob%3D%22a%22%2Cenv%21%3D%22b%22%7D"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["data"], r#"up{env!="b",job="a"}"#);
+}
+
+#[tokio::test]
+async fn format_query_parse_error_is_bad_data_naming_the_parameter() {
+    let router = setup_test_app().await;
+    let (status, body) = format_query_body(
+        router,
+        Request::builder()
+            .uri("/api/v1/format_query?query=sum%20by(job,foo)%20(")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(body["errorType"], "bad_data");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("invalid parameter \"query\": "),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn format_query_missing_parameter_is_its_own_bad_data() {
+    let router = setup_test_app().await;
+    let (status, body) = format_query_body(
+        router,
+        Request::builder()
+            .uri("/api/v1/format_query")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(body["errorType"], "bad_data");
+    assert_eq!(
+        body["error"], "invalid parameter \"query\": missing query parameter",
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn format_query_experimental_function_follows_the_server_flag() {
+    for (on, expect_error) in [(false, true), (true, false)] {
+        let mut config = temp_config();
+        config.query.experimental_functions = on;
+        let router = build_router(setup_test_state_from(config).await);
+        let (status, body) = format_query_body(
+            router,
+            Request::builder()
+                .uri("/api/v1/format_query?query=double_exponential_smoothing(x%5B5m%5D%2C%200.5%2C%200.5)&lang=promql")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let is_error = body["status"] == "error";
+        assert_eq!(
+            is_error, expect_error,
+            "experimental_functions={on}: status={status} body={body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn format_query_splits_a_query_over_100_characters() {
+    let router = setup_test_app().await;
+    let long = "sum by (job, instance, region, zone, cluster) (rate(http_requests_total{job=\"api-server\",env=\"production\"}[5m]))";
+    let encoded = long
+        .replace(' ', "%20")
+        .replace('(', "%28")
+        .replace(')', "%29")
+        .replace('{', "%7B")
+        .replace('}', "%7D")
+        .replace('"', "%22")
+        .replace('=', "%3D")
+        .replace(',', "%2C")
+        .replace('[', "%5B")
+        .replace(']', "%5D");
+    let (status, body) = format_query_body(
+        router,
+        Request::builder()
+            .uri(format!("/api/v1/format_query?query={encoded}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    let data = body["data"].as_str().unwrap();
+    assert!(
+        data.contains('\n'),
+        "a query over 100 characters must split: {data}"
+    );
+    assert!(
+        data.starts_with("sum by (job, instance, region, zone, cluster) (\n"),
+        "{data}"
+    );
+}
