@@ -78,6 +78,12 @@ Measured by `compat/harness` against Prometheus v3.16.0; each is a row left at V
   Classic `_bucket` series ingested as gauges with an `le` label work, including `{__name__=~"..._bucket"}`.
   Real parity gap; fix options are tracked in the final report.
 
+## `start_timestamp` is unmeasured
+
+- Prometheus's `start_timestamp()` reads start timestamps (created times) that the OpenMetrics fixture and
+  the harness do not carry. The oracle and Parqtel both return an empty result, so no case shows the
+  function works. The row stays VERIFY until a case loads start timestamps.
+
 ## Scrape- and alert-model API endpoints (unsupported)
 
 Parqtel does not scrape targets or run Prometheus's alert manager, so these pinned Prometheus endpoints

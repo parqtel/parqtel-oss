@@ -364,7 +364,7 @@
       "/tmp/prom/promql/functions.go:2278"
     ],
     "catalog_cases": [],
-    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
+    "note": "Runs, but neither the OpenMetrics fixture nor the harness carries start timestamps, so the oracle and Parqtel both return empty. That is not evidence the function works; it stays VERIFY until a case loads start timestamps."
   },
   "fn.step": {
     "status": "OK",

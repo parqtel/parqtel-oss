@@ -10827,7 +10827,7 @@ Parqtel code:
 
 Fixture:
 
-- `v @ 10s step: 1 5 2 5 3`
+- `v @ 10s step: 1 5 2 6 3`
 
 Evaluation: instant query at t=40s.
 
@@ -10851,7 +10851,7 @@ Why it matters: ties: the first maximum wins; returns the sample time in seconds
       - '1'
       - '5'
       - '2'
-      - '5'
+      - '6'
       - '3'
   eval:
     at_s: 40
@@ -10886,13 +10886,15 @@ Why it matters: ties: the first maximum wins; returns the sample time in seconds
 
 Fixture:
 
-- `v @ 10s step: 4 1 2 1 3`
+- `v @ 10s step: 4 1 2 5 3`
 
 Evaluation: instant query at t=40s.
 
+Why it matters: minimum at 10s, distinct from the maximum at 30s, so a max/min mix-up fails
+
 **Expected (Prometheus) [SOURCE-DERIVED]** from ``: `ERR: PARSE: 1:1: parse error: function "ts_of_min_over_time" is not enabled`
 
-**Parqtel observed:** `{__name__="v"} => 30@40.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="v"} => 10@40.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: XT2
@@ -10908,7 +10910,7 @@ Evaluation: instant query at t=40s.
       - '4'
       - '1'
       - '2'
-      - '1'
+      - '5'
       - '3'
   eval:
     at_s: 40
@@ -10933,7 +10935,7 @@ Evaluation: instant query at t=40s.
           __name__: v
         value:
         - 40.0
-        - '30'
+        - '10'
     cites:
     - crates/parqtel-query/src/eval/range_fn.rs
     - crates/parqtel-query/src/eval/calls.rs
@@ -11174,14 +11176,15 @@ Why it matters: two quantiles, one series each, labelled q
 Fixture:
 
 - `v{job="a"} @ 10s step: 1 2 3`
+- `target_info{job="a",k="v"} @ 10s step: 1 1 1`
 
 Evaluation: instant query at t=20s.
 
-Why it matters: no target_info series: info() returns the input unchanged
+Why it matters: target_info joins k="v" onto v
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from ``: `ERR: PARSE: 1:1: parse error: function "info" is not enabled`
 
-**Parqtel observed:** `{__name__="v",job="a"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="v",job="a",k="v"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: XI1
@@ -11198,6 +11201,15 @@ Why it matters: no target_info series: info() returns the input unchanged
       - '1'
       - '2'
       - '3'
+    - name: target_info
+      labels:
+        job: a
+        k: v
+      step_s: 10
+      values:
+      - '1'
+      - '1'
+      - '1'
   eval:
     at_s: 20
   expected:
@@ -11220,6 +11232,7 @@ Why it matters: no target_info series: info() returns the input unchanged
       - metric:
           __name__: v
           job: a
+          k: v
         value:
         - 20.0
         - '3'

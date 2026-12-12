@@ -16,11 +16,11 @@ Catalog verdicts (`compat/research/semantics-catalog.md`) are evaluator-level re
 
 | status | P0 | P1 | P2 | total |
 |---|---|---|---|---|
-| OK | 28 | 89 | 21 | 138 |
+| OK | 28 | 89 | 20 | 137 |
 | PARTIAL | 0 | 0 | 0 | 0 |
 | MISSING | 0 | 0 | 0 | 0 |
 | EXT | 0 | 0 | 6 | 6 |
-| VERIFY | 0 | 0 | 0 | 0 |
+| VERIFY | 0 | 0 | 1 | 1 |
 | UNAUDITED | 0 | 0 | 0 | 0 |
 | **total** | 28 | 89 | 27 | **144** |
 
@@ -31,7 +31,7 @@ Catalog verdicts (`compat/research/semantics-catalog.md`) are evaluator-level re
 | aggregation | 14 | 14 | 0 | 0 | 0 | 0 | 0 |
 | binary_op | 18 | 18 | 0 | 0 | 0 | 0 | 0 |
 | extension | 7 | 1 | 0 | 0 | 6 | 0 | 0 |
-| function | 91 | 91 | 0 | 0 | 0 | 0 | 0 |
+| function | 91 | 90 | 0 | 0 | 0 | 1 | 0 |
 | modifier | 14 | 14 | 0 | 0 | 0 | 0 | 0 |
 
 ## Top gaps (ranked)
@@ -40,13 +40,14 @@ Ranked by priority, then status (MISSING, PARTIAL, VERIFY, UNAUDITED), then the 
 
 | # | id | priority | status | ws | disagreeing cases | why |
 |---|---|---|---|---|---|---|
+| 1 | `fn.start_timestamp` | P2 | VERIFY | W5 | 0 | math.json says OK, but no committed differential PASS covers this row |
 
 ## Gate (G1)
 
 Inventory (hard gate): every pinned function, aggregation, operator, keyword and `@` has a row, and no row contradicts another. Parity evidence (reported, not a failure): rows still UNAUDITED, REFERENCED or VERIFY.
 
 - Inventory problems: 0
-- Parity evidence open (UNAUDITED, REFERENCED, VERIFY): 0
+- Parity evidence open (UNAUDITED, REFERENCED, VERIFY): 1
 
 ## All rows
 
@@ -114,7 +115,7 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `fn.hour` | function | stable | OK | P1 | W2 | 1 | 1/0 | Logic matches. No catalog case. |
 | `fn.idelta` | function | stable | OK | P1 | W3 | 1 | 3/0 | IR1-IR5 agree with Prometheus v3.16.0 after c8d77fa removed the counter-reset correction. |
 | `fn.increase` | function | stable | OK | P0 | W3 | 3 | 10/0 | RX2 and AN3 agree. RX3 disagrees (30 vs 31.0): no extrapolation to window edges. Several others also disagree; LG cases are the legacy path. |
-| `fn.info` | function | experimental | OK | P2 | W5 | 1 | 1/0 |  |
+| `fn.info` | function | experimental | OK | P2 | W5 | 0 | 1/0 |  |
 | `fn.integral` | function | experimental | OK | P2 | W5 | 0 | 0/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |
 | `fn.irate` | function | stable | OK | P1 | W3 | 1 | 4/0 | IR1 and IR2 agree on the AST evaluator. LG2 and LG7 disagree, but they run through aggregation::downsample_plan (legacy path), not this a... |
 | `fn.label_join` | function | stable | OK | P1 | W2 | 1 | 5/0 | Join output matches for LR10. LR9 and NM25 differ only by __name__. LR11 (no source label) gives b="" where Prometheus sets no label. DS2... |
@@ -149,7 +150,7 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `fn.sort_desc` | function | stable | OK | P1 | W2 | 1 | 0/0 | Shares the sort branch, so the NaN-as-Equal issue applies. No catalog case, so the name-dropping and NaN ordering are not checked against... |
 | `fn.sqrt` | function | stable | OK | P0 | W2 | 0 | 0/0 | sqrt(-1) is NaN. map_values drops NaN (functions.rs:51-57). Prometheus simpleFloatFunc appends f(el.F) without a NaN check, so it emits a... |
 | `fn.start` | function | experimental | OK | P2 | W5 | 0 | 0/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |
-| `fn.start_timestamp` | function | experimental | OK | P2 | W5 | 1 | 1/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |
+| `fn.start_timestamp` | function | experimental | VERIFY | P2 | W5 | 0 | 1/0 | Runs, but neither the OpenMetrics fixture nor the harness carries start timestamps, so the oracle and Parqtel both return empty. That is ... |
 | `fn.stddev_over_time` | function | stable | OK | P1 | W3 | 1 | 1/0 | Evaluator harness case VF_stddev_over_time: Prometheus keeps a NaN-valued series; parqtel omits it. Evaluator-level only; no HTTP differe... |
 | `fn.stdvar_over_time` | function | stable | OK | P1 | W3 | 1 | 1/0 | Evaluator harness case VF_stdvar_over_time: Prometheus keeps a NaN-valued series; parqtel omits it. Evaluator-level only; no HTTP differe... |
 | `fn.step` | function | experimental | OK | P2 | W5 | 0 | 0/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |

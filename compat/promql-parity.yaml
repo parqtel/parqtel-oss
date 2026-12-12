@@ -4,7 +4,8 @@ schema: compat/promql-parity.yaml, row schema from brief Appendix B.2
 counts:
   status:
     EXT: 6
-    OK: 138
+    OK: 137
+    VERIFY: 1
   priority:
     P0: 28
     P1: 89
@@ -1911,8 +1912,7 @@ rows:
     evidence:
     - differential case exp_info matches the oracle run with experimental functions; the earlier note predates the registry
       entry
-  tests:
-  - exp_info
+  tests: []
   upstream:
     pass: 68
     fail: 0
@@ -2976,14 +2976,13 @@ rows:
     feature_flag: promql-experimental-functions
     signature: start_timestamp(Vector) -> Vector
   parqtel:
-    status: OK
+    status: VERIFY
     status_source: math.json
-    status_reason: null
+    status_reason: math.json says OK, but no committed differential PASS covers this row
     evidence:
     - crates/parqtel-query/src/eval/calls.rs:291-293
     - /tmp/prom/promql/functions.go:2278
-  tests:
-  - exp_start_timestamp
+  tests: []
   upstream:
     pass: 0
     fail: 0
@@ -2992,9 +2991,8 @@ rows:
     - XT5
     disagrees: []
     untested: []
-  delta: Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current
-    build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the
-    row.
+  delta: Runs, but neither the OpenMetrics fixture nor the harness carries start timestamps, so the oracle and Parqtel both
+    return empty. That is not evidence the function works; it stays VERIFY until a case loads start timestamps.
   priority: P2
   priority_source: policy
   workstream: W5

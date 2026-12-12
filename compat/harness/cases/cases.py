@@ -150,13 +150,13 @@ for id_,fn,ser,rg,n in [("LG5","increase",[1,11,21,31],(30,40,10),"RX3 fixture, 
 for j,(rg,n) in enumerate([((0,35,15),"SA1 fixture through legacy range path (plain selector => Avg over [t,t+step) windows)"),((0,40,20),"SA2 fixture through legacy range path"),((0,40,40),"SA3 fixture through legacy range path")]):
     CASES.append(dict(id=f"SAL{j+1}",topic="legacy-plan-path",query="x",series=[S("x",x5)],at=None,rng=rg,note=n,skip=False,kind="value",legacy="avg"))
 # --- experimental functions measured against the oracle with experimental functions enabled
-C("XT1","experimental-fn","ts_of_max_over_time(v[60s])",[S("v",[1,5,2,5,3])],at=40,note="ties: the first maximum wins; returns the sample time in seconds")
-C("XT2","experimental-fn","ts_of_min_over_time(v[60s])",[S("v",[4,1,2,1,3])],at=40)
+C("XT1","experimental-fn","ts_of_max_over_time(v[60s])",[S("v",[1,5,2,6,3])],at=40,note="ties: the first maximum wins; returns the sample time in seconds")
+C("XT2","experimental-fn","ts_of_min_over_time(v[60s])",[S("v",[4,1,2,5,3])],at=40,note="minimum at 10s, distinct from the maximum at 30s, so a max/min mix-up fails")
 C("XT3","experimental-fn","ts_of_first_over_time(v[60s])",[S("v",[4,1,2])],at=20)
 C("XT4","experimental-fn","ts_of_last_over_time(v[60s])",[S("v",[4,1,2])],at=20)
 C("XT5","experimental-fn","start_timestamp(v)",[S("v",[1,2,3])],at=20,note="no start timestamps loaded: nothing to report")
 C("XQ1","experimental-fn","histogram_quantiles(b, \"q\", 0.5, 0.9)",[S("b",[2],le="1"),S("b",[4],le="+Inf")],at=0,note="two quantiles, one series each, labelled q")
-C("XI1","experimental-fn","info(v)",[S("v",[1,2,3],job="a")],at=20,note="no target_info series: info() returns the input unchanged")
+C("XI1","experimental-fn","info(v)",[S("v",[1,2,3],job="a"),S("target_info",[1,1,1],job="a",k="v")],at=20,note="target_info joins k=\"v\" onto v")
 C("FN1","function-gating","holt_winters(g[60s], 0.5, 0.5)",[S("g",[1,2,3,4])],at=30,note="holt_winters was removed upstream")
 C("FN2","function-gating","double_exponential_smoothing(g[60s], 0.5, 0.5)",[S("g",[1,2,3,4])],at=30,note="experimental: parse error unless EnableExperimentalFunctions (parser.Options)")
 # --- VERIFY functions from compat/promql-parity.yaml (one case per function; edges: NaN, +/-Inf, signed zero, date boundaries)

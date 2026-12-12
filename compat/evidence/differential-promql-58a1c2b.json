@@ -1385,16 +1385,6 @@
     },
     {
       "endpoint": "query",
-      "id": "exp_start_timestamp",
-      "oracle": "PASS",
-      "oracle_status": "success",
-      "ordered": false,
-      "parqtel": "PASS",
-      "query": "start_timestamp(node_temperature_celsius)",
-      "verdict": "PASS"
-    },
-    {
-      "endpoint": "query",
       "id": "exp_double_exponential_smoothing",
       "oracle": "PASS",
       "oracle_status": "success",
@@ -1411,16 +1401,6 @@
       "ordered": false,
       "parqtel": "PASS",
       "query": "histogram_quantiles(rate(rpc_duration_seconds_bucket{job=\"api\",instance=\"i-0\"}[5m]), \"q\", 0.5, 0.9)",
-      "verdict": "PASS"
-    },
-    {
-      "endpoint": "query",
-      "id": "exp_info",
-      "oracle": "PASS",
-      "oracle_status": "success",
-      "ordered": false,
-      "parqtel": "PASS",
-      "query": "info(node_temperature_celsius)",
       "verdict": "PASS"
     },
     {
