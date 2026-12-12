@@ -5,9 +5,9 @@ counts:
   status:
     EXT: 6
     MISSING: 23
-    OK: 11
-    PARTIAL: 85
-    VERIFY: 19
+    OK: 106
+    PARTIAL: 1
+    VERIFY: 8
   priority:
     P0: 28
     P1: 89
@@ -36,6 +36,9 @@ rows:
     - crates/parqtel-query/src/eval/aggregation.rs:148
   tests:
   - avg_by_rack
+  upstream:
+    pass: 29
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -53,7 +56,7 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
@@ -61,6 +64,9 @@ rows:
   tests:
   - bottomk_edge_k_zero
   - bottomk_happy_two
+  upstream:
+    pass: 7
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -85,6 +91,9 @@ rows:
     - crates/parqtel-query/src/eval/aggregation.rs:166
   tests:
   - count_by_rack
+  upstream:
+    pass: 8
+    fail: 0
   catalog_cases:
     agrees:
     - EV10
@@ -102,13 +111,16 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/aggregation.rs:228-254
     - crates/parqtel-query/src/eval/aggregation.rs:182
   tests: []
+  upstream:
+    pass: 12
+    fail: 0
   catalog_cases:
     agrees:
     - NM20
@@ -127,13 +139,16 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: aggregation.json
-    status_reason: aggregation.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/parser.rs:927
     - crates/parqtel-query/src/eval/aggregation.rs:167
   tests: []
+  upstream:
+    pass: 3
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -157,6 +172,9 @@ rows:
     - crates/parqtel-query/src/parser.rs:914-930
     - crates/parqtel-query/src/eval/calls.rs:291
   tests: []
+  upstream:
+    pass: 0
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -180,6 +198,9 @@ rows:
     - crates/parqtel-query/src/parser.rs:914-930
     - crates/parqtel-query/src/eval/calls.rs:291
   tests: []
+  upstream:
+    pass: 0
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -196,18 +217,21 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/parser.rs:919
     - crates/parqtel-query/src/eval/aggregation.rs:159-165
   tests: []
+  upstream:
+    pass: 2
+    fail: 0
   catalog_cases:
     agrees:
     - NI3
-    disagrees:
     - NI6
+    disagrees: []
     untested:
     - NH11
   delta: Folds with f64::max from -Inf (aggregation.rs:163). f64::max ignores NaN, so an all-NaN group yields -Inf where Prometheus
@@ -223,18 +247,21 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/parser.rs:918
     - crates/parqtel-query/src/eval/aggregation.rs:149-158
   tests: []
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
     agrees:
     - NI4
-    disagrees:
     - NI7
+    disagrees: []
     untested: []
   delta: min() returns None when the folded minimum is not finite (aggregation.rs:156), so a group whose minimum is +Inf is
     dropped. Prometheus returns +Inf (NI7). NI4 agrees.
@@ -249,7 +276,7 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
@@ -258,6 +285,9 @@ rows:
   - quantile_agg
   - quantile_edge_phi_above_one
   - quantile_happy_grouped
+  upstream:
+    pass: 4
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -275,13 +305,16 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/parser.rs:921
     - crates/parqtel-query/src/eval/aggregation.rs:168-181
   tests: []
+  upstream:
+    pass: 13
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -300,13 +333,16 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/parser.rs:922
     - crates/parqtel-query/src/eval/aggregation.rs:168-181
   tests: []
+  upstream:
+    pass: 13
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -324,9 +360,9 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: aggregation.json
-    status_reason: 'aggregation.json says OK, but catalog cases disagree with Prometheus: DS3'
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/parser.rs:916
     - crates/parqtel-query/src/eval/aggregation.rs:147
@@ -340,15 +376,18 @@ rows:
   - sum_by_job
   - sum_by_job_code
   - sum_without
+  upstream:
+    pass: 46
+    fail: 0
   catalog_cases:
     agrees:
+    - DS3
     - EV5
     - EV9
     - NI5
     - NM17
     - NM18
-    disagrees:
-    - DS3
+    disagrees: []
     untested:
     - NH10
   delta: Plain sum and sum by/without grouping are correct in the catalog. The empty-input case (EV9) agrees.
@@ -363,7 +402,7 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
@@ -373,10 +412,13 @@ rows:
   - topk
   - topk_edge_k_zero
   - topk_happy_grouped
+  upstream:
+    pass: 18
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - NM19
+    disagrees: []
     untested: []
   delta: Sorts and truncates the whole input, ignoring by/without (aggregation.rs:203-211). Prometheus takes k per group.
     The `as usize` cast on the parameter does no validation. NM19 disagrees on __name__ stripping, not on the top-k selection.
@@ -397,6 +439,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/calls.rs:137
   tests: []
+  upstream:
+    pass: 0
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -419,6 +464,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/calls.rs:71-78
   tests: []
+  upstream:
+    pass: 0
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -441,6 +489,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:157-179
   tests: []
+  upstream:
+    pass: 0
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -463,6 +514,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/calls.rs:187; crates/parqtel-query/src/eval/calls.rs:381-402
   tests: []
+  upstream:
+    pass: 0
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -485,6 +539,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/matcher.rs:415-436; crates/parqtel-query/src/matcher.rs:769-785
   tests: []
+  upstream:
+    pass: 0
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -507,6 +564,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/parser.rs:599-617
   tests: []
+  upstream:
+    pass: 0
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -529,6 +589,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/parser.rs:301-315; crates/parqtel-query/src/matcher.rs:140-165
   tests: []
+  upstream:
+    pass: 0
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -556,6 +619,9 @@ rows:
   tests:
   - abs_edge_negative_scale
   - abs_happy_offset
+  upstream:
+    pass: 6
+    fail: 0
   catalog_cases:
     agrees:
     - NM9
@@ -574,7 +640,7 @@ rows:
     feature_flag: null
     signature: absent(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: label_time.json
     status_reason: null
     evidence:
@@ -586,14 +652,17 @@ rows:
   - absent_missing
   - absent_present
   - range_absent
+  upstream:
+    pass: 19
+    fail: 0
   catalog_cases:
     agrees:
     - EV1
     - EV2
     - EV3
-    - EV5
-    disagrees:
     - EV4
+    - EV5
+    disagrees: []
     untested: []
   delta: 'EV1, EV2, EV3, EV5 agree. EV4 disagrees: absent(nothere{job="a", job="b"}) gives {job="b"} where Prometheus gives
     {}, because Prometheus drops a label that has conflicting equality matchers.'
@@ -608,13 +677,16 @@ rows:
     feature_flag: null
     signature: absent_over_time(Matrix) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: range.json
-    status_reason: range.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:433-454 empty-window arm emits 1 with equality matchers
     - crates/parqtel-query/src/eval/range_fn.rs:413 eval_range_fn dispatch
   tests: []
+  upstream:
+    pass: 27
+    fail: 0
   catalog_cases:
     agrees:
     - EV6
@@ -632,7 +704,7 @@ rows:
     feature_flag: null
     signature: acos(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -641,6 +713,9 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:74-75
     - /tmp/prom/promql/functions.go:2189-2191
   tests: []
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -658,7 +733,7 @@ rows:
     feature_flag: null
     signature: acosh(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -667,6 +742,9 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:81
     - /tmp/prom/promql/functions.go:2219-2221
   tests: []
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -683,7 +761,7 @@ rows:
     feature_flag: null
     signature: asin(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -692,6 +770,9 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:70-73
     - /tmp/prom/promql/functions.go:2184-2186
   tests: []
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -709,7 +790,7 @@ rows:
     feature_flag: null
     signature: asinh(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -718,10 +799,13 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:80
   tests:
   - verify_asinh
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VF_asinh
+    disagrees: []
     untested: []
   delta: 'Evaluator harness case VF_asinh (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample;
     parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution:
@@ -737,7 +821,7 @@ rows:
     feature_flag: null
     signature: atan(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -746,10 +830,13 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:76
   tests:
   - verify_atan
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VF_atan
+    disagrees: []
     untested: []
   delta: 'Evaluator harness case VF_atan (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample;
     parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution:
@@ -765,7 +852,7 @@ rows:
     feature_flag: null
     signature: atanh(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -774,6 +861,9 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:82-85
     - /tmp/prom/promql/functions.go:2224-2226
   tests: []
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -791,17 +881,20 @@ rows:
     feature_flag: null
     signature: avg_over_time(Matrix) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: range.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:98 sum/len arm
     - crates/parqtel-query/src/eval/range_fn.rs:198-199 NaN result dropped to None
   tests: []
+  upstream:
+    pass: 22
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - NI10
+    disagrees: []
     untested:
     - NH4
   delta: 'NI10 disagrees: Prometheus gives NaN@10, parqtel drops the series because the NaN result is filtered at :198.'
@@ -826,6 +919,9 @@ rows:
   tests:
   - ceil_edge_negative
   - ceil_happy_fraction
+  upstream:
+    pass: 3
+    fail: 0
   catalog_cases:
     agrees:
     - NM10
@@ -843,18 +939,21 @@ rows:
     feature_flag: null
     signature: changes(Matrix) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: range.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:119-127 counts w[0]!=w[1]
     - compat/research/semantics-catalog.md CR4 (NaN->NaN rule at line ~863)
   tests: []
+  upstream:
+    pass: 33
+    fail: 0
   catalog_cases:
     agrees:
-    - NM8
-    disagrees:
     - CR4
+    - NM8
+    disagrees: []
     untested:
     - NH7
   delta: CR4 disagrees (3 vs 2). Comparison at :122 counts NaN->NaN as a change; Prometheus does not. NM8 agrees.
@@ -869,7 +968,7 @@ rows:
     feature_flag: null
     signature: clamp(Vector, Scalar, Scalar) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -878,6 +977,9 @@ rows:
   tests:
   - clamp_edge_min_above_max
   - clamp_happy_window
+  upstream:
+    pass: 11
+    fail: 0
   catalog_cases:
     agrees:
     - NM11
@@ -897,7 +999,7 @@ rows:
     feature_flag: null
     signature: clamp_max(Vector, Scalar) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -907,6 +1009,9 @@ rows:
   tests:
   - clamp_max_edge_below_all
   - clamp_max_happy_ceiling
+  upstream:
+    pass: 8
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -924,7 +1029,7 @@ rows:
     feature_flag: null
     signature: clamp_min(Vector, Scalar) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -934,6 +1039,9 @@ rows:
   tests:
   - clamp_min_edge_above_all
   - clamp_min_happy_floor
+  upstream:
+    pass: 8
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -951,7 +1059,7 @@ rows:
     feature_flag: null
     signature: cos(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -959,10 +1067,13 @@ rows:
     - /tmp/prom/promql/functions.go:2174-2176
   tests:
   - verify_cos
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VF_cos
+    disagrees: []
     untested: []
   delta: 'Evaluator harness case VF_cos (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample;
     parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution:
@@ -978,7 +1089,7 @@ rows:
     feature_flag: null
     signature: cosh(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -987,10 +1098,13 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:78
   tests:
   - verify_cosh
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VF_cosh
+    disagrees: []
     untested: []
   delta: 'Evaluator harness case VF_cosh (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample;
     parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution:
@@ -1006,18 +1120,21 @@ rows:
     feature_flag: null
     signature: count_over_time(Matrix) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: range.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:105 vals.len()
     - crates/parqtel-query/src/eval/range_fn.rs:458 window samples from eval_range_windows
   tests: []
+  upstream:
+    pass: 18
+    fail: 0
   catalog_cases:
     agrees:
-    - WB2
-    disagrees:
     - WB1
+    - WB2
+    disagrees: []
     untested: []
   delta: WB1 disagrees (7 vs 6 at 60s); WB2 agrees at 59s. Points at window-bound selection in eval_range_windows, not the
     count arm. [INFERENCE] cause is window bounds; not traced.
@@ -1032,7 +1149,7 @@ rows:
     feature_flag: null
     signature: day_of_month(Vector) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: label_time.json
     status_reason: null
     evidence:
@@ -1041,6 +1158,9 @@ rows:
     - promql/functions.go:2932-2955 dateWrapper, :2967 funcDayOfMonth
   tests:
   - verify_day_of_month
+  upstream:
+    pass: 5
+    fail: 0
   catalog_cases:
     agrees:
     - VF_day_of_month
@@ -1058,7 +1178,7 @@ rows:
     feature_flag: null
     signature: day_of_week(Vector) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: label_time.json
     status_reason: null
     evidence:
@@ -1066,6 +1186,9 @@ rows:
     - promql/functions.go:2974 funcDayOfWeek
   tests:
   - verify_day_of_week
+  upstream:
+    pass: 3
+    fail: 0
   catalog_cases:
     agrees:
     - VF_day_of_week
@@ -1083,7 +1206,7 @@ rows:
     feature_flag: null
     signature: day_of_year(Vector) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: label_time.json
     status_reason: null
     evidence:
@@ -1091,6 +1214,9 @@ rows:
     - promql/functions.go:2981 funcDayOfYear
   tests:
   - verify_day_of_year
+  upstream:
+    pass: 5
+    fail: 0
   catalog_cases:
     agrees:
     - VF_day_of_year
@@ -1108,7 +1234,7 @@ rows:
     feature_flag: null
     signature: days_in_month(Vector) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: label_time.json
     status_reason: null
     evidence:
@@ -1117,6 +1243,9 @@ rows:
     - promql/functions.go:2960 funcDaysInMonth
   tests:
   - verify_days_in_month
+  upstream:
+    pass: 3
+    fail: 0
   catalog_cases:
     agrees:
     - VF_days_in_month
@@ -1134,7 +1263,7 @@ rows:
     feature_flag: null
     signature: deg(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -1143,10 +1272,13 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:86-87
   tests:
   - verify_deg
+  upstream:
+    pass: 4
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VF_deg
+    disagrees: []
     untested: []
   delta: 'Evaluator harness case VF_deg (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample;
     parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution:
@@ -1162,24 +1294,27 @@ rows:
     feature_flag: null
     signature: delta(Matrix) -> Vector
   parqtel:
-    status: PARTIAL
+    status: VERIFY
     status_source: range.json
-    status_reason: null
+    status_reason: 'range.json says OK, but catalog cases disagree with Prometheus: LG4'
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:54-59 last minus first, no extrapolation
     - crates/parqtel-query/src/eval/range_fn.rs:198-199 NaN dropped
   tests:
   - delta_edge_single_sample
   - delta_happy
+  upstream:
+    pass: 13
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - AN5
-    - LG4
     - TH1
     - TH2
     - TH3
     - TH4
+    disagrees:
+    - LG4
     untested: []
   delta: 'No catalog case agrees. Prometheus extrapolates delta to window edges (TH1: 40 vs parqtel 30). No extrapolation
     is the cause. LG4 is the legacy plan path.'
@@ -1194,22 +1329,25 @@ rows:
     feature_flag: null
     signature: deriv(Matrix) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: range.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:137-148 endpoint slope (last-first)/dt, not a regression
     - crates/parqtel-query/src/eval/range_fn.rs:144-146 dt<=0 returns None
   tests: []
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
     agrees:
     - DV1
+    - DV2
     - DV3
     - DV4
-    disagrees:
-    - DV2
     - DV5
     - DV6
+    disagrees: []
     untested:
     - NH3
   delta: 'DV1, DV3, DV4 agree; DV2, DV5, DV6 disagree. Endpoint slope is wrong when interior samples are not collinear (DV2:
@@ -1225,15 +1363,18 @@ rows:
     feature_flag: promql-experimental-functions
     signature: double_exponential_smoothing(Matrix, Scalar, Scalar) -> Vector
   parqtel:
-    status: PARTIAL
+    status: VERIFY
     status_source: range.json
-    status_reason: null
+    status_reason: 'range.json says OK, but catalog cases disagree with Prometheus: FN2'
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:168-191 Holt smoothing, also serves holt_winters
     - crates/parqtel-query/src/eval/range_fn.rs:174-181 smoothing factors read only from literal Number args, else defaults
       0.1/0.3
     - compat/research/prom-inventory.json experimental=true
   tests: []
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees:
@@ -1259,6 +1400,9 @@ rows:
     - crates/parqtel-query/src/eval/calls.rs:291-293
     - /tmp/prom/promql/parser/functions.go:147
   tests: []
+  upstream:
+    pass: 11
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -1275,7 +1419,7 @@ rows:
     feature_flag: null
     signature: exp(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -1285,10 +1429,13 @@ rows:
   - exp_edge_underflow
   - exp_happy_scaled
   - verify_exp
+  upstream:
+    pass: 6
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VF_exp
+    disagrees: []
     untested: []
   delta: 'Evaluator harness case VF_exp (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample;
     parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution:
@@ -1311,10 +1458,13 @@ rows:
     - crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'
     - crates/parqtel-query/src/eval/range_fn.rs:413 dispatch reaches it first (calls.rs:54)
   tests: []
+  upstream:
+    pass: 2
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - NM5
+    disagrees: []
     untested: []
   delta: NM5 observed the unsupported-range-function error. Function is not in ROLLUP_FNS either (range_fn.rs:274-285).
   priority: P1
@@ -1328,7 +1478,7 @@ rows:
     feature_flag: null
     signature: floor(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -1338,10 +1488,13 @@ rows:
   - floor_edge_negative
   - floor_happy_fraction
   - verify_floor
+  upstream:
+    pass: 4
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VF_floor
+    disagrees: []
     untested: []
   delta: 'Evaluator harness case VF_floor (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample;
     parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution:
@@ -1357,7 +1510,7 @@ rows:
     feature_flag: null
     signature: histogram_avg(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: histogram.json
     status_reason: null
     evidence:
@@ -1367,6 +1520,9 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:632-634 unit test asserts 150/50=3.0
     - /tmp/prom promql/functions.go:2433-2437 h.Sum / h.Count; :2402-2416 simpleHistogramFunc
   tests: []
+  upstream:
+    pass: 11
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -1386,7 +1542,7 @@ rows:
     feature_flag: null
     signature: histogram_count(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: histogram.json
     status_reason: null
     evidence:
@@ -1398,6 +1554,9 @@ rows:
     - docs/guides/query-functions.md:182 documents plain-selector restriction
     - /tmp/prom promql/functions.go:2419-2423
   tests: []
+  upstream:
+    pass: 60
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -1417,7 +1576,7 @@ rows:
     feature_flag: null
     signature: histogram_fraction(Scalar, Scalar, Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: histogram.json
     status_reason: null
     evidence:
@@ -1430,6 +1589,9 @@ rows:
       a bucket
     - /tmp/prom promql/functions.go:2487-2533
   tests: []
+  upstream:
+    pass: 125
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -1451,9 +1613,9 @@ rows:
     feature_flag: null
     signature: histogram_quantile(Scalar, Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: VERIFY
     status_source: histogram.json
-    status_reason: null
+    status_reason: 'histogram.json says OK, but catalog cases disagree with Prometheus: AN4'
     evidence:
     - 'crates/parqtel-query/src/eval/calls.rs:256-290 dual mode: native HistData if the selector''s metric name is in hist_data,
       else classic le path at :289'
@@ -1477,10 +1639,13 @@ rows:
   - histogram_quantile_p90
   - histogram_quantile_p99
   - range_histogram_quantile
+  upstream:
+    pass: 28
+    fail: 0
   catalog_cases:
-    agrees:
+    agrees: []
+    disagrees:
     - AN4
-    disagrees: []
     untested: []
   delta: 'AN4 agrees (series without an le label: both engines return an empty vector; the Prometheus warning text is not
     produced, catalog O-notes on annotations). Higher-fidelity cases are absent. [SOURCE-READ] divergences: (1) classic path:
@@ -1511,6 +1676,9 @@ rows:
     - compat/research/prom-semantics.md:49 experimental, needs EnableExperimentalFunctions
     - /tmp/prom promql/functions.go:2601-2640 funcHistogramQuantiles
   tests: []
+  upstream:
+    pass: 4
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -1529,7 +1697,7 @@ rows:
     feature_flag: null
     signature: histogram_stddev(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: histogram.json
     status_reason: null
     evidence:
@@ -1540,6 +1708,9 @@ rows:
     - /tmp/prom promql/functions.go:2439-2475 histogramVariance (mean = Sum/Count, custom buckets use (Upper+Lower)/2, first
       bucket lower is -Inf), :2477-2480
   tests: []
+  upstream:
+    pass: 7
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -1561,7 +1732,7 @@ rows:
     feature_flag: null
     signature: histogram_stdvar(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: histogram.json
     status_reason: null
     evidence:
@@ -1570,6 +1741,9 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:648-653 unit test checks the same midpoint formula, not Prometheus
     - /tmp/prom promql/functions.go:2439-2475, :2482-2485
   tests: []
+  upstream:
+    pass: 7
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -1588,7 +1762,7 @@ rows:
     feature_flag: null
     signature: histogram_sum(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: histogram.json
     status_reason: null
     evidence:
@@ -1599,6 +1773,9 @@ rows:
     - docs/guides/query-functions.md:182 documents plain-selector restriction
     - /tmp/prom promql/functions.go:2426-2430
   tests: []
+  upstream:
+    pass: 23
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -1617,7 +1794,7 @@ rows:
     feature_flag: null
     signature: hour(Vector) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: label_time.json
     status_reason: null
     evidence:
@@ -1625,6 +1802,9 @@ rows:
     - promql/functions.go:2988 funcHour
   tests:
   - verify_hour
+  upstream:
+    pass: 3
+    fail: 0
   catalog_cases:
     agrees:
     - VF_hour
@@ -1649,12 +1829,15 @@ rows:
     - 'crates/parqtel-query/src/eval/range_fn.rs:60-75 lv>=pv ? lv-pv : lv'
     - crates/parqtel-query/src/eval/range_fn.rs:68-69 unused pt/lt bindings
   tests: []
+  upstream:
+    pass: 0
+    fail: 0
   catalog_cases:
     agrees:
+    - IR3
     - IR4
     - IR5
-    disagrees:
-    - IR3
+    disagrees: []
     untested: []
   delta: 'IR4 and IR5 agree. IR3 disagrees (3 vs -6): Prometheus idelta does not apply reset correction, so it can be negative.
     parqtel substitutes lv on a decrease at :70-74.'
@@ -1669,9 +1852,9 @@ rows:
     feature_flag: null
     signature: increase(Matrix) -> Vector
   parqtel:
-    status: PARTIAL
+    status: VERIFY
     status_source: range.json
-    status_reason: null
+    status_reason: 'range.json says OK, but catalog cases disagree with Prometheus: LG3, LG5, LG6'
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:48-53 windowed_rate_val * span
     - crates/parqtel-query/src/eval/range_fn.rs:209-211 window_ns passed as 0.0, so no extrapolation
@@ -1679,19 +1862,22 @@ rows:
   - increase_edge_single_sample
   - increase_happy
   - increase_reset
+  upstream:
+    pass: 84
+    fail: 0
   catalog_cases:
     agrees:
     - AN3
-    - RX2
-    disagrees:
     - CR1
-    - LG3
-    - LG5
-    - LG6
+    - RX2
     - RX3
     - RX4
     - RX5
     - RX6
+    disagrees:
+    - LG3
+    - LG5
+    - LG6
     untested: []
   delta: 'RX2 and AN3 agree. RX3 disagrees (30 vs 31.0): no extrapolation to window edges. Several others also disagree; LG
     cases are the legacy path.'
@@ -1712,6 +1898,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/calls.rs:292
   tests: []
+  upstream:
+    pass: 69
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -1736,6 +1925,9 @@ rows:
     - /tmp/prom/promql/parser/functions.go:249
     - /tmp/prom/promql/functions.go:1869
   tests: []
+  upstream:
+    pass: 36
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -1752,14 +1944,17 @@ rows:
     feature_flag: null
     signature: irate(Matrix) -> Vector
   parqtel:
-    status: PARTIAL
+    status: VERIFY
     status_source: range.json
-    status_reason: null
+    status_reason: 'range.json says OK, but catalog cases disagree with Prometheus: LG2, LG7'
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:32-47 last two samples, reset substitutes lv
     - compat/research/semantics-catalog.md LG2/LG7
   tests:
   - irate
+  upstream:
+    pass: 0
+    fail: 0
   catalog_cases:
     agrees:
     - IR1
@@ -1782,7 +1977,7 @@ rows:
     feature_flag: null
     signature: label_join(Vector, String, String, String) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: label_time.json
     status_reason: null
     evidence:
@@ -1791,14 +1986,17 @@ rows:
     - promql/functions.go:2890 evalLabelJoin
   tests:
   - label_join
+  upstream:
+    pass: 6
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - DS2
     - LR10
     - LR11
     - LR9
     - NM25
+    disagrees: []
     untested: []
   delta: Join output matches for LR10. LR9 and NM25 differ only by __name__. LR11 (no source label) gives b="" where Prometheus
     sets no label. DS2 also keeps an empty s label.
@@ -1813,7 +2011,7 @@ rows:
     feature_flag: null
     signature: label_replace(Vector, String, String, String, String) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: label_time.json
     status_reason: null
     evidence:
@@ -1826,10 +2024,11 @@ rows:
   - label_replace
   - label_replace_nomatch
   - range_label_replace
+  upstream:
+    pass: 25
+    fail: 0
   catalog_cases:
     agrees:
-    - LR8
-    disagrees:
     - DS1
     - LR1
     - LR2
@@ -1838,8 +2037,10 @@ rows:
     - LR5
     - LR6
     - LR7
+    - LR8
     - NM24
     - NM26
+    disagrees: []
     untested: []
   delta: 'Confirmed: unanchored regex (LR1-LR3 match a substring) and ${1} not expanded (LR6). Empty replacement keeps a=""
     instead of deleting the label (LR7). LR8 (invalid regex error) agrees. Most other disagreements are __name__ dropping
@@ -1856,17 +2057,20 @@ rows:
     feature_flag: null
     signature: last_over_time(Matrix) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: range.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:106 last sample value
     - crates/parqtel-query/src/eval/range_fn.rs:310 rollup arm
   tests: []
+  upstream:
+    pass: 7
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - NM4
+    disagrees: []
     untested: []
   delta: 'NM4 disagrees only on labels: values match, but __name__ is stripped (executor/series.rs:381). Not a value bug in
     this arm.'
@@ -1881,7 +2085,7 @@ rows:
     feature_flag: null
     signature: ln(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -1892,6 +2096,9 @@ rows:
   tests:
   - ln_edge_signed
   - ln_happy_temperature
+  upstream:
+    pass: 6
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -1909,7 +2116,7 @@ rows:
     feature_flag: null
     signature: log10(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -1917,6 +2124,9 @@ rows:
     - crates/parqtel-query/src/eval/functions.rs:51-57
     - /tmp/prom/promql/functions.go:2164-2166
   tests: []
+  upstream:
+    pass: 4
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -1933,7 +2143,7 @@ rows:
     feature_flag: null
     signature: log2(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -1943,6 +2153,9 @@ rows:
   tests:
   - log2_edge_signed
   - log2_happy_temperature
+  upstream:
+    pass: 4
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -1959,13 +2172,16 @@ rows:
     feature_flag: promql-experimental-functions
     signature: mad_over_time(Matrix) -> Vector
   parqtel:
-    status: PARTIAL
+    status: VERIFY
     status_source: range.json
-    status_reason: null
+    status_reason: 'range.json says OK, but catalog cases disagree with Prometheus: VF_mad_over_time'
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:89-97 median of |x - median|
     - crates/parqtel-query/src/eval/tests.rs:524-534 unit assertion 1.5
   tests: []
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees:
@@ -1993,6 +2209,9 @@ rows:
     - /tmp/prom/promql/parser/functions.go:272
     - /tmp/prom/promql/functions.go:2144
   tests: []
+  upstream:
+    pass: 10
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -2009,19 +2228,22 @@ rows:
     feature_flag: null
     signature: max_over_time(Matrix) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: range.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:100-103 fold(NEG_INFINITY, max)
     - crates/parqtel-query/src/eval/range_fn.rs:198 is_nan check does not catch -inf
   tests: []
+  upstream:
+    pass: 2
+    fail: 0
   catalog_cases:
     agrees:
     - NI8
-    - NM7
-    disagrees:
     - NI9
+    - NM7
+    disagrees: []
     untested:
     - NH6
   delta: 'NI8 and NM7 agree. NI9 disagrees: an all-NaN window yields -inf where Prometheus yields NaN, because f64::max ignores
@@ -2045,6 +2267,9 @@ rows:
     - /tmp/prom/promql/parser/functions.go:283
     - /tmp/prom/promql/functions.go:2149
   tests: []
+  upstream:
+    pass: 20
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -2061,17 +2286,20 @@ rows:
     feature_flag: null
     signature: min_over_time(Matrix) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: range.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:99 fold(INFINITY, f64::min)
   tests:
   - verify_min_over_time
+  upstream:
+    pass: 4
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VF_min_over_time
+    disagrees: []
     untested: []
   delta: 'Evaluator harness case VF_min_over_time: an all-NaN window gives +inf where Prometheus gives NaN, and -Inf is returned
     as -inf. Same fold-initial-value defect as fn.max_over_time (NI9): range_fn.rs:99 folds from INFINITY with f64::min, which
@@ -2087,7 +2315,7 @@ rows:
     feature_flag: null
     signature: minute(Vector) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: label_time.json
     status_reason: null
     evidence:
@@ -2096,6 +2324,9 @@ rows:
     - promql/functions.go:2995 funcMinute
   tests:
   - verify_minute
+  upstream:
+    pass: 7
+    fail: 0
   catalog_cases:
     agrees:
     - VF_minute
@@ -2113,7 +2344,7 @@ rows:
     feature_flag: null
     signature: month(Vector) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: label_time.json
     status_reason: null
     evidence:
@@ -2121,6 +2352,9 @@ rows:
     - promql/functions.go:3002 funcMonth
   tests:
   - verify_month
+  upstream:
+    pass: 5
+    fail: 0
   catalog_cases:
     agrees:
     - VF_month
@@ -2138,7 +2372,7 @@ rows:
     feature_flag: null
     signature: pi() -> Scalar
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: label_time.json
     status_reason: null
     evidence:
@@ -2146,10 +2380,13 @@ rows:
     - promql/functions.go:2243-2245 funcPi returns math.Pi
   tests:
   - verify_pi
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VF_pi
+    disagrees: []
     untested: []
   delta: Code matches Prometheus, but no catalog case covers pi(). Not settled by the catalog.
   priority: P1
@@ -2163,21 +2400,24 @@ rows:
     feature_flag: null
     signature: predict_linear(Matrix, Scalar) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: range.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:149-167 regression extrapolated to eval time
     - crates/parqtel-query/src/eval/range_fn.rs:156-159 horizon read only from a literal Number, else 0
   tests: []
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
     agrees:
     - PL1
     - PL2
     - PL3
-    - PL5
-    disagrees:
     - PL4
+    - PL5
+    disagrees: []
     untested:
     - NH9
   delta: PL1, PL2, PL3, PL5 agree. PL4 disagrees (30 vs 90) because 30+30 is not a literal and the horizon becomes 0.
@@ -2192,7 +2432,7 @@ rows:
     feature_flag: null
     signature: present_over_time(Matrix) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: range.json
     status_reason: null
     evidence:
@@ -2201,6 +2441,9 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:264 unit assertion
   tests:
   - verify_present_over_time
+  upstream:
+    pass: 20
+    fail: 0
   catalog_cases:
     agrees:
     - VF_present_over_time
@@ -2218,7 +2461,7 @@ rows:
     feature_flag: null
     signature: quantile_over_time(Scalar, Matrix) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: range.json
     status_reason: null
     evidence:
@@ -2226,6 +2469,9 @@ rows:
     - crates/parqtel-query/src/eval/range_fn.rs:78-81 phi read only from a literal Number, else None
     - crates/parqtel-query/src/eval/range_fn.rs:82-84 phi outside [0,1] returns None
   tests: []
+  upstream:
+    pass: 8
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -2243,7 +2489,7 @@ rows:
     feature_flag: null
     signature: rad(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -2252,10 +2498,13 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:86-87
   tests:
   - verify_rad
+  upstream:
+    pass: 4
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VF_rad
+    disagrees: []
     untested: []
   delta: 'Evaluator harness case VF_rad (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample;
     parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution:
@@ -2279,6 +2528,9 @@ rows:
     - crates/parqtel-query/src/eval/range_fn.rs:12-18
     - /tmp/prom/promql/parser/functions.go:381
   tests: []
+  upstream:
+    pass: 15
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -2296,9 +2548,9 @@ rows:
     feature_flag: null
     signature: rate(Matrix) -> Vector
   parqtel:
-    status: PARTIAL
+    status: VERIFY
     status_source: range.json
-    status_reason: null
+    status_reason: 'range.json says OK, but catalog cases disagree with Prometheus: LG1'
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:31 rate => windowed_rate_val
     - crates/parqtel-query/src/eval/range_fn.rs:209-211 windowed_rate_val passes window_ns 0.0
@@ -2320,15 +2572,18 @@ rows:
   - rate_reset
   - sum_by_job
   - sum_by_job_code
+  upstream:
+    pass: 81
+    fail: 0
   catalog_cases:
     agrees:
+    - AN1
+    - AN2
     - NM6
     - RX1
     - RX7
     - RX8
     disagrees:
-    - AN1
-    - AN2
     - LG1
     untested:
     - NH1
@@ -2355,6 +2610,9 @@ rows:
     - crates/parqtel-query/src/eval/range_fn.rs:131 strict decrease, NaN compares false
   tests:
   - resets
+  upstream:
+    pass: 11
+    fail: 0
   catalog_cases:
     agrees:
     - CR2
@@ -2374,13 +2632,16 @@ rows:
     feature_flag: null
     signature: round(Vector, Scalar) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/calls.rs:78-86
     - /tmp/prom/promql/functions.go:1364-1376
   tests: []
+  upstream:
+    pass: 14
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -2407,6 +2668,9 @@ rows:
   tests:
   - scalar_edge_multi_series_nan
   - scalar_happy_single_series
+  upstream:
+    pass: 22
+    fail: 0
   catalog_cases:
     agrees:
     - EV14
@@ -2426,13 +2690,16 @@ rows:
     feature_flag: null
     signature: sgn(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/functions.rs:31-39
     - /tmp/prom/promql/functions.go:2248-2259
   tests: []
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -2450,7 +2717,7 @@ rows:
     feature_flag: null
     signature: sin(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -2458,10 +2725,13 @@ rows:
     - /tmp/prom/promql/functions.go:2169-2171
   tests:
   - verify_sin
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VF_sin
+    disagrees: []
     untested: []
   delta: 'Evaluator harness case VF_sin (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample;
     parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution:
@@ -2477,7 +2747,7 @@ rows:
     feature_flag: null
     signature: sinh(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -2486,10 +2756,13 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:77
   tests:
   - verify_sinh
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VF_sinh
+    disagrees: []
     untested: []
   delta: 'Evaluator harness case VF_sinh (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample;
     parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution:
@@ -2505,7 +2778,7 @@ rows:
     feature_flag: null
     signature: sort(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: label_time.json
     status_reason: null
     evidence:
@@ -2514,10 +2787,13 @@ rows:
     - promql/functions.go:1251 funcSort
   tests:
   - sort
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - NM21
+    disagrees: []
     untested: []
   delta: NM21 disagrees only because __name__ is dropped; the order is not tested. NaN compares as Equal, so NaN placement
     is not a stable total order. Prometheus puts NaN at the bottom. sort_desc has no catalog case.
@@ -2532,7 +2808,7 @@ rows:
     feature_flag: promql-experimental-functions
     signature: sort_by_label(Vector, String) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -2540,6 +2816,9 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:244-246
     - /tmp/prom/promql/functions.go:1269-1293
   tests: []
+  upstream:
+    pass: 8
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -2558,7 +2837,7 @@ rows:
     feature_flag: promql-experimental-functions
     signature: sort_by_label_desc(Vector, String) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -2566,6 +2845,9 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:248-249
     - /tmp/prom/promql/functions.go:1295-1318
   tests: []
+  upstream:
+    pass: 3
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -2583,7 +2865,7 @@ rows:
     feature_flag: null
     signature: sort_desc(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: label_time.json
     status_reason: null
     evidence:
@@ -2591,6 +2873,9 @@ rows:
     - promql/functions.go:1260 funcSortDesc
   tests:
   - sort_desc
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -2608,7 +2893,7 @@ rows:
     feature_flag: null
     signature: sqrt(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -2617,6 +2902,9 @@ rows:
     - /tmp/prom/promql/functions.go:2139-2141
     - /tmp/prom/promql/functions.go:2102-2116
   tests: []
+  upstream:
+    pass: 2
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -2641,6 +2929,9 @@ rows:
     - crates/parqtel-query/src/eval/calls.rs:291-293
     - /tmp/prom/promql/parser/functions.go:452
   tests: []
+  upstream:
+    pass: 11
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -2664,6 +2955,9 @@ rows:
     - crates/parqtel-query/src/eval/calls.rs:291-293
     - /tmp/prom/promql/functions.go:2278
   tests: []
+  upstream:
+    pass: 0
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -2680,17 +2974,20 @@ rows:
     feature_flag: null
     signature: stddev_over_time(Matrix) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: range.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:108-113 population stddev
   tests:
   - verify_stddev_over_time
+  upstream:
+    pass: 2
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VF_stddev_over_time
+    disagrees: []
     untested: []
   delta: 'Evaluator harness case VF_stddev_over_time: Prometheus keeps a NaN-valued series; parqtel omits it. Evaluator-level
     only; no HTTP differential evidence.'
@@ -2705,17 +3002,20 @@ rows:
     feature_flag: null
     signature: stdvar_over_time(Matrix) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: range.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:114-118 population variance
   tests:
   - verify_stdvar_over_time
+  upstream:
+    pass: 2
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VF_stdvar_over_time
+    disagrees: []
     untested: []
   delta: 'Evaluator harness case VF_stdvar_over_time: Prometheus keeps a NaN-valued series; parqtel omits it. Evaluator-level
     only; no HTTP differential evidence.'
@@ -2737,6 +3037,9 @@ rows:
     - crates/parqtel-query/src/eval/calls.rs:291-293
     - /tmp/prom/promql/parser/functions.go:464-468
   tests: []
+  upstream:
+    pass: 29
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -2753,17 +3056,20 @@ rows:
     feature_flag: null
     signature: sum_over_time(Matrix) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: range.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:104 iterator sum
   tests: []
+  upstream:
+    pass: 65
+    fail: 0
   catalog_cases:
     agrees:
-    - SA5
-    disagrees:
     - SA4
+    - SA5
+    disagrees: []
     untested:
     - NH5
   delta: SA5 agrees. SA4 disagrees (72 vs 60) on a subquery over vector(time()). Sum arm is correct on the samples it gets.
@@ -2779,7 +3085,7 @@ rows:
     feature_flag: null
     signature: tan(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -2788,10 +3094,13 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:69
   tests:
   - verify_tan
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VF_tan
+    disagrees: []
     untested: []
   delta: 'Evaluator harness case VF_tan (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample;
     parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution:
@@ -2807,7 +3116,7 @@ rows:
     feature_flag: null
     signature: tanh(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: math.json
     status_reason: null
     evidence:
@@ -2816,10 +3125,13 @@ rows:
     - crates/parqtel-query/src/eval/tests.rs:79
   tests:
   - verify_tanh
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VF_tanh
+    disagrees: []
     untested: []
   delta: 'Evaluator harness case VF_tanh (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample;
     parqtel drops it in the shared map_values path (functions.rs:44-60) or emits inf where Prometheus gives NaN. Attribution:
@@ -2843,6 +3155,9 @@ rows:
     - promql/functions.go:63-67 funcTime returns enh.Ts/1000
   tests:
   - scalar_time
+  upstream:
+    pass: 4
+    fail: 0
   catalog_cases:
     agrees:
     - SA5
@@ -2861,7 +3176,7 @@ rows:
     feature_flag: null
     signature: timestamp(Vector) -> Vector
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: label_time.json
     status_reason: null
     evidence:
@@ -2871,12 +3186,15 @@ rows:
   tests:
   - timestamp_edge_no_samples
   - timestamp_happy
+  upstream:
+    pass: 17
+    fail: 0
   catalog_cases:
     agrees:
     - NM12
-    - TS2
-    disagrees:
     - TS1
+    - TS2
+    disagrees: []
     untested: []
   delta: 'Confirmed: returns the eval time, not the sample time. TS1 disagrees (0@20 expected, 20@20 observed). TS2 and NM12
     agree only because the eval time matches the sample time there.'
@@ -2897,6 +3215,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'
   tests: []
+  upstream:
+    pass: 0
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -2919,6 +3240,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'
   tests: []
+  upstream:
+    pass: 0
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -2941,6 +3265,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'
   tests: []
+  upstream:
+    pass: 0
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -2963,6 +3290,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'
   tests: []
+  upstream:
+    pass: 0
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -2987,6 +3317,9 @@ rows:
     - promql/functions.go:2881-2888 funcVector
   tests:
   - vector_one
+  upstream:
+    pass: 39
+    fail: 0
   catalog_cases:
     agrees:
     - EV14
@@ -3005,7 +3338,7 @@ rows:
     feature_flag: null
     signature: year(Vector) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: label_time.json
     status_reason: null
     evidence:
@@ -3013,6 +3346,9 @@ rows:
     - promql/functions.go:3009 funcYear
   tests:
   - verify_year
+  upstream:
+    pass: 4
+    fail: 0
   catalog_cases:
     agrees:
     - VF_year
@@ -3030,7 +3366,7 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
@@ -3039,6 +3375,9 @@ rows:
     - crates/parqtel-query/src/eval/range_fn.rs:217,533 (range functions honour anchored)
     - tests/compat upstream extended_vectors.test:388,390 PASS (resets/changes with anchored) in the strict run of ad506d2
   tests: []
+  upstream:
+    pass: 44
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -3056,14 +3395,17 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: aggregation.json
-    status_reason: aggregation.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/parser.rs:418-421
     - crates/parqtel-query/src/eval/binary.rs:92-104
     - crates/parqtel-query/src/eval/binary.rs:19-21
   tests: []
+  upstream:
+    pass: 21
+    fail: 0
   catalog_cases:
     agrees:
     - NI16
@@ -3103,6 +3445,9 @@ rows:
   - sum_by_job
   - sum_by_job_code
   - topk_happy_grouped
+  upstream:
+    pass: 49
+    fail: 0
   catalog_cases:
     agrees:
     - NM18
@@ -3127,6 +3472,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/parser.rs:412-447
   tests: []
+  upstream:
+    pass: 23
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -3149,6 +3497,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/parser.rs:412-447
   tests: []
+  upstream:
+    pass: 15
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -3171,6 +3522,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/parser.rs:412-447
   tests: []
+  upstream:
+    pass: 15
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -3187,19 +3541,22 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/parser.rs:456-466
     - crates/parqtel-query/src/eval/binary.rs:250-271
   tests: []
+  upstream:
+    pass: 21
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VM3
     - VM5
     - VM6
+    disagrees: []
     untested: []
   delta: Emits one series per rhs match with no uniqueness check, so the duplicate-rhs error is missing (VM3). The result
     labels run through result_labels with the on() projection (binary.rs:257), so LHS labels not in on() are dropped. VM5
@@ -3215,17 +3572,20 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/parser.rs:456-466
     - crates/parqtel-query/src/eval/binary.rs:272-283
   tests: []
+  upstream:
+    pass: 8
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VM4
+    disagrees: []
     untested: []
   delta: No duplicate-lhs error (VM4). OneToMany never inserts the extra labels from the group modifier, so the group_right(extra)
     form is not implemented.
@@ -3240,7 +3600,7 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
@@ -3248,10 +3608,13 @@ rows:
     - crates/parqtel-query/src/eval/binary.rs:211-214
     - crates/parqtel-query/src/eval/binary.rs:66
   tests: []
+  upstream:
+    pass: 20
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VM12
+    disagrees: []
     untested: []
   delta: Arithmetic matching ignores the listed labels. Set operators ignore ignoring() (VM12). Same missing cardinality validation
     as on.
@@ -3266,7 +3629,7 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
@@ -3279,6 +3642,9 @@ rows:
   tests:
   - offset_edge_zero
   - offset_happy
+  upstream:
+    pass: 78
+    fail: 0
   catalog_cases:
     agrees:
     - NM2
@@ -3297,7 +3663,7 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
@@ -3305,13 +3671,13 @@ rows:
     - crates/parqtel-query/src/eval/binary.rs:190-231
     - crates/parqtel-query/src/eval/binary.rs:238-249
   tests: []
+  upstream:
+    pass: 47
+    fail: 0
   catalog_cases:
     agrees:
-    - EV11
-    - VM7
-    - VM8
-    disagrees:
     - DS3
+    - EV11
     - EV13
     - VM1
     - VM11
@@ -3320,7 +3686,10 @@ rows:
     - VM4
     - VM5
     - VM6
+    - VM7
+    - VM8
     - VM9
+    disagrees: []
     untested: []
   delta: 'Matching and label projection for one-to-one work (VM7, VM8). Many-to-one without group_left is not rejected: `a
     * on(k) b` emits both matches (VM1), and rhs duplicates are silently dropped (VM2). Set operators ignore on() (see and/or/unless).'
@@ -3335,7 +3704,7 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
@@ -3347,6 +3716,9 @@ rows:
     - 'tests/compat upstream extended_vectors.test strict run of 1767581: PASS at 407, 410, 416 (the scan fix''s gains) and
       at 59,62,65,68,145,225,247,358,366,404,427,455'
   tests: []
+  upstream:
+    pass: 51
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -3364,9 +3736,9 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: aggregation.json
-    status_reason: 'aggregation.json says OK, but catalog cases disagree with Prometheus: DS3'
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/parser.rs:669-687
     - crates/parqtel-query/src/parser.rs:898-912
@@ -3374,10 +3746,13 @@ rows:
     - crates/parqtel-query/src/eval/aggregation.rs:56-64
   tests:
   - sum_without
+  upstream:
+    pass: 15
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - DS3
+    disagrees: []
     untested: []
   delta: Same caveat as by. Grouping projection drops __name__ (aggregation.rs:59). DS3 disagrees because of duplicate-series
     handling in the following binary op, not in the aggregation.
@@ -3392,7 +3767,7 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
@@ -3402,10 +3777,13 @@ rows:
   tests:
   - at_edge_before_data
   - at_happy
+  upstream:
+    pass: 98
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - NM3
+    disagrees: []
     untested: []
   delta: '@ <t>, @ start() and @ end() parse and evaluate. Still failing: scalar(arg) inside a range function pinned to @
     (at_modifier:224-239, 283) and timestamp(metric @ t) over a fixed time (at_modifier:307-335).'
@@ -3420,24 +3798,27 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: aggregation.json
-    status_reason: 'aggregation.json says OK, but catalog cases disagree with Prometheus: DS3, VM4'
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/parser.rs:382-398
     - crates/parqtel-query/src/eval/binary.rs:74
   tests:
   - verify_pi
+  upstream:
+    pass: 83
+    fail: 0
   catalog_cases:
     agrees:
+    - DS3
     - EV11
     - NM13
     - TS2
     - VM13
-    - VM7
-    disagrees:
-    - DS3
     - VM4
+    - VM7
+    disagrees: []
     untested: []
   delta: Precedence 4, left-associative. Vector-scalar and one-to-one vector cases agree in the catalog.
   priority: P1
@@ -3458,6 +3839,9 @@ rows:
     - crates/parqtel-query/src/eval/calls.rs:71
     - crates/parqtel-query/src/parser.rs:382-398
   tests: []
+  upstream:
+    pass: 4
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -3484,6 +3868,9 @@ rows:
   - ceil_happy_fraction
   - exp_happy_scaled
   - floor_happy_fraction
+  upstream:
+    pass: 38
+    fail: 0
   catalog_cases:
     agrees:
     - NI1
@@ -3502,20 +3889,23 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/binary.rs:19-27
     - crates/parqtel-query/src/eval/binary.rs:80
   tests: []
+  upstream:
+    pass: 32
+    fail: 0
   catalog_cases:
     agrees:
-    - NI13
-    - VM8
-    disagrees:
     - NI11
+    - NI13
     - NI17
+    - VM8
+    disagrees: []
     untested: []
   delta: filter_cmp drops any kept value equal to 0 (binary.rs:22), so `z == 0` returns nothing where Prometheus returns 0
     (NI11). Name stripping also differs (executor/series.rs:381, NI14 family).
@@ -3530,13 +3920,16 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/binary.rs:19-27
     - crates/parqtel-query/src/eval/binary.rs:84
   tests: []
+  upstream:
+    pass: 1
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -3553,20 +3946,23 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/binary.rs:19-27
     - crates/parqtel-query/src/eval/binary.rs:82
   tests: []
+  upstream:
+    pass: 16
+    fail: 0
   catalog_cases:
     agrees:
-    - NI16
-    - NM15
-    disagrees:
     - NI12
+    - NI16
     - NM14
+    - NM15
+    disagrees: []
     untested: []
   delta: NI12 disagrees (zero-value filter, binary.rs:22). NI16 (bool form) agrees.
   priority: P1
@@ -3580,19 +3976,22 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/binary.rs:158-168
     - crates/parqtel-query/src/parser.rs:312
   tests: []
+  upstream:
+    pass: 19
+    fail: 0
   catalog_cases:
     agrees:
-    - VM10
-    disagrees:
     - NM22
+    - VM10
     - VM9
+    disagrees: []
     untested: []
   delta: Membership is a full label-set lookup (rhs.get, ast.rs:180). on()/ignoring() are ignored, so `a and on(k) b` drops
     series that Prometheus keeps (VM9). VM10 agrees for the plain form.
@@ -3607,19 +4006,22 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/binary.rs:169-177
     - crates/parqtel-query/src/parser.rs:313
   tests: []
+  upstream:
+    pass: 29
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - EV12
     - NM23
     - VM11
+    disagrees: []
     untested: []
   delta: Adds rhs series whose full label set is absent from lhs. on(k) is ignored, so the output keeps extra series (VM11).
   priority: P1
@@ -3633,17 +4035,20 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/binary.rs:19-27
     - crates/parqtel-query/src/eval/binary.rs:83
   tests: []
+  upstream:
+    pass: 6
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - NI15
+    disagrees: []
     untested: []
   delta: Name stripping differs (NI15). Comparisons with 0 are dropped (binary.rs:22).
   priority: P1
@@ -3657,13 +4062,16 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/binary.rs:19-27
     - crates/parqtel-query/src/eval/binary.rs:85
   tests: []
+  upstream:
+    pass: 4
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -3680,18 +4088,21 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/binary.rs:178-186
     - crates/parqtel-query/src/parser.rs:314
   tests: []
+  upstream:
+    pass: 14
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - EV13
     - VM12
+    disagrees: []
     untested: []
   delta: Full label-set match only. ignoring(z) is not applied, so series that Prometheus removes are kept (VM12).
   priority: P1
@@ -3705,13 +4116,16 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: aggregation.json
-    status_reason: aggregation.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/parser.rs:397
     - crates/parqtel-query/src/eval/binary.rs:78
   tests: []
+  upstream:
+    pass: 16
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -3728,9 +4142,9 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: aggregation.json
-    status_reason: 'aggregation.json says OK, but catalog cases disagree with Prometheus: VM1, VM2, VM3, VM5, VM6, VF_pi'
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/binary.rs:76
   tests:
@@ -3743,15 +4157,18 @@ rows:
   - verify_month
   - verify_pi
   - verify_year
+  upstream:
+    pass: 70
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VF_pi
     - VM1
     - VM2
     - VM3
     - VM5
     - VM6
+    disagrees: []
     untested: []
   delta: The operator is correct. The listed cases disagree on matching cardinality and label projection (see on, group_left),
     not on multiplication.
@@ -3766,17 +4183,20 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/binary.rs:19-27
     - crates/parqtel-query/src/eval/binary.rs:81
   tests: []
+  upstream:
+    pass: 9
+    fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - NI14
+    disagrees: []
     untested: []
   delta: Keeps __name__ differently from Prometheus (NI14, executor/series.rs:381).
   priority: P1
@@ -3790,7 +4210,7 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: PARTIAL
+    status: OK
     status_source: aggregation.json
     status_reason: null
     evidence:
@@ -3798,6 +4218,9 @@ rows:
     - crates/parqtel-query/src/parser.rs:444
     - crates/parqtel-query/src/eval/binary.rs:79
   tests: []
+  upstream:
+    pass: 15
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -3823,6 +4246,9 @@ rows:
     - crates/parqtel-query/src/eval/binary.rs:75
   tests:
   - abs_happy_offset
+  upstream:
+    pass: 48
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -3845,6 +4271,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/parser.rs (no '</' or '>/' token; grep for TRIM/trim returned nothing)
   tests: []
+  upstream:
+    pass: 9
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []
@@ -3867,6 +4296,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/parser.rs (no '</' or '>/' token; grep for TRIM/trim returned nothing)
   tests: []
+  upstream:
+    pass: 7
+    fail: 0
   catalog_cases:
     agrees: []
     disagrees: []

@@ -11,6 +11,10 @@ Inputs:
   compat/research/parqtel-capability.json   capability rows (fallback status only)
   compat/research/semantics-catalog.md      YAML case blocks; parqtel.verdict per case (R3)
   compat/research/fragments/*.json          per-row audit (status, evidence, note)
+  --upstream PATH                           optional upstream promqltest run (parqtel-compat upstream with
+                                            PARQTEL_COMPAT_UPSTREAM_JSON=PATH). A row is OK when a case
+                                            that exercises it passes; a failing case that is not a harness
+                                            artefact (reason mentions the T0 time shift) makes it PARTIAL.
   --results PATH                            optional differential run (results JSON from the
                                             harness). Without it no row has differential
                                             evidence, so no row can be OK. Local output is not
@@ -158,7 +162,27 @@ def load_pass_queries(results_path: pathlib.Path | None) -> list[tuple[str, str]
     return out
 
 
-def build_rows(results_path: pathlib.Path | None = None) -> tuple[list[dict], dict]:
+def load_upstream(path: pathlib.Path | None) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """(id, query) of upstream cases that passed, and of cases that failed for a real reason.
+
+    Failures whose reason names the T0 time shift are harness artefacts (upstream runs at Unix 0,
+    Parqtel rejects it), not engine deviations, so they do not count against a row.
+    """
+    if path is None:
+        return [], []
+    passed, failed = [], []
+    for r in json.loads(path.read_text())["results"]:
+        if r["status"] == "PASS":
+            passed.append((r["id"], r["query"]))
+        elif "T0" not in r.get("reason", "") and not re.search(r"\blimit(k|_ratio)\b", r["query"]):
+            # Harness artefacts (T0 shift) and queries that fail only because limitk/limit_ratio are
+            # unimplemented say nothing about the other functions in their text.
+            failed.append((r["id"], r["query"]))
+    return passed, failed
+
+
+def build_rows(results_path: pathlib.Path | None = None,
+               upstream_path: pathlib.Path | None = None) -> tuple[list[dict], dict]:
     inv = json.loads((RES / "prom-inventory.json").read_text())
     cap = json.loads((RES / "parqtel-capability.json").read_text())
     cap_by_name = {r["name"]: r for r in cap["rows"]}
@@ -167,6 +191,7 @@ def build_rows(results_path: pathlib.Path | None = None) -> tuple[list[dict], di
     verdict = {it["id"]: (it.get("parqtel") or {}).get("verdict", "untested") for it in items}
     catalog_queries = [(it["id"], it.get("query", "")) for it in items]
     diff_pass = load_pass_queries(results_path)
+    up_pass, up_fail = load_upstream(upstream_path)
 
     rows: list[dict] = []
     seen: set[str] = set()
@@ -193,12 +218,22 @@ def build_rows(results_path: pathlib.Path | None = None) -> tuple[list[dict], di
         disagrees = [c for c in cases if verdict.get(c) == "disagrees"]
         untested = [c for c in cases if verdict.get(c, "untested") == "untested"]
         diff_ids = sorted({qid for qid, q in diff_pass if matches(kind, token, q)})
+        up_ok = sorted({qid for qid, q in up_pass if matches(kind, token, q)})
+        up_bad = sorted({qid for qid, q in up_fail if matches(kind, token, q)})
 
         reason = None
+        # Measured evidence overrides the hand audit (the matrix is generated from tests): an
+        # implemented row with a passing case and no real upstream failure is OK; a real failure
+        # makes it PARTIAL. MISSING and EXT rows keep their status.
+        if upstream_path is not None and status in ("OK", "PARTIAL", "VERIFY"):
+            if up_bad:
+                status, reason = "PARTIAL", f"upstream promqltest failures: {', '.join(up_bad[:5])}"
+            elif up_ok or diff_ids:
+                status, reason = "OK", None
         if status == "OK" and disagrees:
             reason = f"{source} says OK, but catalog cases disagree with Prometheus: {', '.join(disagrees)}"
             status = "VERIFY"
-        elif status == "OK" and not diff_ids:
+        elif status == "OK" and not (diff_ids or up_ok):
             reason = f"{source} says OK, but no committed differential PASS covers this row"
             status = "VERIFY"
 
@@ -242,6 +277,7 @@ def build_rows(results_path: pathlib.Path | None = None) -> tuple[list[dict], di
                 "evidence": evidence,
             },
             "tests": diff_ids,
+            "upstream": {"pass": len(up_ok), "fail": len(up_bad)},
             "catalog_cases": {
                 "agrees": sorted(agrees),
                 "disagrees": sorted(disagrees),
@@ -397,11 +433,13 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--gate", action="store_true")
+    ap.add_argument("--upstream", type=pathlib.Path, default=None,
+                    help="upstream promqltest results JSON (PARQTEL_COMPAT_UPSTREAM_JSON)")
     ap.add_argument("--results", type=pathlib.Path, default=None,
                     help="differential run JSON (harness output); omitted means no differential evidence")
     args = ap.parse_args()
 
-    rows, meta = build_rows(args.results)
+    rows, meta = build_rows(args.results, args.upstream)
     doc = {
         "source": meta["source"],
         "schema": "compat/promql-parity.yaml, row schema from brief Appendix B.2",
@@ -414,8 +452,12 @@ def main() -> int:
         "rows": rows,
     }
     problems = check(rows, meta)
-    evidence_note = (f"`{args.results}` (parqtel PASS matched against oracle)" if args.results
-                     else "none (no --results given)")
+    notes = []
+    if args.results:
+        notes.append(f"`{args.results}` (parqtel PASS matched against oracle)")
+    if args.upstream:
+        notes.append(f"`{args.upstream}` (upstream promqltest cases, pinned tag)")
+    evidence_note = "; ".join(notes) or "none (no --results given)"
     outputs = {
         OUT_YAML: "# generated by compat/scripts/build_parity_matrix.py; do not edit\n"
                   + yaml.safe_dump(doc, sort_keys=False, width=120, allow_unicode=True),

@@ -32,7 +32,11 @@ def same(po,qo):
     if bool(po.get("error"))!=bool(qo.get("error")): return False
     if po.get("error"): return True
     # compare series sets including names
-    sn=lambda m: {k:v for k,v in m.items() if k!="__name__"}
+    # The harness prints raw evaluator labels; the server drops __name__ afterwards (executor name_rule),
+    # which the harness cannot see. So the name is compared only where Prometheus keeps it: the engine
+    # must keep it there. Where Prometheus drops it, the harness cannot tell a wrong keep from the rule.
+    keep=any("__name__" in r["metric"] for r in po["result"])
+    sn=lambda m: {k:v for k,v in m.items() if not k.startswith("\0") and (keep or k!="__name__")}
     a={key(sn(r["metric"])):(r.get("values") or [r["value"]]) for r in po["result"]}
     b={key(sn(r["metric"])):(r.get("values") or [r["value"]]) for r in qo["result"]}
     if a.keys()!=b.keys(): return False

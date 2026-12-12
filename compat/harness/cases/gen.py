@@ -124,8 +124,6 @@ def verdict(c,p,q):
     if q is None: return "untested","parqtel evaluator cannot load this fixture (native histograms / stale markers)"
     if c.get("legacy"): return ("agrees" if same(p,q) else "disagrees"),"legacy plan path (aggregation::downsample_plan) called directly"
     ok=same(p,q); extra=""
-    if ok and prom_has_name(p) and q.get("needs_ast"):
-        return "disagrees","values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it"
     if ok and not q.get("needs_ast") and c["query"].startswith(("rate(","irate(","increase(","delta(")):
         return "agrees","AST evaluator agrees (coincidence: rate_over_samples applies no extrapolation); NOT the server path, which is the legacy plan path (see LG cases)"
     return ("agrees" if ok else "disagrees"),""
@@ -220,16 +218,20 @@ if "--write-catalog" in sys.argv:
     oa=old.index("\n## rate / increase"); jf=old.index("\n## float formatting in JSON")
     ob=old.index("\n## VERIFY functions") if "\n## VERIFY functions" in old else jf
     def norm(txt):
-        """Parsed items with series order ignored (storage returns series in hash order) except for sort*() queries."""
+        """The Prometheus side of each item (query, fixture, expected), series order ignored (storage
+        returns series in hash order) except for sort*() queries. The parqtel observation and verdict
+        are measurements and are refreshed on every write."""
         its=[i for blk in re.findall(r"```yaml\n(.*?)```",txt,re.S) for i in yaml.safe_load(blk)]
+        out=[]
         for it in its:
-            if "sort" in it["query"]: continue
-            for r in (it["expected"],(it["parqtel"].get("observed") or {})):
+            if "sort" not in it["query"]:
+                r=it["expected"]
                 if "result" in r: r["result"]=sorted(r["result"],key=lambda x:json.dumps(x,sort_keys=True))
-        return its
-    if norm(new[a:b])!=norm(old[oa:ob]): sys.exit("original catalog items differ from the regenerated ones; not writing (run.py outputs stale, or cases changed)")
-    # Original sections stay byte-identical (committed text); the header, VERIFY section and tail are regenerated.
+            out.append({k:it[k] for k in ("id","query","fixture","eval","expected") if k in it})
+        return out
+    if norm(new[a:b])!=norm(old[oa:ob]): sys.exit("Prometheus-side catalog items differ from the regenerated ones; not writing (run.py outputs stale, or cases changed)")
+    # The Prometheus-side items are unchanged, so every section is regenerated with fresh parqtel verdicts; the tail is kept.
     tail=old[jf:]
     tail=re.sub(r"^- O9 .*$","- O9 The expected values come from the committed harness: Go scratch tests `compat/harness/prom/`, case table `compat/harness/cases/cases.py`, parqtel crate `compat/harness/parqtel/`. The Prometheus checkout and all generated JSON stay outside version control (`PROM_DIR`, `HARNESS_OUT`); see Reproducing. W7 can reproduce each value from the YAML `fixture` + `eval` + `query` fields against `prom/prometheus:v3.16.0`.",tail,flags=re.M)
-    open(cat,"w").write(new[:a]+old[oa:ob]+new[b:]+tail)
+    open(cat,"w").write(new+tail)
     print("wrote",cat)

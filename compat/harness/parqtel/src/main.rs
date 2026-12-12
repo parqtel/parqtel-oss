@@ -44,7 +44,9 @@ fn main() {
             outs.push(out);
             continue;
         }
-        let ev = Evaluator::new(&data);
+        // Evaluator-internal marker labels (drop-name, fill origin) start with NUL; the executor strips
+    // them before output, so the harness hides them too.
+    let ev = Evaluator::new(&data);
         let mut res = vec![];
         let ctx = |ts: i64| EvalContext { ts_ns: ts, range_ns: 0, offset_ns: 0, subquery_step_ns: None };
         let mut err = None;
@@ -53,7 +55,7 @@ fn main() {
             let mut map: std::collections::BTreeMap<String, (Value, Vec<Value>)> = Default::default();
             let r = ev.eval_steps_into(&expr, s, e, st, |ts, iv| {
                 for (l, v) in &iv.series {
-                    let m: serde_json::Map<String, Value> = l.iter().map(|(k, v)| (k.to_string(), json!(v.to_string()))).collect();
+                    let m: serde_json::Map<String, Value> = l.iter().filter(|(k, _)| !k.starts_with('\u{0}')).map(|(k, v)| (k.to_string(), json!(v.to_string()))).collect();
                     let key = serde_json::to_string(&m).unwrap();
                     map.entry(key).or_insert((Value::Object(m), vec![])).1.push(json!([ts as f64 / 1e9, fmt(*v)]));
                 }
@@ -65,7 +67,7 @@ fn main() {
             let t = ns(c["at"].as_f64().unwrap());
             match ev.eval(&expr, ctx(t)) {
                 Ok(iv) => for (l, v) in &iv.series {
-                    let m: serde_json::Map<String, Value> = l.iter().map(|(k, v)| (k.to_string(), json!(v.to_string()))).collect();
+                    let m: serde_json::Map<String, Value> = l.iter().filter(|(k, _)| !k.starts_with('\u{0}')).map(|(k, v)| (k.to_string(), json!(v.to_string()))).collect();
                     res.push(json!({"metric": m, "value": [t as f64 / 1e9, fmt(*v)]}));
                 },
                 Err(e) => err = Some(e.to_string()),

@@ -53,6 +53,28 @@ This is an enforced list, not an exemption: a case moving in or out of it is a c
 
 <!-- default-mode-fail-set: abs_error_range_arg bottomk_error_param_order ceil_error_range_arg floor_error_range_arg quantile_error_vector_phi range_stale_gap scalar_edge_multi_series_nan scalar_happy_single_series scalar_time topk_error_param_order verify_mad_over_time -->
 
+## Open differential findings (harness catalog, VERIFY rows)
+
+Measured by `compat/harness` against Prometheus v3.16.0; each is a row left at VERIFY in the matrix.
+
+- Legacy range plan (`aggregation::downsample_plan`, cases LG1-LG7, SAL1-SAL3): returns one fewer
+  step than Prometheus at the tail of a range, and averages a plain selector over `[t, t+step)`
+  windows where Prometheus takes the last sample within lookback. Real deviation on the range-query
+  server path for these shapes; the AST evaluator agrees.
+- `histogram_quantile` over a bucket with a missing or malformed `le` (AN4): Prometheus drops the
+  series with a warning; Parqtel returns NaN. Real deviation.
+- `double_exponential_smoothing`, `mad_over_time` (FN2, VF_mad_over_time): the oracle runs with
+  experimental functions disabled and rejects them, so no numeric comparison exists. `holt_winters`
+  (FN1) is not a Prometheus v3 function; it is a ParQL-only alias.
+- Rollup-served `min_over_time` / `max_over_time` on windows containing NaN: rollup buckets fold
+  min/max with `f64::min`/`max`, which discards NaN, so a NaN-only window gives +/-Inf from rollups and NaN
+  from raw samples. Real deviation, fix needs a NaN flag in the stored bucket.
+- OTLP explicit-bucket histograms are stored as one series under the base name. Prometheus's OTLP
+  receiver also exposes `X_bucket{le}`, `X_sum` and `X_count`; selecting those names returns an
+  empty success here, so `histogram_quantile(q, sum by (le) (rate(X_bucket[5m])))` returns nothing.
+  Classic `_bucket` series ingested as gauges with an `le` label work, including `{__name__=~"..._bucket"}`.
+  Real parity gap; fix options are tracked in the final report.
+
 ## Scrape- and alert-model API endpoints (unsupported)
 
 Parqtel does not scrape targets or run Prometheus's alert manager, so these pinned Prometheus endpoints

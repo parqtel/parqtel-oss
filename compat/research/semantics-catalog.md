@@ -29,28 +29,28 @@ python3 compat/scripts/build_parity_matrix.py               # then refresh the g
 
 | Topic | items | agrees | disagrees | untested |
 |---|---|---|---|---|
-| rate / increase / delta extrapolation (`rate-extrapolation`) | 8 | 4 | 4 | 0 |
-| 110% threshold boundary (`rate-extrapolation-110pct`) | 4 | 0 | 4 | 0 |
-| counter resets (`counter-resets`) | 4 | 2 | 2 | 0 |
-| irate / idelta with fewer than 2 samples, and reset handling (`irate-idelta`) | 5 | 4 | 1 | 0 |
-| deriv and predict_linear regression (`deriv-predict`) | 11 | 7 | 4 | 0 |
-| lookback delta, staleness markers and range-selector bounds (`lookback-staleness`) | 8 | 4 | 2 | 2 |
-| step alignment and the range-query final step; subquery alignment (`step-alignment`) | 5 | 2 | 3 | 0 |
-| NaN and Inf propagation (`nan-inf`) | 17 | 8 | 9 | 0 |
-| empty-vector rules (`empty-vector`) | 14 | 11 | 3 | 0 |
-| __name__ dropping per function (`name-dropping`) | 26 | 15 | 11 | 0 |
-| duplicate-series errors (`duplicate-series`) | 2 | 0 | 2 | 0 |
-| empty label values are missing labels (`empty-label-value`) | 1 | 0 | 1 | 0 |
-| vector-matching cardinality errors (`vector-matching`) | 13 | 4 | 9 | 0 |
-| regex anchoring in label_replace, label_join and selector matchers (`regex-anchoring`) | 11 | 1 | 10 | 0 |
-| selector regex matchers (`regex-anchoring-selector`) | 4 | 1 | 3 | 0 |
+| rate / increase / delta extrapolation (`rate-extrapolation`) | 8 | 8 | 0 | 0 |
+| 110% threshold boundary (`rate-extrapolation-110pct`) | 4 | 4 | 0 | 0 |
+| counter resets (`counter-resets`) | 4 | 4 | 0 | 0 |
+| irate / idelta with fewer than 2 samples, and reset handling (`irate-idelta`) | 5 | 5 | 0 | 0 |
+| deriv and predict_linear regression (`deriv-predict`) | 11 | 11 | 0 | 0 |
+| lookback delta, staleness markers and range-selector bounds (`lookback-staleness`) | 8 | 6 | 0 | 2 |
+| step alignment and the range-query final step; subquery alignment (`step-alignment`) | 5 | 5 | 0 | 0 |
+| NaN and Inf propagation (`nan-inf`) | 17 | 17 | 0 | 0 |
+| empty-vector rules (`empty-vector`) | 14 | 14 | 0 | 0 |
+| __name__ dropping per function (`name-dropping`) | 26 | 26 | 0 | 0 |
+| duplicate-series errors (`duplicate-series`) | 2 | 2 | 0 | 0 |
+| empty label values are missing labels (`empty-label-value`) | 1 | 1 | 0 | 0 |
+| vector-matching cardinality errors (`vector-matching`) | 13 | 13 | 0 | 0 |
+| regex anchoring in label_replace, label_join and selector matchers (`regex-anchoring`) | 11 | 11 | 0 | 0 |
+| selector regex matchers (`regex-anchoring-selector`) | 4 | 4 | 0 | 0 |
 | native-histogram mixed float/histogram handling (`native-histogram`) | 13 | 0 | 0 | 13 |
-| annotations (warnings and infos) (`annotations`) | 5 | 2 | 3 | 0 |
-| timestamp() (`timestamp-fn`) | 2 | 1 | 1 | 0 |
+| annotations (warnings and infos) (`annotations`) | 5 | 4 | 1 | 0 |
+| timestamp() (`timestamp-fn`) | 2 | 2 | 0 | 0 |
 | server routing: legacy plan path vs AST engine (`legacy-plan-path`) | 10 | 0 | 10 | 0 |
 | function availability (`function-gating`) | 2 | 0 | 2 | 0 |
-| VERIFY functions from compat/promql-parity.yaml (`verify-fn`) | 26 | 9 | 17 | 0 |
-| **total** | 191 | 75 | 101 | 15 |
+| VERIFY functions from compat/promql-parity.yaml (`verify-fn`) | 26 | 25 | 1 | 0 |
+| **total** | 191 | 162 | 14 | 15 |
 
 Cross-cutting facts, with the evidence that carries them:
 
@@ -97,7 +97,7 @@ Why it matters: window (30,90]; first sample 40 is 10s after rangeStart (<110% o
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate`: `{} => 1@90`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "c" (1:6)']
 
-**Parqtel observed:** `{} => 1@90.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** AST evaluator agrees (coincidence: rate_over_samples applies no extrapolation); NOT the server path, which is the legacy plan path (see LG cases)
+**Parqtel observed:** `{__name__="c"} => 1@90.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: RX1
@@ -142,10 +142,11 @@ Why it matters: window (30,90]; first sample 40 is 10s after rangeStart (<110% o
   parqtel:
     verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         value:
         - 90.0
         - '1'
@@ -165,7 +166,7 @@ Evaluation: instant query at t=90s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate`: `{} => 60@90`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "c" (1:10)']
 
-**Parqtel observed:** `{} => 60@90.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** AST evaluator agrees (coincidence: rate_over_samples applies no extrapolation); NOT the server path, which is the legacy plan path (see LG cases)
+**Parqtel observed:** `{__name__="c"} => 60@90.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: RX2
@@ -210,10 +211,11 @@ Evaluation: instant query at t=90s.
   parqtel:
     verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         value:
         - 90.0
         - '60'
@@ -235,7 +237,7 @@ Why it matters: zero-point clamp: durationToZero=30*(1/30)=1s < durationToStart(
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate`: `{} => 31.000000000000004@30`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "c" (1:10)']
 
-**Parqtel observed:** `{} => 30@30.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="c"} => 31.000000000000004@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: RX3
@@ -272,15 +274,16 @@ Why it matters: zero-point clamp: durationToZero=30*(1/30)=1s < durationToStart(
     - promql/functions.go:717-718 durationToStart/End
     - promql/functions.go:723-725 extrapolationThreshold = avg*1.1
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         value:
         - 30.0
-        - '30'
+        - '31.000000000000004'
     cites:
     - crates/parqtel-query/src/eval/range_fn.rs:31 `rate` => windowed_rate_val => rate_over_samples(vals, 0.0)
     - 'crates/parqtel-query/src/eval/range_fn.rs:229-249 rate_over_samples: window_ns is passed as 0.0, so the extrapolation branch at :242 never runs'
@@ -299,7 +302,7 @@ Why it matters: zero point is 10s away, > half-gap start extrapolation 5s: no cl
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate`: `{} => 17.5@30`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "c" (1:10)']
 
-**Parqtel observed:** `{} => 15@30.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="c"} => 17.5@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: RX4
@@ -336,15 +339,16 @@ Why it matters: zero point is 10s away, > half-gap start extrapolation 5s: no cl
     - promql/functions.go:717-718 durationToStart/End
     - promql/functions.go:723-725 extrapolationThreshold = avg*1.1
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         value:
         - 30.0
-        - '15'
+        - '17.5'
     cites:
     - crates/parqtel-query/src/eval/range_fn.rs:31 `rate` => windowed_rate_val => rate_over_samples(vals, 0.0)
     - 'crates/parqtel-query/src/eval/range_fn.rs:229-249 rate_over_samples: window_ns is passed as 0.0, so the extrapolation branch at :242 never runs'
@@ -363,7 +367,7 @@ Why it matters: first sample negative: clamp branch skipped (Floats[0].F>=0 fals
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate`: `{} => 17.5@30`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "c" (1:10)']
 
-**Parqtel observed:** `{} => 15@30.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="c"} => 17.5@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: RX5
@@ -400,15 +404,16 @@ Why it matters: first sample negative: clamp branch skipped (Floats[0].F>=0 fals
     - promql/functions.go:717-718 durationToStart/End
     - promql/functions.go:723-725 extrapolationThreshold = avg*1.1
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         value:
         - 30.0
-        - '15'
+        - '17.5'
     cites:
     - crates/parqtel-query/src/eval/range_fn.rs:31 `rate` => windowed_rate_val => rate_over_samples(vals, 0.0)
     - 'crates/parqtel-query/src/eval/range_fn.rs:229-249 rate_over_samples: window_ns is passed as 0.0, so the extrapolation branch at :242 never runs'
@@ -441,7 +446,7 @@ Why it matters: avg sample spacing 10s, threshold 11s. rangeStart = -11.1s, firs
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate (funcDelta)`: `{} => 40@48.9`
 
-**Parqtel observed:** `{} => 30@48.9` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="g"} => 40@48.9` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: TH1
@@ -476,15 +481,16 @@ Why it matters: avg sample spacing 10s, threshold 11s. rangeStart = -11.1s, firs
     - promql/functions.go:725 extrapolationThreshold
     - promql/functions.go:764 `>=`
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: g
         value:
         - 48.9
-        - '30'
+        - '40'
     cites:
     - crates/parqtel-query/src/eval/range_fn.rs:54-59 delta has no extrapolation
 ```
@@ -501,7 +507,7 @@ Why it matters: avg sample spacing 10s, threshold 11s. rangeStart = -11s, first 
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate (funcDelta)`: `{} => 40@49`
 
-**Parqtel observed:** `{} => 30@49.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="g"} => 40@49.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: TH2
@@ -536,15 +542,16 @@ Why it matters: avg sample spacing 10s, threshold 11s. rangeStart = -11s, first 
     - promql/functions.go:725 extrapolationThreshold
     - promql/functions.go:764 `>=`
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: g
         value:
         - 49.0
-        - '30'
+        - '40'
     cites:
     - crates/parqtel-query/src/eval/range_fn.rs:54-59 delta has no extrapolation
 ```
@@ -561,7 +568,7 @@ Why it matters: avg sample spacing 10s, threshold 11s. rangeStart = -10.9s, firs
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate (funcDelta)`: `{} => 45.9@49.1`
 
-**Parqtel observed:** `{} => 30@49.1` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="g"} => 45.9@49.1` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: TH3
@@ -596,15 +603,16 @@ Why it matters: avg sample spacing 10s, threshold 11s. rangeStart = -10.9s, firs
     - promql/functions.go:725 extrapolationThreshold
     - promql/functions.go:764 `>=`
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: g
         value:
         - 49.1
-        - '30'
+        - '45.9'
     cites:
     - crates/parqtel-query/src/eval/range_fn.rs:54-59 delta has no extrapolation
 ```
@@ -621,7 +629,7 @@ Why it matters: avg sample spacing 10s, threshold 11s. rangeStart = -10s, first 
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate (funcDelta)`: `{} => 45@50`
 
-**Parqtel observed:** `{} => 30@50.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="g"} => 45@50.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: TH4
@@ -656,15 +664,16 @@ Why it matters: avg sample spacing 10s, threshold 11s. rangeStart = -10s, first 
     - promql/functions.go:725 extrapolationThreshold
     - promql/functions.go:764 `>=`
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: g
         value:
         - 50.0
-        - '30'
+        - '45'
     cites:
     - crates/parqtel-query/src/eval/range_fn.rs:54-59 delta has no extrapolation
 ```
@@ -705,7 +714,7 @@ Why it matters: right edge: last sample 11s before end, >=11 so half-gap (5s) us
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate`: `{} => 35@41`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "c" (1:10)']
 
-**Parqtel observed:** `{} => 30@41.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="c"} => 35@41.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: RX6
@@ -742,15 +751,16 @@ Why it matters: right edge: last sample 11s before end, >=11 so half-gap (5s) us
     - promql/functions.go:717-718 durationToStart/End
     - promql/functions.go:723-725 extrapolationThreshold = avg*1.1
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         value:
         - 41.0
-        - '30'
+        - '35'
     cites:
     - crates/parqtel-query/src/eval/range_fn.rs:31 `rate` => windowed_rate_val => rate_over_samples(vals, 0.0)
     - 'crates/parqtel-query/src/eval/range_fn.rs:229-249 rate_over_samples: window_ns is passed as 0.0, so the extrapolation branch at :242 never runs'
@@ -769,7 +779,7 @@ Why it matters: single sample: no result
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate`: `(empty)`
 
-**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** AST evaluator agrees (coincidence: rate_over_samples applies no extrapolation); NOT the server path, which is the legacy plan path (see LG cases)
+**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: RX7
@@ -800,7 +810,7 @@ Why it matters: single sample: no result
   parqtel:
     verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result: []
     cites:
@@ -821,7 +831,7 @@ Why it matters: two equal samples: 0
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate`: `{} => 0@10`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "c" (1:6)']
 
-**Parqtel observed:** `{} => 0@10.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** AST evaluator agrees (coincidence: rate_over_samples applies no extrapolation); NOT the server path, which is the legacy plan path (see LG cases)
+**Parqtel observed:** `{__name__="c"} => 0@10.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: RX8
@@ -858,10 +868,11 @@ Why it matters: two equal samples: 0
   parqtel:
     verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         value:
         - 10.0
         - '0'
@@ -900,7 +911,7 @@ Why it matters: resultFloat=20-100=-80; reset at 120->0 adds 120 => 40; sampled 
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate / funcResets / funcChanges`: `{} => 48@50`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "c" (1:10)']
 
-**Parqtel observed:** `{} => 40@50.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="c"} => 48@50.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: CR1
@@ -939,15 +950,16 @@ Why it matters: resultFloat=20-100=-80; reset at 120->0 adds 120 => 40; sampled 
     - promql/functions.go:2717 funcResets, :2771 `curSample.F < prevSample.F`
     - promql/functions.go:2789 funcChanges, :2824 NaN-aware inequality
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         value:
         - 50.0
-        - '40'
+        - '48'
     cites:
     - 'crates/parqtel-query/src/eval/range_fn.rs:128-135 resets: `w[1].1 < w[0].1`'
     - 'crates/parqtel-query/src/eval/range_fn.rs:119-127 changes: plain `!=`, so NaN != NaN counts as a change'
@@ -966,7 +978,7 @@ Why it matters: strict decrease counted: 1>0,2>1,1>0 => 3
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate / funcResets / funcChanges`: `{} => 3@40`
 
-**Parqtel observed:** `{} => 3@40.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="x"} => 3@40.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: CR2
@@ -1008,7 +1020,8 @@ Why it matters: strict decrease counted: 1>0,2>1,1>0 => 3
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: x
         value:
         - 40.0
         - '3'
@@ -1030,7 +1043,7 @@ Why it matters: NaN comparisons are false: only 1->0 counts
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate / funcResets / funcChanges`: `{} => 1@40`
 
-**Parqtel observed:** `{} => 1@40.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="c"} => 1@40.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: CR3
@@ -1072,7 +1085,8 @@ Why it matters: NaN comparisons are false: only 1->0 counts
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         value:
         - 40.0
         - '1'
@@ -1094,7 +1108,7 @@ Why it matters: NaN->NaN not a change; 1->NaN and NaN->2 are
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate / funcResets / funcChanges`: `{} => 2@40`
 
-**Parqtel observed:** `{} => 3@40.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="x"} => 2@40.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: CR4
@@ -1131,15 +1145,16 @@ Why it matters: NaN->NaN not a change; 1->NaN and NaN->2 are
     - promql/functions.go:2717 funcResets, :2771 `curSample.F < prevSample.F`
     - promql/functions.go:2789 funcChanges, :2824 NaN-aware inequality
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: x
         value:
         - 40.0
-        - '3'
+        - '2'
     cites:
     - 'crates/parqtel-query/src/eval/range_fn.rs:128-135 resets: `w[1].1 < w[0].1`'
     - 'crates/parqtel-query/src/eval/range_fn.rs:119-127 changes: plain `!=`, so NaN != NaN counts as a change'
@@ -1177,7 +1192,7 @@ Why it matters: <2 samples: dropped
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `instantValue (funcIrate/funcIdelta)`: `(empty)`
 
-**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** AST evaluator agrees (coincidence: rate_over_samples applies no extrapolation); NOT the server path, which is the legacy plan path (see LG cases)
+**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: IR1
@@ -1208,7 +1223,7 @@ Why it matters: <2 samples: dropped
   parqtel:
     verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result: []
     cites:
@@ -1229,7 +1244,7 @@ Why it matters: last pair 9->3 is a reset: result is last value 3 over 10s
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `instantValue (funcIrate/funcIdelta)`: `{} => 0.3@20`
 
-**Parqtel observed:** `{} => 0.3@20.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** AST evaluator agrees (coincidence: rate_over_samples applies no extrapolation); NOT the server path, which is the legacy plan path (see LG cases)
+**Parqtel observed:** `{__name__="c"} => 0.3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: IR2
@@ -1266,10 +1281,11 @@ Why it matters: last pair 9->3 is a reset: result is last value 3 over 10s
   parqtel:
     verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         value:
         - 20.0
         - '0.3'
@@ -1291,7 +1307,7 @@ Why it matters: idelta never applies reset handling: 3-9=-6
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `instantValue (funcIrate/funcIdelta)`: `{} => -6@20`
 
-**Parqtel observed:** `{} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="c"} => -6@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: IR3
@@ -1326,15 +1342,16 @@ Why it matters: idelta never applies reset handling: 3-9=-6
     - promql/functions.go:1046 `< 2` drop
     - promql/functions.go:1100 zero interval drop
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         value:
         - 20.0
-        - '3'
+        - '-6'
     cites:
     - crates/parqtel-query/src/eval/range_fn.rs:32-47 irate
     - crates/parqtel-query/src/eval/range_fn.rs:60-78 idelta applies a reset correction (`if lv >= pv { lv - pv } else { lv }`)
@@ -1351,7 +1368,7 @@ Evaluation: instant query at t=20s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `instantValue (funcIrate/funcIdelta)`: `{} => 6@20`
 
-**Parqtel observed:** `{} => 6@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="c"} => 6@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: IR4
@@ -1391,7 +1408,8 @@ Evaluation: instant query at t=20s.
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         value:
         - 20.0
         - '6'
@@ -1479,7 +1497,7 @@ Evaluation: instant query at t=30s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcDeriv -> linearRegression`: `{} => 1@30`
 
-**Parqtel observed:** `{} => 1@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="g"} => 1@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: DV1
@@ -1520,7 +1538,8 @@ Evaluation: instant query at t=30s.
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: g
         value:
         - 30.0
         - '1'
@@ -1542,7 +1561,7 @@ Why it matters: OLS slope: cov=190-60*10/4=40, var=1400-60^2/4=500 => 0.08 (endp
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcDeriv -> linearRegression`: `{} => 0.08@30`
 
-**Parqtel observed:** `{} => 0.1@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="g"} => 0.08@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: DV2
@@ -1578,15 +1597,16 @@ Why it matters: OLS slope: cov=190-60*10/4=40, var=1400-60^2/4=500 => 0.08 (endp
     - promql/functions.go:2318-2336 constY short-circuit
     - promql/functions.go:2351 funcDeriv, :2370 anchor at Floats[0].T
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: g
         value:
         - 30.0
-        - '0.1'
+        - '0.08'
     cites:
     - crates/parqtel-query/src/eval/range_fn.rs:137-148 deriv = (last-first)/dt, endpoints only, not a regression
     - 'crates/parqtel-query/src/eval/range_fn.rs:149-166 predict_linear: regression, but the horizon is read only when args[1] is a literal Number (:156-159), else 0'
@@ -1655,7 +1675,7 @@ Why it matters: constant y short-circuits to slope 0
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcDeriv -> linearRegression`: `{} => 0@20`
 
-**Parqtel observed:** `{} => 0@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="g"} => 0@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: DV4
@@ -1695,7 +1715,8 @@ Why it matters: constant y short-circuits to slope 0
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: g
         value:
         - 20.0
         - '0'
@@ -1717,7 +1738,7 @@ Why it matters: constant +Inf returns NaN
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcDeriv -> linearRegression`: `{} => NaN@10`
 
-**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="g"} => NaN@10.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: DV5
@@ -1751,11 +1772,16 @@ Why it matters: constant +Inf returns NaN
     - promql/functions.go:2318-2336 constY short-circuit
     - promql/functions.go:2351 funcDeriv, :2370 anchor at Floats[0].T
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
-      result: []
+      result:
+      - metric:
+          __name__: g
+        value:
+        - 10.0
+        - NaN
     cites:
     - crates/parqtel-query/src/eval/range_fn.rs:137-148 deriv = (last-first)/dt, endpoints only, not a regression
     - 'crates/parqtel-query/src/eval/range_fn.rs:149-166 predict_linear: regression, but the horizon is read only when args[1] is a literal Number (:156-159), else 0'
@@ -1772,7 +1798,7 @@ Evaluation: instant query at t=20s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcDeriv -> linearRegression`: `{} => NaN@20`
 
-**Parqtel observed:** `{} => inf@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="g"} => NaN@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: DV6
@@ -1807,15 +1833,16 @@ Evaluation: instant query at t=20s.
     - promql/functions.go:2318-2336 constY short-circuit
     - promql/functions.go:2351 funcDeriv, :2370 anchor at Floats[0].T
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: g
         value:
         - 20.0
-        - inf
+        - NaN
     cites:
     - crates/parqtel-query/src/eval/range_fn.rs:137-148 deriv = (last-first)/dt, endpoints only, not a regression
     - 'crates/parqtel-query/src/eval/range_fn.rs:149-166 predict_linear: regression, but the horizon is read only when args[1] is a literal Number (:156-159), else 0'
@@ -1832,7 +1859,7 @@ Evaluation: instant query at t=30s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcPredictLinear -> linearRegression`: `{} => 90@30`
 
-**Parqtel observed:** `{} => 90@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="g"} => 90@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: PL1
@@ -1873,7 +1900,8 @@ Evaluation: instant query at t=30s.
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: g
         value:
         - 30.0
         - '90'
@@ -1895,7 +1923,7 @@ Why it matters: intercept evaluated at eval time 30: 2.5+0.08*15=3.7
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcPredictLinear -> linearRegression`: `{} => 3.7@30`
 
-**Parqtel observed:** `{} => 3.7@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="g"} => 3.7@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: PL2
@@ -1936,7 +1964,8 @@ Why it matters: intercept evaluated at eval time 30: 2.5+0.08*15=3.7
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: g
         value:
         - 30.0
         - '3.7'
@@ -1958,7 +1987,7 @@ Why it matters: same 4 samples, intercept at t=40: 2.5+0.08*25=4.5
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcPredictLinear -> linearRegression`: `{} => 4.5@40`
 
-**Parqtel observed:** `{} => 4.5@40.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="g"} => 4.5@40.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: PL3
@@ -1999,7 +2028,8 @@ Why it matters: same 4 samples, intercept at t=40: 2.5+0.08*25=4.5
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: g
         value:
         - 40.0
         - '4.5'
@@ -2021,7 +2051,7 @@ Why it matters: scalar expression as horizon
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcPredictLinear -> linearRegression`: `{} => 90@30`
 
-**Parqtel observed:** `{} => 30@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="g"} => 90@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: PL4
@@ -2057,15 +2087,16 @@ Why it matters: scalar expression as horizon
     - promql/functions.go:2318-2336 constY short-circuit
     - promql/functions.go:2351 funcDeriv, :2370 anchor at Floats[0].T
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: g
         value:
         - 30.0
-        - '30'
+        - '90'
     cites:
     - crates/parqtel-query/src/eval/range_fn.rs:137-148 deriv = (last-first)/dt, endpoints only, not a regression
     - 'crates/parqtel-query/src/eval/range_fn.rs:149-166 predict_linear: regression, but the horizon is read only when args[1] is a literal Number (:156-159), else 0'
@@ -2082,7 +2113,7 @@ Evaluation: instant query at t=30s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcPredictLinear -> linearRegression`: `{} => 1@30`
 
-**Parqtel observed:** `{} => 1@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="g"} => 1@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: PL5
@@ -2123,7 +2154,8 @@ Evaluation: instant query at t=30s.
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: g
         value:
         - 30.0
         - '1'
@@ -2164,7 +2196,7 @@ Why it matters: sample 299s old: inside 5m
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evaluator.vectorSelectorSingle`: `{__name__="m"} => 1@299`
 
-**Parqtel observed:** `{} => 1@299.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="m"} => 1@299.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
 
 ```yaml
 - id: LB1
@@ -2203,7 +2235,8 @@ Why it matters: sample 299s old: inside 5m
       route: legacy-plan (this value observed via the AST evaluator, a different engine)
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: m
         value:
         - 299.0
         - '1'
@@ -2225,7 +2258,7 @@ Why it matters: sample exactly lookback old: excluded (t <= refTime-lookback)
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evaluator.vectorSelectorSingle`: `(empty)`
 
-**Parqtel observed:** `{} => 1@300.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
 
 ```yaml
 - id: LB2
@@ -2254,15 +2287,11 @@ Why it matters: sample exactly lookback old: excluded (t <= refTime-lookback)
     - promql/engine.go:3388 value.IsStaleNaN
     - model/value/value.go:31-34 IsStaleNaN
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: legacy-plan (this value observed via the AST evaluator, a different engine)
       error: null
-      result:
-      - metric: {}
-        value:
-        - 300.0
-        - '1'
+      result: []
     cites:
     - crates/parqtel-query/src/eval/selectors.rs:49 `points[idx-1].0 >= shifted - lookback` (inclusive, accepts a sample exactly lookback old)
     - crates/parqtel-query/src/eval/selectors.rs:93 `partition_point(|t| *t < window_start)` (inclusive of a sample at window start)
@@ -2329,7 +2358,7 @@ Evaluation: instant query at t=299.999s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evaluator.vectorSelectorSingle`: `{__name__="m"} => 1@299.999`
 
-**Parqtel observed:** `{} => 1@299.999` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="m"} => 1@299.999` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
 
 ```yaml
 - id: LB4
@@ -2368,7 +2397,8 @@ Evaluation: instant query at t=299.999s.
       route: legacy-plan (this value observed via the AST evaluator, a different engine)
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: m
         value:
         - 299.999
         - '1'
@@ -2507,7 +2537,7 @@ Why it matters: range selector is left-open (mint, maxt]: sample at t=0 excluded
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evaluator.matrixIterSlice / funcCountOverTime`: `{} => 6@60`
 
-**Parqtel observed:** `{} => 7@60.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="c"} => 6@60.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: WB1
@@ -2546,15 +2576,16 @@ Why it matters: range selector is left-open (mint, maxt]: sample at t=0 excluded
     - promql/engine.go:3388 value.IsStaleNaN
     - model/value/value.go:31-34 IsStaleNaN
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         value:
         - 60.0
-        - '7'
+        - '6'
     cites:
     - crates/parqtel-query/src/eval/selectors.rs:49 `points[idx-1].0 >= shifted - lookback` (inclusive, accepts a sample exactly lookback old)
     - crates/parqtel-query/src/eval/selectors.rs:93 `partition_point(|t| *t < window_start)` (inclusive of a sample at window start)
@@ -2571,7 +2602,7 @@ Evaluation: instant query at t=59s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evaluator.matrixIterSlice / funcCountOverTime`: `{} => 6@59`
 
-**Parqtel observed:** `{} => 6@59.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="c"} => 6@59.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: WB2
@@ -2615,7 +2646,8 @@ Evaluation: instant query at t=59s.
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         value:
         - 59.0
         - '6'
@@ -2654,7 +2686,7 @@ Why it matters: end not on grid: last step 30
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evaluator.rangeEval / subqueryEvaluationTimes`: `{__name__="x"} => 1@0 2@15 4@30`
 
-**Parqtel observed:** `{} => 1@0.0 2@15.0 4@30.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="x"} => 1@0.0 2@15.0 4@30.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
 
 ```yaml
 - id: SA1
@@ -2703,7 +2735,8 @@ Why it matters: end not on grid: last step 30
       route: legacy-plan (this value observed via the AST evaluator, a different engine)
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: x
         values:
         - - 0.0
           - '1'
@@ -2729,7 +2762,7 @@ Why it matters: end on grid: final step 40 is included (ts <= end)
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evaluator.rangeEval / subqueryEvaluationTimes`: `{__name__="x"} => 1@0 3@20 5@40`
 
-**Parqtel observed:** `{} => 1@0.0 3@20.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="x"} => 1@0.0 3@20.0 5@40.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
 
 ```yaml
 - id: SA2
@@ -2773,17 +2806,20 @@ Why it matters: end on grid: final step 40 is included (ts <= end)
     - promql/engine.go:2060 `for ts := start; ts <= end; ts += interval`
     - promql/engine.go:2524-2535 subqueryEvaluationTimes (subqStart aligned to subqInterval multiples)
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: legacy-plan (this value observed via the AST evaluator, a different engine)
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: x
         values:
         - - 0.0
           - '1'
         - - 20.0
           - '3'
+        - - 40.0
+          - '5'
     cites:
     - 'crates/parqtel-query/src/eval/mod.rs:142 `while ts < end_ns` (exclusive: the final step is never evaluated)'
     - crates/parqtel-query/src/eval/selectors.rs:124-125 subquery starts at `window_start + step`, not aligned to a multiple of the step
@@ -2802,7 +2838,7 @@ Why it matters: single step plus end
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evaluator.rangeEval / subqueryEvaluationTimes`: `{__name__="x"} => 1@0 5@40`
 
-**Parqtel observed:** `{} => 1@0.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="x"} => 1@0.0 5@40.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
 
 ```yaml
 - id: SA3
@@ -2844,15 +2880,18 @@ Why it matters: single step plus end
     - promql/engine.go:2060 `for ts := start; ts <= end; ts += interval`
     - promql/engine.go:2524-2535 subqueryEvaluationTimes (subqStart aligned to subqInterval multiples)
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: legacy-plan (this value observed via the AST evaluator, a different engine)
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: x
         values:
         - - 0.0
           - '1'
+        - - 40.0
+          - '5'
     cites:
     - 'crates/parqtel-query/src/eval/mod.rs:142 `while ts < end_ns` (exclusive: the final step is never evaluated)'
     - crates/parqtel-query/src/eval/selectors.rs:124-125 subquery starts at `window_start + step`, not aligned to a multiple of the step
@@ -2871,7 +2910,7 @@ Why it matters: subquery steps align to absolute multiples of 10s: 10,20,30
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evaluator.rangeEval / subqueryEvaluationTimes`: `{} => 60@34`
 
-**Parqtel observed:** `{} => 72@34.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{} => 60@34.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: SA4
@@ -2908,7 +2947,7 @@ Why it matters: subquery steps align to absolute multiples of 10s: 10,20,30
     - promql/engine.go:2060 `for ts := start; ts <= end; ts += interval`
     - promql/engine.go:2524-2535 subqueryEvaluationTimes (subqStart aligned to subqInterval multiples)
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
@@ -2916,7 +2955,7 @@ Why it matters: subquery steps align to absolute multiples of 10s: 10,20,30
       - metric: {}
         value:
         - 34.0
-        - '72'
+        - '60'
     cites:
     - 'crates/parqtel-query/src/eval/mod.rs:142 `while ts < end_ns` (exclusive: the final step is never evaluated)'
     - crates/parqtel-query/src/eval/selectors.rs:124-125 subquery starts at `window_start + step`, not aligned to a multiple of the step
@@ -3016,7 +3055,7 @@ Evaluation: instant query at t=20s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `aggregation (engine.go:4286) / compareOverTime / vectorElemBinop`: `{} => +Inf@20`
 
-**Parqtel observed:** `{} => inf@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="x"} => inf@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NI1
@@ -3056,7 +3095,8 @@ Evaluation: instant query at t=20s.
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: x
         value:
         - 20.0
         - inf
@@ -3076,7 +3116,7 @@ Evaluation: instant query at t=0s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `aggregation (engine.go:4286) / compareOverTime / vectorElemBinop`: `{} => NaN@0`
 
-**Parqtel observed:** `{} => NaN@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="x"} => NaN@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NI2
@@ -3114,7 +3154,8 @@ Evaluation: instant query at t=0s.
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: x
         value:
         - 0.0
         - NaN
@@ -3336,7 +3377,7 @@ Why it matters: only NaN: result is NaN, not -Inf
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `aggregation (engine.go:4286) / compareOverTime / vectorElemBinop`: `{} => NaN@0`
 
-**Parqtel observed:** `{} => -inf@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{} => NaN@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NI6
@@ -3369,7 +3410,7 @@ Why it matters: only NaN: result is NaN, not -Inf
     - promql/engine.go:4526 min
     - promql/engine.go:3920-3931 and :4086-4097 vectorElemBinop keep/returnBool
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
@@ -3377,7 +3418,7 @@ Why it matters: only NaN: result is NaN, not -Inf
       - metric: {}
         value:
         - 0.0
-        - -inf
+        - NaN
     cites:
     - crates/parqtel-query/src/eval/aggregation.rs:147-165 Sum/Min/Max (Max folds from -Inf; Min requires is_finite)
     - crates/parqtel-query/src/eval/range_fn.rs:99-104 min/max_over_time fold from +/-Inf
@@ -3396,7 +3437,7 @@ Why it matters: single +Inf value
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `aggregation (engine.go:4286) / compareOverTime / vectorElemBinop`: `{} => +Inf@0`
 
-**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{} => inf@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NI7
@@ -3429,11 +3470,15 @@ Why it matters: single +Inf value
     - promql/engine.go:4526 min
     - promql/engine.go:3920-3931 and :4086-4097 vectorElemBinop keep/returnBool
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
-      result: []
+      result:
+      - metric: {}
+        value:
+        - 0.0
+        - inf
     cites:
     - crates/parqtel-query/src/eval/aggregation.rs:147-165 Sum/Min/Max (Max folds from -Inf; Min requires is_finite)
     - crates/parqtel-query/src/eval/range_fn.rs:99-104 min/max_over_time fold from +/-Inf
@@ -3450,7 +3495,7 @@ Evaluation: instant query at t=10s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `aggregation (engine.go:4286) / compareOverTime / vectorElemBinop`: `{} => 1@10`
 
-**Parqtel observed:** `{} => 1@10.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="x"} => 1@10.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NI8
@@ -3489,7 +3534,8 @@ Evaluation: instant query at t=10s.
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: x
         value:
         - 10.0
         - '1'
@@ -3509,7 +3555,7 @@ Evaluation: instant query at t=10s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `aggregation (engine.go:4286) / compareOverTime / vectorElemBinop`: `{} => NaN@10`
 
-**Parqtel observed:** `{} => -inf@10.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="x"} => NaN@10.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NI9
@@ -3543,15 +3589,16 @@ Evaluation: instant query at t=10s.
     - promql/engine.go:4526 min
     - promql/engine.go:3920-3931 and :4086-4097 vectorElemBinop keep/returnBool
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: x
         value:
         - 10.0
-        - -inf
+        - NaN
     cites:
     - crates/parqtel-query/src/eval/aggregation.rs:147-165 Sum/Min/Max (Max folds from -Inf; Min requires is_finite)
     - crates/parqtel-query/src/eval/range_fn.rs:99-104 min/max_over_time fold from +/-Inf
@@ -3570,7 +3617,7 @@ Why it matters: NaN result is returned, not dropped
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `aggregation (engine.go:4286) / compareOverTime / vectorElemBinop`: `{} => NaN@10`
 
-**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="x"} => NaN@10.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NI10
@@ -3604,11 +3651,16 @@ Why it matters: NaN result is returned, not dropped
     - promql/engine.go:4526 min
     - promql/engine.go:3920-3931 and :4086-4097 vectorElemBinop keep/returnBool
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
-      result: []
+      result:
+      - metric:
+          __name__: x
+        value:
+        - 10.0
+        - NaN
     cites:
     - crates/parqtel-query/src/eval/aggregation.rs:147-165 Sum/Min/Max (Max folds from -Inf; Min requires is_finite)
     - crates/parqtel-query/src/eval/range_fn.rs:99-104 min/max_over_time fold from +/-Inf
@@ -3627,7 +3679,7 @@ Why it matters: comparison true on a 0 value must keep the 0 sample
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `aggregation (engine.go:4286) / compareOverTime / vectorElemBinop`: `{__name__="z"} => 0@0`
 
-**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="z"} => 0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NI11
@@ -3661,11 +3713,16 @@ Why it matters: comparison true on a 0 value must keep the 0 sample
     - promql/engine.go:4526 min
     - promql/engine.go:3920-3931 and :4086-4097 vectorElemBinop keep/returnBool
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
-      result: []
+      result:
+      - metric:
+          __name__: z
+        value:
+        - 0.0
+        - '0'
     cites:
     - crates/parqtel-query/src/eval/aggregation.rs:147-165 Sum/Min/Max (Max folds from -Inf; Min requires is_finite)
     - crates/parqtel-query/src/eval/range_fn.rs:99-104 min/max_over_time fold from +/-Inf
@@ -3682,7 +3739,7 @@ Evaluation: instant query at t=0s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `aggregation (engine.go:4286) / compareOverTime / vectorElemBinop`: `{__name__="z"} => 0@0`
 
-**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="z"} => 0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NI12
@@ -3716,11 +3773,16 @@ Evaluation: instant query at t=0s.
     - promql/engine.go:4526 min
     - promql/engine.go:3920-3931 and :4086-4097 vectorElemBinop keep/returnBool
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
-      result: []
+      result:
+      - metric:
+          __name__: z
+        value:
+        - 0.0
+        - '0'
     cites:
     - crates/parqtel-query/src/eval/aggregation.rs:147-165 Sum/Min/Max (Max folds from -Inf; Min requires is_finite)
     - crates/parqtel-query/src/eval/range_fn.rs:99-104 min/max_over_time fold from +/-Inf
@@ -3787,7 +3849,7 @@ Evaluation: instant query at t=0s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `aggregation (engine.go:4286) / compareOverTime / vectorElemBinop`: `{__name__="z"} => NaN@0`
 
-**Parqtel observed:** `{} => NaN@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it
+**Parqtel observed:** `{__name__="z"} => NaN@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NI14
@@ -3821,12 +3883,13 @@ Evaluation: instant query at t=0s.
     - promql/engine.go:4526 min
     - promql/engine.go:3920-3931 and :4086-4097 vectorElemBinop keep/returnBool
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: z
         value:
         - 0.0
         - NaN
@@ -3848,7 +3911,7 @@ Why it matters: scalar lhs filter comparison returns the vector sample value, no
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `aggregation (engine.go:4286) / compareOverTime / vectorElemBinop`: `{__name__="x",a="1"} => 3@0`
 
-**Parqtel observed:** `{a="1"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="x",a="1"} => 3@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NI15
@@ -3884,16 +3947,17 @@ Why it matters: scalar lhs filter comparison returns the vector sample value, no
     - promql/engine.go:4526 min
     - promql/engine.go:3920-3931 and :4086-4097 vectorElemBinop keep/returnBool
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: x
           a: '1'
         value:
         - 0.0
-        - '1'
+        - '3'
     cites:
     - crates/parqtel-query/src/eval/aggregation.rs:147-165 Sum/Min/Max (Max folds from -Inf; Min requires is_finite)
     - crates/parqtel-query/src/eval/range_fn.rs:99-104 min/max_over_time fold from +/-Inf
@@ -3910,7 +3974,7 @@ Evaluation: instant query at t=0s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `aggregation (engine.go:4286) / compareOverTime / vectorElemBinop`: `{a="1"} => 1@0`
 
-**Parqtel observed:** `{a="1"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="x",a="1"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NI16
@@ -3951,6 +4015,7 @@ Evaluation: instant query at t=0s.
       error: null
       result:
       - metric:
+          __name__: x
           a: '1'
         value:
         - 0.0
@@ -3971,7 +4036,7 @@ Evaluation: instant query at t=0s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `aggregation (engine.go:4286) / compareOverTime / vectorElemBinop`: `{__name__="x",a="1"} => 3@0`
 
-**Parqtel observed:** `{a="1"} => 3@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it
+**Parqtel observed:** `{__name__="x",a="1"} => 3@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NI17
@@ -4007,12 +4072,13 @@ Evaluation: instant query at t=0s.
     - promql/engine.go:4526 min
     - promql/engine.go:3920-3931 and :4086-4097 vectorElemBinop keep/returnBool
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: x
           a: '1'
         value:
         - 0.0
@@ -4223,7 +4289,7 @@ Why it matters: duplicate equality matcher on one name drops the label
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcAbsent / funcScalar / VectorBinop`: `{} => 1@0`
 
-**Parqtel observed:** `{job="b"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: EV4
@@ -4256,13 +4322,12 @@ Why it matters: duplicate equality matcher on one name drops the label
     - promql/functions.go:2091 funcAbsentOverTime
     - promql/functions.go:1379 funcScalar
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric:
-          job: b
+      - metric: {}
         value:
         - 0.0
         - '1'
@@ -4674,7 +4739,7 @@ Evaluation: instant query at t=0s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcAbsent / funcScalar / VectorBinop`: `{__name__="x"} => 1@0`
 
-**Parqtel observed:** `{} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it
+**Parqtel observed:** `{__name__="x"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: EV12
@@ -4708,12 +4773,13 @@ Evaluation: instant query at t=0s.
     - promql/functions.go:2091 funcAbsentOverTime
     - promql/functions.go:1379 funcScalar
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: x
         value:
         - 0.0
         - '1'
@@ -4733,7 +4799,7 @@ Evaluation: instant query at t=0s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcAbsent / funcScalar / VectorBinop`: `{__name__="x"} => 1@0`
 
-**Parqtel observed:** `{} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it
+**Parqtel observed:** `{__name__="x"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: EV13
@@ -4767,12 +4833,13 @@ Evaluation: instant query at t=0s.
     - promql/functions.go:2091 funcAbsentOverTime
     - promql/functions.go:1379 funcScalar
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: x
         value:
         - 0.0
         - '1'
@@ -4873,7 +4940,7 @@ Why it matters: bare selector keeps name
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{__name__="up",job="x"} => 3@20`
 
-**Parqtel observed:** `{job="x"} => 3@20.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="up",job="x"} => 3@20.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
 
 ```yaml
 - id: NM1
@@ -4917,6 +4984,7 @@ Why it matters: bare selector keeps name
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -4939,7 +5007,7 @@ Why it matters: offset keeps name
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{__name__="up",job="x"} => 3@20`
 
-**Parqtel observed:** `{job="x"} => 3@20.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="up",job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM2
@@ -4979,10 +5047,11 @@ Why it matters: offset keeps name
   parqtel:
     verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -5005,7 +5074,7 @@ Why it matters: @ keeps name
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{__name__="up",job="x"} => 3@20`
 
-**Parqtel observed:** `ERR: PARSE: Validation error: @ timestamp modifier is not supported yet` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="up",job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM3
@@ -5043,11 +5112,17 @@ Why it matters: @ keeps name
     - promql/engine.go:3076-3090 unary minus DropName
     - 'promql/engine.go:4040-4048 resultMetric (binary: dropMetricName || changesMetricSchema)'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
-      error: 'PARSE: Validation error: @ timestamp modifier is not supported yet'
-      result: []
+      route: AST
+      error: null
+      result:
+      - metric:
+          __name__: up
+          job: x
+        value:
+        - 20.0
+        - '3'
     cites:
     - 'crates/parqtel-query/src/executor/series.rs:381 and :544-553 strip_metric_name: every AST-path output series loses `__name__`'
     - crates/parqtel-query/src/executor/metrics.rs:464 legacy plan path adds `__name__` back
@@ -5066,7 +5141,7 @@ Why it matters: last_over_time keeps name
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{__name__="up",job="x"} => 3@20`
 
-**Parqtel observed:** `{job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it
+**Parqtel observed:** `{__name__="up",job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM4
@@ -5104,12 +5179,13 @@ Why it matters: last_over_time keeps name
     - promql/engine.go:3076-3090 unary minus DropName
     - 'promql/engine.go:4040-4048 resultMetric (binary: dropMetricName || changesMetricSchema)'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -5132,7 +5208,7 @@ Why it matters: first_over_time keeps name
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{__name__="up",job="x"} => 3@20`
 
-**Parqtel observed:** `ERR: Validation error: unsupported range function "first_over_time"` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="up",job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM5
@@ -5170,11 +5246,17 @@ Why it matters: first_over_time keeps name
     - promql/engine.go:3076-3090 unary minus DropName
     - 'promql/engine.go:4040-4048 resultMetric (binary: dropMetricName || changesMetricSchema)'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
-      error: 'Validation error: unsupported range function "first_over_time"'
-      result: []
+      error: null
+      result:
+      - metric:
+          __name__: up
+          job: x
+        value:
+        - 20.0
+        - '3'
     cites:
     - 'crates/parqtel-query/src/executor/series.rs:381 and :544-553 strip_metric_name: every AST-path output series loses `__name__`'
     - crates/parqtel-query/src/executor/metrics.rs:464 legacy plan path adds `__name__` back
@@ -5193,7 +5275,7 @@ Why it matters: range functions drop name
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{job="x"} => 0@20`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "up" (1:6)']
 
-**Parqtel observed:** `{job="x"} => 0@20.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** AST evaluator agrees (coincidence: rate_over_samples applies no extrapolation); NOT the server path, which is the legacy plan path (see LG cases)
+**Parqtel observed:** `{__name__="up",job="x"} => 0@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM6
@@ -5233,10 +5315,11 @@ Why it matters: range functions drop name
   parqtel:
     verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -5257,7 +5340,7 @@ Evaluation: instant query at t=20s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{job="x"} => 3@20`
 
-**Parqtel observed:** `{job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="up",job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM7
@@ -5300,6 +5383,7 @@ Evaluation: instant query at t=20s.
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -5320,7 +5404,7 @@ Evaluation: instant query at t=20s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{job="x"} => 0@20`
 
-**Parqtel observed:** `{job="x"} => 0@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="up",job="x"} => 0@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM8
@@ -5363,6 +5447,7 @@ Evaluation: instant query at t=20s.
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -5385,7 +5470,7 @@ Why it matters: instant math drops name
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{job="x"} => 3@20`
 
-**Parqtel observed:** `{job="x"} => 3@20.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="up",job="x"} => 3@20.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
 
 ```yaml
 - id: NM9
@@ -5428,6 +5513,7 @@ Why it matters: instant math drops name
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -5448,7 +5534,7 @@ Evaluation: instant query at t=20s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{job="x"} => 3@20`
 
-**Parqtel observed:** `{job="x"} => 3@20.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="up",job="x"} => 3@20.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
 
 ```yaml
 - id: NM10
@@ -5491,6 +5577,7 @@ Evaluation: instant query at t=20s.
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -5511,7 +5598,7 @@ Evaluation: instant query at t=20s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{job="x"} => 2@20`
 
-**Parqtel observed:** `{job="x"} => 2@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="up",job="x"} => 2@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM11
@@ -5554,6 +5641,7 @@ Evaluation: instant query at t=20s.
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -5574,7 +5662,7 @@ Evaluation: instant query at t=20s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{job="x"} => 20@20`
 
-**Parqtel observed:** `{job="x"} => 20@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="up",job="x"} => 20@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM12
@@ -5617,6 +5705,7 @@ Evaluation: instant query at t=20s.
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -5639,7 +5728,7 @@ Why it matters: arithmetic drops name
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{job="x"} => 4@20`
 
-**Parqtel observed:** `{job="x"} => 4@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="up",job="x"} => 4@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM13
@@ -5682,6 +5771,7 @@ Why it matters: arithmetic drops name
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -5704,7 +5794,7 @@ Why it matters: filter comparison keeps name
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{__name__="up",job="x"} => 3@20`
 
-**Parqtel observed:** `{job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it
+**Parqtel observed:** `{__name__="up",job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM14
@@ -5742,12 +5832,13 @@ Why it matters: filter comparison keeps name
     - promql/engine.go:3076-3090 unary minus DropName
     - 'promql/engine.go:4040-4048 resultMetric (binary: dropMetricName || changesMetricSchema)'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -5770,7 +5861,7 @@ Why it matters: bool comparison drops name
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{job="x"} => 1@20`
 
-**Parqtel observed:** `{job="x"} => 1@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="up",job="x"} => 1@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM15
@@ -5813,6 +5904,7 @@ Why it matters: bool comparison drops name
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -5835,7 +5927,7 @@ Why it matters: unary minus drops name
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{job="x"} => -3@20`
 
-**Parqtel observed:** `{job="x"} => -3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="up",job="x"} => -3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM16
@@ -5878,6 +5970,7 @@ Why it matters: unary minus drops name
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -6026,7 +6119,7 @@ Why it matters: topk keeps name
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{__name__="up",job="x"} => 3@20`
 
-**Parqtel observed:** `{job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it
+**Parqtel observed:** `{__name__="up",job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM19
@@ -6064,12 +6157,13 @@ Why it matters: topk keeps name
     - promql/engine.go:3076-3090 unary minus DropName
     - 'promql/engine.go:4040-4048 resultMetric (binary: dropMetricName || changesMetricSchema)'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -6155,7 +6249,7 @@ Why it matters: sort keeps name
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{__name__="up",job="x"} => 3@20`
 
-**Parqtel observed:** `{job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it
+**Parqtel observed:** `{__name__="up",job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM21
@@ -6193,12 +6287,13 @@ Why it matters: sort keeps name
     - promql/engine.go:3076-3090 unary minus DropName
     - 'promql/engine.go:4040-4048 resultMetric (binary: dropMetricName || changesMetricSchema)'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -6221,7 +6316,7 @@ Why it matters: set ops keep name
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{__name__="up",job="x"} => 3@20`
 
-**Parqtel observed:** `{job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it
+**Parqtel observed:** `{__name__="up",job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM22
@@ -6259,12 +6354,13 @@ Why it matters: set ops keep name
     - promql/engine.go:3076-3090 unary minus DropName
     - 'promql/engine.go:4040-4048 resultMetric (binary: dropMetricName || changesMetricSchema)'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -6285,7 +6381,7 @@ Evaluation: instant query at t=20s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{__name__="up",job="x"} => 3@20`
 
-**Parqtel observed:** `{job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it
+**Parqtel observed:** `{__name__="up",job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM23
@@ -6323,12 +6419,13 @@ Evaluation: instant query at t=20s.
     - promql/engine.go:3076-3090 unary minus DropName
     - 'promql/engine.go:4040-4048 resultMetric (binary: dropMetricName || changesMetricSchema)'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -6351,7 +6448,7 @@ Why it matters: label_replace keeps name
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{__name__="up",j="x",job="x"} => 3@20`
 
-**Parqtel observed:** `{j="x",job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it
+**Parqtel observed:** `{__name__="up",j="x",job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM24
@@ -6390,12 +6487,13 @@ Why it matters: label_replace keeps name
     - promql/engine.go:3076-3090 unary minus DropName
     - 'promql/engine.go:4040-4048 resultMetric (binary: dropMetricName || changesMetricSchema)'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: up
           j: x
           job: x
         value:
@@ -6419,7 +6517,7 @@ Why it matters: label_join keeps name
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{__name__="up",j="x",job="x"} => 3@20`
 
-**Parqtel observed:** `{j="x",job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it
+**Parqtel observed:** `{__name__="up",j="x",job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM25
@@ -6458,12 +6556,13 @@ Why it matters: label_join keeps name
     - promql/engine.go:3076-3090 unary minus DropName
     - 'promql/engine.go:4040-4048 resultMetric (binary: dropMetricName || changesMetricSchema)'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: up
           j: x
           job: x
         value:
@@ -6487,7 +6586,7 @@ Why it matters: writing __name__ explicitly keeps it
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go eval (DropName) / resultMetric`: `{__name__="y",job="x"} => 3@20`
 
-**Parqtel observed:** `{__name__="y",job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it
+**Parqtel observed:** `{__name__="y",job="x"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: NM26
@@ -6525,7 +6624,7 @@ Why it matters: writing __name__ explicitly keeps it
     - promql/engine.go:3076-3090 unary minus DropName
     - 'promql/engine.go:4040-4048 resultMetric (binary: dropMetricName || changesMetricSchema)'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
@@ -6570,7 +6669,7 @@ Why it matters: two series collapse to the same labelset
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `mergeSeriesWithSameLabelset / VectorBinop`: `ERR: vector cannot contain metrics with the same labelset`
 
-**Parqtel observed:** `{s="same"} => 1@0.0; {s="same"} => 2@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `ERR: Validation error: vector cannot contain metrics with the same labelset` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: DS1
@@ -6607,21 +6706,11 @@ Why it matters: two series collapse to the same labelset
     - promql/engine.go:4941 (label_replace/label_join via mergeSeriesWithSameLabelset, :4953)
     - promql/engine.go:4999-5013 duplicate timestamps in merged series
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
-      error: null
-      result:
-      - metric:
-          s: same
-        value:
-        - 0.0
-        - '1'
-      - metric:
-          s: same
-        value:
-        - 0.0
-        - '2'
+      error: 'Validation error: vector cannot contain metrics with the same labelset'
+      result: []
     cites:
     - 'no equivalent check anywhere in crates/parqtel-query/src (grep ''same labelset|duplicate series|many-to-many'': no hits)'
 ```
@@ -6653,7 +6742,7 @@ Why it matters: second series has no t, so the joined value is empty: Prometheus
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `mergeSeriesWithSameLabelset / VectorBinop`: `{__name__="x",s="q",t="q"} => 1@0; {__name__="x"} => 2@0`
 
-**Parqtel observed:** `{s="q",t="q"} => 1@0.0; {s=""} => 2@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="x",s="q",t="q"} => 1@0.0; {__name__="x"} => 2@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: DS2
@@ -6700,19 +6789,20 @@ Why it matters: second series has no t, so the joined value is empty: Prometheus
     cites:
     - model/labels/labels_common.go:188-192 Builder.Set deletes on empty value
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: x
           s: q
           t: q
         value:
         - 0.0
         - '1'
       - metric:
-          s: ''
+          __name__: x
         value:
         - 0.0
         - '2'
@@ -6747,7 +6837,7 @@ Evaluation: instant query at t=0s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `mergeSeriesWithSameLabelset / VectorBinop`: `ERR: found duplicate series for the match group {} on the right hand-side of the operation: [{__name__="x", a="1"},`
 
-**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `ERR: Validation error: found duplicate series for the match group {} on the right hand-side of the operation: [{__n` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: DS3
@@ -6785,10 +6875,11 @@ Evaluation: instant query at t=0s.
     - promql/engine.go:4941 (label_replace/label_join via mergeSeriesWithSameLabelset, :4953)
     - promql/engine.go:4999-5013 duplicate timestamps in merged series
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
-      error: null
+      error: 'Validation error: found duplicate series for the match group {} on the right hand-side of the operation: [{__name__="x", a="1"}, {__name__="x", a="2"}];many-to-many matching not allowed: matching
+        labels must be unique on one side'
       result: []
     cites:
     - 'no equivalent check anywhere in crates/parqtel-query/src (grep ''same labelset|duplicate series|many-to-many'': no hits)'
@@ -6829,7 +6920,7 @@ Why it matters: many on the lhs, one on the rhs, no group_left
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `VectorBinop / resultMetric`: `ERR: multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)`
 
-**Parqtel observed:** `{k="1"} => 3@0.0; {k="1"} => 6@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `ERR: Validation error: multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VM1
@@ -6873,21 +6964,11 @@ Why it matters: many on the lhs, one on the rhs, no group_left
     - 'promql/engine.go:3889-3890 duplicate on the one side: `found duplicate series for the match group ...;many-to-many matching not allowed: matching labels must be unique on one side`'
     - 'promql/engine.go:3942 `multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)`'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
-      error: null
-      result:
-      - metric:
-          k: '1'
-        value:
-        - 0.0
-        - '3'
-      - metric:
-          k: '1'
-        value:
-        - 0.0
-        - '6'
+      error: 'Validation error: multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)'
+      result: []
     cites:
     - 'crates/parqtel-query/src/eval/binary.rs:238-249 OneToOne with >1 match: silently emits nothing (comment at :247 says ''Prometheus: many-to-many not allowed'' but no error is returned)'
     - crates/parqtel-query/src/eval/binary.rs:250-271 ManyToOne emits one series per right-hand match, no uniqueness check
@@ -6908,7 +6989,7 @@ Why it matters: many on the rhs
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `VectorBinop / resultMetric`: `ERR: found duplicate series for the match group {k="1"} on the right hand-side of the operation: [{__name__="a", k=`
 
-**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `ERR: Validation error: found duplicate series for the match group {k="1"} on the right hand-side of the operation: ` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VM2
@@ -6953,10 +7034,11 @@ Why it matters: many on the rhs
     - 'promql/engine.go:3889-3890 duplicate on the one side: `found duplicate series for the match group ...;many-to-many matching not allowed: matching labels must be unique on one side`'
     - 'promql/engine.go:3942 `multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)`'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
-      error: null
+      error: 'Validation error: found duplicate series for the match group {k="1"} on the right hand-side of the operation: [{__name__="a", k="1", z="q"}, {__name__="a", k="1"}];many-to-many matching not
+        allowed: matching labels must be unique on one side'
       result: []
     cites:
     - 'crates/parqtel-query/src/eval/binary.rs:238-249 OneToOne with >1 match: silently emits nothing (comment at :247 says ''Prometheus: many-to-many not allowed'' but no error is returned)'
@@ -6978,7 +7060,7 @@ Why it matters: group_left needs the 'one' side (rhs) unique
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `VectorBinop / resultMetric`: `ERR: found duplicate series for the match group {k="1"} on the right hand-side of the operation: [{__name__="b", i=`
 
-**Parqtel observed:** `{k="1"} => 3@0.0; {k="1"} => 4@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `ERR: Validation error: found duplicate series for the match group {k="1"} on the right hand-side of the operation: ` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VM3
@@ -7024,21 +7106,12 @@ Why it matters: group_left needs the 'one' side (rhs) unique
     - 'promql/engine.go:3889-3890 duplicate on the one side: `found duplicate series for the match group ...;many-to-many matching not allowed: matching labels must be unique on one side`'
     - 'promql/engine.go:3942 `multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)`'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
-      error: null
-      result:
-      - metric:
-          k: '1'
-        value:
-        - 0.0
-        - '3'
-      - metric:
-          k: '1'
-        value:
-        - 0.0
-        - '4'
+      error: 'Validation error: found duplicate series for the match group {k="1"} on the right hand-side of the operation: [{__name__="b", i="x", k="1"}, {__name__="b", i="y", k="1"}];many-to-many matching
+        not allowed: matching labels must be unique on one side'
+      result: []
     cites:
     - 'crates/parqtel-query/src/eval/binary.rs:238-249 OneToOne with >1 match: silently emits nothing (comment at :247 says ''Prometheus: many-to-many not allowed'' but no error is returned)'
     - crates/parqtel-query/src/eval/binary.rs:250-271 ManyToOne emits one series per right-hand match, no uniqueness check
@@ -7057,7 +7130,7 @@ Evaluation: instant query at t=0s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `VectorBinop / resultMetric`: `ERR: found duplicate series for the match group {k="1"} on the left hand-side of the operation: [{__name__="a", k="`
 
-**Parqtel observed:** `{k="1"} => 4@0.0; {k="1"} => 5@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `ERR: Validation error: found duplicate series for the match group {k="1"} on the left hand-side of the operation: [` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VM4
@@ -7102,21 +7175,12 @@ Evaluation: instant query at t=0s.
     - 'promql/engine.go:3889-3890 duplicate on the one side: `found duplicate series for the match group ...;many-to-many matching not allowed: matching labels must be unique on one side`'
     - 'promql/engine.go:3942 `multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)`'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
-      error: null
-      result:
-      - metric:
-          k: '1'
-        value:
-        - 0.0
-        - '4'
-      - metric:
-          k: '1'
-        value:
-        - 0.0
-        - '5'
+      error: 'Validation error: found duplicate series for the match group {k="1"} on the left hand-side of the operation: [{__name__="a", k="1", x="y"}, {__name__="a", k="1"}];many-to-many matching not
+        allowed: matching labels must be unique on one side'
+      result: []
     cites:
     - 'crates/parqtel-query/src/eval/binary.rs:238-249 OneToOne with >1 match: silently emits nothing (comment at :247 says ''Prometheus: many-to-many not allowed'' but no error is returned)'
     - crates/parqtel-query/src/eval/binary.rs:250-271 ManyToOne emits one series per right-hand match, no uniqueness check
@@ -7135,9 +7199,9 @@ Evaluation: instant query at t=0s.
 
 Why it matters: group_left keeps all lhs labels; result labelsets stay distinct
 
-**Expected (Prometheus) [SOURCE-DERIVED]** from `VectorBinop / resultMetric`: `{k="1"} => 3@0; {k="1",z="q"} => 6@0`
+**Expected (Prometheus) [SOURCE-DERIVED]** from `VectorBinop / resultMetric`: `{k="1",z="q"} => 6@0; {k="1"} => 3@0`
 
-**Parqtel observed:** `{k="1"} => 3@0.0; {k="1"} => 6@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{k="1"} => 3@0.0; {k="1",z="q"} => 6@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VM5
@@ -7172,15 +7236,15 @@ Why it matters: group_left keeps all lhs labels; result labelsets stay distinct
     result:
     - metric:
         k: '1'
-      value:
-      - 0
-      - '3'
-    - metric:
-        k: '1'
         z: q
       value:
       - 0
       - '6'
+    - metric:
+        k: '1'
+      value:
+      - 0
+      - '3'
     warnings: []
     infos: []
   expected_label: SOURCE-DERIVED
@@ -7191,7 +7255,7 @@ Why it matters: group_left keeps all lhs labels; result labelsets stay distinct
     - 'promql/engine.go:3889-3890 duplicate on the one side: `found duplicate series for the match group ...;many-to-many matching not allowed: matching labels must be unique on one side`'
     - 'promql/engine.go:3942 `multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)`'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
@@ -7203,6 +7267,7 @@ Why it matters: group_left keeps all lhs labels; result labelsets stay distinct
         - '3'
       - metric:
           k: '1'
+          z: q
         value:
         - 0.0
         - '6'
@@ -7225,7 +7290,7 @@ Why it matters: include label w copied from rhs; lhs label z kept
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `VectorBinop / resultMetric`: `{k="1",w="r",z="q"} => 3@0`
 
-**Parqtel observed:** `{k="1",w="r"} => 3@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{k="1",w="r",z="q"} => 3@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VM6
@@ -7270,7 +7335,7 @@ Why it matters: include label w copied from rhs; lhs label z kept
     - 'promql/engine.go:3889-3890 duplicate on the one side: `found duplicate series for the match group ...;many-to-many matching not allowed: matching labels must be unique on one side`'
     - 'promql/engine.go:3942 `multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)`'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
@@ -7278,6 +7343,7 @@ Why it matters: include label w copied from rhs; lhs label z kept
       - metric:
           k: '1'
           w: r
+          z: q
         value:
         - 0.0
         - '3'
@@ -7432,7 +7498,7 @@ Why it matters: set op matches on k only
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `VectorBinop / resultMetric`: `{__name__="a",k="1",z="1"} => 1@0`
 
-**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="a",k="1",z="1"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VM9
@@ -7477,11 +7543,18 @@ Why it matters: set op matches on k only
     - 'promql/engine.go:3889-3890 duplicate on the one side: `found duplicate series for the match group ...;many-to-many matching not allowed: matching labels must be unique on one side`'
     - 'promql/engine.go:3942 `multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)`'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
-      result: []
+      result:
+      - metric:
+          __name__: a
+          k: '1'
+          z: '1'
+        value:
+        - 0.0
+        - '1'
     cites:
     - 'crates/parqtel-query/src/eval/binary.rs:238-249 OneToOne with >1 match: silently emits nothing (comment at :247 says ''Prometheus: many-to-many not allowed'' but no error is returned)'
     - crates/parqtel-query/src/eval/binary.rs:250-271 ManyToOne emits one series per right-hand match, no uniqueness check
@@ -7559,7 +7632,7 @@ Evaluation: instant query at t=0s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `VectorBinop / resultMetric`: `{__name__="a",k="1",z="1"} => 1@0`
 
-**Parqtel observed:** `{k="1",z="1"} => 1@0.0; {k="1",z="2"} => 3@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="a",k="1",z="1"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VM11
@@ -7604,23 +7677,18 @@ Evaluation: instant query at t=0s.
     - 'promql/engine.go:3889-3890 duplicate on the one side: `found duplicate series for the match group ...;many-to-many matching not allowed: matching labels must be unique on one side`'
     - 'promql/engine.go:3942 `multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)`'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: a
           k: '1'
           z: '1'
         value:
         - 0.0
         - '1'
-      - metric:
-          k: '1'
-          z: '2'
-        value:
-        - 0.0
-        - '3'
     cites:
     - 'crates/parqtel-query/src/eval/binary.rs:238-249 OneToOne with >1 match: silently emits nothing (comment at :247 says ''Prometheus: many-to-many not allowed'' but no error is returned)'
     - crates/parqtel-query/src/eval/binary.rs:250-271 ManyToOne emits one series per right-hand match, no uniqueness check
@@ -7638,7 +7706,7 @@ Evaluation: instant query at t=0s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `VectorBinop / resultMetric`: `(empty)`
 
-**Parqtel observed:** `{k="1",z="1"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VM12
@@ -7676,17 +7744,11 @@ Evaluation: instant query at t=0s.
     - 'promql/engine.go:3889-3890 duplicate on the one side: `found duplicate series for the match group ...;many-to-many matching not allowed: matching labels must be unique on one side`'
     - 'promql/engine.go:3942 `multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)`'
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
-      result:
-      - metric:
-          k: '1'
-          z: '1'
-        value:
-        - 0.0
-        - '1'
+      result: []
     cites:
     - 'crates/parqtel-query/src/eval/binary.rs:238-249 OneToOne with >1 match: silently emits nothing (comment at :247 says ''Prometheus: many-to-many not allowed'' but no error is returned)'
     - crates/parqtel-query/src/eval/binary.rs:250-271 ManyToOne emits one series per right-hand match, no uniqueness check
@@ -7792,7 +7854,7 @@ Why it matters: regex is anchored ^(?s:...)$: 'fo' does not match 'foo'
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evalLabelReplace / evalLabelJoin`: `{__name__="x",a="foo"} => 1@0`
 
-**Parqtel observed:** `{a="foo",b="$1"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="x",a="foo"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: LR1
@@ -7828,14 +7890,14 @@ Why it matters: regex is anchored ^(?s:...)$: 'fo' does not match 'foo'
     - promql/functions.go:2865 regex.ExpandString
     - promql/functions.go:2841 evalLabelReplace, :2890 evalLabelJoin
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: x
           a: foo
-          b: $1
         value:
         - 0.0
         - '1'
@@ -7857,7 +7919,7 @@ Why it matters: alternation inside the anchor
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evalLabelReplace / evalLabelJoin`: `{__name__="x",a="foo",b="v"} => 1@0`
 
-**Parqtel observed:** `{a="foo",b="v"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it
+**Parqtel observed:** `{__name__="x",a="foo",b="v"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: LR2
@@ -7894,12 +7956,13 @@ Why it matters: alternation inside the anchor
     - promql/functions.go:2865 regex.ExpandString
     - promql/functions.go:2841 evalLabelReplace, :2890 evalLabelJoin
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: x
           a: foo
           b: v
         value:
@@ -7921,7 +7984,7 @@ Evaluation: instant query at t=0s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evalLabelReplace / evalLabelJoin`: `{__name__="x",a="foo",b="o"} => 1@0`
 
-**Parqtel observed:** `{a="foo",b="o"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it
+**Parqtel observed:** `{__name__="x",a="foo",b="o"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: LR3
@@ -7958,12 +8021,13 @@ Evaluation: instant query at t=0s.
     - promql/functions.go:2865 regex.ExpandString
     - promql/functions.go:2841 evalLabelReplace, :2890 evalLabelJoin
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: x
           a: foo
           b: o
         value:
@@ -7987,7 +8051,7 @@ Why it matters: absent source label is the empty string
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evalLabelReplace / evalLabelJoin`: `{__name__="x",a="foo",b="y-"} => 1@0`
 
-**Parqtel observed:** `{a="foo",b="y-"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it
+**Parqtel observed:** `{__name__="x",a="foo",b="y-"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: LR4
@@ -8024,12 +8088,13 @@ Why it matters: absent source label is the empty string
     - promql/functions.go:2865 regex.ExpandString
     - promql/functions.go:2841 evalLabelReplace, :2890 evalLabelJoin
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: x
           a: foo
           b: y-
         value:
@@ -8053,7 +8118,7 @@ Why it matters: Go Expand: $1x is group named '1x' -> empty -> label not set
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evalLabelReplace / evalLabelJoin`: `{__name__="x",a="foo"} => 1@0`
 
-**Parqtel observed:** `{a="foo",b="foox"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="x",a="foo"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: LR5
@@ -8089,14 +8154,14 @@ Why it matters: Go Expand: $1x is group named '1x' -> empty -> label not set
     - promql/functions.go:2865 regex.ExpandString
     - promql/functions.go:2841 evalLabelReplace, :2890 evalLabelJoin
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: x
           a: foo
-          b: foox
         value:
         - 0.0
         - '1'
@@ -8116,7 +8181,7 @@ Evaluation: instant query at t=0s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evalLabelReplace / evalLabelJoin`: `{__name__="x",a="foo",b="foox"} => 1@0`
 
-**Parqtel observed:** `{a="foo",b="${1}x"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="x",a="foo",b="foox"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: LR6
@@ -8153,14 +8218,15 @@ Evaluation: instant query at t=0s.
     - promql/functions.go:2865 regex.ExpandString
     - promql/functions.go:2841 evalLabelReplace, :2890 evalLabelJoin
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: x
           a: foo
-          b: ${1}x
+          b: foox
         value:
         - 0.0
         - '1'
@@ -8182,7 +8248,7 @@ Why it matters: empty replacement deletes the label
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evalLabelReplace / evalLabelJoin`: `{__name__="x"} => 1@0`
 
-**Parqtel observed:** `{a=""} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="x"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: LR7
@@ -8217,13 +8283,13 @@ Why it matters: empty replacement deletes the label
     - promql/functions.go:2865 regex.ExpandString
     - promql/functions.go:2841 evalLabelReplace, :2890 evalLabelJoin
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
-          a: ''
+          __name__: x
         value:
         - 0.0
         - '1'
@@ -8246,8 +8312,8 @@ Why it matters: invalid regex is an error
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evalLabelReplace / evalLabelJoin`: `ERR: invalid regular expression in label_replace(): (`
 
 **Parqtel observed:** `ERR: Validation error: label_replace regex: regex parse error:
-    (
-    ^
+    ^(?s:()$
+     ^
 error: unclosed group` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
@@ -8282,7 +8348,7 @@ error: unclosed group` (observed through the AST evaluator; the server also uses
     verdict: agrees
     observed:
       route: AST
-      error: "Validation error: label_replace regex: regex parse error:\n    (\n    ^\nerror: unclosed group"
+      error: "Validation error: label_replace regex: regex parse error:\n    ^(?s:()$\n     ^\nerror: unclosed group"
       result: []
     cites:
     - crates/parqtel-query/src/eval/calls.rs:330 `regex::Regex::new(&regex)` (unanchored) and :335 `re.captures`
@@ -8300,7 +8366,7 @@ Evaluation: instant query at t=0s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evalLabelReplace / evalLabelJoin`: `{__name__="x",a="foo",b="foo-foo"} => 1@0`
 
-**Parqtel observed:** `{a="foo",b="foo-foo"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it
+**Parqtel observed:** `{__name__="x",a="foo",b="foo-foo"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: LR9
@@ -8337,12 +8403,13 @@ Evaluation: instant query at t=0s.
     - promql/functions.go:2865 regex.ExpandString
     - promql/functions.go:2841 evalLabelReplace, :2890 evalLabelJoin
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: x
           a: foo
           b: foo-foo
         value:
@@ -8366,7 +8433,7 @@ Why it matters: missing source joins as empty
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evalLabelReplace / evalLabelJoin`: `{__name__="x",a="foo",b="foo-"} => 1@0`
 
-**Parqtel observed:** `{a="foo",b="foo-"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** values equal but the AST path strips __name__ (executor/series.rs:381); Prometheus keeps it
+**Parqtel observed:** `{__name__="x",a="foo",b="foo-"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: LR10
@@ -8403,12 +8470,13 @@ Why it matters: missing source joins as empty
     - promql/functions.go:2865 regex.ExpandString
     - promql/functions.go:2841 evalLabelReplace, :2890 evalLabelJoin
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: x
           a: foo
           b: foo-
         value:
@@ -8432,7 +8500,7 @@ Why it matters: no sources: empty value, label not set
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `evalLabelReplace / evalLabelJoin`: `{__name__="x",a="foo"} => 1@0`
 
-**Parqtel observed:** `{a="foo",b=""} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="x",a="foo"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: LR11
@@ -8468,14 +8536,14 @@ Why it matters: no sources: empty value, label not set
     - promql/functions.go:2865 regex.ExpandString
     - promql/functions.go:2841 evalLabelReplace, :2890 evalLabelJoin
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: x
           a: foo
-          b: ''
         value:
         - 0.0
         - '1'
@@ -8512,7 +8580,7 @@ Why it matters: selector regex matchers are fully anchored
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `labels.FastRegexMatcher`: `{__name__="x",a="fo"} => 3@0`
 
-**Parqtel observed:** `{a="foo"} => 1@0.0; {a="xfoox"} => 2@0.0; {a="fo"} => 3@0.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="x",a="fo"} => 3@0.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
 
 ```yaml
 - id: RM1
@@ -8558,22 +8626,13 @@ Why it matters: selector regex matchers are fully anchored
     cites:
     - model/labels/regexp.go:76
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: legacy-plan (this value observed via the AST evaluator, a different engine)
       error: null
       result:
       - metric:
-          a: foo
-        value:
-        - 0.0
-        - '1'
-      - metric:
-          a: xfoox
-        value:
-        - 0.0
-        - '2'
-      - metric:
+          __name__: x
           a: fo
         value:
         - 0.0
@@ -8594,9 +8653,9 @@ Evaluation: instant query at t=0s.
 
 Why it matters: selector regex matchers are fully anchored
 
-**Expected (Prometheus) [SOURCE-DERIVED]** from `labels.FastRegexMatcher`: `{__name__="x",a="foo"} => 1@0; {__name__="x",a="fo"} => 3@0`
+**Expected (Prometheus) [SOURCE-DERIVED]** from `labels.FastRegexMatcher`: `{__name__="x",a="fo"} => 3@0; {__name__="x",a="foo"} => 1@0`
 
-**Parqtel observed:** `{a="foo"} => 1@0.0; {a="xfoox"} => 2@0.0; {a="fo"} => 3@0.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="x",a="foo"} => 1@0.0; {__name__="x",a="fo"} => 3@0.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
 
 ```yaml
 - id: RM2
@@ -8630,16 +8689,16 @@ Why it matters: selector regex matchers are fully anchored
     result:
     - metric:
         __name__: x
-        a: foo
-      value:
-      - 0
-      - '1'
-    - metric:
-        __name__: x
         a: fo
       value:
       - 0
       - '3'
+    - metric:
+        __name__: x
+        a: foo
+      value:
+      - 0
+      - '1'
     warnings: []
     infos: []
   expected_label: SOURCE-DERIVED
@@ -8648,22 +8707,19 @@ Why it matters: selector regex matchers are fully anchored
     cites:
     - model/labels/regexp.go:76
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: legacy-plan (this value observed via the AST evaluator, a different engine)
       error: null
       result:
       - metric:
+          __name__: x
           a: foo
         value:
         - 0.0
         - '1'
       - metric:
-          a: xfoox
-        value:
-        - 0.0
-        - '2'
-      - metric:
+          __name__: x
           a: fo
         value:
         - 0.0
@@ -8686,7 +8742,7 @@ Why it matters: selector regex matchers are fully anchored
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `labels.FastRegexMatcher`: `{__name__="x",a="foo"} => 1@0; {__name__="x",a="xfoox"} => 2@0`
 
-**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="x",a="foo"} => 1@0.0; {__name__="x",a="xfoox"} => 2@0.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
 
 ```yaml
 - id: RM3
@@ -8738,11 +8794,23 @@ Why it matters: selector regex matchers are fully anchored
     cites:
     - model/labels/regexp.go:76
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: legacy-plan (this value observed via the AST evaluator, a different engine)
       error: null
-      result: []
+      result:
+      - metric:
+          __name__: x
+          a: foo
+        value:
+        - 0.0
+        - '1'
+      - metric:
+          __name__: x
+          a: xfoox
+        value:
+        - 0.0
+        - '2'
     cites:
     - crates/parqtel-query/src/matcher.rs:40,61-62
 ```
@@ -8761,7 +8829,7 @@ Why it matters: selector regex matchers are fully anchored
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `labels.FastRegexMatcher`: `{__name__="x",a="foo"} => 1@0; {__name__="x",a="xfoox"} => 2@0`
 
-**Parqtel observed:** `{a="foo"} => 1@0.0; {a="xfoox"} => 2@0.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="x",a="foo"} => 1@0.0; {__name__="x",a="xfoox"} => 2@0.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
 
 ```yaml
 - id: RM4
@@ -8819,11 +8887,13 @@ Why it matters: selector regex matchers are fully anchored
       error: null
       result:
       - metric:
+          __name__: x
           a: foo
         value:
         - 0.0
         - '1'
       - metric:
+          __name__: x
           a: xfoox
         value:
         - 0.0
@@ -9555,7 +9625,7 @@ Why it matters: name without _total/_sum/_count/_bucket
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go:3001 annotation + annotations.AsStrings`: `{} => 0.16666666666666666@10`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "c" (1:6)']
 
-**Parqtel observed:** `{} => 1@10.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="c"} => 0.16666666666666666@10.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: AN1
@@ -9590,15 +9660,16 @@ Why it matters: name without _total/_sum/_count/_bucket
     - util/annotations/annotations.go:90 AsStrings splits warnings/infos and appends the position
     - util/annotations/annotations.go:150-164 annotation texts
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         value:
         - 10.0
-        - '1'
+        - '0.16666666666666666'
     cites:
     - crates/parqtel-server/src/handlers/query/common.rs:12-19 PrometheusResponse has `warnings` only; there is no `infos` field
     - crates/parqtel-query/src/executor/metrics.rs:72,122,329 warnings are truncation/step notes, not PromQL annotations; the evaluator returns none
@@ -9614,7 +9685,7 @@ Evaluation: instant query at t=10s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go:3001 annotation + annotations.AsStrings`: `{} => 0.16666666666666666@10`
 
-**Parqtel observed:** `{} => 1@10.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="c_total"} => 0.16666666666666666@10.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: AN2
@@ -9648,15 +9719,16 @@ Evaluation: instant query at t=10s.
     - util/annotations/annotations.go:90 AsStrings splits warnings/infos and appends the position
     - util/annotations/annotations.go:150-164 annotation texts
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c_total
         value:
         - 10.0
-        - '1'
+        - '0.16666666666666666'
     cites:
     - crates/parqtel-server/src/handlers/query/common.rs:12-19 PrometheusResponse has `warnings` only; there is no `infos` field
     - crates/parqtel-query/src/executor/metrics.rs:72,122,329 warnings are truncation/step notes, not PromQL annotations; the evaluator returns none
@@ -9672,7 +9744,7 @@ Evaluation: instant query at t=10s.
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go:3001 annotation + annotations.AsStrings`: `{} => 10@10`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "c" (1:10)']
 
-**Parqtel observed:** `{} => 10@10.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** AST evaluator agrees (coincidence: rate_over_samples applies no extrapolation); NOT the server path, which is the legacy plan path (see LG cases)
+**Parqtel observed:** `{__name__="c"} => 10@10.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: AN3
@@ -9709,10 +9781,11 @@ Evaluation: instant query at t=10s.
   parqtel:
     verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         value:
         - 10.0
         - '10'
@@ -9733,7 +9806,7 @@ Why it matters: series without le label
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go:3001 annotation + annotations.AsStrings`: `(empty)`  warnings=['PromQL warning: bucket label "le" is missing or has a malformed value of "" (1:25)']
 
-**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{} => NaN@10.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
 
 ```yaml
 - id: AN4
@@ -9764,11 +9837,15 @@ Why it matters: series without le label
     - util/annotations/annotations.go:90 AsStrings splits warnings/infos and appends the position
     - util/annotations/annotations.go:150-164 annotation texts
   parqtel:
-    verdict: agrees
+    verdict: disagrees
     observed:
       route: AST
       error: null
-      result: []
+      result:
+      - metric: {}
+        value:
+        - 10.0
+        - NaN
     cites:
     - crates/parqtel-server/src/handlers/query/common.rs:12-19 PrometheusResponse has `warnings` only; there is no `infos` field
     - crates/parqtel-query/src/executor/metrics.rs:72,122,329 warnings are truncation/step notes, not PromQL annotations; the evaluator returns none
@@ -9786,7 +9863,7 @@ Why it matters: delta is for gauges: no counter-name info
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go:3001 annotation + annotations.AsStrings`: `{} => 15@10`
 
-**Parqtel observed:** `{} => 10@10.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="c"} => 15@10.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: AN5
@@ -9820,15 +9897,16 @@ Why it matters: delta is for gauges: no counter-name info
     - util/annotations/annotations.go:90 AsStrings splits warnings/infos and appends the position
     - util/annotations/annotations.go:150-164 annotation texts
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         value:
         - 10.0
-        - '10'
+        - '15'
     cites:
     - crates/parqtel-server/src/handlers/query/common.rs:12-19 PrometheusResponse has `warnings` only; there is no `infos` field
     - crates/parqtel-query/src/executor/metrics.rs:72,122,329 warnings are truncation/step notes, not PromQL annotations; the evaluator returns none
@@ -9860,7 +9938,7 @@ Why it matters: sample is 20s old; timestamp() returns the sample time, not eval
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcTimestamp`: `{job="x"} => 0@20`
 
-**Parqtel observed:** `{job="x"} => 20@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="up",job="x"} => 0@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: TS1
@@ -9894,16 +9972,17 @@ Why it matters: sample is 20s old; timestamp() returns the sample time, not eval
     - promql/functions.go:2262-2274 funcTimestamp uses el.T
     - promql/engine.go:3277 rangeEvalTimestampFunctionOverVectorSelector (selects with the original sample timestamp)
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
-        - '20'
+        - '0'
     cites:
     - crates/parqtel-query/src/eval/calls.rs:150-160 timestamp returns the evaluation time for every present series (comment at :152-159 says so)
 ```
@@ -9920,7 +9999,7 @@ Why it matters: through an expression the value is the eval time
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcTimestamp`: `{job="x"} => 20@20`
 
-**Parqtel observed:** `{job="x"} => 20@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="up",job="x"} => 20@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: TS2
@@ -9960,6 +10039,7 @@ Why it matters: through an expression the value is the eval time
       error: null
       result:
       - metric:
+          __name__: up
           job: x
         value:
         - 20.0
@@ -9996,7 +10076,7 @@ Why it matters: range query served by aggregation::downsample_plan (legacy plan 
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate / instantValue`: `{} => 0.5@30 0.6666666666666666@40 0.8333333333333334@50 1@60`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "c" (1:6)']
 
-**Parqtel observed:** `{} => 1.2@30.0 1.2@40.0 1.2@50.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
+**Parqtel observed:** `{} => 0.5@30.0 0.6666666666666666@40.0 0.8333333333333334@50.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
 
 ```yaml
 - id: LG1
@@ -10047,17 +10127,17 @@ Why it matters: range query served by aggregation::downsample_plan (legacy plan 
   parqtel:
     verdict: disagrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
       - metric: {}
         values:
         - - 30.0
-          - '1.2'
+          - '0.5'
         - - 40.0
-          - '1.2'
+          - '0.6666666666666666'
         - - 50.0
-          - '1.2'
+          - '0.8333333333333334'
     cites:
     - crates/parqtel-query/src/matcher.rs:497-537 needs_ast decides the route
     - crates/parqtel-server/src/handlers/query/metrics.rs:145 instant route, :350-351 range route
@@ -10076,7 +10156,7 @@ Why it matters: range query served by aggregation::downsample_plan (legacy plan 
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate / instantValue`: `{} => 1@30 1@40 1@50 1@60`
 
-**Parqtel observed:** `{} => 1@30.0 1@40.0 1@50.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
+**Parqtel observed:** `{} => 1@30.0 1@40.0 1@50.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
 
 ```yaml
 - id: LG2
@@ -10126,7 +10206,7 @@ Why it matters: range query served by aggregation::downsample_plan (legacy plan 
   parqtel:
     verdict: disagrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
       - metric: {}
@@ -10155,7 +10235,7 @@ Why it matters: range query served by aggregation::downsample_plan (legacy plan 
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate / instantValue`: `{} => 30@30 40@40 50@50 60@60`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "c" (1:10)']
 
-**Parqtel observed:** `{} => 72@30.0 72@40.0 72@50.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
+**Parqtel observed:** `{} => 30@30.0 40@40.0 50@50.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
 
 ```yaml
 - id: LG3
@@ -10206,17 +10286,17 @@ Why it matters: range query served by aggregation::downsample_plan (legacy plan 
   parqtel:
     verdict: disagrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
       - metric: {}
         values:
         - - 30.0
-          - '72'
+          - '30'
         - - 40.0
-          - '72'
+          - '40'
         - - 50.0
-          - '72'
+          - '50'
     cites:
     - crates/parqtel-query/src/matcher.rs:497-537 needs_ast decides the route
     - crates/parqtel-server/src/handlers/query/metrics.rs:145 instant route, :350-351 range route
@@ -10235,7 +10315,7 @@ Why it matters: range query served by aggregation::downsample_plan (legacy plan 
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate / instantValue`: `{} => 35@30 45@40 60@50 60@60`
 
-**Parqtel observed:** `{} => 30@30.0 40@40.0 50@50.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
+**Parqtel observed:** `{} => 35@30.0 45@40.0 60@50.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
 
 ```yaml
 - id: LG4
@@ -10285,17 +10365,17 @@ Why it matters: range query served by aggregation::downsample_plan (legacy plan 
   parqtel:
     verdict: disagrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
       - metric: {}
         values:
         - - 30.0
-          - '30'
+          - '35'
         - - 40.0
-          - '40'
+          - '45'
         - - 50.0
-          - '50'
+          - '60'
     cites:
     - crates/parqtel-query/src/matcher.rs:497-537 needs_ast decides the route
     - crates/parqtel-server/src/handlers/query/metrics.rs:145 instant route, :350-351 range route
@@ -10314,7 +10394,7 @@ Why it matters: RX3 fixture through legacy range path: one step at t=30
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate / instantValue`: `{} => 31.000000000000004@30 41@40`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "c" (1:10)']
 
-**Parqtel observed:** `{} => 72@30.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
+**Parqtel observed:** `{} => 31.000000000000004@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
 
 ```yaml
 - id: LG5
@@ -10355,13 +10435,13 @@ Why it matters: RX3 fixture through legacy range path: one step at t=30
   parqtel:
     verdict: disagrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
       - metric: {}
         values:
         - - 30.0
-          - '72'
+          - '31.000000000000004'
     cites:
     - crates/parqtel-query/src/matcher.rs:497-537 needs_ast decides the route
     - crates/parqtel-server/src/handlers/query/metrics.rs:145 instant route, :350-351 range route
@@ -10380,7 +10460,7 @@ Why it matters: CR1 fixture through legacy range path: one step at t=50
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate / instantValue`: `{} => 48@50 45@60`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "c" (1:10)']
 
-**Parqtel observed:** `{} => 57.6@50.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
+**Parqtel observed:** `{} => 48@50.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
 
 ```yaml
 - id: LG6
@@ -10423,13 +10503,13 @@ Why it matters: CR1 fixture through legacy range path: one step at t=50
   parqtel:
     verdict: disagrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
       - metric: {}
         values:
         - - 50.0
-          - '57.6'
+          - '48'
     cites:
     - crates/parqtel-query/src/matcher.rs:497-537 needs_ast decides the route
     - crates/parqtel-server/src/handlers/query/metrics.rs:145 instant route, :350-351 range route
@@ -10448,7 +10528,7 @@ Why it matters: IR2 fixture through legacy range path: one step at t=20
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate / instantValue`: `{} => 0.3@20 0.3@30`
 
-**Parqtel observed:** `{} => 0.3@20.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
+**Parqtel observed:** `{} => 0.3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
 
 ```yaml
 - id: LG7
@@ -10487,7 +10567,7 @@ Why it matters: IR2 fixture through legacy range path: one step at t=20
   parqtel:
     verdict: disagrees
     observed:
-      route: legacy-plan (this value observed via the AST evaluator, a different engine)
+      route: AST
       error: null
       result:
       - metric: {}
@@ -10738,7 +10818,7 @@ Why it matters: holt_winters was removed upstream
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `parser (generated_parser.y.go)`: `ERR: PARSE: 1:1: parse error: unknown function with name "holt_winters"`
 
-**Parqtel observed:** `{} => 4@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="g"} => 4@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
 
 ```yaml
 - id: FN1
@@ -10776,7 +10856,8 @@ Why it matters: holt_winters was removed upstream
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: g
         value:
         - 30.0
         - '4'
@@ -10796,7 +10877,7 @@ Why it matters: experimental: parse error unless EnableExperimentalFunctions (pa
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `parser (generated_parser.y.go)`: `ERR: PARSE: 1:1: parse error: function "double_exponential_smoothing" is not enabled`
 
-**Parqtel observed:** `{} => 4@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="g"} => 4@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
 
 ```yaml
 - id: FN2
@@ -10834,7 +10915,8 @@ Why it matters: experimental: parse error unless EnableExperimentalFunctions (pa
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: g
         value:
         - 30.0
         - '4'
@@ -10854,9 +10936,9 @@ Prometheus source:
 
 Parqtel code:
 
-- `crates/parqtel-query/src/eval/functions.rs:106 date_component`
-- `crates/parqtel-query/src/eval/functions.rs:44 map_values drops series whose result is NaN`
-- `crates/parqtel-query/src/eval/range_fn.rs:198 range functions drop a NaN result`
+- `crates/parqtel-query/src/eval/functions.rs:116 date_component`
+- `crates/parqtel-query/src/eval/functions.rs:58 map_values drops series whose result is NaN`
+- `crates/parqtel-query/src/eval/range_fn.rs:325 range functions drop a NaN result`
 
 ### VF_asinh  `asinh(v)`
 
@@ -10875,7 +10957,7 @@ Provenance: case `VF_asinh` in `compat/harness/cases/cases.py`; both engines run
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcAsinh`: `{e="0"} => -Inf@0; {e="1"} => NaN@0; {e="2"} => +Inf@0; {e="3"} => -0@0`
 
-**Parqtel observed:** `{e="0"} => -inf@0.0; {e="2"} => inf@0.0; {e="3"} => -0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => -inf@0.0; {__name__="v",e="1"} => NaN@0.0; {__name__="v",e="2"} => inf@0.0; {__name__="v",e="3"} => -0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_asinh
@@ -10941,29 +11023,38 @@ Provenance: case `VF_asinh` in `compat/harness/cases/cases.py`; both engines run
     cites:
     - promql/functions.go:2214 funcAsinh
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 0.0
         - -inf
       - metric:
+          __name__: v
+          e: '1'
+        value:
+        - 0.0
+        - NaN
+      - metric:
+          __name__: v
           e: '2'
         value:
         - 0.0
         - inf
       - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '-0'
     cites:
     - crates/parqtel-query/src/eval/functions.rs:5 math_fn
-    - crates/parqtel-query/src/eval/functions.rs:44 map_values drops NaN results
+    - crates/parqtel-query/src/eval/functions.rs:58 map_values drops NaN results
   provenance: case VF_asinh in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -10984,7 +11075,7 @@ Provenance: case `VF_atan` in `compat/harness/cases/cases.py`; both engines run 
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcAtan`: `{e="0"} => -1.5707963267948966@0; {e="1"} => 1.5707963267948966@0; {e="2"} => NaN@0; {e="3"} => -0@0`
 
-**Parqtel observed:** `{e="0"} => -1.5707963267948966@0.0; {e="1"} => 1.5707963267948966@0.0; {e="3"} => -0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => -1.5707963267948966@0.0; {__name__="v",e="1"} => 1.5707963267948966@0.0; {__name__="v",e="2"} => NaN@0.0; {__name__="v",e="3"} => -0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_atan
@@ -11050,29 +11141,38 @@ Provenance: case `VF_atan` in `compat/harness/cases/cases.py`; both engines run 
     cites:
     - promql/functions.go:2194 funcAtan
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 0.0
         - '-1.5707963267948966'
       - metric:
+          __name__: v
           e: '1'
         value:
         - 0.0
         - '1.5707963267948966'
       - metric:
+          __name__: v
+          e: '2'
+        value:
+        - 0.0
+        - NaN
+      - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '-0'
     cites:
     - crates/parqtel-query/src/eval/functions.rs:5 math_fn
-    - crates/parqtel-query/src/eval/functions.rs:44 map_values drops NaN results
+    - crates/parqtel-query/src/eval/functions.rs:58 map_values drops NaN results
   provenance: case VF_atan in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -11093,7 +11193,7 @@ Provenance: case `VF_cos` in `compat/harness/cases/cases.py`; both engines run b
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcCos`: `{e="0"} => NaN@0; {e="1"} => NaN@0; {e="2"} => NaN@0; {e="3"} => 1@0`
 
-**Parqtel observed:** `{e="3"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => NaN@0.0; {__name__="v",e="1"} => NaN@0.0; {__name__="v",e="2"} => NaN@0.0; {__name__="v",e="3"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_cos
@@ -11159,19 +11259,38 @@ Provenance: case `VF_cos` in `compat/harness/cases/cases.py`; both engines run b
     cites:
     - promql/functions.go:2174 funcCos
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: v
+          e: '0'
+        value:
+        - 0.0
+        - NaN
+      - metric:
+          __name__: v
+          e: '1'
+        value:
+        - 0.0
+        - NaN
+      - metric:
+          __name__: v
+          e: '2'
+        value:
+        - 0.0
+        - NaN
+      - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '1'
     cites:
     - crates/parqtel-query/src/eval/functions.rs:5 math_fn
-    - crates/parqtel-query/src/eval/functions.rs:44 map_values drops NaN results
+    - crates/parqtel-query/src/eval/functions.rs:58 map_values drops NaN results
   provenance: case VF_cos in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -11192,7 +11311,7 @@ Provenance: case `VF_cosh` in `compat/harness/cases/cases.py`; both engines run 
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcCosh`: `{e="0"} => +Inf@0; {e="1"} => +Inf@0; {e="2"} => +Inf@0; {e="3"} => NaN@0`
 
-**Parqtel observed:** `{e="0"} => inf@0.0; {e="1"} => inf@0.0; {e="2"} => inf@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => inf@0.0; {__name__="v",e="1"} => inf@0.0; {__name__="v",e="2"} => inf@0.0; {__name__="v",e="3"} => NaN@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_cosh
@@ -11258,29 +11377,38 @@ Provenance: case `VF_cosh` in `compat/harness/cases/cases.py`; both engines run 
     cites:
     - promql/functions.go:2204 funcCosh
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 0.0
         - inf
       - metric:
+          __name__: v
           e: '1'
         value:
         - 0.0
         - inf
       - metric:
+          __name__: v
           e: '2'
         value:
         - 0.0
         - inf
+      - metric:
+          __name__: v
+          e: '3'
+        value:
+        - 0.0
+        - NaN
     cites:
     - crates/parqtel-query/src/eval/functions.rs:5 math_fn
-    - crates/parqtel-query/src/eval/functions.rs:44 map_values drops NaN results
+    - crates/parqtel-query/src/eval/functions.rs:58 map_values drops NaN results
   provenance: case VF_cosh in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -11301,7 +11429,7 @@ Provenance: case `VF_days_in_month` in `compat/harness/cases/cases.py`; both eng
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcDaysInMonth`: `{e="0"} => 29@0; {e="1"} => 28@0; {e="2"} => 31@0; {e="3"} => 31@0`
 
-**Parqtel observed:** `{e="0"} => 29@0.0; {e="1"} => 28@0.0; {e="2"} => 31@0.0; {e="3"} => 31@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => 29@0.0; {__name__="v",e="1"} => 28@0.0; {__name__="v",e="2"} => 31@0.0; {__name__="v",e="3"} => 31@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_days_in_month
@@ -11374,28 +11502,32 @@ Provenance: case `VF_days_in_month` in `compat/harness/cases/cases.py`; both eng
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 0.0
         - '29'
       - metric:
+          __name__: v
           e: '1'
         value:
         - 0.0
         - '28'
       - metric:
+          __name__: v
           e: '2'
         value:
         - 0.0
         - '31'
       - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '31'
     cites:
-    - crates/parqtel-query/src/eval/functions.rs:106 date_component
-    - crates/parqtel-query/src/eval/calls.rs:148 date call arm
+    - crates/parqtel-query/src/eval/functions.rs:116 date_component
+    - crates/parqtel-query/src/eval/calls.rs:275 date call arm
   provenance: case VF_days_in_month in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -11416,7 +11548,7 @@ Provenance: case `VF_day_of_month` in `compat/harness/cases/cases.py`; both engi
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcDayOfMonth`: `{e="0"} => 1@0; {e="1"} => 29@0; {e="2"} => 31@0; {e="3"} => 1@0`
 
-**Parqtel observed:** `{e="0"} => 1@0.0; {e="1"} => 29@0.0; {e="2"} => 31@0.0; {e="3"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => 1@0.0; {__name__="v",e="1"} => 29@0.0; {__name__="v",e="2"} => 31@0.0; {__name__="v",e="3"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_day_of_month
@@ -11489,28 +11621,32 @@ Provenance: case `VF_day_of_month` in `compat/harness/cases/cases.py`; both engi
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 0.0
         - '1'
       - metric:
+          __name__: v
           e: '1'
         value:
         - 0.0
         - '29'
       - metric:
+          __name__: v
           e: '2'
         value:
         - 0.0
         - '31'
       - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '1'
     cites:
-    - crates/parqtel-query/src/eval/functions.rs:106 date_component
-    - crates/parqtel-query/src/eval/calls.rs:148 date call arm
+    - crates/parqtel-query/src/eval/functions.rs:116 date_component
+    - crates/parqtel-query/src/eval/calls.rs:275 date call arm
   provenance: case VF_day_of_month in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -11531,7 +11667,7 @@ Provenance: case `VF_day_of_week` in `compat/harness/cases/cases.py`; both engin
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcDayOfWeek`: `{e="0"} => 6@0; {e="1"} => 3@0; {e="2"} => 5@0; {e="3"} => 0@0`
 
-**Parqtel observed:** `{e="0"} => 6@0.0; {e="1"} => 3@0.0; {e="2"} => 5@0.0; {e="3"} => 0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => 6@0.0; {__name__="v",e="1"} => 3@0.0; {__name__="v",e="2"} => 5@0.0; {__name__="v",e="3"} => 0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_day_of_week
@@ -11604,28 +11740,32 @@ Provenance: case `VF_day_of_week` in `compat/harness/cases/cases.py`; both engin
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 0.0
         - '6'
       - metric:
+          __name__: v
           e: '1'
         value:
         - 0.0
         - '3'
       - metric:
+          __name__: v
           e: '2'
         value:
         - 0.0
         - '5'
       - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '0'
     cites:
-    - crates/parqtel-query/src/eval/functions.rs:106 date_component
-    - crates/parqtel-query/src/eval/calls.rs:148 date call arm
+    - crates/parqtel-query/src/eval/functions.rs:116 date_component
+    - crates/parqtel-query/src/eval/calls.rs:275 date call arm
   provenance: case VF_day_of_week in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -11646,7 +11786,7 @@ Provenance: case `VF_day_of_year` in `compat/harness/cases/cases.py`; both engin
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcDayOfYear`: `{e="0"} => 365@0; {e="1"} => 61@0; {e="2"} => 1@0; {e="3"} => 59@0`
 
-**Parqtel observed:** `{e="0"} => 365@0.0; {e="1"} => 61@0.0; {e="2"} => 1@0.0; {e="3"} => 59@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => 365@0.0; {__name__="v",e="1"} => 61@0.0; {__name__="v",e="2"} => 1@0.0; {__name__="v",e="3"} => 59@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_day_of_year
@@ -11719,28 +11859,32 @@ Provenance: case `VF_day_of_year` in `compat/harness/cases/cases.py`; both engin
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 0.0
         - '365'
       - metric:
+          __name__: v
           e: '1'
         value:
         - 0.0
         - '61'
       - metric:
+          __name__: v
           e: '2'
         value:
         - 0.0
         - '1'
       - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '59'
     cites:
-    - crates/parqtel-query/src/eval/functions.rs:106 date_component
-    - crates/parqtel-query/src/eval/calls.rs:148 date call arm
+    - crates/parqtel-query/src/eval/functions.rs:116 date_component
+    - crates/parqtel-query/src/eval/calls.rs:275 date call arm
   provenance: case VF_day_of_year in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -11761,7 +11905,7 @@ Provenance: case `VF_deg` in `compat/harness/cases/cases.py`; both engines run b
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcDeg`: `{e="0"} => 180@0; {e="1"} => -Inf@0; {e="2"} => NaN@0; {e="3"} => 0@0`
 
-**Parqtel observed:** `{e="0"} => 180@0.0; {e="1"} => -inf@0.0; {e="3"} => 0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => 180@0.0; {__name__="v",e="1"} => -inf@0.0; {__name__="v",e="2"} => NaN@0.0; {__name__="v",e="3"} => 0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_deg
@@ -11827,29 +11971,38 @@ Provenance: case `VF_deg` in `compat/harness/cases/cases.py`; both engines run b
     cites:
     - promql/functions.go:2236 funcDeg
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 0.0
         - '180'
       - metric:
+          __name__: v
           e: '1'
         value:
         - 0.0
         - -inf
       - metric:
+          __name__: v
+          e: '2'
+        value:
+        - 0.0
+        - NaN
+      - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '0'
     cites:
     - crates/parqtel-query/src/eval/functions.rs:5 math_fn
-    - crates/parqtel-query/src/eval/functions.rs:44 map_values drops NaN results
+    - crates/parqtel-query/src/eval/functions.rs:58 map_values drops NaN results
   provenance: case VF_deg in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -11870,7 +12023,7 @@ Provenance: case `VF_exp` in `compat/harness/cases/cases.py`; both engines run b
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcExp`: `{e="0"} => +Inf@0; {e="1"} => 0@0; {e="2"} => NaN@0; {e="3"} => 0@0`
 
-**Parqtel observed:** `{e="0"} => inf@0.0; {e="1"} => 0@0.0; {e="3"} => 0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => inf@0.0; {__name__="v",e="1"} => 0@0.0; {__name__="v",e="2"} => NaN@0.0; {__name__="v",e="3"} => 0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_exp
@@ -11936,29 +12089,38 @@ Provenance: case `VF_exp` in `compat/harness/cases/cases.py`; both engines run b
     cites:
     - promql/functions.go:2134 funcExp
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 0.0
         - inf
       - metric:
+          __name__: v
           e: '1'
         value:
         - 0.0
         - '0'
       - metric:
+          __name__: v
+          e: '2'
+        value:
+        - 0.0
+        - NaN
+      - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '0'
     cites:
     - crates/parqtel-query/src/eval/functions.rs:5 math_fn
-    - crates/parqtel-query/src/eval/functions.rs:44 map_values drops NaN results
+    - crates/parqtel-query/src/eval/functions.rs:58 map_values drops NaN results
   provenance: case VF_exp in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -11979,7 +12141,7 @@ Provenance: case `VF_floor` in `compat/harness/cases/cases.py`; both engines run
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcFloor`: `{e="0"} => -1@0; {e="1"} => NaN@0; {e="2"} => -Inf@0; {e="3"} => 2@0`
 
-**Parqtel observed:** `{e="0"} => -1@0.0; {e="2"} => -inf@0.0; {e="3"} => 2@0.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => -1@0.0; {__name__="v",e="1"} => NaN@0.0; {__name__="v",e="2"} => -inf@0.0; {__name__="v",e="3"} => 2@0.0` (observed through the AST evaluator; the server would instead route this query to the legacy plan path (see LG items)). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_floor
@@ -12045,29 +12207,38 @@ Provenance: case `VF_floor` in `compat/harness/cases/cases.py`; both engines run
     cites:
     - promql/functions.go:2129 funcFloor
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: legacy-plan (this value observed via the AST evaluator, a different engine)
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 0.0
         - '-1'
       - metric:
+          __name__: v
+          e: '1'
+        value:
+        - 0.0
+        - NaN
+      - metric:
+          __name__: v
           e: '2'
         value:
         - 0.0
         - -inf
       - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '2'
     cites:
     - crates/parqtel-query/src/eval/functions.rs:5 math_fn
-    - crates/parqtel-query/src/eval/functions.rs:44 map_values drops NaN results
+    - crates/parqtel-query/src/eval/functions.rs:58 map_values drops NaN results
   provenance: case VF_floor in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -12088,7 +12259,7 @@ Provenance: case `VF_hour` in `compat/harness/cases/cases.py`; both engines run 
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcHour`: `{e="0"} => 23@0; {e="1"} => 23@0; {e="2"} => 0@0; {e="3"} => 0@0`
 
-**Parqtel observed:** `{e="0"} => 23@0.0; {e="1"} => 23@0.0; {e="2"} => 0@0.0; {e="3"} => 0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => 23@0.0; {__name__="v",e="1"} => 23@0.0; {__name__="v",e="2"} => 0@0.0; {__name__="v",e="3"} => 0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_hour
@@ -12161,28 +12332,32 @@ Provenance: case `VF_hour` in `compat/harness/cases/cases.py`; both engines run 
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 0.0
         - '23'
       - metric:
+          __name__: v
           e: '1'
         value:
         - 0.0
         - '23'
       - metric:
+          __name__: v
           e: '2'
         value:
         - 0.0
         - '0'
       - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '0'
     cites:
-    - crates/parqtel-query/src/eval/functions.rs:106 date_component
-    - crates/parqtel-query/src/eval/calls.rs:148 date call arm
+    - crates/parqtel-query/src/eval/functions.rs:116 date_component
+    - crates/parqtel-query/src/eval/calls.rs:275 date call arm
   provenance: case VF_hour in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -12201,7 +12376,7 @@ Provenance: case `VF_mad_over_time` in `compat/harness/cases/cases.py`; both eng
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcMadOverTime`: `ERR: PARSE: 1:1: parse error: function "mad_over_time" is not enabled`
 
-**Parqtel observed:** `{e="0"} => 1@40.0; {e="1"} => 0@40.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => 1@40.0; {__name__="v",e="1"} => 0@40.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
 
 ```yaml
 - id: VF_mad_over_time
@@ -12250,18 +12425,20 @@ Provenance: case `VF_mad_over_time` in `compat/harness/cases/cases.py`; both eng
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 40.0
         - '1'
       - metric:
+          __name__: v
           e: '1'
         value:
         - 40.0
         - '0'
     cites:
-    - crates/parqtel-query/src/eval/range_fn.rs:89 mad_over_time
-    - crates/parqtel-query/src/eval/range_fn.rs:198 a NaN result becomes no sample
+    - crates/parqtel-query/src/eval/range_fn.rs:214 mad_over_time
+    - crates/parqtel-query/src/eval/range_fn.rs:325 a NaN result becomes no sample
   provenance: case VF_mad_over_time in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
   expected_with_experimental_functions:
     type: vector
@@ -12296,7 +12473,7 @@ Provenance: case `VF_min_over_time` in `compat/harness/cases/cases.py`; both eng
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcMinOverTime`: `{e="0"} => 1@20; {e="1"} => -Inf@20; {e="2"} => NaN@20`
 
-**Parqtel observed:** `{e="0"} => 1@20.0; {e="1"} => -inf@20.0; {e="2"} => inf@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => 1@20.0; {__name__="v",e="1"} => -inf@20.0; {__name__="v",e="2"} => NaN@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_min_over_time
@@ -12357,29 +12534,32 @@ Provenance: case `VF_min_over_time` in `compat/harness/cases/cases.py`; both eng
     cites:
     - promql/functions.go:1773 funcMinOverTime
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 20.0
         - '1'
       - metric:
+          __name__: v
           e: '1'
         value:
         - 20.0
         - -inf
       - metric:
+          __name__: v
           e: '2'
         value:
         - 20.0
-        - inf
+        - NaN
     cites:
-    - crates/parqtel-query/src/eval/range_fn.rs:99 min_over_time
-    - crates/parqtel-query/src/eval/range_fn.rs:198 a NaN result becomes no sample
+    - crates/parqtel-query/src/eval/range_fn.rs:226 min_over_time
+    - crates/parqtel-query/src/eval/range_fn.rs:325 a NaN result becomes no sample
   provenance: case VF_min_over_time in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -12400,7 +12580,7 @@ Provenance: case `VF_minute` in `compat/harness/cases/cases.py`; both engines ru
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcMinute`: `{e="0"} => 1@0; {e="1"} => 59@0; {e="2"} => 0@0; {e="3"} => 0@0`
 
-**Parqtel observed:** `{e="0"} => 1@0.0; {e="1"} => 59@0.0; {e="2"} => 0@0.0; {e="3"} => 0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => 1@0.0; {__name__="v",e="1"} => 59@0.0; {__name__="v",e="2"} => 0@0.0; {__name__="v",e="3"} => 0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_minute
@@ -12473,28 +12653,32 @@ Provenance: case `VF_minute` in `compat/harness/cases/cases.py`; both engines ru
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 0.0
         - '1'
       - metric:
+          __name__: v
           e: '1'
         value:
         - 0.0
         - '59'
       - metric:
+          __name__: v
           e: '2'
         value:
         - 0.0
         - '0'
       - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '0'
     cites:
-    - crates/parqtel-query/src/eval/functions.rs:106 date_component
-    - crates/parqtel-query/src/eval/calls.rs:148 date call arm
+    - crates/parqtel-query/src/eval/functions.rs:116 date_component
+    - crates/parqtel-query/src/eval/calls.rs:275 date call arm
   provenance: case VF_minute in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -12515,7 +12699,7 @@ Provenance: case `VF_month` in `compat/harness/cases/cases.py`; both engines run
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcMonth`: `{e="0"} => 2@0; {e="1"} => 3@0; {e="2"} => 12@0; {e="3"} => 3@0`
 
-**Parqtel observed:** `{e="0"} => 2@0.0; {e="1"} => 3@0.0; {e="2"} => 12@0.0; {e="3"} => 3@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => 2@0.0; {__name__="v",e="1"} => 3@0.0; {__name__="v",e="2"} => 12@0.0; {__name__="v",e="3"} => 3@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_month
@@ -12588,28 +12772,32 @@ Provenance: case `VF_month` in `compat/harness/cases/cases.py`; both engines run
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 0.0
         - '2'
       - metric:
+          __name__: v
           e: '1'
         value:
         - 0.0
         - '3'
       - metric:
+          __name__: v
           e: '2'
         value:
         - 0.0
         - '12'
       - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '3'
     cites:
-    - crates/parqtel-query/src/eval/functions.rs:106 date_component
-    - crates/parqtel-query/src/eval/calls.rs:148 date call arm
+    - crates/parqtel-query/src/eval/functions.rs:116 date_component
+    - crates/parqtel-query/src/eval/calls.rs:275 date call arm
   provenance: case VF_month in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -12630,7 +12818,7 @@ Provenance: case `VF_pi` in `compat/harness/cases/cases.py`; both engines run by
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcPi`: `{e="0"} => +Inf@0; {e="1"} => NaN@0; {e="2"} => 0@0; {e="3"} => -3.141592653589793@0`
 
-**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => inf@0.0; {__name__="v",e="1"} => NaN@0.0; {__name__="v",e="2"} => 0@0.0; {__name__="v",e="3"} => -3.141592653589793@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_pi
@@ -12696,13 +12884,37 @@ Provenance: case `VF_pi` in `compat/harness/cases/cases.py`; both engines run by
     cites:
     - promql/functions.go:2243 funcPi
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
-      result: []
+      result:
+      - metric:
+          __name__: v
+          e: '0'
+        value:
+        - 0.0
+        - inf
+      - metric:
+          __name__: v
+          e: '1'
+        value:
+        - 0.0
+        - NaN
+      - metric:
+          __name__: v
+          e: '2'
+        value:
+        - 0.0
+        - '0'
+      - metric:
+          __name__: v
+          e: '3'
+        value:
+        - 0.0
+        - '-3.141592653589793'
     cites:
-    - crates/parqtel-query/src/eval/calls.rs:66 pi
+    - crates/parqtel-query/src/eval/calls.rs:168 pi
   provenance: case VF_pi in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -12720,7 +12932,7 @@ Provenance: case `VF_present_over_time` in `compat/harness/cases/cases.py`; both
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcPresentOverTime`: `{} => 1@20`
 
-**Parqtel observed:** `{} => 1@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="v"} => 1@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_present_over_time
@@ -12758,13 +12970,14 @@ Provenance: case `VF_present_over_time` in `compat/harness/cases/cases.py`; both
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: v
         value:
         - 20.0
         - '1'
     cites:
-    - crates/parqtel-query/src/eval/range_fn.rs:107 present_over_time
-    - crates/parqtel-query/src/eval/range_fn.rs:198 a NaN result becomes no sample
+    - crates/parqtel-query/src/eval/range_fn.rs:240 present_over_time
+    - crates/parqtel-query/src/eval/range_fn.rs:325 a NaN result becomes no sample
   provenance: case VF_present_over_time in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -12785,7 +12998,7 @@ Provenance: case `VF_rad` in `compat/harness/cases/cases.py`; both engines run b
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcRad`: `{e="0"} => 3.141592653589793@0; {e="1"} => +Inf@0; {e="2"} => NaN@0; {e="3"} => -0@0`
 
-**Parqtel observed:** `{e="0"} => 3.141592653589793@0.0; {e="1"} => inf@0.0; {e="3"} => -0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => 3.141592653589793@0.0; {__name__="v",e="1"} => inf@0.0; {__name__="v",e="2"} => NaN@0.0; {__name__="v",e="3"} => -0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_rad
@@ -12851,29 +13064,38 @@ Provenance: case `VF_rad` in `compat/harness/cases/cases.py`; both engines run b
     cites:
     - promql/functions.go:2229 funcRad
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 0.0
         - '3.141592653589793'
       - metric:
+          __name__: v
           e: '1'
         value:
         - 0.0
         - inf
       - metric:
+          __name__: v
+          e: '2'
+        value:
+        - 0.0
+        - NaN
+      - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '-0'
     cites:
     - crates/parqtel-query/src/eval/functions.rs:5 math_fn
-    - crates/parqtel-query/src/eval/functions.rs:44 map_values drops NaN results
+    - crates/parqtel-query/src/eval/functions.rs:58 map_values drops NaN results
   provenance: case VF_rad in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -12894,7 +13116,7 @@ Provenance: case `VF_sin` in `compat/harness/cases/cases.py`; both engines run b
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcSin`: `{e="0"} => NaN@0; {e="1"} => NaN@0; {e="2"} => NaN@0; {e="3"} => 0@0`
 
-**Parqtel observed:** `{e="3"} => 0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => NaN@0.0; {__name__="v",e="1"} => NaN@0.0; {__name__="v",e="2"} => NaN@0.0; {__name__="v",e="3"} => 0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_sin
@@ -12960,19 +13182,38 @@ Provenance: case `VF_sin` in `compat/harness/cases/cases.py`; both engines run b
     cites:
     - promql/functions.go:2169 funcSin
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: v
+          e: '0'
+        value:
+        - 0.0
+        - NaN
+      - metric:
+          __name__: v
+          e: '1'
+        value:
+        - 0.0
+        - NaN
+      - metric:
+          __name__: v
+          e: '2'
+        value:
+        - 0.0
+        - NaN
+      - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '0'
     cites:
     - crates/parqtel-query/src/eval/functions.rs:5 math_fn
-    - crates/parqtel-query/src/eval/functions.rs:44 map_values drops NaN results
+    - crates/parqtel-query/src/eval/functions.rs:58 map_values drops NaN results
   provenance: case VF_sin in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -12993,7 +13234,7 @@ Provenance: case `VF_sinh` in `compat/harness/cases/cases.py`; both engines run 
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcSinh`: `{e="0"} => +Inf@0; {e="1"} => -Inf@0; {e="2"} => NaN@0; {e="3"} => -0@0`
 
-**Parqtel observed:** `{e="0"} => inf@0.0; {e="1"} => -inf@0.0; {e="3"} => -0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => inf@0.0; {__name__="v",e="1"} => -inf@0.0; {__name__="v",e="2"} => NaN@0.0; {__name__="v",e="3"} => -0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_sinh
@@ -13059,29 +13300,38 @@ Provenance: case `VF_sinh` in `compat/harness/cases/cases.py`; both engines run 
     cites:
     - promql/functions.go:2199 funcSinh
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 0.0
         - inf
       - metric:
+          __name__: v
           e: '1'
         value:
         - 0.0
         - -inf
       - metric:
+          __name__: v
+          e: '2'
+        value:
+        - 0.0
+        - NaN
+      - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '-0'
     cites:
     - crates/parqtel-query/src/eval/functions.rs:5 math_fn
-    - crates/parqtel-query/src/eval/functions.rs:44 map_values drops NaN results
+    - crates/parqtel-query/src/eval/functions.rs:58 map_values drops NaN results
   provenance: case VF_sinh in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -13100,7 +13350,7 @@ Provenance: case `VF_stddev_over_time` in `compat/harness/cases/cases.py`; both 
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcStddevOverTime`: `{e="1"} => NaN@65; {} => 1.0671873729054748@65`
 
-**Parqtel observed:** `{} => 1.0671873729054748@65.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="v"} => 1.0671873729054748@65.0; {__name__="v",e="1"} => NaN@65.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_stddev_over_time
@@ -13156,18 +13406,25 @@ Provenance: case `VF_stddev_over_time` in `compat/harness/cases/cases.py`; both 
     cites:
     - promql/functions.go:2065 funcStddevOverTime
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: v
         value:
         - 65.0
         - '1.0671873729054748'
+      - metric:
+          __name__: v
+          e: '1'
+        value:
+        - 65.0
+        - NaN
     cites:
-    - crates/parqtel-query/src/eval/range_fn.rs:108 stddev_over_time
-    - crates/parqtel-query/src/eval/range_fn.rs:198 a NaN result becomes no sample
+    - crates/parqtel-query/src/eval/range_fn.rs:241 stddev_over_time
+    - crates/parqtel-query/src/eval/range_fn.rs:325 a NaN result becomes no sample
   provenance: case VF_stddev_over_time in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -13186,7 +13443,7 @@ Provenance: case `VF_stdvar_over_time` in `compat/harness/cases/cases.py`; both 
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcStdvarOverTime`: `{e="1"} => NaN@65; {} => 1.138888888888889@65`
 
-**Parqtel observed:** `{} => 1.1388888888888888@65.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="v"} => 1.138888888888889@65.0; {__name__="v",e="1"} => NaN@65.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_stdvar_over_time
@@ -13242,18 +13499,25 @@ Provenance: case `VF_stdvar_over_time` in `compat/harness/cases/cases.py`; both 
     cites:
     - promql/functions.go:2070 funcStdvarOverTime
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: v
         value:
         - 65.0
-        - '1.1388888888888888'
+        - '1.138888888888889'
+      - metric:
+          __name__: v
+          e: '1'
+        value:
+        - 65.0
+        - NaN
     cites:
-    - crates/parqtel-query/src/eval/range_fn.rs:114 stdvar_over_time
-    - crates/parqtel-query/src/eval/range_fn.rs:198 a NaN result becomes no sample
+    - crates/parqtel-query/src/eval/range_fn.rs:242 stdvar_over_time
+    - crates/parqtel-query/src/eval/range_fn.rs:325 a NaN result becomes no sample
   provenance: case VF_stdvar_over_time in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -13274,7 +13538,7 @@ Provenance: case `VF_tan` in `compat/harness/cases/cases.py`; both engines run b
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcTan`: `{e="0"} => 16331239353195392@0; {e="1"} => NaN@0; {e="2"} => NaN@0; {e="3"} => -0@0`
 
-**Parqtel observed:** `{e="0"} => 16331239353195370@0.0; {e="3"} => -0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => 16331239353195370@0.0; {__name__="v",e="1"} => NaN@0.0; {__name__="v",e="2"} => NaN@0.0; {__name__="v",e="3"} => -0@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_tan
@@ -13340,24 +13604,38 @@ Provenance: case `VF_tan` in `compat/harness/cases/cases.py`; both engines run b
     cites:
     - promql/functions.go:2179 funcTan
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 0.0
         - '16331239353195370'
       - metric:
+          __name__: v
+          e: '1'
+        value:
+        - 0.0
+        - NaN
+      - metric:
+          __name__: v
+          e: '2'
+        value:
+        - 0.0
+        - NaN
+      - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '-0'
     cites:
     - crates/parqtel-query/src/eval/functions.rs:5 math_fn
-    - crates/parqtel-query/src/eval/functions.rs:44 map_values drops NaN results
+    - crates/parqtel-query/src/eval/functions.rs:58 map_values drops NaN results
   provenance: case VF_tan in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -13378,7 +13656,7 @@ Provenance: case `VF_tanh` in `compat/harness/cases/cases.py`; both engines run 
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcTanh`: `{e="0"} => 1@0; {e="1"} => -1@0; {e="2"} => NaN@0; {e="3"} => 0.46211715726000974@0`
 
-**Parqtel observed:** `{e="0"} => 1@0.0; {e="1"} => -1@0.0; {e="3"} => 0.46211715726000974@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => 1@0.0; {__name__="v",e="1"} => -1@0.0; {__name__="v",e="2"} => NaN@0.0; {__name__="v",e="3"} => 0.46211715726000974@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_tanh
@@ -13444,29 +13722,38 @@ Provenance: case `VF_tanh` in `compat/harness/cases/cases.py`; both engines run 
     cites:
     - promql/functions.go:2209 funcTanh
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 0.0
         - '1'
       - metric:
+          __name__: v
           e: '1'
         value:
         - 0.0
         - '-1'
       - metric:
+          __name__: v
+          e: '2'
+        value:
+        - 0.0
+        - NaN
+      - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '0.46211715726000974'
     cites:
     - crates/parqtel-query/src/eval/functions.rs:5 math_fn
-    - crates/parqtel-query/src/eval/functions.rs:44 map_values drops NaN results
+    - crates/parqtel-query/src/eval/functions.rs:58 map_values drops NaN results
   provenance: case VF_tanh in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -13487,7 +13774,7 @@ Provenance: case `VF_year` in `compat/harness/cases/cases.py`; both engines run 
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcYear`: `{e="0"} => 1899@0; {e="1"} => 2100@0; {e="2"} => 2000@0; {e="3"} => 1970@0`
 
-**Parqtel observed:** `{e="0"} => 1899@0.0; {e="1"} => 2100@0.0; {e="2"} => 2000@0.0; {e="3"} => 1970@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => 1899@0.0; {__name__="v",e="1"} => 2100@0.0; {__name__="v",e="2"} => 2000@0.0; {__name__="v",e="3"} => 1970@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_year
@@ -13560,28 +13847,32 @@ Provenance: case `VF_year` in `compat/harness/cases/cases.py`; both engines run 
       error: null
       result:
       - metric:
+          __name__: v
           e: '0'
         value:
         - 0.0
         - '1899'
       - metric:
+          __name__: v
           e: '1'
         value:
         - 0.0
         - '2100'
       - metric:
+          __name__: v
           e: '2'
         value:
         - 0.0
         - '2000'
       - metric:
+          __name__: v
           e: '3'
         value:
         - 0.0
         - '1970'
     cites:
-    - crates/parqtel-query/src/eval/functions.rs:106 date_component
-    - crates/parqtel-query/src/eval/calls.rs:148 date call arm
+    - crates/parqtel-query/src/eval/functions.rs:116 date_component
+    - crates/parqtel-query/src/eval/calls.rs:275 date call arm
   provenance: case VF_year in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
