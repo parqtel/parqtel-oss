@@ -123,6 +123,12 @@ jobs:
         run: cargo test --workspace --doc --locked
       - name: Function registry outputs are current (parser table, UI catalog, docs, OpenAPI enum)
         run: cargo run --locked -q -p xtask -- gen-functions --check
+      - name: Parity matrix matches the committed differential and upstream evidence
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 compat/scripts/build_parity_matrix.py --check \
+            --results compat/evidence/differential-promql-0fab581.json \
+            --upstream compat/evidence/upstream-promqltest-0fab581.json
 
   # ── MSRV Check ───────────────────────────────────────────────────────────
   msrv:

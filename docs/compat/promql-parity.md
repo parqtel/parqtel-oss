@@ -8,7 +8,7 @@ Status meaning: OK implemented and covered by a committed differential PASS; PAR
 divergence; MISSING not implemented or rejected; EXT ParQL-only; VERIFY evidence present but not settled by a
 committed differential PASS (or contradictory), so it is not claimed as OK.
 
-Differential evidence in this build: `compat/evidence/differential-promql-0fab581.json` (parqtel PASS matched against oracle); `compat/fixtures/out/upstream.json` (upstream promqltest cases, pinned tag).
+Differential evidence in this build: `compat/evidence/differential-promql-0fab581.json` (parqtel PASS matched against oracle); `compat/evidence/upstream-promqltest-0fab581.json` (upstream promqltest cases, pinned tag).
 Catalog verdicts (`compat/research/semantics-catalog.md`) are evaluator-level results from the harness in
 `compat/harness/`. They are not HTTP differential evidence and do not count toward OK.
 

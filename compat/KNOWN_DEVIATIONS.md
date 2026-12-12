@@ -35,9 +35,9 @@ fails the run.
   - The evaluator dispatches by `match name`. Tests tie each entry's `owner` and name to an evaluator that answers
     it (`every_registry_owner_dispatches_to_its_evaluator`) and each `rollup` flag to a bucket implementation.
     ADR-0001 records the decision to keep name-based dispatch.
-  - The matrix comes from `compat/scripts/build_parity_matrix.py` and a separate pinned Prometheus inventory. It is
-    not run in CI: its check passes only with `--results compat/evidence/differential-promql-0fab581.json --upstream
-    compat/fixtures/out/upstream.json`, and the upstream file is gitignored.
+  - The matrix comes from `compat/scripts/build_parity_matrix.py` and a separate pinned Prometheus inventory. CI runs
+    its `--check` against committed evidence (it fails when the matrix is stale), with `--results compat/evidence/differential-promql-0fab581.json --upstream
+    compat/evidence/upstream-promqltest-0fab581.json`; both files are committed.
 - The prose sections of `query-functions.md` are still hand-written; only the reference table is generated.
 - The "implemented or named in a deviation" half of S4 is covered (`compat_guards`, and the report's S4 line).
 
