@@ -27,6 +27,10 @@ pub fn lint_promql(query: &str) -> Result<Vec<Finding>, String> {
     if let Ok(expr) = parse_expr_experimental(query, QueryLanguage::PromQl, true) {
         let mut out = Vec::new();
         walk(&expr, &mut out);
+        if out.is_empty() {
+            // The walk named no experimental construct: keep the PromQL error, never a clean result.
+            out.push(Finding(promql_err));
+        }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out.dedup();
         return Ok(out);
