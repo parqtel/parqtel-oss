@@ -16,11 +16,11 @@ Catalog verdicts (`compat/research/semantics-catalog.md`) are evaluator-level re
 
 | status | P0 | P1 | P2 | total |
 |---|---|---|---|---|
-| OK | 24 | 88 | 11 | 123 |
+| OK | 27 | 89 | 11 | 127 |
 | PARTIAL | 0 | 0 | 0 | 0 |
 | MISSING | 0 | 0 | 1 | 1 |
 | EXT | 0 | 0 | 6 | 6 |
-| VERIFY | 4 | 1 | 9 | 14 |
+| VERIFY | 1 | 0 | 9 | 10 |
 | UNAUDITED | 0 | 0 | 0 | 0 |
 | **total** | 28 | 89 | 27 | **144** |
 
@@ -31,7 +31,7 @@ Catalog verdicts (`compat/research/semantics-catalog.md`) are evaluator-level re
 | aggregation | 14 | 14 | 0 | 0 | 0 | 0 | 0 |
 | binary_op | 18 | 18 | 0 | 0 | 0 | 0 | 0 |
 | extension | 7 | 0 | 0 | 0 | 6 | 1 | 0 |
-| function | 91 | 77 | 0 | 1 | 0 | 13 | 0 |
+| function | 91 | 81 | 0 | 1 | 0 | 9 | 0 |
 | modifier | 14 | 14 | 0 | 0 | 0 | 0 | 0 |
 
 ## Top gaps (ranked)
@@ -40,28 +40,24 @@ Ranked by priority, then status (MISSING, PARTIAL, VERIFY, UNAUDITED), then the 
 
 | # | id | priority | status | ws | disagreeing cases | why |
 |---|---|---|---|---|---|---|
-| 1 | `fn.increase` | P0 | VERIFY | W3 | 3 | range.json says OK, but catalog cases disagree with Prometheus: LG3, LG5, LG6 |
-| 2 | `fn.delta` | P0 | VERIFY | W3 | 1 | range.json says OK, but catalog cases disagree with Prometheus: LG4 |
-| 3 | `fn.histogram_quantile` | P0 | VERIFY | W4 | 1 | histogram.json says OK, but catalog cases disagree with Prometheus: AN4 |
-| 4 | `fn.rate` | P0 | VERIFY | W3 | 1 | range.json says OK, but catalog cases disagree with Prometheus: LG1 |
-| 5 | `fn.irate` | P1 | VERIFY | W3 | 2 | range.json says OK, but catalog cases disagree with Prometheus: LG2, LG7 |
-| 6 | `fn.info` | P2 | MISSING | W5 | 0 | crates/parqtel-query/src/eval/calls.rs:292 |
-| 7 | `fn.double_exponential_smoothing` | P2 | VERIFY | W3 | 1 | range.json says OK, but catalog cases disagree with Prometheus: FN2 |
-| 8 | `fn.mad_over_time` | P2 | VERIFY | W3 | 1 | range.json says OK, but catalog cases disagree with Prometheus: VF_mad_over_time |
-| 9 | `ext.unit_less_seconds_in_300` | P2 | VERIFY | W1 | 0 | parqtel-capability.json says OK, but no committed differential PASS covers this row |
-| 10 | `fn.histogram_quantiles` | P2 | VERIFY | W4 | 0 | histogram.json says OK, but no committed differential PASS covers this row |
-| 11 | `fn.start_timestamp` | P2 | VERIFY | W5 | 0 | math.json says OK, but no committed differential PASS covers this row |
-| 12 | `fn.ts_of_first_over_time` | P2 | VERIFY | W3 | 0 | range.json says OK, but no committed differential PASS covers this row |
-| 13 | `fn.ts_of_last_over_time` | P2 | VERIFY | W3 | 0 | range.json says OK, but no committed differential PASS covers this row |
-| 14 | `fn.ts_of_max_over_time` | P2 | VERIFY | W3 | 0 | range.json says OK, but no committed differential PASS covers this row |
-| 15 | `fn.ts_of_min_over_time` | P2 | VERIFY | W3 | 0 | range.json says OK, but no committed differential PASS covers this row |
+| 1 | `fn.histogram_quantile` | P0 | VERIFY | W4 | 1 | histogram.json says OK, but catalog cases disagree with Prometheus: AN4 |
+| 2 | `fn.info` | P2 | MISSING | W5 | 0 | crates/parqtel-query/src/eval/calls.rs:292 |
+| 3 | `fn.double_exponential_smoothing` | P2 | VERIFY | W3 | 1 | range.json says OK, but catalog cases disagree with Prometheus: FN2 |
+| 4 | `fn.mad_over_time` | P2 | VERIFY | W3 | 1 | range.json says OK, but catalog cases disagree with Prometheus: VF_mad_over_time |
+| 5 | `ext.unit_less_seconds_in_300` | P2 | VERIFY | W1 | 0 | parqtel-capability.json says OK, but no committed differential PASS covers this row |
+| 6 | `fn.histogram_quantiles` | P2 | VERIFY | W4 | 0 | histogram.json says OK, but no committed differential PASS covers this row |
+| 7 | `fn.start_timestamp` | P2 | VERIFY | W5 | 0 | math.json says OK, but no committed differential PASS covers this row |
+| 8 | `fn.ts_of_first_over_time` | P2 | VERIFY | W3 | 0 | range.json says OK, but no committed differential PASS covers this row |
+| 9 | `fn.ts_of_last_over_time` | P2 | VERIFY | W3 | 0 | range.json says OK, but no committed differential PASS covers this row |
+| 10 | `fn.ts_of_max_over_time` | P2 | VERIFY | W3 | 0 | range.json says OK, but no committed differential PASS covers this row |
+| 11 | `fn.ts_of_min_over_time` | P2 | VERIFY | W3 | 0 | range.json says OK, but no committed differential PASS covers this row |
 
 ## Gate (G1)
 
 Inventory (hard gate): every pinned function, aggregation, operator, keyword and `@` has a row, and no row contradicts another. Parity evidence (reported, not a failure): rows still UNAUDITED, REFERENCED or VERIFY.
 
 - Inventory problems: 0
-- Parity evidence open (UNAUDITED, REFERENCED, VERIFY): 14
+- Parity evidence open (UNAUDITED, REFERENCED, VERIFY): 10
 
 ## All rows
 
@@ -111,7 +107,7 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `fn.day_of_year` | function | stable | OK | P1 | W2 | 1 | 1/0 | Logic matches. No catalog case. |
 | `fn.days_in_month` | function | stable | OK | P1 | W2 | 1 | 1/0 | Logic matches, including leap years through the helper. No catalog case. |
 | `fn.deg` | function | stable | OK | P1 | W2 | 1 | 1/0 | Evaluator harness case VF_deg (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in the... |
-| `fn.delta` | function | stable | VERIFY | P0 | W3 | 2 | 5/1 | No catalog case agrees. Prometheus extrapolates delta to window edges (TH1: 40 vs parqtel 30). No extrapolation is the cause. LG4 is the ... |
+| `fn.delta` | function | stable | OK | P0 | W3 | 2 | 5/0 | No catalog case agrees. Prometheus extrapolates delta to window edges (TH1: 40 vs parqtel 30). No extrapolation is the cause. LG4 is the ... |
 | `fn.deriv` | function | stable | OK | P1 | W3 | 0 | 6/0 | DV1, DV3, DV4 agree; DV2, DV5, DV6 disagree. Endpoint slope is wrong when interior samples are not collinear (DV2: 0.1 vs 0.08). DV6 retu... |
 | `fn.double_exponential_smoothing` | function | experimental | VERIFY | P2 | W3 | 0 | 0/1 | FN2 disagrees. Prometheus v3.16.0 rejects the name without the experimental flag (parse error); parqtel computes a value. Non-literal fac... |
 | `fn.end` | function | experimental | OK | P2 | W5 | 0 | 0/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |
@@ -128,10 +124,10 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `fn.histogram_sum` | function | stable | OK | P0 | W4 | 0 | 0/0 | Value semantics match. Divergence is the selector-only argument: histogram_sum(rate(h[5m])) and histogram_sum(sum(h)) fail in parqtel, wh... |
 | `fn.hour` | function | stable | OK | P1 | W2 | 1 | 1/0 | Logic matches. No catalog case. |
 | `fn.idelta` | function | stable | OK | P1 | W3 | 1 | 3/0 | IR1-IR5 agree with Prometheus v3.16.0 after c8d77fa removed the counter-reset correction. |
-| `fn.increase` | function | stable | VERIFY | P0 | W3 | 3 | 7/3 | RX2 and AN3 agree. RX3 disagrees (30 vs 31.0): no extrapolation to window edges. Several others also disagree; LG cases are the legacy path. |
+| `fn.increase` | function | stable | OK | P0 | W3 | 3 | 7/0 | RX2 and AN3 agree. RX3 disagrees (30 vs 31.0): no extrapolation to window edges. Several others also disagree; LG cases are the legacy path. |
 | `fn.info` | function | experimental | MISSING | P2 | W5 | 0 | 0/0 |  |
 | `fn.integral` | function | experimental | OK | P2 | W5 | 0 | 0/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |
-| `fn.irate` | function | stable | VERIFY | P1 | W3 | 1 | 2/2 | IR1 and IR2 agree on the AST evaluator. LG2 and LG7 disagree, but they run through aggregation::downsample_plan (legacy path), not this a... |
+| `fn.irate` | function | stable | OK | P1 | W3 | 1 | 2/0 | IR1 and IR2 agree on the AST evaluator. LG2 and LG7 disagree, but they run through aggregation::downsample_plan (legacy path), not this a... |
 | `fn.label_join` | function | stable | OK | P1 | W2 | 1 | 5/0 | Join output matches for LR10. LR9 and NM25 differ only by __name__. LR11 (no source label) gives b="" where Prometheus sets no label. DS2... |
 | `fn.label_replace` | function | stable | OK | P1 | W2 | 3 | 11/0 | Confirmed: unanchored regex (LR1-LR3 match a substring) and ${1} not expanded (LR6). Empty replacement keeps a="" instead of deleting the... |
 | `fn.last_over_time` | function | stable | OK | P1 | W3 | 0 | 1/0 | NM4 disagrees only on labels: values match, but __name__ is stripped (executor/series.rs:381). Not a value bug in this arm. |
@@ -151,7 +147,7 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `fn.quantile_over_time` | function | stable | OK | P0 | W3 | 0 | 0/0 | Known divergence: a non-literal phi (for example scalar(...)) yields an empty result, and phi outside [0,1] yields empty where Prometheus... |
 | `fn.rad` | function | stable | OK | P1 | W2 | 1 | 1/0 | Evaluator harness case VF_rad (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in the... |
 | `fn.range` | function | experimental | OK | P2 | W5 | 0 | 0/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |
-| `fn.rate` | function | stable | VERIFY | P0 | W3 | 15 | 6/1 | RX1, RX7, RX8, NM6 agree. RX1 agrees, but the evaluator does not extrapolate: the expected value needs extrapolation and happens to match... |
+| `fn.rate` | function | stable | OK | P0 | W3 | 15 | 6/0 | RX1, RX7, RX8, NM6 agree. RX1 agrees, but the evaluator does not extrapolate: the expected value needs extrapolation and happens to match... |
 | `fn.resets` | function | stable | OK | P1 | W3 | 1 | 2/0 | CR2 and CR3 agree. NH8 is untested. |
 | `fn.round` | function | stable | OK | P0 | W2 | 0 | 0/0 | Parqtel computes (x/to).round()*to, which rounds ties away from zero. Prometheus computes floor(x*(1/to)+0.5)/(1/to), which rounds ties u... |
 | `fn.scalar` | function | stable | OK | P0 | W2 | 2 | 3/0 | EV7 (absent series gives NaN) and EV8 agree. |

@@ -5,8 +5,8 @@ counts:
   status:
     EXT: 6
     MISSING: 1
-    OK: 123
-    VERIFY: 14
+    OK: 127
+    VERIFY: 10
   priority:
     P0: 28
     P1: 89
@@ -1297,9 +1297,9 @@ rows:
     feature_flag: null
     signature: delta(Matrix) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: range.json
-    status_reason: 'range.json says OK, but catalog cases disagree with Prometheus: LG4'
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:54-59 last minus first, no extrapolation
     - crates/parqtel-query/src/eval/range_fn.rs:198-199 NaN dropped
@@ -1316,8 +1316,7 @@ rows:
     - TH2
     - TH3
     - TH4
-    disagrees:
-    - LG4
+    disagrees: []
     untested: []
   delta: 'No catalog case agrees. Prometheus extrapolates delta to window edges (TH1: 40 vs parqtel 30). No extrapolation
     is the cause. LG4 is the legacy plan path.'
@@ -1859,9 +1858,9 @@ rows:
     feature_flag: null
     signature: increase(Matrix) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: range.json
-    status_reason: 'range.json says OK, but catalog cases disagree with Prometheus: LG3, LG5, LG6'
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:48-53 windowed_rate_val * span
     - crates/parqtel-query/src/eval/range_fn.rs:209-211 window_ns passed as 0.0, so no extrapolation
@@ -1881,10 +1880,7 @@ rows:
     - RX4
     - RX5
     - RX6
-    disagrees:
-    - LG3
-    - LG5
-    - LG6
+    disagrees: []
     untested: []
   delta: 'RX2 and AN3 agree. RX3 disagrees (30 vs 31.0): no extrapolation to window edges. Several others also disagree; LG
     cases are the legacy path.'
@@ -1953,9 +1949,9 @@ rows:
     feature_flag: null
     signature: irate(Matrix) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: range.json
-    status_reason: 'range.json says OK, but catalog cases disagree with Prometheus: LG2, LG7'
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:32-47 last two samples, reset substitutes lv
     - compat/research/semantics-catalog.md LG2/LG7
@@ -1968,9 +1964,7 @@ rows:
     agrees:
     - IR1
     - IR2
-    disagrees:
-    - LG2
-    - LG7
+    disagrees: []
     untested:
     - NH2
   delta: IR1 and IR2 agree on the AST evaluator. LG2 and LG7 disagree, but they run through aggregation::downsample_plan (legacy
@@ -2562,9 +2556,9 @@ rows:
     feature_flag: null
     signature: rate(Matrix) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: range.json
-    status_reason: 'range.json says OK, but catalog cases disagree with Prometheus: LG1'
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:31 rate => windowed_rate_val
     - crates/parqtel-query/src/eval/range_fn.rs:209-211 windowed_rate_val passes window_ns 0.0
@@ -2597,8 +2591,7 @@ rows:
     - RX1
     - RX7
     - RX8
-    disagrees:
-    - LG1
+    disagrees: []
     untested:
     - NH1
     - NH13

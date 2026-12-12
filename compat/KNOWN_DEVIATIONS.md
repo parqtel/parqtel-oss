@@ -61,10 +61,12 @@ This is an enforced list, not an exemption: a case moving in or out of it is a c
 
 Measured by `compat/harness` against Prometheus v3.16.0; each is a row left at VERIFY in the matrix.
 
-- Legacy range plan (`aggregation::downsample_plan`, cases LG1-LG7, SAL1-SAL3): returns one fewer
-  step than Prometheus at the tail of a range, and averages a plain selector over `[t, t+step)`
-  windows where Prometheus takes the last sample within lookback. Real deviation on the range-query
-  server path for these shapes; the AST evaluator agrees.
+- Legacy range plan (`aggregation::downsample_plan`): `needs_ast` routes `rate`, `irate`, `increase` and
+  `delta` to the AST evaluator, so the harness cases LG1-LG7 call a function the server never reaches for
+  them (a live range query returns every step). Only a plain selector reaches it, and only in ParQL mode
+  (promql mode sends bare selectors to the AST path for lookback). There it averages samples inside each
+  `[t, t+step)` window where Prometheus takes the last sample within lookback (cases SAL1-SAL3). Real
+  deviation of default ParQL mode on plain-selector range queries.
 - `histogram_quantile` over a bucket with a missing or malformed `le` (AN4): Prometheus drops the
   series with a warning; Parqtel returns NaN. Real deviation.
 - `double_exponential_smoothing`, `mad_over_time` (FN2, VF_mad_over_time): the oracle runs with
