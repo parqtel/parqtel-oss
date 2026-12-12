@@ -64,10 +64,7 @@
       "AN5",
       "LG4"
     ],
-    "note": "No catalog case agrees. Prometheus extrapolates delta to window edges (TH1: 40 vs parqtel 30). No extrapolation is the cause. LG4 is the legacy plan path.",
-    "excluded_cases": {
-      "LG4": "Served by the AST evaluator: matcher.rs needs_ast routes rate/irate/increase/delta there, so aggregation::downsample_plan is never reached for them. A live range query returns every step (6 of 6)."
-    }
+    "note": "No catalog case agrees. Prometheus extrapolates delta to window edges (TH1: 40 vs parqtel 30). No extrapolation is the cause. LG4 is the legacy plan path."
   },
   "fn.deriv": {
     "status": "PARTIAL",
@@ -142,12 +139,7 @@
       "LG5",
       "LG6"
     ],
-    "note": "RX2 and AN3 agree. RX3 disagrees (30 vs 31.0): no extrapolation to window edges. Several others also disagree; LG cases are the legacy path.",
-    "excluded_cases": {
-      "LG3": "Served by the AST evaluator: matcher.rs needs_ast routes rate/irate/increase/delta there, so aggregation::downsample_plan is never reached for them. A live range query returns every step (6 of 6).",
-      "LG5": "Served by the AST evaluator: matcher.rs needs_ast routes rate/irate/increase/delta there, so aggregation::downsample_plan is never reached for them. A live range query returns every step (6 of 6).",
-      "LG6": "Served by the AST evaluator: matcher.rs needs_ast routes rate/irate/increase/delta there, so aggregation::downsample_plan is never reached for them. A live range query returns every step (6 of 6)."
-    }
+    "note": "RX2 and AN3 agree. RX3 disagrees (30 vs 31.0): no extrapolation to window edges. Several others also disagree; LG cases are the legacy path."
   },
   "fn.irate": {
     "status": "PARTIAL",
@@ -162,11 +154,7 @@
       "LG2",
       "LG7"
     ],
-    "note": "IR1 and IR2 agree on the AST evaluator. LG2 and LG7 disagree, but they run through aggregation::downsample_plan (legacy path), not this arm. Status is PARTIAL because a catalog case disagrees.",
-    "excluded_cases": {
-      "LG2": "Served by the AST evaluator: matcher.rs needs_ast routes rate/irate/increase/delta there, so aggregation::downsample_plan is never reached for them. A live range query returns every step (6 of 6).",
-      "LG7": "Served by the AST evaluator: matcher.rs needs_ast routes rate/irate/increase/delta there, so aggregation::downsample_plan is never reached for them. A live range query returns every step (6 of 6)."
-    }
+    "note": "IR1 and IR2 agree on the AST evaluator. LG2 and LG7 disagree, but they run through aggregation::downsample_plan (legacy path), not this arm. Status is PARTIAL because a catalog case disagrees."
   },
   "fn.last_over_time": {
     "status": "PARTIAL",
@@ -269,10 +257,7 @@
       "AN2",
       "LG1"
     ],
-    "note": "RX1, RX7, RX8, NM6 agree. RX1 agrees, but the evaluator does not extrapolate: the expected value needs extrapolation and happens to match here. AN1, AN2, LG1 disagree. Missing edge extrapolation is the cause, and the 110% threshold rule is not implemented.",
-    "excluded_cases": {
-      "LG1": "Served by the AST evaluator: matcher.rs needs_ast routes rate/irate/increase/delta there, so aggregation::downsample_plan is never reached for them. A live range query returns every step (6 of 6)."
-    }
+    "note": "RX1, RX7, RX8, NM6 agree. RX1 agrees, but the evaluator does not extrapolate: the expected value needs extrapolation and happens to match here. AN1, AN2, LG1 disagree. Missing edge extrapolation is the cause, and the 110% threshold rule is not implemented."
   },
   "fn.resets": {
     "status": "OK",

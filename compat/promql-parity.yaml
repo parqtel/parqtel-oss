@@ -1312,6 +1312,7 @@ rows:
   catalog_cases:
     agrees:
     - AN5
+    - LG4
     - TH1
     - TH2
     - TH3
@@ -1875,6 +1876,9 @@ rows:
     agrees:
     - AN3
     - CR1
+    - LG3
+    - LG5
+    - LG6
     - RX2
     - RX3
     - RX4
@@ -1964,6 +1968,8 @@ rows:
     agrees:
     - IR1
     - IR2
+    - LG2
+    - LG7
     disagrees: []
     untested:
     - NH2
@@ -2587,6 +2593,7 @@ rows:
     agrees:
     - AN1
     - AN2
+    - LG1
     - NM6
     - RX1
     - RX7

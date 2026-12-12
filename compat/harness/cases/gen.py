@@ -95,8 +95,12 @@ topic("timestamp-fn","timestamp()",
  "`timestamp(v)` returns the timestamp of the sample that was selected. Applied to a non-selector expression it is the evaluation time.",
  ["promql/functions.go:2262-2274 funcTimestamp uses el.T","promql/engine.go:3277 rangeEvalTimestampFunctionOverVectorSelector (selects with the original sample timestamp)"],
  ["crates/parqtel-query/src/eval/calls.rs:150-160 timestamp returns the evaluation time for every present series (comment at :152-159 says so)"])
+topic("range-tail","range queries over the last window steps",
+ "Range queries for the rate family. The server evaluates `rate`, `irate`, `increase` and `delta` on the AST path (`matcher.rs` needs_ast), so these run through `eval_steps_into`, which includes the final step.",
+ ["promql/engine.go:2060"],
+ ["crates/parqtel-query/src/eval/mod.rs eval_steps_into"])
 topic("legacy-plan-path","server routing: legacy plan path vs AST engine",
- "parqtel serves simple shapes (a bare selector, or one of the legacy functions over a bare selector) through the legacy plan path, not the AST evaluator. These cases run `aggregation::downsample_plan` directly as a library call, with the arguments the executor uses for a range query.",
+ "Default ParQL mode serves a plain selector range query through the legacy plan path, not the AST evaluator. These cases run `aggregation::downsample_plan` directly as a library call, with the arguments the executor uses for a range query.",
  ["promql/engine.go:2060"],
  ["crates/parqtel-query/src/matcher.rs:497-537 needs_ast decides the route","crates/parqtel-server/src/handlers/query/metrics.rs:145 instant route, :350-351 range route","crates/parqtel-query/src/executor/metrics.rs:468-490 downsample_plan for a range; with step_ns None (instant) the scanned points are returned raw","crates/parqtel-query/src/aggregation.rs:233-299 downsample_plan, :344-399 windowed path"])
 topic("function-gating","function availability",

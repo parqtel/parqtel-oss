@@ -143,9 +143,9 @@ C("AN5","annotations","delta(c[60s])",[S("c",[0,10])],at=10,note="delta is for g
 C("TS1","timestamp-fn","timestamp(up)",[S("up",[3],job="x")],at=20,note="sample is 20s old; timestamp() returns the sample time, not eval time")
 C("TS2","timestamp-fn","timestamp(up + 0)",[S("up",[3],job="x")],at=20,note="through an expression the value is the eval time")
 for i,(fn,rg) in enumerate([("rate",(30,60,10)),("irate",(30,60,10)),("increase",(30,60,10)),("delta",(30,60,10))]):
-    CASES.append(dict(id=f"LG{i+1}",topic="legacy-plan-path",query=f"{fn}(c[60s])",series=[S("c",inc)],at=None,rng=rg,note="range query served by aggregation::downsample_plan (legacy plan path), run directly as a library call",skip=False,kind="value",legacy=fn))
-for id_,fn,ser,rg,n in [("LG5","increase",[1,11,21,31],(30,40,10),"RX3 fixture through legacy range path: one step at t=30"),("LG6","increase",[100,110,120,0,10,20],(50,60,10),"CR1 fixture through legacy range path: one step at t=50"),("LG7","irate",[5,9,3],(20,30,10),"IR2 fixture through legacy range path: one step at t=20")]:
-    CASES.append(dict(id=id_,topic="legacy-plan-path",query=f"{fn}(c[60s])" if id_!="LG7" else "irate(c[60s])",series=[S("c",ser)],at=None,rng=rg,note=n,skip=False,kind="value",legacy=fn))
+    CASES.append(dict(id=f"LG{i+1}",topic="range-tail",query=f"{fn}(c[60s])",series=[S("c",inc)],at=None,rng=rg,note="range query over the last window step; the server evaluates rate-family calls on the AST path (matcher.rs needs_ast)",skip=False,kind="value"))
+for id_,fn,ser,rg,n in [("LG5","increase",[1,11,21,31],(30,40,10),"RX3 fixture, range query: one step at t=30"),("LG6","increase",[100,110,120,0,10,20],(50,60,10),"CR1 fixture, range query: one step at t=50"),("LG7","irate",[5,9,3],(20,30,10),"IR2 fixture, range query: one step at t=20")]:
+    CASES.append(dict(id=id_,topic="range-tail",query=f"{fn}(c[60s])" if id_!="LG7" else "irate(c[60s])",series=[S("c",ser)],at=None,rng=rg,note=n,skip=False,kind="value"))
 
 for j,(rg,n) in enumerate([((0,35,15),"SA1 fixture through legacy range path (plain selector => Avg over [t,t+step) windows)"),((0,40,20),"SA2 fixture through legacy range path"),((0,40,40),"SA3 fixture through legacy range path")]):
     CASES.append(dict(id=f"SAL{j+1}",topic="legacy-plan-path",query="x",series=[S("x",x5)],at=None,rng=rg,note=n,skip=False,kind="value",legacy="avg"))

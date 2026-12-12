@@ -47,10 +47,11 @@ python3 compat/scripts/build_parity_matrix.py               # then refresh the g
 | native-histogram mixed float/histogram handling (`native-histogram`) | 13 | 0 | 0 | 13 |
 | annotations (warnings and infos) (`annotations`) | 5 | 4 | 1 | 0 |
 | timestamp() (`timestamp-fn`) | 2 | 2 | 0 | 0 |
-| server routing: legacy plan path vs AST engine (`legacy-plan-path`) | 10 | 0 | 10 | 0 |
+| range queries over the last window steps (`range-tail`) | 7 | 7 | 0 | 0 |
+| server routing: legacy plan path vs AST engine (`legacy-plan-path`) | 3 | 0 | 3 | 0 |
 | function availability (`function-gating`) | 2 | 0 | 2 | 0 |
 | VERIFY functions from compat/promql-parity.yaml (`verify-fn`) | 26 | 25 | 1 | 0 |
-| **total** | 191 | 162 | 14 | 15 |
+| **total** | 191 | 169 | 7 | 15 |
 
 Cross-cutting facts, with the evidence that carries them:
 
@@ -10049,9 +10050,9 @@ Why it matters: through an expression the value is the eval time
 ```
 
 
-## server routing: legacy plan path vs AST engine  (`legacy-plan-path`)
+## range queries over the last window steps  (`range-tail`)
 
-parqtel serves simple shapes (a bare selector, or one of the legacy functions over a bare selector) through the legacy plan path, not the AST evaluator. These cases run `aggregation::downsample_plan` directly as a library call, with the arguments the executor uses for a range query.
+Range queries for the rate family. The server evaluates `rate`, `irate`, `increase` and `delta` on the AST path (`matcher.rs` needs_ast), so these run through `eval_steps_into`, which includes the final step.
 
 Prometheus source:
 
@@ -10059,10 +10060,7 @@ Prometheus source:
 
 Parqtel code:
 
-- `crates/parqtel-query/src/matcher.rs:497-537 needs_ast decides the route`
-- `crates/parqtel-server/src/handlers/query/metrics.rs:145 instant route, :350-351 range route`
-- `crates/parqtel-query/src/executor/metrics.rs:468-490 downsample_plan for a range; with step_ns None (instant) the scanned points are returned raw`
-- `crates/parqtel-query/src/aggregation.rs:233-299 downsample_plan, :344-399 windowed path`
+- `crates/parqtel-query/src/eval/mod.rs eval_steps_into`
 
 ### LG1  `rate(c[60s])`
 
@@ -10070,17 +10068,17 @@ Fixture:
 
 - `c @ 10s step: 0 10 20 30 40 50 60 70 80 90`
 
-Evaluation: range query start=30s end=60s step=10s (parqtel side run through `downsample_plan`).
+Evaluation: range query start=30s end=60s step=10s.
 
-Why it matters: range query served by aggregation::downsample_plan (legacy plan path), run directly as a library call
+Why it matters: range query over the last window step; the server evaluates rate-family calls on the AST path (matcher.rs needs_ast)
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate / instantValue`: `{} => 0.5@30 0.6666666666666666@40 0.8333333333333334@50 1@60`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "c" (1:6)']
 
-**Parqtel observed:** `{} => 0.5@30.0 0.6666666666666666@40.0 0.8333333333333334@50.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
+**Parqtel observed:** `{__name__="c"} => 0.5@30.0 0.6666666666666666@40.0 0.8333333333333334@50.0 1@60.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: LG1
-  topic: legacy-plan-path
+  topic: range-tail
   mode: range
   query: rate(c[60s])
   fixture:
@@ -10125,12 +10123,13 @@ Why it matters: range query served by aggregation::downsample_plan (legacy plan 
     cites:
     - promql/engine.go:2060
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         values:
         - - 30.0
           - '0.5'
@@ -10138,10 +10137,10 @@ Why it matters: range query served by aggregation::downsample_plan (legacy plan 
           - '0.6666666666666666'
         - - 50.0
           - '0.8333333333333334'
+        - - 60.0
+          - '1'
     cites:
-    - crates/parqtel-query/src/matcher.rs:497-537 needs_ast decides the route
-    - crates/parqtel-server/src/handlers/query/metrics.rs:145 instant route, :350-351 range route
-    - crates/parqtel-query/src/executor/metrics.rs:468-490 downsample_plan for a range; with step_ns None (instant) the scanned points are returned raw
+    - crates/parqtel-query/src/eval/mod.rs eval_steps_into
 ```
 
 ### LG2  `irate(c[60s])`
@@ -10150,17 +10149,17 @@ Fixture:
 
 - `c @ 10s step: 0 10 20 30 40 50 60 70 80 90`
 
-Evaluation: range query start=30s end=60s step=10s (parqtel side run through `downsample_plan`).
+Evaluation: range query start=30s end=60s step=10s.
 
-Why it matters: range query served by aggregation::downsample_plan (legacy plan path), run directly as a library call
+Why it matters: range query over the last window step; the server evaluates rate-family calls on the AST path (matcher.rs needs_ast)
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate / instantValue`: `{} => 1@30 1@40 1@50 1@60`
 
-**Parqtel observed:** `{} => 1@30.0 1@40.0 1@50.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
+**Parqtel observed:** `{__name__="c"} => 1@30.0 1@40.0 1@50.0 1@60.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: LG2
-  topic: legacy-plan-path
+  topic: range-tail
   mode: range
   query: irate(c[60s])
   fixture:
@@ -10204,12 +10203,13 @@ Why it matters: range query served by aggregation::downsample_plan (legacy plan 
     cites:
     - promql/engine.go:2060
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         values:
         - - 30.0
           - '1'
@@ -10217,10 +10217,10 @@ Why it matters: range query served by aggregation::downsample_plan (legacy plan 
           - '1'
         - - 50.0
           - '1'
+        - - 60.0
+          - '1'
     cites:
-    - crates/parqtel-query/src/matcher.rs:497-537 needs_ast decides the route
-    - crates/parqtel-server/src/handlers/query/metrics.rs:145 instant route, :350-351 range route
-    - crates/parqtel-query/src/executor/metrics.rs:468-490 downsample_plan for a range; with step_ns None (instant) the scanned points are returned raw
+    - crates/parqtel-query/src/eval/mod.rs eval_steps_into
 ```
 
 ### LG3  `increase(c[60s])`
@@ -10229,17 +10229,17 @@ Fixture:
 
 - `c @ 10s step: 0 10 20 30 40 50 60 70 80 90`
 
-Evaluation: range query start=30s end=60s step=10s (parqtel side run through `downsample_plan`).
+Evaluation: range query start=30s end=60s step=10s.
 
-Why it matters: range query served by aggregation::downsample_plan (legacy plan path), run directly as a library call
+Why it matters: range query over the last window step; the server evaluates rate-family calls on the AST path (matcher.rs needs_ast)
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate / instantValue`: `{} => 30@30 40@40 50@50 60@60`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "c" (1:10)']
 
-**Parqtel observed:** `{} => 30@30.0 40@40.0 50@50.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
+**Parqtel observed:** `{__name__="c"} => 30@30.0 40@40.0 50@50.0 60@60.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: LG3
-  topic: legacy-plan-path
+  topic: range-tail
   mode: range
   query: increase(c[60s])
   fixture:
@@ -10284,12 +10284,13 @@ Why it matters: range query served by aggregation::downsample_plan (legacy plan 
     cites:
     - promql/engine.go:2060
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         values:
         - - 30.0
           - '30'
@@ -10297,10 +10298,10 @@ Why it matters: range query served by aggregation::downsample_plan (legacy plan 
           - '40'
         - - 50.0
           - '50'
+        - - 60.0
+          - '60'
     cites:
-    - crates/parqtel-query/src/matcher.rs:497-537 needs_ast decides the route
-    - crates/parqtel-server/src/handlers/query/metrics.rs:145 instant route, :350-351 range route
-    - crates/parqtel-query/src/executor/metrics.rs:468-490 downsample_plan for a range; with step_ns None (instant) the scanned points are returned raw
+    - crates/parqtel-query/src/eval/mod.rs eval_steps_into
 ```
 
 ### LG4  `delta(c[60s])`
@@ -10309,17 +10310,17 @@ Fixture:
 
 - `c @ 10s step: 0 10 20 30 40 50 60 70 80 90`
 
-Evaluation: range query start=30s end=60s step=10s (parqtel side run through `downsample_plan`).
+Evaluation: range query start=30s end=60s step=10s.
 
-Why it matters: range query served by aggregation::downsample_plan (legacy plan path), run directly as a library call
+Why it matters: range query over the last window step; the server evaluates rate-family calls on the AST path (matcher.rs needs_ast)
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate / instantValue`: `{} => 35@30 45@40 60@50 60@60`
 
-**Parqtel observed:** `{} => 35@30.0 45@40.0 60@50.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
+**Parqtel observed:** `{__name__="c"} => 35@30.0 45@40.0 60@50.0 60@60.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: LG4
-  topic: legacy-plan-path
+  topic: range-tail
   mode: range
   query: delta(c[60s])
   fixture:
@@ -10363,12 +10364,13 @@ Why it matters: range query served by aggregation::downsample_plan (legacy plan 
     cites:
     - promql/engine.go:2060
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         values:
         - - 30.0
           - '35'
@@ -10376,10 +10378,10 @@ Why it matters: range query served by aggregation::downsample_plan (legacy plan 
           - '45'
         - - 50.0
           - '60'
+        - - 60.0
+          - '60'
     cites:
-    - crates/parqtel-query/src/matcher.rs:497-537 needs_ast decides the route
-    - crates/parqtel-server/src/handlers/query/metrics.rs:145 instant route, :350-351 range route
-    - crates/parqtel-query/src/executor/metrics.rs:468-490 downsample_plan for a range; with step_ns None (instant) the scanned points are returned raw
+    - crates/parqtel-query/src/eval/mod.rs eval_steps_into
 ```
 
 ### LG5  `increase(c[60s])`
@@ -10388,17 +10390,17 @@ Fixture:
 
 - `c @ 10s step: 1 11 21 31`
 
-Evaluation: range query start=30s end=40s step=10s (parqtel side run through `downsample_plan`).
+Evaluation: range query start=30s end=40s step=10s.
 
-Why it matters: RX3 fixture through legacy range path: one step at t=30
+Why it matters: RX3 fixture, range query: one step at t=30
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate / instantValue`: `{} => 31.000000000000004@30 41@40`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "c" (1:10)']
 
-**Parqtel observed:** `{} => 31.000000000000004@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
+**Parqtel observed:** `{__name__="c"} => 31.000000000000004@30.0 41@40.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: LG5
-  topic: legacy-plan-path
+  topic: range-tail
   mode: range
   query: increase(c[60s])
   fixture:
@@ -10433,19 +10435,20 @@ Why it matters: RX3 fixture through legacy range path: one step at t=30
     cites:
     - promql/engine.go:2060
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         values:
         - - 30.0
           - '31.000000000000004'
+        - - 40.0
+          - '41'
     cites:
-    - crates/parqtel-query/src/matcher.rs:497-537 needs_ast decides the route
-    - crates/parqtel-server/src/handlers/query/metrics.rs:145 instant route, :350-351 range route
-    - crates/parqtel-query/src/executor/metrics.rs:468-490 downsample_plan for a range; with step_ns None (instant) the scanned points are returned raw
+    - crates/parqtel-query/src/eval/mod.rs eval_steps_into
 ```
 
 ### LG6  `increase(c[60s])`
@@ -10454,17 +10457,17 @@ Fixture:
 
 - `c @ 10s step: 100 110 120 0 10 20`
 
-Evaluation: range query start=50s end=60s step=10s (parqtel side run through `downsample_plan`).
+Evaluation: range query start=50s end=60s step=10s.
 
-Why it matters: CR1 fixture through legacy range path: one step at t=50
+Why it matters: CR1 fixture, range query: one step at t=50
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate / instantValue`: `{} => 48@50 45@60`  infos=['PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "c" (1:10)']
 
-**Parqtel observed:** `{} => 48@50.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
+**Parqtel observed:** `{__name__="c"} => 48@50.0 45@60.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: LG6
-  topic: legacy-plan-path
+  topic: range-tail
   mode: range
   query: increase(c[60s])
   fixture:
@@ -10501,19 +10504,20 @@ Why it matters: CR1 fixture through legacy range path: one step at t=50
     cites:
     - promql/engine.go:2060
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         values:
         - - 50.0
           - '48'
+        - - 60.0
+          - '45'
     cites:
-    - crates/parqtel-query/src/matcher.rs:497-537 needs_ast decides the route
-    - crates/parqtel-server/src/handlers/query/metrics.rs:145 instant route, :350-351 range route
-    - crates/parqtel-query/src/executor/metrics.rs:468-490 downsample_plan for a range; with step_ns None (instant) the scanned points are returned raw
+    - crates/parqtel-query/src/eval/mod.rs eval_steps_into
 ```
 
 ### LG7  `irate(c[60s])`
@@ -10522,17 +10526,17 @@ Fixture:
 
 - `c @ 10s step: 5 9 3`
 
-Evaluation: range query start=20s end=30s step=10s (parqtel side run through `downsample_plan`).
+Evaluation: range query start=20s end=30s step=10s.
 
-Why it matters: IR2 fixture through legacy range path: one step at t=20
+Why it matters: IR2 fixture, range query: one step at t=20
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `extrapolatedRate / instantValue`: `{} => 0.3@20 0.3@30`
 
-**Parqtel observed:** `{} => 0.3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** legacy plan path (aggregation::downsample_plan) called directly
+**Parqtel observed:** `{__name__="c"} => 0.3@20.0 0.3@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: LG7
-  topic: legacy-plan-path
+  topic: range-tail
   mode: range
   query: irate(c[60s])
   fixture:
@@ -10565,20 +10569,37 @@ Why it matters: IR2 fixture through legacy range path: one step at t=20
     cites:
     - promql/engine.go:2060
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
       result:
-      - metric: {}
+      - metric:
+          __name__: c
         values:
         - - 20.0
           - '0.3'
+        - - 30.0
+          - '0.3'
     cites:
-    - crates/parqtel-query/src/matcher.rs:497-537 needs_ast decides the route
-    - crates/parqtel-server/src/handlers/query/metrics.rs:145 instant route, :350-351 range route
-    - crates/parqtel-query/src/executor/metrics.rs:468-490 downsample_plan for a range; with step_ns None (instant) the scanned points are returned raw
+    - crates/parqtel-query/src/eval/mod.rs eval_steps_into
 ```
+
+
+## server routing: legacy plan path vs AST engine  (`legacy-plan-path`)
+
+Default ParQL mode serves a plain selector range query through the legacy plan path, not the AST evaluator. These cases run `aggregation::downsample_plan` directly as a library call, with the arguments the executor uses for a range query.
+
+Prometheus source:
+
+- `promql/engine.go:2060`
+
+Parqtel code:
+
+- `crates/parqtel-query/src/matcher.rs:497-537 needs_ast decides the route`
+- `crates/parqtel-server/src/handlers/query/metrics.rs:145 instant route, :350-351 range route`
+- `crates/parqtel-query/src/executor/metrics.rs:468-490 downsample_plan for a range; with step_ns None (instant) the scanned points are returned raw`
+- `crates/parqtel-query/src/aggregation.rs:233-299 downsample_plan, :344-399 windowed path`
 
 ### SAL1  `x`
 
