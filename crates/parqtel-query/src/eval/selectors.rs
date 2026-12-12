@@ -8,7 +8,7 @@ use parqtel_core::{Error, Result};
 /// the width of its bucket: a bucket keeps only its first and last sample.
 /// Prometheus's stale marker (`model/value` `StaleNaN`): a NaN with this exact bit pattern ends a
 /// series at its timestamp. Remote-write keeps these bits, so the lookback sees them unchanged.
-fn is_stale(v: f64) -> bool {
+pub(super) fn is_stale(v: f64) -> bool {
     v.to_bits() == 0x7ff0_0000_0000_0002
 }
 
@@ -129,11 +129,9 @@ impl<'a> Evaluator<'a> {
                     }
                 }
                 if let Some((t, v)) = best {
-                    let labels = if sel.metric_name.is_none() {
-                        crate::ast::shared_labels(labels.with("__name__", name))
-                    } else {
-                        labels.clone()
-                    };
+                    // Every selector's series carry the metric name they read (stored labels do not),
+                    // so an aggregation can group on __name__ (sum by (__name__)).
+                    let labels = crate::ast::shared_labels(labels.with("__name__", name));
                     out.push((labels, v));
                     times.push(t);
                 }
@@ -149,7 +147,9 @@ impl<'a> Evaluator<'a> {
         r: &RangeExpr,
         ctx: EvalContext,
     ) -> Result<RangeVector> {
-        let window_end = ctx.ts_ns - ctx.offset_ns;
+        // `@` on a subquery pins its window to that time; otherwise the window ends at the step time.
+        let pinned = self.resolve_at(r.at_ns, ctx.ts_ns).unwrap_or(ctx.ts_ns);
+        let window_end = pinned - ctx.offset_ns;
         // `anchored` reads back one lookback delta further; `smoothed` also reads
         // forward one lookback so the right edge can be interpolated (Prometheus).
         let (back, fwd) = match r.modifier {
@@ -188,11 +188,7 @@ impl<'a> Evaluator<'a> {
                             })
                             .collect();
                         if !samples.is_empty() {
-                            let labels = if sel.metric_name.is_none() {
-                                crate::ast::shared_labels(labels.with("__name__", name))
-                            } else {
-                                labels.clone()
-                            };
+                            let labels = crate::ast::shared_labels(labels.with("__name__", name));
                             out.push((labels, samples));
                         }
                     }

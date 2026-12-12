@@ -48,6 +48,61 @@ fn filter_cmp(b: &BinaryExpr, v: f64) -> Option<f64> {
 /// labels are identical to the LHS labels, so the caller's `Arc` is reused
 /// instead of rebuilding the set. Otherwise a fresh set is built in one pass
 /// (`filtered`), not by merging one label at a time.
+/// Go `changesMetricSchema` (engine.go:5128) or a bool comparison (engine.go:4109-4112): the result
+/// no longer has the metric's type and unit, so the reserved `__type__` and `__unit__` labels go.
+/// Raw selectors keep them; this only applies to operator results.
+fn drops_metadata_labels(b: &BinaryExpr) -> bool {
+    matches!(
+        b.op,
+        BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Mod
+            | BinaryOp::Atan2
+            | BinaryOp::Pow
+    ) || (b.return_bool && matches!(b.op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Gt | BinaryOp::Lt | BinaryOp::Ge | BinaryOp::Le))
+}
+
+/// The label-set identity two operands are matched on, under a matching clause (engine.go signature
+/// setup). `on(...)` keeps exactly the listed labels, `__name__` included when listed. Default and
+/// `ignoring(...)` drop all three metadata labels, so an arithmetic result matches its raw operand.
+fn match_key(vm: &VectorMatch, labels: &LabelSet) -> Vec<(String, String)> {
+    let mut k: Vec<(String, String)> = labels
+        .iter()
+        .filter(|(lk, _)| {
+            let lk: &str = lk;
+            match vm {
+                VectorMatch::On(list) => list.iter().any(|l| l == lk),
+                VectorMatch::All => !is_metadata_label(lk),
+                VectorMatch::Ignoring(list) => !is_metadata_label(lk) && !list.iter().any(|l| l == lk),
+            }
+        })
+        .map(|(lk, lv)| (lk.to_string(), lv.to_string()))
+        .collect();
+    k.sort();
+    k
+}
+
+fn is_metadata_label(name: &str) -> bool {
+    matches!(name, "__name__" | "__type__" | "__unit__")
+}
+
+/// Membership of each operand's match keys, built once per operand, so a set operator probes a hash set
+/// instead of projecting labels for every pair.
+fn key_set(vm: &VectorMatch, set: &InstantVector) -> std::collections::HashSet<Vec<(String, String)>> {
+    set.series.iter().map(|(ls, _)| match_key(vm, ls)).collect()
+}
+
+/// The vector side of a scalar-vector operator keeps its labels, except the reserved metadata labels
+/// when the operator changes the metric schema (see `drops_metadata_labels`).
+fn scalar_side_labels(b: &BinaryExpr, labels: crate::ast::SharedLabels) -> crate::ast::SharedLabels {
+    if !drops_metadata_labels(b) || !(labels.get("__type__").is_some() || labels.get("__unit__").is_some()) {
+        return labels;
+    }
+    crate::ast::shared_labels(labels.filtered(|k, _| k != "__type__" && k != "__unit__"))
+}
+
 fn result_labels(
     b: &BinaryExpr,
     lhs: &crate::ast::SharedLabels,
@@ -68,12 +123,14 @@ fn result_labels(
         Some(VectorMatch::All) | None => false,
     };
     let drops_name = set.get("__name__").is_some();
+    let drops_meta = drops_metadata_labels(b)
+        && (set.get("__type__").is_some() || set.get("__unit__").is_some());
 
-    if !projects && !drops_name {
+    if !projects && !drops_name && !drops_meta {
         return crate::ast::SharedLabels::clone(lhs);
     }
     crate::ast::shared_labels(set.filtered(|k, _| {
-        if k == "__name__" {
+        if k == "__name__" || (drops_meta && (k == "__type__" || k == "__unit__")) {
             return false;
         }
         match matching {
@@ -137,7 +194,7 @@ impl<'a> Evaluator<'a> {
                 for (labels, rv) in rhs.series {
                     let v = apply_binary_op(b.op, a, rv, b.return_bool)?;
                     if let Some(v) = filter_cmp(b, v) {
-                        out.push((labels, v));
+                        out.push((scalar_side_labels(b, labels), v));
                     }
                 }
                 Ok(InstantVector { series: out })
@@ -148,7 +205,7 @@ impl<'a> Evaluator<'a> {
                 for (labels, lv) in lhs.series {
                     let v = apply_binary_op(b.op, lv, bb, b.return_bool)?;
                     if let Some(v) = filter_cmp(b, v) {
-                        out.push((labels, v));
+                        out.push((scalar_side_labels(b, labels), v));
                     }
                 }
                 Ok(InstantVector { series: out })
@@ -166,12 +223,18 @@ impl<'a> Evaluator<'a> {
         lhs: InstantVector,
         rhs: InstantVector,
     ) -> Result<InstantVector> {
-        // Set operators operate on label-set membership.
+        // Set operators operate on label-set membership under the matching clause (default: all labels).
+        let vm = b
+            .matching
+            .as_ref()
+            .map(|(vm, _)| vm.clone())
+            .unwrap_or(VectorMatch::All);
+        let (lhs_keys, rhs_keys) = (key_set(&vm, &lhs), key_set(&vm, &rhs));
         match b.op {
             BinaryOp::And => {
                 let mut out = Vec::new();
                 for (l, v) in lhs.series {
-                    if rhs.get(&l).is_some() {
+                    if rhs_keys.contains(&match_key(&vm, &l)) {
                         out.push((l, v));
                     }
                 }
@@ -180,7 +243,7 @@ impl<'a> Evaluator<'a> {
             BinaryOp::Or => {
                 let mut out = lhs.series.clone();
                 for (l, v) in rhs.series {
-                    if lhs.get(&l).is_none() {
+                    if !lhs_keys.contains(&match_key(&vm, &l)) {
                         out.push((l, v));
                     }
                 }
@@ -189,7 +252,7 @@ impl<'a> Evaluator<'a> {
             BinaryOp::Unless => {
                 let mut out = Vec::new();
                 for (l, v) in lhs.series {
-                    if rhs.get(&l).is_none() {
+                    if !rhs_keys.contains(&match_key(&vm, &l)) {
                         out.push((l, v));
                     }
                 }
@@ -205,34 +268,34 @@ impl<'a> Evaluator<'a> {
         let vm = &vm;
         let card = &card;
 
-        let match_key = |labels: &LabelSet| -> Vec<(String, String)> {
-            let mut k = Vec::new();
-            for (lk, lv) in labels.iter() {
-                let lk = lk.to_string();
-                if lk == "__name__" {
-                    continue;
-                }
-                match &vm {
-                    VectorMatch::All => k.push((lk, lv.to_string())),
-                    VectorMatch::On(list) => {
-                        if list.contains(&lk) {
-                            k.push((lk, lv.to_string()));
-                        }
-                    }
-                    VectorMatch::Ignoring(list) => {
-                        if !list.contains(&lk) {
-                            k.push((lk, lv.to_string()));
-                        }
-                    }
-                }
-            }
-            k.sort();
-            k
-        };
+        let match_key = |labels: &LabelSet| match_key(vm, labels);
 
         // Build rhs index by match key
         type MatchKey = Vec<(String, String)>;
         type Matches = Vec<(crate::ast::SharedLabels, f64)>;
+        // Go engine.go:3876-3890: a match group with two "one"-side series is many-to-many. OneToMany swaps sides,
+        // so its "one" side is the original left operand and the message names the left hand-side.
+        let (one_side, one_name) = if matches!(card, MatchCardinality::OneToMany(_)) {
+            (&lhs.series, "left")
+        } else {
+            (&rhs.series, "right")
+        };
+        let mut one_index: BTreeMap<MatchKey, Vec<crate::ast::SharedLabels>> = BTreeMap::new();
+        for (labels, _) in one_side {
+            one_index.entry(match_key(labels)).or_default().push(labels.clone());
+        }
+        for (key, group) in &one_index {
+            if group.len() > 1 {
+                let fmt = |ls: &LabelSet| format!("{{{}}}", ls.iter().map(|(k, v)| format!("{k}=\"{v}\"")).collect::<Vec<_>>().join(", "));
+                let mut dupl: Vec<String> = group.iter().map(|l| fmt(l)).collect();
+                dupl.sort();
+                let group_labels = key.iter().map(|(k, v)| format!("{k}=\"{v}\"")).collect::<Vec<_>>().join(", ");
+                return Err(Error::Validation(format!(
+                    "found duplicate series for the match group {{{group_labels}}} on the {one_name} hand-side of the operation: [{}, {}];many-to-many matching not allowed: matching labels must be unique on one side",
+                    dupl[0], dupl[1]
+                )));
+            }
+        }
         let mut rhs_index: BTreeMap<MatchKey, Matches> = BTreeMap::new();
         for (labels, v) in rhs.series {
             rhs_index
@@ -242,10 +305,16 @@ impl<'a> Evaluator<'a> {
         }
 
         let mut out = Vec::new();
-        // Keys that the left side matched, so the right side can emit its unmatched series.
         let mut lhs_keys: std::collections::BTreeSet<MatchKey> = std::collections::BTreeSet::new();
+        // Go engine.go:3940-3943: a second left series in a one-to-one group is "multiple matches", before the filter.
+        let mut matched_left: std::collections::BTreeSet<MatchKey> = std::collections::BTreeSet::new();
         for (llabels, lv) in lhs.series {
             let key = match_key(&llabels);
+            if matches!(card, MatchCardinality::OneToOne) && rhs_index.contains_key(&key) && !matched_left.insert(key.clone()) {
+                return Err(Error::Validation(
+                    "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)".into(),
+                ));
+            }
             lhs_keys.insert(key.clone());
             let matches = rhs_index.get(&key);
             match card {
@@ -257,8 +326,12 @@ impl<'a> Evaluator<'a> {
                             if let Some(v) = filter_cmp(b, v) {
                                 out.push((result_labels(b, &llabels, rlabels), v));
                             }
+                        } else {
+                            // Go (engine.go duplicate-series check): a one-to-one group with several series on one side is an error.
+                            return Err(Error::Validation(
+                                "found duplicate series for the match group on the right hand-side of the operation: many-to-many matching not allowed: matching labels must be unique on one side".into(),
+                            ));
                         }
-                        // multiple matches with 1:1 -> drop (Prometheus: many-to-many not allowed)
                     } else if let Some(fill_r) = b.fill.rhs {
                         // `fill` / `fill_right`: a left series with no right match takes the
                         // right fill value.
@@ -283,16 +356,13 @@ impl<'a> Evaluator<'a> {
                         for (rlabels, rv) in matches {
                             let v = apply_binary_op(b.op, lv, *rv, b.return_bool)?;
                             if let Some(v) = filter_cmp(b, v) {
-                                // group_left: projected match labels + extras from RHS
-                                // group_left: LHS labels plus extras from RHS.
-                                let base = result_labels(b, &llabels, rlabels);
-                                let mut labels = (*base).clone();
+                                // group_left: LHS labels plus extras from RHS; Go resultMetric
+                                // sets each include label from the one side, or deletes it when absent.
+                                let mut labels = (*result_labels(b, &llabels, rlabels)).clone();
                                 for e in extra.iter() {
-                                    if let Some(ev) = rlabels.get(e) {
-                                        // `with` is a single-pass insert;
-                                        // `merge` with a one-entry set clones
-                                        // the whole map.
-                                        labels = labels.with(e, ev);
+                                    match rlabels.get(e).filter(|v| !v.is_empty()) {
+                                        Some(ev) => labels = labels.with(e, ev),
+                                        None => labels = labels.filtered(|k, _| k != e.as_str()),
                                     }
                                 }
                                 out.push((crate::ast::shared_labels(labels), v));
@@ -300,13 +370,21 @@ impl<'a> Evaluator<'a> {
                         }
                     }
                 }
-                MatchCardinality::OneToMany(_) => {
+                MatchCardinality::OneToMany(extra) => {
                     // group_right: RHS side may have many LHS matches; swap roles
                     if let Some(matches) = matches {
                         for (rlabels, rv) in matches {
                             let v = apply_binary_op(b.op, lv, *rv, b.return_bool)?;
                             if let Some(v) = filter_cmp(b, v) {
-                                out.push((result_labels(b, rlabels, &llabels), v));
+                                // group_right: many side is rlabels; include labels come from the one side (llabels).
+                                let mut labels = (*result_labels(b, rlabels, &llabels)).clone();
+                                for e in extra.iter() {
+                                    match llabels.get(e).filter(|v| !v.is_empty()) {
+                                        Some(ev) => labels = labels.with(e, ev),
+                                        None => labels = labels.filtered(|k, _| k != e.as_str()),
+                                    }
+                                }
+                                out.push((crate::ast::shared_labels(labels), v));
                             }
                         }
                     } else if let Some(fill_r) = b.fill.rhs {

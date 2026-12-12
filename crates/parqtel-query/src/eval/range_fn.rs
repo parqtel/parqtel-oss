@@ -33,7 +33,7 @@ fn ts_of_extreme(vals: &[(i64, f64)], replaces: impl Fn(f64, f64) -> bool) -> f6
 
 /// Neumaier-compensated add (`kahansum.Inc`, util/kahansum/kahansum.go:25-54). Returns (sum, c);
 /// the compensation is zeroed when the running sum overflows to Inf.
-fn kahan_inc(inc: f64, sum: f64, c: f64) -> (f64, f64) {
+pub(super) fn kahan_inc(inc: f64, sum: f64, c: f64) -> (f64, f64) {
     let t = sum + inc;
     if t.is_infinite() {
         return (t, 0.0);
@@ -44,6 +44,52 @@ fn kahan_inc(inc: f64, sum: f64, c: f64) -> (f64, f64) {
         c + ((inc - t) + sum)
     };
     (t, c)
+}
+
+/// Go funcSumOverTime (functions.go:1853-1859): Neumaier-compensated sum. An infinite running sum is
+/// returned as is, otherwise the compensation is added back.
+fn sum_over_time_go(vals: impl Iterator<Item = f64>) -> f64 {
+    let (mut sum, mut c) = (0.0, 0.0);
+    for v in vals {
+        (sum, c) = kahan_inc(v, sum, c);
+    }
+    if sum.is_infinite() {
+        return sum;
+    }
+    sum + c
+}
+
+/// Go funcAvgOverTime (functions.go:1545-1575): a compensated direct mean, switching to an incremental
+/// mean once the running sum would overflow. The first sample seeds both.
+fn avg_over_time_go(mut vals: impl Iterator<Item = f64>) -> f64 {
+    let Some(first) = vals.next() else {
+        return f64::NAN;
+    };
+    let (mut sum, mut count, mut mean, mut kahan_c) = (first, 1.0f64, 0.0f64, 0.0f64);
+    let mut incremental = false;
+    for v in vals {
+        count += 1.0;
+        if !incremental {
+            let (new_sum, new_c) = kahan_inc(v, sum, kahan_c);
+            if !new_sum.is_infinite() {
+                sum = new_sum;
+                kahan_c = new_c;
+                continue;
+            }
+            incremental = true;
+            mean = sum / (count - 1.0);
+            kahan_c /= count - 1.0;
+        }
+        let q = (count - 1.0) / count;
+        let (m, c) = kahan_inc(v / count, q * mean, q * kahan_c);
+        mean = m;
+        kahan_c = c;
+    }
+    if incremental {
+        mean + kahan_c
+    } else {
+        sum / count + kahan_c / count
+    }
 }
 
 /// `integral(v[r], s)`: the time integral in value-seconds (functions.go:1869-2000). `s` picks the
@@ -145,8 +191,15 @@ fn apply_range_fn(
             let Some(q) = scalars.first().copied() else {
                 return Ok(None);
             };
-            if !(0.0..=1.0).contains(&q) {
-                return Ok(None);
+            // Go quantile(): NaN for a NaN φ or no samples, -Inf below 0, +Inf above 1.
+            if q.is_nan() {
+                return Ok(Some(f64::NAN));
+            }
+            if q < 0.0 {
+                return Ok(Some(f64::NEG_INFINITY));
+            }
+            if q > 1.0 {
+                return Ok(Some(f64::INFINITY));
             }
             let mut sorted: Vec<f64> = vals.iter().map(|(_, v)| *v).collect();
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -161,13 +214,13 @@ fn apply_range_fn(
             devs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             quantile_of(0.5, &devs)
         }
-        "avg_over_time" => vals.iter().map(|(_, v)| *v).sum::<f64>() / vals.len() as f64,
+        "avg_over_time" => avg_over_time_go(vals.iter().map(|(_, v)| *v)),
         "min_over_time" => vals.iter().map(|(_, v)| *v).fold(f64::INFINITY, f64::min),
         "max_over_time" => vals
             .iter()
             .map(|(_, v)| *v)
             .fold(f64::NEG_INFINITY, f64::max),
-        "sum_over_time" => vals.iter().map(|(_, v)| v).sum(),
+        "sum_over_time" => sum_over_time_go(vals.iter().map(|(_, v)| *v)),
         "count_over_time" => vals.len() as f64,
         "first_over_time" => vals.first().map(|x| x.1).unwrap_or(0.0),
         "last_over_time" => vals.last().map(|x| x.1).unwrap_or(0.0),
@@ -194,7 +247,7 @@ fn apply_range_fn(
         "changes" => {
             let mut n = 0.0;
             for w in vals.windows(2) {
-                if w[0].1 != w[1].1 {
+                if w[0].1 != w[1].1 && !(w[0].1.is_nan() && w[1].1.is_nan()) {
                     n += 1.0;
                 }
             }
@@ -301,6 +354,10 @@ fn extrapolated_val(
     else {
         return Ok(None);
     };
+    // Go extendedRate: a newest sample at or before the plain window start yields no series.
+    if anchored && last_ts <= end - range {
+        return Ok(None);
+    }
     let mut change = last_value - first_value;
     if counter {
         for pair in vals.windows(2) {
@@ -550,7 +607,7 @@ impl<'a> Evaluator<'a> {
                 continue;
             };
             if let Some(v) = apply_bucket_fn(name, &merged, window_start, window_end) {
-                out.push((labels.clone(), v));
+                out.push((crate::ast::shared_labels(labels.with("__name__", metric)), v));
             }
         }
         Ok(InstantVector { series: out })
@@ -580,15 +637,7 @@ impl<'a> Evaluator<'a> {
         if name == "absent_over_time" {
             if windows.is_empty() {
                 if let crate::ast::Expr::Selector(sel) = &*range_expr.expr {
-                    let mut labels = LabelSet::default();
-                    for m in &sel.matchers {
-                        if m.op == crate::matcher::MatchOp::Equal {
-                            labels = labels.merge(
-                                &LabelSet::try_from_iter(vec![(m.name.clone(), m.value.clone())])
-                                    .unwrap_or_default(),
-                            );
-                        }
-                    }
+                    let labels = super::calls::absent_labels(&sel.matchers);
                     return Ok(InstantVector {
                         series: vec![(crate::ast::shared_labels(labels), 1.0)],
                     });

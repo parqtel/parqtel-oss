@@ -216,3 +216,21 @@ fn unary_operators_take_the_ast_path_in_both_languages() {
         }
     }
 }
+
+#[test]
+fn regex_matcher_is_fully_anchored_like_promql() {
+    // PromQL anchors label regexes: `.+_info` must not match a name that only contains `_info`.
+    let m = LabelMatcher::new("__name__".into(), MatchOp::RegexMatch, ".+_info".into()).unwrap();
+    assert!(m.matches(Some("build_info")));
+    assert!(!m.matches(Some("metric_info_total")));
+}
+
+#[test]
+fn parse_selector_regex_is_full_match_for_endpoint_callers() {
+    // Dashboards, SimpleJSON and log queries share parse_selector: a bare substring
+    // pattern no longer matches, a full-match pattern still does.
+    let (_, m) = parse_selector(r#"http_requests{path=~"api"}"#).unwrap();
+    assert!(!m[0].matches(Some("api/v1/query")));
+    let (_, m) = parse_selector(r#"http_requests{path=~"api.*"}"#).unwrap();
+    assert!(m[0].matches(Some("api/v1/query")));
+}

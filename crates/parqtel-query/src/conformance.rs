@@ -460,15 +460,11 @@ pub fn full_corpus() -> Vec<Case> {
             tol: 0.0,
         });
     }
-    // Aggregation x by/without matrix. stddev/stdvar skip single-sample
-    // groups (web has one core series) — same as Prometheus (needs n>=2).
+    // Aggregation x by/without matrix. A single-sample group is a valid group for every
+    // aggregator, stddev/stdvar included: Prometheus starts groupCount at 1 (engine.go), so the
+    // variance of one value is 0 (aggregators.test: `series{label="a"} 1` gives `{label="a"} 0`).
     for agg in ["sum", "avg", "min", "max", "count", "stddev", "stdvar"] {
-        let needs_two = matches!(agg, "stddev" | "stdvar");
-        let web_key: Vec<(&str, f64)> = if needs_two {
-            vec![]
-        } else {
-            vec![("web", 0.0)]
-        };
+        let web_key: Vec<(&str, f64)> = vec![("web", 0.0)];
         for (modq, keys) in [
             (
                 format!("{agg} by (service) (cpu)"),

@@ -67,14 +67,11 @@ fn prom_value(v: f64) -> String {
     format!("{v}")
 }
 
+/// Whether a top-level expression has scalar type, so the response uses resultType "scalar". The
+/// query crate's `is_scalar` is the one rule (literals, unary and binary over scalars, and the
+/// scalar-returning calls).
 fn is_scalar_expr(expr: &parqtel_query::ast::Expr) -> bool {
-    use parqtel_query::ast::Expr;
-    match expr {
-        // max_of/min_of return a Scalar (parser/functions.go:274-275, :285-286).
-        Expr::Call(c) => matches!(c.name.as_str(), "scalar" | "time" | "max_of" | "min_of"),
-        Expr::Paren(e) => is_scalar_expr(e),
-        _ => false,
-    }
+    parqtel_query::parser::is_scalar(expr)
 }
 
 /// Renders a scalar result as Prometheus `resultType: "scalar"`: a single
@@ -728,17 +725,22 @@ mod tests {
     }
 
     #[test]
-    fn only_scalar_and_time_calls_are_scalar_exprs() {
+    fn scalar_exprs_follow_the_go_scalar_rule() {
         let is = |q: &str| {
             is_scalar_expr(&parqtel_query::parser::parse_expr_in(q, QueryLanguage::PromQl).unwrap())
         };
-        assert!(is("time()"));
-        assert!(is("max_of(1, 2)"));
-        assert!(is("min_of(1, 2)"));
-        assert!(is("scalar(up)"));
-        assert!(is("(scalar(up))"));
+        // Every Go ReturnType: ValueTypeScalar function (functions.go).
+        for q in [
+            "time()", "pi()", "scalar(up)", "step()", "range()", "start()", "end()",
+            "max_of(1, 2)", "min_of(1, 2)",
+        ] {
+            assert!(is(q), "{q}");
+        }
+        // Literals, unary and binary over scalars, and parentheses (parse.go, value.go).
+        for q in ["1", "-1", "1 + 1", "scalar(up) + 1", "pi() * 2", "(time())"] {
+            assert!(is(q), "{q}");
+        }
         assert!(!is("vector(1)"));
-        assert!(!is("scalar(up) + 1"));
         assert!(!is("up"));
     }
 }

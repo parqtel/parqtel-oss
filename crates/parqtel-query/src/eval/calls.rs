@@ -149,8 +149,11 @@ impl<'a> Evaluator<'a> {
             "clamp_min" | "clamp_max" => {
                 let v = self.eval(&call.args[0], ctx)?;
                 let bound = self.eval_scalar(&call.args[1], ctx)?;
+                // Go clamp: math.Max/math.Min return NaN for a NaN operand, so a NaN sample stays NaN.
                 Ok(map_values(v, |x| {
-                    if call.name == "clamp_min" {
+                    if x.is_nan() {
+                        f64::NAN
+                    } else if call.name == "clamp_min" {
                         x.max(bound)
                     } else {
                         x.min(bound)
@@ -256,16 +259,32 @@ impl<'a> Evaluator<'a> {
                 Ok(v)
             }
             "sort_by_label" | "sort_by_label_desc" => {
-                // Experimental in Prometheus; sorts by label values
-                // (string order), remaining labels as tiebreakers.
+                // Experimental in Prometheus (functions.go funcSortByLabel): the named labels compare in
+                // natural order, then the full label set breaks ties (labels.Compare).
                 let mut v = self.eval(&call.args[0], ctx)?;
-                let label = self.eval_string(&call.args[1], ctx)?;
-                let key = |ls: &LabelSet| ls.get(&label).map(|s| s.to_string()).unwrap_or_default();
-                if call.name == "sort_by_label" {
-                    v.series.sort_by_key(|(ls, _)| key(ls));
-                } else {
-                    v.series.sort_by_key(|(ls, _)| std::cmp::Reverse(key(ls)));
-                }
+                // Variadic (registry min_args 2): every label after the vector is a sort key, in order.
+                let labels: Vec<String> = call.args[1..]
+                    .iter()
+                    .map(|a| self.eval_string(a, ctx))
+                    .collect::<Result<_>>()?;
+                let desc = call.name == "sort_by_label_desc";
+                v.series.sort_by(|(a, _), (b, _)| {
+                    let mut ord = std::cmp::Ordering::Equal;
+                    for label in &labels {
+                        let (va, vb) = (a.get(label).unwrap_or(""), b.get(label).unwrap_or(""));
+                        if va == vb {
+                            continue;
+                        }
+                        ord = natural_cmp(va, vb);
+                        if ord != std::cmp::Ordering::Equal {
+                            break;
+                        }
+                    }
+                    if ord == std::cmp::Ordering::Equal {
+                        ord = a.iter().cmp(b.iter());
+                    }
+                    if desc { ord.reverse() } else { ord }
+                });
                 Ok(v)
             }
             "label_del" => self.eval_label_del(call, ctx),
@@ -354,28 +373,7 @@ impl<'a> Evaluator<'a> {
         let v = self.eval(&call.args[0], ctx)?;
         if v.series.is_empty() {
             if let Expr::Selector(sel) = &call.args[0] {
-                // Equality matchers become labels; a name matched with two different
-                // values (`job="a",job="b"`) is contradictory and gets no label.
-                let mut eq: std::collections::BTreeMap<&str, Option<&str>> =
-                    std::collections::BTreeMap::new();
-                for m in sel
-                    .matchers
-                    .iter()
-                    .filter(|m| m.op == crate::matcher::MatchOp::Equal)
-                {
-                    eq.entry(m.name.as_str())
-                        .and_modify(|v| {
-                            if *v != Some(m.value.as_str()) {
-                                *v = None;
-                            }
-                        })
-                        .or_insert(Some(m.value.as_str()));
-                }
-                let labels = LabelSet::try_from_iter(
-                    eq.into_iter()
-                        .filter_map(|(k, v)| v.map(|v| (k.to_string(), v.to_string()))),
-                )
-                .unwrap_or_default();
+                let labels = absent_labels(&sel.matchers);
                 return Ok(InstantVector {
                     series: vec![(crate::ast::shared_labels(labels), 1.0)],
                 });
@@ -435,112 +433,224 @@ impl<'a> Evaluator<'a> {
     /// label keeps its own value.
     fn eval_info(&self, call: &CallExpr, ctx: EvalContext) -> Result<InstantVector> {
         let base = self.eval(&call.args[0], ctx)?;
-        // Data-label matchers: every matcher of arg 1 except __name__ (those select the info metric).
-        let (info_name, data_matchers): (String, Vec<crate::matcher::LabelMatcher>) =
+        // info() reads info samples at the base's shared selector reference (info.go
+        // infoSeriesSelectTimestampAndOffset), else at the evaluation time.
+        let info_ts = match self.info_reference(&call.args[0], ctx.ts_ns) {
+            Some((at, offset)) => at.unwrap_or(ctx.ts_ns) - offset,
+            None => ctx.ts_ns,
+        };
+        // Second argument: __name__ matchers select info metrics; the rest filter data labels.
+        let (name_matchers, data_matchers): (Vec<crate::matcher::LabelMatcher>, Vec<crate::matcher::LabelMatcher>) =
             match call.args.get(1) {
-                Some(Expr::Selector(sel)) => {
-                    let name = sel
-                        .matchers
-                        .iter()
-                        .find(|m| m.name == "__name__" && m.op == crate::matcher::MatchOp::Equal)
-                        .map(|m| m.value.clone())
-                        .unwrap_or_else(|| "target_info".to_string());
-                    let data = sel
-                        .matchers
-                        .iter()
-                        .filter(|m| m.name != "__name__")
-                        .cloned()
-                        .collect();
-                    (name, data)
-                }
-                _ => ("target_info".to_string(), Vec::new()),
+                Some(Expr::Selector(sel)) => sel.matchers.iter().cloned().partition(|m| m.name == "__name__"),
+                _ => (Vec::new(), Vec::new()),
             };
-        // Info series: the newest sample at or before this step, per (instance, job).
-        type IdentKey = (Option<String>, Option<String>);
-        let mut info_by_ident: std::collections::HashMap<IdentKey, (LabelSet, i64)> =
-            std::collections::HashMap::new();
-        if let Some(info_series) = self.data.get(&info_name) {
+        // effectiveInfoNameMatchers (info.go): no __name__ matcher means target_info; only negative
+        // matchers get a synthetic .+_info prepended, so an ordinary metric cannot become an info series.
+        let has_positive = name_matchers.iter().any(|m| {
+            matches!(m.op, crate::matcher::MatchOp::Equal | crate::matcher::MatchOp::RegexMatch)
+        });
+        let name_matchers = if name_matchers.is_empty() {
+            vec![crate::matcher::LabelMatcher::equal("__name__", "target_info")]
+        } else if has_positive {
+            name_matchers
+        } else {
+            let info_suffix = crate::matcher::LabelMatcher::new(
+                "__name__".to_string(),
+                crate::matcher::MatchOp::RegexMatch,
+                ".+_info".to_string(),
+            )?;
+            std::iter::once(info_suffix).chain(name_matchers).collect()
+        };
+        // Newest info sample at or before this step, per (info metric name, instance, job).
+        type IdentKey = (String, Option<String>, Option<String>);
+        let mut info_by_key: BTreeMap<IdentKey, (LabelSet, i64)> = BTreeMap::new();
+        for (info_name, info_series) in self.data.iter() {
+            let name_ok = name_matchers.iter().all(|m| {
+                crate::matcher::evaluate_matchers(std::slice::from_ref(m), &LabelSet::default(), info_name)
+            });
+            if !name_ok {
+                continue;
+            }
             for (labels, points) in info_series {
-                let Some(&(t, _)) = points
+                let Some(&(t, v)) = points
                     .iter()
                     .rev()
-                    .find(|(t, _)| *t <= ctx.ts_ns && *t > ctx.ts_ns - self.lookback_ns)
+                    .find(|(t, _)| *t <= info_ts && *t > info_ts - self.lookback_ns)
                 else {
                     continue;
                 };
-                // A series that fails the selector's data matchers is not an info series (fetchInfoSeries).
-                let passes = data_matchers.iter().all(|m| {
-                    crate::matcher::evaluate_matchers(std::slice::from_ref(m), labels, &info_name)
-                });
-                if !passes {
+                // A stale marker ends the series at its timestamp, so it is not an info match.
+                if super::selectors::is_stale(v) {
                     continue;
                 }
-                // Identifying labels: a series with neither instance nor job is never an info match.
+                // A series failing the data matchers is not an info series (fetchInfoSeries).
+                if !data_matchers
+                    .iter()
+                    .all(|m| crate::matcher::evaluate_matchers(std::slice::from_ref(m), labels, info_name))
+                {
+                    continue;
+                }
+                // A series with neither instance nor job is never an info match.
                 if labels.get("instance").is_none() && labels.get("job").is_none() {
                     continue;
                 }
                 let key: IdentKey = (
+                    info_name.clone(),
                     labels.get("instance").map(str::to_string),
                     labels.get("job").map(str::to_string),
                 );
-                let keep = info_by_ident.get(&key).is_none_or(|(_, prev)| t > *prev);
-                if keep {
-                    info_by_ident.insert(key, ((**labels).clone(), t));
+                if info_by_key.get(&key).is_none_or(|(_, prev)| t > *prev) {
+                    info_by_key.insert(key, ((**labels).clone(), t));
                 }
             }
         }
-        let data_accepts = |k: &str, v: &str| -> bool {
-            let named: Vec<_> = data_matchers
-                .iter()
-                .filter(|m| m.name == k)
-                .cloned()
-                .collect();
-            named.is_empty()
-                || named.iter().all(|m| {
-                    crate::matcher::evaluate_matchers(
-                        std::slice::from_ref(m),
-                        &LabelSet::try_from_iter(vec![(k.to_string(), v.to_string())])
-                            .unwrap_or_default(),
-                        &info_name,
-                    )
-                })
-        };
         let mut out = Vec::with_capacity(base.series.len());
         for (labels, value) in base.series {
-            // A base series with neither instance nor job is not enriched (infoIdentifyingMatcherSets).
-            if labels.get("instance").is_none() && labels.get("job").is_none() {
+            // An info metric as the base is returned unchanged (info.test:79). A named selector has no
+            // __name__ label on its series, so the name comes from the selector's static metric name.
+            let base_name: Option<&str> = match &call.args[0] {
+                Expr::Selector(sel) if sel.metric_name.is_some() => sel.metric_name.as_deref(),
+                _ => labels.get("__name__"),
+            };
+            let base_is_info = base_name.is_some_and(|n| {
+                name_matchers.iter().all(|m| {
+                    crate::matcher::evaluate_matchers(std::slice::from_ref(m), &LabelSet::default(), n)
+                })
+            });
+            if base_is_info || (labels.get("instance").is_none() && labels.get("job").is_none()) {
                 out.push((labels, value));
                 continue;
             }
-            let key: IdentKey = (
-                labels.get("instance").map(str::to_string),
-                labels.get("job").map(str::to_string),
-            );
-            let Some((info_labels, _)) = info_by_ident.get(&key) else {
+            let ident_instance = labels.get("instance").map(str::to_string);
+            let ident_job = labels.get("job").map(str::to_string);
+            let matches: Vec<&(LabelSet, i64)> = info_by_key
+                .iter()
+                .filter(|((_, i, j), _)| *i == ident_instance && *j == ident_job)
+                .map(|(_, v)| v)
+                .collect();
+            if matches.is_empty() {
                 // No info match: drop the base series when a data matcher rejects the empty value.
-                let rejects_empty = data_matchers.iter().any(|m| !m.matches(None));
-                if rejects_empty {
+                if data_matchers.iter().any(|m| !m.matches(None)) {
                     continue;
                 }
                 out.push((labels, value));
                 continue;
-            };
+            }
+            // Merge data labels from every matched info metric; a label set by two metrics must agree.
             let mut merged = (*labels).clone();
-            for (k, v) in info_labels.iter() {
-                if matches!(k, "__name__" | "instance" | "job") || labels.get(k).is_some() {
-                    continue;
+            let mut seen: BTreeMap<String, String> = BTreeMap::new();
+            for (info_labels, _) in matches {
+                for (k, v) in info_labels.iter() {
+                    if matches!(k, "__name__" | "instance" | "job") || labels.get(k).is_some() {
+                        continue;
+                    }
+                    if !data_matchers.is_empty() && !data_matchers.iter().any(|m| m.name == k) {
+                        continue;
+                    }
+                    let named: Vec<_> = data_matchers.iter().filter(|m| m.name == k).collect();
+                    if !named.iter().all(|m| {
+                        crate::matcher::evaluate_matchers(
+                            std::slice::from_ref(*m),
+                            &LabelSet::try_from_iter(vec![(k.to_string(), v.to_string())]).unwrap_or_default(),
+                            "",
+                        )
+                    }) {
+                        continue;
+                    }
+                    if let Some(prev) = seen.get(k) {
+                        if prev != v {
+                            return Err(Error::Validation(format!("conflicting label: {k}")));
+                        }
+                        continue;
+                    }
+                    seen.insert(k.to_string(), v.to_string());
+                    merged = merged.with(k, v);
                 }
-                if !data_matchers.is_empty() && !data_matchers.iter().any(|m| m.name == k) {
-                    continue;
-                }
-                if !data_accepts(k, v) {
-                    continue;
-                }
-                merged = merged.with(k, v);
             }
             out.push((crate::ast::shared_labels(merged), value));
         }
         Ok(InstantVector { series: out })
+    }
+
+    /// Port of info.go `infoSeriesSelectTimestampAndOffset`: the `@` time and offset shared by every
+    /// selector under an info() base, or None when the paths disagree or one has no selector
+    /// (the lookup then uses the evaluation time).
+    fn info_reference(&self, expr: &Expr, ts: i64) -> Option<(Option<i64>, i64)> {
+        let mut walk = InfoWalk::default();
+        self.info_inspect(expr, &mut Vec::new(), ts, &mut walk);
+        match walk.first {
+            Some(first) if !walk.mixed && !walk.reference_free => Some(first),
+            _ => None,
+        }
+    }
+
+    /// Records one selector's reference; enclosing subqueries add their offsets until an `@` anchors it.
+    fn info_note(&self, mut at: Option<i64>, mut off: i64, path: &[(Option<i64>, i64)], walk: &mut InfoWalk) {
+        for &(sq_at, sq_off) in path.iter().rev() {
+            if at.is_some() {
+                break;
+            }
+            off += sq_off;
+            at = sq_at;
+        }
+        match walk.first {
+            None => walk.first = Some((at, off)),
+            Some(f) => {
+                let same = match (f.0, at) {
+                    (Some(a), Some(b)) => a - f.1 == b - off,
+                    (None, None) => f.1 == off,
+                    _ => false,
+                };
+                walk.mixed |= !same;
+            }
+        }
+    }
+
+    /// Returns whether `expr` produced a vector with a selector under it.
+    fn info_inspect(&self, expr: &Expr, path: &mut Vec<(Option<i64>, i64)>, ts: i64, walk: &mut InfoWalk) -> bool {
+        if !info_value_is_vector(expr) {
+            return false;
+        }
+        let children: Vec<&Expr> = match expr {
+            Expr::Selector(s) => {
+                let off = s.offset_ns.as_ref().map_or(0, |d| d.ns_or(0));
+                self.info_note(self.resolve_at(s.at_ns, ts), off, path, walk);
+                return true;
+            }
+            Expr::Range(r) if r.step_ns.is_none() => {
+                if let Expr::Selector(s) = &*r.expr {
+                    let off = r.offset_ns.ns_or(0) + s.offset_ns.as_ref().map_or(0, |d| d.ns_or(0));
+                    self.info_note(self.resolve_at(r.at_ns.or(s.at_ns), ts), off, path, walk);
+                    return true;
+                }
+                vec![&*r.expr]
+            }
+            Expr::Range(r) => {
+                path.push((self.resolve_at(r.at_ns, ts), r.offset_ns.ns_or(0)));
+                vec![&*r.expr]
+            }
+            // The second argument is selector syntax, not an evaluated vector.
+            Expr::Call(c) if c.name == "info" => return self.info_inspect(&c.args[0], path, ts, walk),
+            Expr::Call(c) => c.args.iter().collect(),
+            Expr::Aggregation(a) => a.param.iter().map(|p| &**p).chain(std::iter::once(&*a.expr)).collect(),
+            Expr::Binary(b) => vec![&*b.lhs, &*b.rhs],
+            Expr::Paren(e) | Expr::Unary(_, e) => vec![&**e],
+            Expr::Number(_) | Expr::Str(_) => return false,
+        };
+        let is_subquery = matches!(expr, Expr::Range(r) if r.step_ns.is_some());
+        let mut has_selector = false;
+        for child in children {
+            has_selector |= self.info_inspect(child, path, ts, walk);
+        }
+        if is_subquery {
+            path.pop();
+        }
+        if !has_selector {
+            // A selector-free vector uses the evaluator time, which another path's reference cannot replace.
+            walk.reference_free = true;
+        }
+        has_selector
     }
 
     fn eval_label_join(&self, call: &CallExpr, ctx: EvalContext) -> Result<InstantVector> {
@@ -722,6 +832,29 @@ pub(super) fn format_openmetrics_float(f: f64) -> String {
 
 /// A destination label name must be non-empty. Rust strings are always valid UTF-8, so
 /// the Prometheus UTF-8 rule reduces to this check for names reaching here as `str`.
+/// Go createLabelsForAbsentFunction (functions.go:3221), shared by `absent` and `absent_over_time`: a label
+/// is set by its first equality matcher. Any later matcher on that label, equal or not, removes it, and
+/// metadata labels never become output labels.
+pub(super) fn absent_labels(matchers: &[crate::matcher::LabelMatcher]) -> LabelSet {
+    let mut seen: std::collections::BTreeMap<&str, bool> = std::collections::BTreeMap::new();
+    let mut eq: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for m in matchers {
+        let k = m.name.as_str();
+        if matches!(k, "__name__" | "__type__" | "__unit__") {
+            continue;
+        }
+        let has = seen.get(k).copied().unwrap_or(false);
+        if m.op == crate::matcher::MatchOp::Equal && !has {
+            eq.insert(k, m.value.as_str());
+        } else {
+            eq.remove(k);
+        }
+        seen.insert(k, true);
+    }
+    LabelSet::try_from_iter(eq.into_iter().map(|(k, v)| (k.to_string(), v.to_string())))
+        .unwrap_or_default()
+}
+
 fn valid_label_name(name: &str) -> bool {
     !name.is_empty()
 }
@@ -775,5 +908,87 @@ mod same_labelset_tests {
             (ls(&[("b", "x"), ("a", "1")]), 2.0),
         ];
         assert!(reject_same_labelset(&out).is_err());
+    }
+}
+
+/// State of one `info()` reference walk (see `Evaluator::info_reference`).
+#[derive(Default)]
+struct InfoWalk {
+    /// The first selector's `(@ time, offset)`.
+    first: Option<(Option<i64>, i64)>,
+    /// Two selectors disagree on their reference.
+    mixed: bool,
+    /// A vector path has no selector under it.
+    reference_free: bool,
+}
+
+/// Whether `expr` yields a vector or matrix, as opposed to a scalar or string. Go's walk ignores the rest.
+fn info_value_is_vector(expr: &Expr) -> bool {
+    !crate::parser::is_scalar(expr) && !matches!(expr, Expr::Str(_))
+}
+
+/// Go `natsort.Compare` (github.com/facette/natsort) as a total order. Each string splits into digit and
+/// non-digit runs. Digit runs compare by value without parsing (leading zeros trimmed, then length, then
+/// bytes), so arbitrary length cannot overflow. Text runs compare bytewise. A tie on every run falls back
+/// to the full strings, which keeps the order antisymmetric and total.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    fn runs(s: &str) -> Vec<(bool, &str)> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        let mut prev: Option<bool> = None;
+        for (i, c) in s.char_indices() {
+            let d = c.is_ascii_digit();
+            if let Some(p) = prev {
+                if p != d {
+                    out.push((p, &s[start..i]));
+                    start = i;
+                }
+            }
+            prev = Some(d);
+        }
+        if let Some(p) = prev {
+            out.push((p, &s[start..]));
+        }
+        out
+    }
+    let (ra, rb) = (runs(a), runs(b));
+    for ((da, xa), (db, xb)) in ra.iter().zip(rb.iter()) {
+        let ord = match (*da, *db) {
+            (true, true) => {
+                let (ta, tb) = (xa.trim_start_matches('0'), xb.trim_start_matches('0'));
+                ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb))
+            }
+            _ => xa.cmp(xb),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    ra.len().cmp(&rb.len()).then_with(|| a.cmp(b))
+}
+
+#[cfg(test)]
+mod natural_cmp_tests {
+    use super::natural_cmp;
+    use std::cmp::Ordering;
+
+    /// The comparator is a total order: antisymmetric on every pair, including empty strings and
+    /// zero-padded digits, so `sort_by` never sees a contract violation.
+    #[test]
+    fn natural_order_is_antisymmetric_and_total() {
+        let values = ["", "0", "00", "02", "2", "10", "010", "a", "a2", "a10", "1a", "99999999999999999999999"];
+        for a in values {
+            for b in values {
+                let ab = natural_cmp(a, b);
+                let ba = natural_cmp(b, a);
+                assert_eq!(ab, ba.reverse(), "antisymmetry failed for {a:?} vs {b:?}");
+            }
+        }
+        assert_eq!(natural_cmp("", "2"), Ordering::Less);
+        assert_eq!(natural_cmp("2", ""), Ordering::Greater);
+        assert_eq!(natural_cmp("02", "2"), Ordering::Less);
+        assert_eq!(natural_cmp("2", "10"), Ordering::Less);
+        assert_eq!(natural_cmp("99999999999999999999999", "100000000000000000000000"), Ordering::Less);
     }
 }

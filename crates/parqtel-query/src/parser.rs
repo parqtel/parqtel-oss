@@ -64,13 +64,13 @@ pub struct Lexer<'a> {
     pos: usize,
 }
 
-/// Seconds to nanoseconds, truncated to whole milliseconds as Prometheus does
-/// (`time.Duration(d*1000) * time.Millisecond`). Every duration path uses this.
+/// A bare seconds literal to nanoseconds, rounded to the nearest nanosecond as the pinned grammar does
+/// (generated_parser.y math.Round(n * time.Second)). Duration expressions use `dur_secs_to_ns` instead.
 fn secs_to_ns(secs: f64) -> Result<i64> {
     if !secs.is_finite() {
         return Err(Error::Validation("duration out of range".into()));
     }
-    let ns = (secs * 1000.0).trunc() * 1e6;
+    let ns = (secs * 1e9).round();
     if ns > i64::MAX as f64 || ns < i64::MIN as f64 {
         return Err(Error::Validation("duration out of range".into()));
     }
@@ -482,7 +482,12 @@ fn dur_secs_to_ns(secs: f64) -> Result<i64> {
     if !secs.is_finite() {
         return Err(Error::Validation("duration out of range".into()));
     }
-    secs_to_ns(secs)
+    // durations.go:107 converts an evaluated duration expression with truncation to whole milliseconds.
+    let ns = (secs * 1000.0).trunc() * 1e6;
+    if ns > i64::MAX as f64 || ns < i64::MIN as f64 {
+        return Err(Error::Validation("duration out of range".into()));
+    }
+    Ok(ns as i64)
 }
 
 pub fn parse_expr(query: &str) -> Result<Expr> {
@@ -947,7 +952,19 @@ impl<'a> Parser<'a> {
         match self.tok.clone() {
             Some(Tok::Number(n)) if n.is_finite() => {
                 self.advance()?;
-                Ok(AtTime::Fixed((sign * n * 1e9).round() as i64))
+                let secs = sign * n;
+                // PromQL: Go `timestamp.FromFloatSeconds` rounds `@` to whole milliseconds, so a
+                // fractional second cannot land just before a stored sample. ParQL keeps nanoseconds.
+                let ns = if self.lang == QueryLanguage::PromQl {
+                    let ms = (secs * 1000.0).round();
+                    if !ms.is_finite() || ms.abs() >= (i64::MAX / 1_000_000) as f64 {
+                        return Err(Error::Validation("@ timestamp out of range".into()));
+                    }
+                    (ms as i64).checked_mul(1_000_000).ok_or_else(|| Error::Validation("@ timestamp out of range".into()))?
+                } else {
+                    (secs * 1e9).round() as i64
+                };
+                Ok(AtTime::Fixed(ns))
             }
             // `@ start()` / `@ end()`: the query window's bounds, resolved by the evaluator.
             Some(Tok::Ident(s))
@@ -1074,22 +1091,30 @@ impl<'a> Parser<'a> {
             if tree_needs_window(tree) {
                 return Ok(None);
             }
-            return dur_secs_to_ns(
-                tree.eval(DurWindow {
+            let secs = tree
+                .eval(DurWindow {
                     start_ns: 0,
                     end_ns: 0,
                     step_ns: 0,
                 })
-                .map_err(Error::Validation)?,
-            )
-            .map(Some);
+                .map_err(Error::Validation)?;
+            if let DurExpr::Num { .. } = tree {
+                return secs_to_ns(secs).map(Some);
+            }
+            return dur_secs_to_ns(secs).map(Some);
         };
         let w = DurWindow {
             start_ns: start,
             end_ns: end,
             step_ns: step,
         };
-        dur_secs_to_ns(tree.eval(w).map_err(Error::Validation)?).map(Some)
+        let secs = tree.eval(w).map_err(Error::Validation)?;
+        // A bare number literal rounds to the nearest nanosecond (generated_parser.y); any other
+        // expression truncates like durations.go:107.
+        if let DurExpr::Num { .. } = tree {
+            return secs_to_ns(secs).map(Some);
+        }
+        dur_secs_to_ns(secs).map(Some)
     }
 
     fn dur_add(&mut self) -> Result<DurExpr> {

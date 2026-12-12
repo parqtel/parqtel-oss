@@ -38,7 +38,7 @@ impl LabelMatcher {
     pub fn new(name: String, op: MatchOp, value: String) -> Result<Self> {
         let regex = match op {
             MatchOp::RegexMatch | MatchOp::RegexNotMatch => {
-                let re = Regex::new(&value)
+                let re = Regex::new(&format!("^(?s:{value})$"))
                     .map_err(|e| Error::Validation(format!("Invalid regex '{}': {}", value, e)))?;
                 Some(re)
             }
@@ -582,7 +582,9 @@ fn ast_is_complex(expr: &crate::ast::Expr) -> bool {
         }
         // The legacy plan has no time shift or pinned time.
         Expr::Selector(s) => s.offset_ns.is_some() || s.at_ns.is_some(),
-        Expr::Number(_) | Expr::Str(_) => false,
+        // A scalar literal takes the AST path so a top-level one renders as resultType scalar.
+        Expr::Number(_) => true,
+        Expr::Str(_) => false,
     }
 }
 

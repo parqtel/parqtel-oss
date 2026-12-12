@@ -124,6 +124,31 @@ pub fn compare(want: &Norm, got: &Norm) -> Result<(), String> {
 }
 
 #[cfg(test)]
+mod ordered_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// `expect ordered` keeps the server's series order: a reversed vector must not compare equal to the
+    /// expected order, while the unordered comparison sorts both sides and accepts it.
+    #[test]
+    fn ordered_comparison_rejects_a_reversed_vector() {
+        // Each job keeps its own value; only the position in the response changes.
+        let resp = |first: (&str, &str), second: (&str, &str)| json!({"status": "success", "data": {"resultType": "vector", "result": [
+            {"metric": {"job": first.0}, "value": [1, first.1]},
+            {"metric": {"job": second.0}, "value": [1, second.1]}
+        ]}});
+        let in_order = resp(("a", "1"), ("b", "2"));
+        let reversed = resp(("b", "2"), ("a", "1"));
+        let want_ordered = normalise(&in_order, true).unwrap();
+        let got_reversed = normalise(&reversed, true).unwrap();
+        assert!(compare(&want_ordered, &got_reversed).is_err(), "reversed order must fail under ordered");
+        let want_unordered = normalise(&in_order, false).unwrap();
+        let got_unordered = normalise(&reversed, false).unwrap();
+        assert!(compare(&want_unordered, &got_unordered).is_ok(), "unordered comparison sorts both sides");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;

@@ -53,3 +53,9 @@ Risk: the xtask output is committed, so a missed regeneration fails CI rather th
 
 - Confirm xtask over `build.rs`. This is a G2 decision.
 - The `xtask` crate name is free in this workspace (confirmed: no `xtask` directory or member).
+
+## Dispatch decision: owner field (recorded)
+
+The evaluator routes calls by function name, through `eval_call` (`crates/parqtel-query/src/eval/calls.rs`) and the `range_fn` module. The generated `owner` field (`calls` or `range_fn`) is not read by any non-test code. It mirrors the routing: 66 entries are `calls` and 29 are `range_fn`, and a structural test checks that each owner agrees with its argument shape.
+
+Decision: keep name-based dispatch as the routing source, and treat `owner` as registry metadata checked by that test. Reading `owner` for dispatch would add a second routing path with no behaviour change, so it is not done. This replaces the open question in the migration plan above, which named a generated table without deciding whether dispatch reads the owner field.

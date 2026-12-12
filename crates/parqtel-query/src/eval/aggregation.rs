@@ -1,6 +1,7 @@
 //! Aggregation operators and grouping.
 
 use super::functions::{fmt_num, quantile_of};
+use super::range_fn::kahan_inc;
 use super::Evaluator;
 use crate::ast::*;
 use parqtel_core::{Error, LabelSet, Result};
@@ -57,6 +58,8 @@ pub(super) fn grouping_fingerprint(labels: &LabelSet, grouping: &Grouping) -> u6
             // `labels.iter()` is already sorted, so the order is canonical.
             for (k, v) in labels.iter() {
                 if k == "__name__"
+                    || k == "__type__"
+                    || k == "__unit__"
                     || k == crate::eval::FILL_ORIGIN_LABEL
                     || list.iter().any(|l| l == k)
                 {
@@ -94,6 +97,8 @@ impl<'a> Evaluator<'a> {
                     .iter()
                     .filter(|(k, _)| {
                         *k != "__name__"
+                            && *k != "__type__"
+                            && *k != "__unit__"
                             && *k != crate::eval::FILL_ORIGIN_LABEL
                             && !list.iter().any(|l| l == k)
                     })
@@ -182,6 +187,53 @@ impl<'a> Evaluator<'a> {
         ) {
             return self.eval_ranked_aggregation(agg, v, ctx);
         }
+        // Go count_values (engine.go): the destination label is set on each sample before the
+        // grouping key is computed, so it takes part in the grouping. Each stamped sample then counts
+        // as 1 in its group, and the group's value is the number of samples with that label.
+        let v = if agg.op == AggregationOp::CountValues {
+            let label_param = agg
+                .param
+                .as_ref()
+                .ok_or_else(|| Error::Validation("count_values requires a label".into()))?;
+            let label_name = self.eval_string(label_param, ctx)?;
+            let stamped = v
+                .series
+                .into_iter()
+                .map(|(labels, val)| {
+                    (
+                        crate::ast::shared_labels(labels.with(&label_name, &fmt_num(val))),
+                        1.0,
+                    )
+                })
+                .collect();
+            InstantVector { series: stamped }
+        } else {
+            v
+        };
+        let agg = if agg.op == AggregationOp::CountValues {
+            // Without a modifier the output keeps the destination label, so group by it.
+            // The destination label is part of every output series, so it is always in the grouping:
+            // added to an explicit `by`, and kept by `without` unless the modifier excludes it.
+            let dest = agg
+                .param
+                .as_ref()
+                .ok_or_else(|| Error::Validation("count_values requires a label".into()))
+                .and_then(|p| self.eval_string(p, ctx))?;
+            let grouping = match &agg.grouping {
+                Grouping::None => Grouping::By(vec![dest]),
+                Grouping::By(ls) => {
+                    let mut ls = ls.clone();
+                    if !ls.contains(&dest) {
+                        ls.push(dest);
+                    }
+                    Grouping::By(ls)
+                }
+                Grouping::Without(ls) => Grouping::Without(ls.clone()),
+            };
+            &AggregationExpr { op: AggregationOp::Sum, grouping, ..agg.clone() }
+        } else {
+            agg
+        };
         // Grouping is recomputed for every series on every step, so this loop
         // is the hottest part of an aggregation. It used to build a
         // `Vec<(String, String)>` key (two allocations per label), clone it
@@ -214,49 +266,39 @@ impl<'a> Evaluator<'a> {
 
         let cache = self.group_cache.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
-        for key in group_order {
-            let Some(vals) = groups.get(&key) else {
+        for key in &group_order {
+            let Some(vals) = groups.get(key) else {
                 continue;
             };
-            let labels = match cache.get(&key) {
+            let labels = match cache.get(key) {
                 Some(l) => crate::ast::SharedLabels::clone(l),
                 None => continue,
             };
             let result: Option<f64> = match agg.op {
-                AggregationOp::Sum => Some(vals.iter().sum()),
-                AggregationOp::Avg => Some(vals.iter().sum::<f64>() / vals.len() as f64),
+                AggregationOp::Sum => Some(kahan_sum(vals)),
+                AggregationOp::Avg => Some(avg_of(vals)),
                 AggregationOp::Min => {
                     if vals.is_empty() {
                         None
                     } else {
-                        // Folded once: the previous `is_finite().then(|| …)`
-                        // form evaluated the identical fold a second time.
-                        let min = vals.iter().copied().fold(f64::INFINITY, f64::min);
-                        min.is_finite().then_some(min)
+                        // Keeps -Inf: Prometheus returns the infinite minimum rather than dropping it.
+                        vals.iter().copied().reduce(|acc, f| if acc > f || acc.is_nan() { f } else { acc })
                     }
                 }
                 AggregationOp::Max => {
                     if vals.is_empty() {
                         None
                     } else {
-                        Some(vals.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+                        vals.iter().copied().reduce(|acc, f| if acc < f || acc.is_nan() { f } else { acc })
                     }
                 }
                 AggregationOp::Count => Some(vals.len() as f64),
                 AggregationOp::Group => Some(1.0),
                 AggregationOp::Stddev | AggregationOp::Stdvar => {
-                    if vals.len() < 2 {
-                        None
-                    } else {
-                        let n = vals.len() as f64;
-                        let mean = vals.iter().sum::<f64>() / n;
-                        let var = vals.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
-                        Some(if agg.op == AggregationOp::Stddev {
-                            var.sqrt()
-                        } else {
-                            var
-                        })
-                    }
+                    let n = vals.len() as f64;
+                    let mean = vals.iter().sum::<f64>() / n;
+                    let var = vals.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
+                    Some(if agg.op == AggregationOp::Stddev { var.sqrt() } else { var })
                 }
                 AggregationOp::CountValues => None, // param-label based; rare, not yet supported
                 AggregationOp::TopK | AggregationOp::BottomK | AggregationOp::Quantile => None, // dispatched above
@@ -266,35 +308,79 @@ impl<'a> Evaluator<'a> {
             }
         }
 
-        // count_values is the only op here that needs the full set after grouping.
+        // count_values("label", expr): counts the series of each group per distinct value, exposing
+        // each (group labels, value) pair as a series with the param-named value label (engine.go
+        // count_values keys its counts by the grouping of the metric with the value label set).
         if agg.op == AggregationOp::CountValues {
-            // count_values("label", expr): counts series per distinct
-            // value of expr, exposing each as a series with the
-            // param-named label set to that value.
             let label_param = agg
                 .param
                 .as_ref()
                 .ok_or_else(|| Error::Validation("count_values requires a label".into()))?;
             let label_name = self.eval_string(label_param, ctx)?;
-            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-            for (_, v) in &v.series {
-                *counts.entry(fmt_num(*v)).or_insert(0) += 1;
+            let mut count_out = Vec::new();
+            for key in &group_order {
+                let (Some(vals), Some(labels)) = (groups.get(key), cache.get(key)) else {
+                    continue;
+                };
+                let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+                for v in vals {
+                    *counts.entry(fmt_num(*v)).or_insert(0) += 1;
+                }
+                for (val, n) in counts {
+                    let merged = labels.with(&label_name, &val);
+                    count_out.push((crate::ast::shared_labels(merged), n as f64));
+                }
             }
-            let out: Vec<(crate::ast::SharedLabels, f64)> = counts
-                .into_iter()
-                .map(|(val, n)| {
-                    (
-                        crate::ast::shared_labels(
-                            LabelSet::try_from_iter(vec![(label_name.clone(), val)])
-                                .unwrap_or_default(),
-                        ),
-                        n as f64,
-                    )
-                })
-                .collect();
-            return Ok(InstantVector { series: out });
+            return Ok(InstantVector { series: count_out });
         }
 
         Ok(InstantVector { series: out })
     }
+}
+
+/// Prometheus `avg` (engine.go): a Kahan sum while it stays finite; the first value that would
+/// overflow the sum switches to an incremental mean, so a huge magnitude does not reach `inf`.
+pub(super) fn avg_of(vals: &[f64]) -> f64 {
+    let (mut sum, mut c) = (0.0f64, 0.0f64);
+    let mut count = 0.0f64;
+    let mut incremental = false;
+    let (mut mean, mut mean_c) = (0.0f64, 0.0f64);
+    for &f in vals {
+        count += 1.0;
+        if !incremental {
+            let (t, nc) = kahan_inc(f, sum, c);
+            // Go switches only when a finite value overflows the sum. An infinite input keeps the
+            // plain sum (it is not an overflow), so Inf and -Inf stay as Prometheus reports them.
+            if !t.is_infinite() || f.is_infinite() {
+                sum = t;
+                c = nc;
+                continue;
+            }
+            // The sum would overflow: continue from the mean of what was summed.
+            incremental = true;
+            mean = sum / (count - 1.0);
+            mean_c = c / (count - 1.0);
+        }
+        let q = (count - 1.0) / count;
+        let (t, nc) = kahan_inc(f / count, q * mean, q * mean_c);
+        mean = t;
+        mean_c = nc;
+    }
+    if incremental {
+        mean + mean_c
+    } else {
+        sum / count + c / count
+    }
+}
+
+/// Neumaier-compensated sum, matching Prometheus `kahansum`: the compensation term is added back
+/// so a huge value does not absorb the small ones.
+fn kahan_sum(vals: &[f64]) -> f64 {
+    let (mut sum, mut c) = (0.0, 0.0);
+    for &v in vals {
+        let (t, nc) = kahan_inc(v, sum, c);
+        sum = t;
+        c = nc;
+    }
+    sum + c
 }

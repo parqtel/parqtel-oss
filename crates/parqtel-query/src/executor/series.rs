@@ -369,7 +369,7 @@ pub(super) fn evaluate_steps_to_series(
     // 1 000 series, on top of the output itself. Streaming makes peak memory
     // one step's vector, so O(series) rather than O(steps x series).
     use std::collections::BTreeMap;
-    let kept_name = retained_name(expr);
+    let rule = name_rule(expr);
     let sorted = is_sort(expr);
     let mut out_series: BTreeMap<u64, TimeSeries> = BTreeMap::new();
     // First-appearance order of each series; only `sort*` output reads it.
@@ -380,7 +380,7 @@ pub(super) fn evaluate_steps_to_series(
         let mut step_labels: std::collections::HashSet<Vec<(String, String)>> =
             std::collections::HashSet::with_capacity(iv.series.len());
         for (labels, _) in &iv.series {
-            let stripped = output_labels(labels, kept_name);
+            let stripped = output_labels(labels, rule);
             let mut key: Vec<(String, String)> = stripped
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -398,13 +398,16 @@ pub(super) fn evaluate_steps_to_series(
             // address can be reused by the next step's allocation and a
             // pointer-keyed cache would return a stale fingerprint and merge
             // two distinct series.
-            let fp = labels.fingerprint();
+            // Key on the output labels: two series that differ only by a name the rule drops are one
+            // output series (engine.go keys the merged result on its output labelset).
+            let out_labels = output_labels(labels, rule);
+            let fp = out_labels.fingerprint();
             let ts_entry = out_series.entry(fp).or_insert_with(|| {
                 if sorted {
                     order.push(fp);
                 }
                 TimeSeries {
-                    labels: output_labels(labels, kept_name),
+                    labels: out_labels,
                     samples: Vec::new(),
                 }
             });
@@ -426,19 +429,41 @@ pub(super) fn evaluate_steps_to_series(
     Ok(out_series.into_values().collect())
 }
 
-/// The metric name Prometheus keeps on the result of `expr`, if any.
-///
-/// Stored series carry no `__name__` label (the metric name is the series
-/// key), so a kept name is re-attached from the selector. Prometheus keeps it
-/// through a selector and through `label_replace`, `label_join`, `sort*` and
-/// `topk`/`bottomk`; every other function, aggregation or operator drops it.
-fn retained_name(expr: &crate::ast::Expr) -> Option<&str> {
+/// What the result of an expression does to the metric name of each series.
+#[derive(Clone, Copy)]
+enum NameRule<'a> {
+    /// Drop `__name__` (arithmetic, most functions and aggregations).
+    Drop,
+    /// Set `__name__` to this metric name, unless the series already names one.
+    Stamp(&'a str),
+    /// Keep the `__name__` the evaluator stamped on the series (a nameless selector).
+    KeepExisting,
+}
+
+/// How `expr` treats the metric name of its series. Stored series carry no `__name__`
+/// label (the metric name is the series key), so a named selector re-attaches its name, and a
+/// nameless selector keeps the name the evaluator stamped on it. Prometheus keeps names through
+/// selectors, `label_replace`, `label_join`, `sort*`, `topk`/`bottomk`, filtering comparisons
+/// and `first_over_time`/`last_over_time`; every other function, aggregation or operator drops it.
+fn name_rule(expr: &crate::ast::Expr) -> NameRule<'_> {
     use crate::ast::{AggregationOp, Expr};
     match expr {
-        Expr::Selector(s) => s.metric_name.as_deref(),
-        Expr::Paren(e) => retained_name(e),
+        Expr::Selector(s) => match s.metric_name.as_deref() {
+            Some(n) => NameRule::Stamp(n),
+            None => NameRule::KeepExisting,
+        },
+        Expr::Paren(e) => name_rule(e),
         // engine.go sets DropName only for SUB, so `+x` keeps its name.
-        Expr::Unary(crate::ast::UnaryOp::Pos, e) => retained_name(e),
+        Expr::Unary(crate::ast::UnaryOp::Pos, e) => name_rule(e),
+        // engine.go UnaryExpr sets DropName for SUB, so `-x` drops __name__ before the same-labelset check.
+        Expr::Unary(crate::ast::UnaryOp::Neg, _) => NameRule::Drop,
+        // evalLabelReplace / evalLabelJoin (functions.go): a destination of __name__ sets DropName false.
+        Expr::Call(c)
+            if matches!(c.name.as_str(), "label_replace" | "label_join")
+                && matches!(c.args.get(1), Some(Expr::Str(d)) if d == "__name__") =>
+        {
+            NameRule::KeepExisting
+        }
         Expr::Call(c)
             if matches!(
                 c.name.as_str(),
@@ -451,10 +476,29 @@ fn retained_name(expr: &crate::ast::Expr) -> Option<&str> {
                     | "sort_by_label_desc"
             ) =>
         {
-            c.args.first().and_then(retained_name)
+            c.args.first().map_or(NameRule::Drop, name_rule)
         }
         Expr::Aggregation(a) if matches!(a.op, AggregationOp::TopK | AggregationOp::BottomK) => {
-            retained_name(&a.expr)
+            name_rule(&a.expr)
+        }
+        // `sum by (__name__)` keeps the grouped name, so the output takes the inner expression's rule.
+        // `a or b` inside it drops the name when either operand drops it (name_label_dropping.test:119).
+        Expr::Aggregation(a)
+            if matches!(&a.grouping, crate::ast::Grouping::By(list) if list.iter().any(|l| l == "__name__"))
+                && matches!(&*a.expr, Expr::Binary(b) if b.op == crate::ast::BinaryOp::Or) =>
+        {
+            let Expr::Binary(b) = &*a.expr else { unreachable!() };
+            if matches!(name_rule(&b.lhs), NameRule::Drop) || matches!(name_rule(&b.rhs), NameRule::Drop) {
+                NameRule::Drop
+            } else {
+                name_rule(&b.lhs)
+            }
+        }
+        Expr::Aggregation(a)
+            if matches!(&a.grouping, crate::ast::Grouping::By(list) if list.iter().any(|l| l == "__name__"))
+                && !matches!(&*a.expr, Expr::Binary(b) if matches!(b.op, crate::ast::BinaryOp::And | crate::ast::BinaryOp::Unless)) =>
+        {
+            name_rule(&a.expr)
         }
         // Filtering comparisons and set operators keep the left-hand name; arithmetic
         // and `bool` comparisons drop it (Prometheus shouldDropMetricName).
@@ -472,7 +516,7 @@ fn retained_name(expr: &crate::ast::Expr) -> Option<&str> {
                         | crate::ast::BinaryOp::Or
                 ) =>
         {
-            retained_name(&b.lhs)
+            name_rule(&b.lhs)
         }
         // `first_over_time` / `last_over_time` keep the name of the range they read.
         // ts_of_first/last keep the name (functions.go:1693, :1716); ts_of_max/min go through
@@ -486,12 +530,15 @@ fn retained_name(expr: &crate::ast::Expr) -> Option<&str> {
                     | "ts_of_last_over_time"
             ) =>
         {
-            c.args.iter().find_map(|a| match a {
-                Expr::Range(r) => retained_name(&r.expr),
-                _ => None,
-            })
+            c.args
+                .iter()
+                .find_map(|a| match a {
+                    Expr::Range(r) => Some(name_rule(&r.expr)),
+                    _ => None,
+                })
+                .unwrap_or(NameRule::Drop)
         }
-        _ => None,
+        _ => NameRule::Drop,
     }
 }
 
@@ -507,17 +554,17 @@ fn is_sort(expr: &crate::ast::Expr) -> bool {
     }
 }
 
-/// Result labels: the retained metric name when `name` is set (unless the
-/// labels already name one, e.g. a `label_replace` onto `__name__`), else none.
-fn output_labels(labels: &LabelSet, name: Option<&str>) -> LabelSet {
+/// Result labels under `rule`: a stamped name unless the series already names one, the
+/// evaluator's own name kept as-is, or the name dropped. A fill-only series is always nameless.
+fn output_labels(labels: &LabelSet, rule: NameRule<'_>) -> LabelSet {
     // A fill-only series of a filtering comparison has no metric name: keep it nameless.
     if labels.get(crate::eval::FILL_ORIGIN_LABEL).is_some() {
         return strip_fill_origin(labels);
     }
-    match name {
-        Some(n) if labels.get("__name__").is_none() => labels.with("__name__", n),
-        Some(_) => labels.clone(),
-        None => strip_metric_name(labels),
+    match rule {
+        NameRule::Stamp(n) if labels.get("__name__").is_none() => labels.with("__name__", n),
+        NameRule::Stamp(_) | NameRule::KeepExisting => labels.clone(),
+        NameRule::Drop => strip_metric_name(labels),
     }
 }
 

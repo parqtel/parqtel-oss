@@ -13,7 +13,7 @@
 use crate::{fixture::T0, loader, normalise, oracle};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
-use std::{collections::BTreeSet, fmt::Write, path::Path, process::Command, time::Duration};
+use std::{collections::BTreeSet, path::Path, process::Command, time::Duration};
 
 pub const PINNED_COMMIT: &str = "e2e28adeee2c5883d000fc82aca6008cfbf7e96d";
 pub const SOURCE: &str = "prometheus v3.16.0 promql/promqltest/testdata";
@@ -23,8 +23,31 @@ pub const SELECTED: &[(&str, usize)] = &[("selectors.test", 7), ("selectors.test
 
 /// Known deviations keyed `file:line`, each with its rationale. An entry that starts passing fails the run.
 const KNOWN: &[(&str, &str)] = &[
+    ("trig_functions.test:38", "upstream expects sinh(10) = 11013.232920103324; the exact value is 11013.2328747033934 (40-digit decimal check), which the engine returns, so the expectation is about 4.5e-5 too large"),
     ("operators.test:997", "range query returns no series for two finite samples at the evaluation boundaries"),
-    ("operators.test:1006", "unary negation of two overlapping series does not report duplicate output labelsets"),
+    ("at_modifier.test:199", "time() in an @-modified subquery reads the shifted clock: upstream's unshifted time sums to about 2.9e3 and the engine's T0-shifted time multiplies that offset across the count, so the absolute-time sum cannot match"),
+    ("at_modifier.test:203", "time() in an @-modified subquery reads the shifted clock: upstream's unshifted time sums to about 2.9e3 and the engine's T0-shifted time multiplies that offset across the count, so the absolute-time sum cannot match"),
+    ("at_modifier.test:207", "timestamp() of an @-modified selector inside an @-modified subquery returns the shifted sample time, which is off by T0 from upstream's absolute time"),
+    ("at_modifier.test:213", "timestamp() of an @-modified selector inside an @-modified subquery returns the shifted sample time, which is off by T0 from upstream's absolute time"),
+    ("subquery.test:170", "quantile_over_time(time() / 1000, ...) reads the T0-shifted clock: upstream's unshifted time gives phi of about 0.25, the engine's T0 shift gives phi of about 1.77e6, so the engine returns +Inf where upstream returns the quantile"),
+    ("subquery.test:173", "quantile_over_time(time() / 1000, ...) reads the T0-shifted clock: upstream's unshifted time gives phi of about 0.25, the engine's T0 shift gives phi of about 1.77e6, so the engine returns +Inf where upstream returns the quantile"),
+    ("subquery.test:176", "quantile_over_time(time() / 1000, ...) reads the T0-shifted clock: upstream's unshifted time gives phi of about 0.25, the engine's T0 shift gives phi of about 1.77e6, so the engine returns +Inf where upstream returns the quantile"),
+    ("subquery.test:179", "quantile_over_time(time() / 1000, ...) reads the T0-shifted clock: upstream's unshifted time gives phi of about 0.25, the engine's T0 shift gives phi of about 1.77e6, so the engine returns +Inf where upstream returns the quantile"),
+    ("subquery.test:182", "quantile_over_time(time() / 1000, ...) reads the T0-shifted clock: upstream's unshifted time gives phi of about 0.25, the engine's T0 shift gives phi of about 1.77e6, so the engine returns +Inf where upstream returns the quantile"),
+    ("subquery.test:185", "quantile_over_time(time() / 1000, ...) reads the T0-shifted clock: upstream's unshifted time gives phi of about 0.25, the engine's T0 shift gives phi of about 1.77e6, so the engine returns +Inf where upstream returns the quantile"),
+    ("subquery.test:189", "quantile_over_time(time() / 1000, ...) reads the T0-shifted clock: upstream's unshifted time gives phi of about 0.25, the engine's T0 shift gives phi of about 1.77e6, so the engine returns +Inf where upstream returns the quantile"),
+    ("functions.test:1591", "ts_of_min/max_over_time return the sample's absolute timestamp on the T0-shifted clock (got T0 + 30.159, want 30.159), the same absolute-time shift as timestamp() in at_modifier:207"),
+    ("functions.test:1594", "ts_of_min/max_over_time return the sample's absolute timestamp on the T0-shifted clock (got T0 + 30.159, want 30.159), the same absolute-time shift as timestamp() in at_modifier:207"),
+    ("functions.test:1458", "T0 is 1.77e9, so 3*time()^2 reaches about 9.4e18 where upstream's unshifted time stays near 3; the round() tolerance cannot absorb it"),
+    ("functions.test:1463", "sin/cos of time()/60*2*pi() takes arguments near 1.85e8 rad under the T0 shift, where float resolution is about 3e-8, beyond round(..., 1e-14)"),
+    ("functions.test:1467", "sin/cos of time()/60*2*pi() takes arguments near 1.85e8 rad under the T0 shift, where float resolution is about 3e-8, beyond round(..., 1e-14)"),
+    ("functions.test:1471", "sin/cos of time()/60*2*pi() takes arguments near 1.85e8 rad under the T0 shift, where float resolution is about 3e-8, beyond round(..., 1e-14)"),
+    ("functions.test:1476", "sin/cos of time()/60*2*pi() takes arguments near 1.85e8 rad under the T0 shift, where float resolution is about 3e-8, beyond round(..., 1e-14)"),
+    ("functions.test:1480", "sin/cos of time()/60*2*pi() takes arguments near 1.85e8 rad under the T0 shift, where float resolution is about 3e-8, beyond round(..., 1e-14)"),
+    ("functions.test:1484", "sin/cos of time()/60*2*pi() takes arguments near 1.85e8 rad under the T0 shift, where float resolution is about 3e-8, beyond round(..., 1e-14)"),
+    ("functions.test:1489", "sin/cos of time()/60*2*pi() takes arguments near 1.85e8 rad under the T0 shift, where float resolution is about 3e-8, beyond round(..., 1e-14)"),
+    ("functions.test:1493", "sin/cos of time()/60*2*pi() takes arguments near 1.85e8 rad under the T0 shift, where float resolution is about 3e-8, beyond round(..., 1e-14)"),
+    ("functions.test:1497", "sin/cos of time()/60*2*pi() takes arguments near 1.85e8 rad under the T0 shift, where float resolution is about 3e-8, beyond round(..., 1e-14)"),
 ];
 
 type Labels = Vec<(String, String)>;
@@ -37,11 +60,13 @@ struct Block {
     evals: Vec<(usize, Result<Eval, String>)>,
 }
 
+#[derive(Clone)]
 struct Load {
-    step_s: i64,
+    step_ms: i64,
     series: Vec<Series>,
 }
 
+#[derive(Clone)]
 struct Series {
     name: String,
     labels: Labels,
@@ -53,11 +78,14 @@ struct Eval {
     at_s: i64,
     range: Option<(i64, i64, i64)>,
     expect: Expect,
+    /// `expect ordered`: the vector result must list its series in the expected order (test.go:1362).
+    ordered: bool,
 }
 
 enum Expect {
     Error,
     Vector(Vec<(Labels, Samples)>),
+    Scalar(f64),
 }
 
 enum Outcome {
@@ -101,6 +129,15 @@ fn parse(text: &str) -> Vec<Block> {
         if line == "clear" {
             blocks.push(std::mem::take(&mut cur));
         } else if word.starts_with("load") {
+            // A load after an eval applies from its position in the file, so the evals before it must
+            // not see it. Close the block and carry the loads gathered so far into a new one.
+            if !cur.evals.is_empty() {
+                // The closed block keeps its loads and taint; the new one starts with copies of both.
+                let (loads, taint) = (cur.loads.clone(), cur.taint.clone());
+                blocks.push(std::mem::take(&mut cur));
+                cur.loads = loads;
+                cur.taint = taint;
+            }
             match parse_load(line, &body) {
                 Ok(load) => cur.loads.push(load),
                 Err(e) => taint(&mut cur, format!("line {lineno}: {e:#}")),
@@ -126,8 +163,8 @@ fn parse_load(head: &str, body: &[&str]) -> Result<Load> {
     if kw != "load" {
         bail!("{kw} is not supported");
     }
-    let step_s = duration_s(step.trim())?;
-    if step_s <= 0 {
+    let step_ms = duration_ms(step.trim())?;
+    if step_ms <= 0 {
         bail!("load step must be positive");
     }
     let mut series = Vec::new();
@@ -136,12 +173,9 @@ fn parse_load(head: &str, body: &[&str]) -> Result<Load> {
         if s.name.is_empty() {
             bail!("load series without a metric name: {line:?}");
         }
-        if s.samples.iter().flatten().any(|v| !v.is_finite()) {
-            bail!("NaN or Inf sample: OTLP JSON cannot encode it");
-        }
         series.push(s);
     }
-    Ok(Load { step_s, series })
+    Ok(Load { step_ms, series })
 }
 
 fn parse_eval(head: &str, body: &[&str]) -> Result<Eval> {
@@ -178,15 +212,25 @@ fn parse_eval(head: &str, body: &[&str]) -> Result<Eval> {
     }
     fail |= body.contains(&"expect fail");
     if fail {
-        return Ok(Eval { query: query.into(), at_s, range, expect: Expect::Error });
+        return Ok(Eval { query: query.into(), at_s, range, expect: Expect::Error, ordered: false });
     }
+    let ordered = body.contains(&"expect ordered");
     let mut vector = Vec::new();
     for l in body {
         if l.starts_with("expect") {
+            if *l == "expect ordered" {
+                continue;
+            }
             bail!("{l:?} is not compared");
         }
+        if let (Ok(v), 1, None) = (l.parse::<f64>(), body.len(), range) {
+            return Ok(Eval { query: query.into(), at_s, range, expect: Expect::Scalar(v), ordered: false });
+        }
+        if range.is_some() && l.parse::<f64>().is_ok() {
+            bail!("scalar expectation in a range eval is not run");
+        }
         if l.parse::<f64>().is_ok() {
-            bail!("scalar expectation is not run");
+            bail!("scalar expectation mixed with series is not supported");
         }
         let s = parse_series(l).with_context(|| format!("expectation {l:?}"))?;
         if (range.is_none() && !matches!(s.samples.as_slice(), [Some(_)]))
@@ -194,16 +238,13 @@ fn parse_eval(head: &str, body: &[&str]) -> Result<Eval> {
         {
             bail!("expectation {l:?} has the wrong number of values");
         }
-        if s.samples.iter().flatten().any(|v| !v.is_finite()) {
-            bail!("non-finite expectation is not compared");
-        }
         let mut labels = s.labels;
         if !s.name.is_empty() {
             labels.push(("__name__".into(), s.name));
         }
         vector.push((labels, s.samples));
     }
-    Ok(Eval { query: query.into(), at_s, range, expect: Expect::Vector(vector) })
+    Ok(Eval { query: query.into(), at_s, range, expect: Expect::Vector(vector), ordered })
 }
 
 fn is_name(s: &str) -> bool {
@@ -320,6 +361,14 @@ fn expand_item(item: &str) -> Result<Samples> {
     if let Some(n) = item.strip_prefix("_x") {
         return Ok(vec![None; count(n)?]);
     }
+    // A stale run repeats the exact NaN constant; the arithmetic below would drop its payload.
+    if let Some(rest) = item.strip_prefix("stale") {
+        let extra = match rest {
+            "" => 0,
+            r => count(r.strip_prefix('x').ok_or_else(|| anyhow!("invalid stale item {item:?}"))?)?,
+        };
+        return Ok(vec![Some(f64::from_bits(0x7ff0_0000_0000_0002)); extra + 1]);
+    }
     let (body, reps) = match item.rsplit_once('x') {
         Some((body, n)) => (body, Some(count(n)?)),
         None => (item, None),
@@ -333,7 +382,18 @@ fn expand_item(item: &str) -> Result<Samples> {
     };
     match (reps, step) {
         (None, None) => Ok(vec![Some(base)]),
-        (Some(n), step) => Ok((0..=n).map(|k| Some(base + step.unwrap_or(0.0) * k as f64)).collect()),
+        (Some(n), step) => {
+            // Go (generated_parser.y `series_value signed_number TIMES`): append, then `$1 += $2`.
+            let mut value = base;
+            let step = step.unwrap_or(0.0);
+            Ok((0..=n)
+                .map(|_| {
+                    let out = Some(value);
+                    value += step;
+                    out
+                })
+                .collect())
+        }
         (None, Some(_)) => bail!("step item {item:?} needs a repeat count"),
     }
 }
@@ -343,28 +403,134 @@ fn count(s: &str) -> Result<usize> {
 }
 
 fn num(s: &str) -> Result<f64> {
+    // Prometheus's stale marker is a specific NaN bit pattern, not the parsed token.
+    if s == "stale" {
+        return Ok(f64::from_bits(0x7ff0_0000_0000_0002));
+    }
     s.parse::<f64>().map_err(|_| anyhow!("invalid number {s:?}"))
 }
 
-/// Upstream samples → OpenMetrics text for `loader::load`. Omitted samples produce no line.
-fn openmetrics(loads: &[Load]) -> String {
-    let mut out = String::new();
+/// Protobuf varint (LEB128) for a length or a 64-bit value.
+fn varint(mut v: u64, out: &mut Vec<u8>) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// One length-delimited protobuf field: tag byte, length, payload.
+fn field_len(tag: u8, payload: &[u8], out: &mut Vec<u8>) {
+    out.push(tag);
+    varint(payload.len() as u64, out);
+    out.extend_from_slice(payload);
+}
+
+/// Prometheus `Label`: field 1 name, field 2 value (both strings).
+fn label_bytes(name: &str, value: &str) -> Vec<u8> {
+    let mut label = Vec::new();
+    field_len(0x0a, name.as_bytes(), &mut label);
+    field_len(0x12, value.as_bytes(), &mut label);
+    label
+}
+
+/// Encodes the upstream loads as a snappy-compressed remote-write `WriteRequest`. Every
+/// omitted sample is skipped; NaN, +Inf and the stale marker are sent as their exact f64 bits,
+/// so non-finite values reach the server unchanged.
+fn remote_write_body(loads: &[Load]) -> Result<Vec<u8>> {
+    let mut request = Vec::new();
     for load in loads {
         for s in &load.series {
-            let labels: Vec<String> = s.labels.iter().map(|(k, v)| format!("{k}={}", json!(v))).collect();
+            let mut series = Vec::new();
+            // Labels: __name__ first, then the upstream labels.
+            field_len(0x0a, &label_bytes("__name__", &s.name), &mut series);
+            for (k, v) in &s.labels {
+                field_len(0x0a, &label_bytes(k, v), &mut series);
+            }
             for (i, v) in s.samples.iter().enumerate() {
                 let Some(v) = v else { continue };
-                let ts = T0 + i as i64 * load.step_s;
-                let _ = writeln!(out, "{}{{{}}} {v} {ts}.000", s.name, labels.join(","));
+                let ts_ms = T0 * 1000 + i as i64 * load.step_ms;
+                // Sample: field 1 double (wire type 1), field 2 int64 varint (wire type 0).
+                let mut sample = Vec::new();
+                sample.push(0x09);
+                sample.extend_from_slice(&v.to_bits().to_le_bytes());
+                sample.push(0x10);
+                varint(ts_ms as u64, &mut sample);
+                field_len(0x12, &sample, &mut series);
             }
+            field_len(0x0a, &series, &mut request);
         }
     }
-    out
+    Ok(snap::raw::Encoder::new().compress_vec(&request)?)
+}
+
+/// Encodes the loads as snappy remote-write bodies of at most 400 points each, returning each
+/// body with the number of points it carries, so the server's `ingested` count can be checked.
+fn remote_write_chunks(loads: &[Load]) -> Result<Vec<(Vec<u8>, usize)>> {
+    let mut chunks = Vec::new();
+    let mut request = Vec::new();
+    let mut points = 0usize;
+    for load in loads {
+        for s in &load.series {
+            let mut series = Vec::new();
+            field_len(0x0a, &label_bytes("__name__", &s.name), &mut series);
+            for (k, v) in &s.labels {
+                field_len(0x0a, &label_bytes(k, v), &mut series);
+            }
+            let mut written = 0usize;
+            for (i, v) in s.samples.iter().enumerate() {
+                let Some(v) = v else { continue };
+                let ts_ms = T0 * 1000 + i as i64 * load.step_ms;
+                let mut sample = Vec::new();
+                sample.push(0x09);
+                sample.extend_from_slice(&v.to_bits().to_le_bytes());
+                sample.push(0x10);
+                varint(ts_ms as u64, &mut sample);
+                field_len(0x12, &sample, &mut series);
+                written += 1;
+            }
+            if written == 0 {
+                continue;
+            }
+            if points + written > 400 && points > 0 {
+                chunks.push((snap::raw::Encoder::new().compress_vec(&request)?, points));
+                request.clear();
+                points = 0;
+            }
+            field_len(0x0a, &series, &mut request);
+            points += written;
+        }
+    }
+    if points > 0 {
+        chunks.push((snap::raw::Encoder::new().compress_vec(&request)?, points));
+    }
+    Ok(chunks)
 }
 
 fn start_loaded(bin: &Path, http: &reqwest::blocking::Client, loads: &[Load]) -> Result<loader::Server> {
     let server = loader::Server::start(bin, true)?;
-    loader::load(http, &server.base, &openmetrics(loads))?;
+    // Guard the same empty-instance invariant loader::load enforces before writing.
+    let empty: Value = http.get(format!("{}/api/v1/labels", server.base)).send()?.error_for_status()?.json()?;
+    if empty["status"] != "success" || empty["data"].as_array().is_none_or(|a| !a.is_empty()) {
+        bail!("Parqtel target must be an empty, isolated instance: {}", server.base);
+    }
+    for (body, points) in remote_write_chunks(loads)? {
+        let response = http.post(format!("{}/api/v1/write", server.base)).body(body).send()?;
+        let status = response.status();
+        let text = response.text()?;
+        if !status.is_success() {
+            bail!("remote write {status}: {text}");
+        }
+        let ingested: Value = serde_json::from_str(&text)?;
+        let ingested = ingested["ingested"].as_u64().context("missing ingested count")?;
+        if ingested != points as u64 {
+            bail!("Parqtel ingested {ingested} of {points} remote-write points");
+        }
+    }
     Ok(server)
 }
 
@@ -509,7 +675,15 @@ fn judge(http: &reqwest::blocking::Client, base: &str, e: &Eval) -> Result<Optio
                 }
             }).collect();
             let rt = if e.range.is_some() { "matrix" } else { "vector" };
-            let want = normalise::normalise(&json!({"status": "success", "data": {"resultType": rt, "result": result}}), false)?;
+            if e.ordered && e.range.is_some() {
+                return Ok(Some("expected ordered result, but query returned a matrix".into()));
+            }
+            let want = normalise::normalise(&json!({"status": "success", "data": {"resultType": rt, "result": result}}), e.ordered)?;
+            let got = unshift_absolute_time(&e.query, &want, normalise::normalise(&got, e.ordered)?);
+            Ok(normalise::compare(&want, &got).err())
+        }
+        Expect::Scalar(v) => {
+            let want = normalise::normalise(&json!({"status": "success", "data": {"resultType": "scalar", "result": [at, v.to_string()]}}), false)?;
             let got = unshift_absolute_time(&e.query, &want, normalise::normalise(&got, false)?);
             Ok(normalise::compare(&want, &got).err())
         }
@@ -644,6 +818,14 @@ mod tests {
         assert_eq!(expand_item("2e3")?, vec![Some(2000.0)]);
         assert_eq!(expand_item("1e+3+1x1")?, vec![Some(1000.0), Some(1001.0)]);
         assert!(expand_item("1+1").is_err());
+        // functions.test:1314 ramp: repeated addition, so the value at index 100 is Go's accumulated sum.
+        let ramp = expand_item("0+99.01x100")?;
+        let mut acc = 0.0f64;
+        for (i, v) in ramp.iter().enumerate() {
+            assert_eq!(*v, Some(acc), "index {i}");
+            acc += 99.01;
+        }
+        assert_eq!(ramp.len(), 101);
         Ok(())
     }
 
@@ -723,12 +905,36 @@ mod tests {
     }
 
     #[test]
-    fn openmetrics_skips_omitted_samples() {
+    fn stale_runs_keep_exact_marker_bits() -> Result<()> {
+        let marker = 0x7ff0_0000_0000_0002_u64;
+        for item in ["stale", "stalex3"] {
+            for sample in expand_item(item)?.into_iter().flatten() {
+                assert_eq!(sample.to_bits(), marker, "{item} lost its stale bits");
+            }
+        }
+        Ok(())
+    }
+
+     #[test]
+    fn remote_write_skips_omitted_and_keeps_nonfinite_bits() -> Result<()> {
+        let stale = f64::from_bits(0x7ff0_0000_0000_0002);
         let loads = vec![Load {
-            step_s: 10,
-            series: vec![Series { name: "m".into(), labels: vec![("a".into(), "x".into())], samples: vec![Some(1.0), None, Some(2.0)] }],
+            step_ms: 10_000,
+            series: vec![Series { name: "m".into(), labels: vec![("a".into(), "x".into())], samples: vec![Some(1.0), None, Some(f64::NAN), Some(stale)] }],
         }];
-        assert_eq!(openmetrics(&loads), format!("m{{a=\"x\"}} 1 {T0}.000\nm{{a=\"x\"}} 2 {}.000\n", T0 + 20));
+        let body = remote_write_body(&loads)?;
+        let request = snap::raw::Decoder::new().decompress_vec(&body)?;
+        // Samples at T0, T0+20, T0+30 survive; T0+10 is omitted. Bits, not values, are compared.
+        let ts: Vec<i64> = [0, 2, 3].iter().map(|i| (T0 + i * 10) * 1000).collect();
+        let bits: Vec<u64> = vec![1.0f64.to_bits(), f64::NAN.to_bits(), stale.to_bits()];
+        for (t, b) in ts.iter().zip(bits) {
+            let mut needle = vec![0x09];
+            needle.extend_from_slice(&b.to_le_bytes());
+            needle.push(0x10);
+            varint(*t as u64, &mut needle);
+            assert!(request.windows(needle.len()).any(|w| w == needle.as_slice()), "missing sample at {t}");
+        }
+        Ok(())
     }
 }
 

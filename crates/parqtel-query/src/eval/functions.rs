@@ -128,11 +128,36 @@ pub(super) fn days_in_month(year: i32, month: u32) -> u32 {
     }
 }
 
+/// Go `strconv.FormatFloat(v, 'f', -1, 64)`, the count_values label value (engine.go). Signed zero
+/// stays distinct, and non-finite values use Prometheus's spellings.
 pub(super) fn fmt_num(v: f64) -> String {
-    if v.fract() == 0.0 {
-        format!("{}", v as i64)
+    if v.is_nan() {
+        "NaN".into()
+    } else if v == f64::INFINITY {
+        "+Inf".into()
+    } else if v == f64::NEG_INFINITY {
+        "-Inf".into()
+    } else if v == 0.0 && v.is_sign_negative() {
+        "-0".into()
     } else {
         v.to_string()
+    }
+}
+
+#[cfg(test)]
+mod fmt_num_tests {
+    use super::fmt_num;
+
+    /// aggregators.test count_values: 0 and -0 are distinct labels; NaN, +Inf and -Inf keep their
+    /// Prometheus spellings (strconv.FormatFloat 'f', -1).
+    #[test]
+    fn count_values_keys_match_go_float_format() {
+        assert_eq!(fmt_num(0.0), "0");
+        assert_eq!(fmt_num(-0.0), "-0");
+        assert_eq!(fmt_num(1.5), "1.5");
+        assert_eq!(fmt_num(f64::NAN), "NaN");
+        assert_eq!(fmt_num(f64::INFINITY), "+Inf");
+        assert_eq!(fmt_num(f64::NEG_INFINITY), "-Inf");
     }
 }
 
