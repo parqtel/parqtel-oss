@@ -12,12 +12,33 @@ fails the run.
   `group` over `and`, `or` and `unless` count the histogram series they keep, so `count(limitk(..) and http_requests)`
   and `count(m and m)` match Prometheus (the four `limit.test` cases pass).
 - Still wrong: `eval` returns a float vector, so a top-level `m and m` and `sum(m and m)` carry only the float
-  series (measured: `sum(m and m)` is 1 for one float and one histogram series, where Prometheus sums both kinds).
+  series. Measured: `sum(m and m)` over one float and one histogram series is 1. Prometheus skips a group that mixes
+  floats and histograms and adds a warning annotation, so it returns nothing there; Parqtel returns the float.
   `eval_hist_expr` does produce the histogram side of `and`, `or`, `unless` and `sum(m or m)` (1 series each in the
   unit test), but nothing at the top level merges it into the result. `count`, `group`, `limitk` and `limit_ratio`
   over a set operator do count the histogram series.
-- `limitk` and `limit_ratio` over a selector add each native-histogram series as a presence-only `1.0` entry, so
-  `sum(limitk(10, m))` adds 1 for every histogram series. `count` and `group` are unaffected.
+- `limitk` and `limit_ratio` over a selector, or over `and`, `or` or `unless`, add each native-histogram series as a
+  presence-only `1.0` entry, so `sum(limitk(10, m))` adds 1 for every histogram series. `count` and `group` are
+  unaffected.
+
+## S4: the function registry generates one of its six outputs
+
+- `crates/parqtel-query/src/lang/functions.yaml` generates `lang/generated.rs` through `xtask gen-functions`
+  (`--check` passes). The parser reads the generated table through `lang::lookup` for arity and argument kinds.
+  The evaluator dispatches by `match name`, not from the table; a test (`every_registry_owner_dispatches_to_its_evaluator`)
+  ties each entry's `owner` and name to an evaluator that answers it, and another ties each `rollup` flag to a
+  bucket implementation.
+- Not generated from the registry, measured by comparison: the UI function catalog (`ui.html`, 79 hand-written
+  entries, 16 registry functions absent from it); the function docs (`docs/guides/query-functions.md`, 8 `###`
+  headings for 95 registry functions, written by hand); the OpenAPI document (no function list at all); and the
+  parity matrix, which `compat/scripts/build_parity_matrix.py` builds from a separate pinned Prometheus
+  inventory and committed evidence, not from `functions.yaml`.
+- No CI step runs `xtask gen-functions --check` or `build_parity_matrix.py --check`; `ci.yml` runs
+  `cargo test --workspace`, and the generated table is only checked by tests that read it. The matrix check passes
+  when given both inputs: `--results compat/evidence/differential-promql-58a1c2b.json --upstream
+  compat/fixtures/out/upstream.json`.
+- Real gap against S4 as written; the "implemented or named in a deviation" half of S4 is covered
+  (`compat_guards`, and the report's S4 line).
 
 ## `limit_ratio` selection
 
