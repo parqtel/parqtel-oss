@@ -45,13 +45,13 @@ python3 compat/scripts/build_parity_matrix.py               # then refresh the g
 | regex anchoring in label_replace, label_join and selector matchers (`regex-anchoring`) | 11 | 11 | 0 | 0 |
 | selector regex matchers (`regex-anchoring-selector`) | 4 | 4 | 0 | 0 |
 | native-histogram mixed float/histogram handling (`native-histogram`) | 13 | 0 | 0 | 13 |
-| annotations (warnings and infos) (`annotations`) | 5 | 4 | 1 | 0 |
+| annotations (warnings and infos) (`annotations`) | 5 | 5 | 0 | 0 |
 | timestamp() (`timestamp-fn`) | 2 | 2 | 0 | 0 |
 | range queries over the last window steps (`range-tail`) | 7 | 7 | 0 | 0 |
 | server routing: legacy plan path vs AST engine (`legacy-plan-path`) | 3 | 0 | 3 | 0 |
 | function availability (`function-gating`) | 2 | 0 | 2 | 0 |
 | VERIFY functions from compat/promql-parity.yaml (`verify-fn`) | 26 | 25 | 1 | 0 |
-| **total** | 191 | 169 | 7 | 15 |
+| **total** | 191 | 170 | 6 | 15 |
 
 Cross-cutting facts, with the evidence that carries them:
 
@@ -9807,7 +9807,7 @@ Why it matters: series without le label
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `engine.go:3001 annotation + annotations.AsStrings`: `(empty)`  warnings=['PromQL warning: bucket label "le" is missing or has a malformed value of "" (1:25)']
 
-**Parqtel observed:** `{} => NaN@10.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: AN4
@@ -9838,15 +9838,11 @@ Why it matters: series without le label
     - util/annotations/annotations.go:90 AsStrings splits warnings/infos and appends the position
     - util/annotations/annotations.go:150-164 annotation texts
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
-      result:
-      - metric: {}
-        value:
-        - 10.0
-        - NaN
+      result: []
     cites:
     - crates/parqtel-server/src/handlers/query/common.rs:12-19 PrometheusResponse has `warnings` only; there is no `infos` field
     - crates/parqtel-query/src/executor/metrics.rs:72,122,329 warnings are truncation/step notes, not PromQL annotations; the evaluator returns none

@@ -915,10 +915,14 @@ fn classic_quantile(v: InstantVector, q: f64, extra: Option<(&str, f64)>) -> Ins
     // Group series by all labels except le; collect (le, value).
     let mut hists: BTreeMap<LabelSet, Vec<(f64, f64)>> = BTreeMap::new();
     for (labels, val) in v.series {
-        let le = labels
+        // engine.go:1891: a series whose `le` is missing, not a float or NaN is skipped.
+        let Some(le) = labels
             .get("le")
             .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(f64::INFINITY);
+            .filter(|le| !le.is_nan())
+        else {
+            continue;
+        };
         // Drop the `le` bucket label in one pass; the previous
         // merge-per-label loop was O(L² log L) per series per step.
         let rest = labels.filtered(|k, _| k != "le");

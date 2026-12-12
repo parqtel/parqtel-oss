@@ -5,8 +5,8 @@ counts:
   status:
     EXT: 6
     MISSING: 1
-    OK: 127
-    VERIFY: 10
+    OK: 128
+    VERIFY: 9
   priority:
     P0: 28
     P1: 89
@@ -1620,9 +1620,9 @@ rows:
     feature_flag: null
     signature: histogram_quantile(Scalar, Vector) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: histogram.json
-    status_reason: 'histogram.json says OK, but catalog cases disagree with Prometheus: AN4'
+    status_reason: null
     evidence:
     - 'crates/parqtel-query/src/eval/calls.rs:256-290 dual mode: native HistData if the selector''s metric name is in hist_data,
       else classic le path at :289'
@@ -1650,9 +1650,9 @@ rows:
     pass: 26
     fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - AN4
+    disagrees: []
     untested: []
   delta: 'AN4 agrees (series without an le label: both engines return an empty vector; the Prometheus warning text is not
     produced, catalog O-notes on annotations). Higher-fidelity cases are absent. [SOURCE-READ] divergences: (1) classic path:

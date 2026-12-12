@@ -3451,3 +3451,50 @@ fn limitk_and_limit_ratio_select_series_per_group() {
     );
     assert!(n("limitk(scalar(vector(nan)), m)").is_err());
 }
+
+#[test]
+fn histogram_quantile_skips_series_with_a_missing_or_malformed_le() {
+    const S: i64 = 1_000_000_000;
+    let mut data = SeriesData::new();
+    let mk = |le: Option<&str>| {
+        let mut kv = vec![("job".to_string(), "a".to_string())];
+        if let Some(le) = le {
+            kv.push(("le".to_string(), le.to_string()));
+        }
+        crate::ast::shared_labels(LabelSet::try_from_iter(kv).unwrap())
+    };
+    let s = |v: f64| vec![(0, v), (10 * S, v)];
+    // No `le` at all: engine.go skips the series, so there is no bucket and no result.
+    data.insert("nobucket".into(), vec![(mk(None), s(5.0))]);
+    data.insert(
+        "badle".into(),
+        vec![(mk(Some("abc")), s(5.0)), (mk(Some("NaN")), s(5.0))],
+    );
+    // A malformed series next to valid buckets is ignored; the valid ones still answer.
+    data.insert(
+        "mixed".into(),
+        vec![
+            (mk(Some("1")), s(2.0)),
+            (mk(Some("+Inf")), s(4.0)),
+            (mk(Some("zzz")), s(100.0)),
+        ],
+    );
+    let ev = Evaluator::new(&data);
+    let ctx = EvalContext {
+        ts_ns: 10 * S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let n = |q: &str| {
+        ev.eval(&crate::parser::parse_expr(q).unwrap(), ctx)
+            .unwrap()
+            .series
+    };
+    assert!(n("histogram_quantile(0.5, nobucket)").is_empty());
+    assert!(n("histogram_quantile(0.5, badle)").is_empty());
+    let r = n("histogram_quantile(0.5, mixed)");
+    assert_eq!(r.len(), 1);
+    // rank 0.5 * 4 = 2 falls on the le=1 bucket bound; the le=zzz series (100) is ignored.
+    assert_eq!(r[0].1, 1.0);
+}

@@ -66,8 +66,6 @@ Measured by `compat/harness` against Prometheus v3.16.0; each is a row left at V
   Prometheus takes the last sample within lookback (cases SAL1-SAL3). In promql mode a bare selector
   takes the AST path, and `rate`, `irate`, `increase` and `delta` take it in both modes
   (`matcher.rs` needs_ast); on that path the range-tail cases LG1-LG7 agree with Prometheus.
-- `histogram_quantile` over a bucket with a missing or malformed `le` (AN4): Prometheus drops the
-  series with a warning; Parqtel returns NaN. Real deviation.
 - `double_exponential_smoothing`, `mad_over_time` (FN2, VF_mad_over_time): the oracle runs with
   experimental functions disabled and rejects them, so no numeric comparison exists. `holt_winters`
   (FN1) is not a Prometheus v3 function; it is a ParQL-only alias.
