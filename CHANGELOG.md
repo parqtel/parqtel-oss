@@ -207,6 +207,7 @@ deviations are in `compat/FINAL_REPORT.md` and `compat/KNOWN_DEVIATIONS.md`.
 - limitk and limit_ratio over a set operator keep its histogram series
 - limit_ratio keeps the series Prometheus keeps; limitk/limit_ratio keep __name__
 - limit_ratio hashes name-dropping inputs and nameless selectors like Prometheus
+- make Lint, Docs and Release pass on the compat branch
 
 #### Performance
 
