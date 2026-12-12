@@ -454,6 +454,46 @@ fn extrapolated_val(
 }
 
 /// Ordinary least squares over (t_seconds, value) for predict_linear.
+/// compareOverTime (functions.go:1737) over one window, without the timestamp variant.
+fn compare_over_time(vals: &[(i64, f64)], better: impl Fn(f64, f64) -> bool) -> f64 {
+    let mut best = vals[0].1;
+    for &(_, v) in vals {
+        if better(v, best) || best.is_nan() {
+            best = v;
+        }
+    }
+    best
+}
+
+/// Upstream `linearRegression` (functions.go:2307): Kahan-summed least squares around the first
+/// sample's time, the slope 0 for a constant series, and NaN for a constant infinite one.
+fn linear_regression_go(vals: &[(i64, f64)]) -> (f64, f64) {
+    let init = vals[0].1;
+    if vals.iter().all(|&(_, v)| v == init) {
+        return if init.is_infinite() {
+            (f64::NAN, f64::NAN)
+        } else {
+            (0.0, init)
+        };
+    }
+    let t0 = vals[0].0;
+    let (mut n, mut sx, mut cx, mut sy, mut cy, mut sxy, mut cxy, mut sx2, mut cx2) =
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for &(t, v) in vals {
+        n += 1.0;
+        let x = (t - t0) as f64 / 1e3 / 1e6;
+        (sx, cx) = kahan_inc(x, sx, cx);
+        (sy, cy) = kahan_inc(v, sy, cy);
+        (sxy, cxy) = kahan_inc(x * v, sxy, cxy);
+        (sx2, cx2) = kahan_inc(x * x, sx2, cx2);
+    }
+    let (sx, sy, sxy, sx2) = (sx + cx, sy + cy, sxy + cxy, sx2 + cx2);
+    let cov = sxy - sx * sy / n;
+    let var = sx2 - sx * sx / n;
+    let slope = cov / var;
+    (slope, sy / n - slope * sx / n)
+}
+
 fn linear_regression(vals: &[(i64, f64)]) -> (f64, f64) {
     let n = vals.len() as f64;
     let t0 = vals.first().map(|v| v.0).unwrap_or(0);

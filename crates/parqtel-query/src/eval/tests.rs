@@ -644,6 +644,46 @@ fn fn_range_changes_resets_deriv() {
     assert!((v.series[0].1 - 0.01).abs() < 1e-9, "deriv");
 }
 
+#[test]
+fn deriv_and_over_time_functions_return_nan_samples_like_prometheus() {
+    // functions.go: a constant +Inf series has an undefined slope (NaN, kept as a sample), a NaN
+    // window gives NaN from avg/max, and idelta is a plain difference with no reset correction.
+    const S: i64 = 1_000_000_000;
+    let ls = |v: &str| {
+        crate::ast::shared_labels(
+            LabelSet::try_from_iter(vec![("k".to_string(), v.to_string())]).unwrap(),
+        )
+    };
+    let mut data = SeriesData::new();
+    data.insert(
+        "pinf".into(),
+        vec![(ls("a"), vec![(0, f64::INFINITY), (10 * S, f64::INFINITY)])],
+    );
+    data.insert(
+        "nn".into(),
+        vec![(ls("a"), vec![(0, f64::NAN), (10 * S, f64::NAN)])],
+    );
+    data.insert(
+        "c".into(),
+        vec![(ls("a"), vec![(0, 5.0), (10 * S, 9.0), (20 * S, 3.0)])],
+    );
+    let ev = Evaluator::new(&data);
+    let ctx = EvalContext {
+        ts_ns: 20 * S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let at = |q: &str| {
+        let e = crate::parser::parse_expr(q).unwrap();
+        ev.eval(&e, ctx).unwrap().series.first().map(|(_, v)| *v)
+    };
+    assert!(at("deriv(pinf[60s])").unwrap().is_nan());
+    assert!(at("max_over_time(nn[60s])").unwrap().is_nan());
+    assert!(at("avg_over_time(nn[60s])").unwrap().is_nan());
+    assert_eq!(at("idelta(c[60s])"), Some(-6.0));
+}
+
 /// Go quantile(): φ below 0 is -Inf, above 1 is +Inf, and a NaN φ is NaN. The series is kept.
 #[test]
 fn quantile_over_time_out_of_range_phi_matches_go() {

@@ -814,12 +814,15 @@ impl<'a> Evaluator<'a> {
                 .iter()
                 .map(|s| labels.get(s).map(|x| x.to_string()).unwrap_or_default())
                 .collect();
-            // Genuinely new labels: clone the existing set, then insert.
-            let mut new_labels = (*labels).clone();
-            new_labels = new_labels.merge(
-                &LabelSet::try_from_iter(vec![(dst.clone(), joined.join(&sep))])
-                    .unwrap_or_default(),
-            );
+            // labels.Builder.Set with an empty value deletes the label (evalLabelJoin).
+            let value = joined.join(&sep);
+            let new_labels = if value.is_empty() {
+                labels.filtered(|k, _| k != dst.as_str())
+            } else {
+                (*labels)
+                    .clone()
+                    .merge(&LabelSet::try_from_iter(vec![(dst.clone(), value)]).unwrap_or_default())
+            };
             out.push((crate::ast::shared_labels(new_labels), val));
         }
         reject_same_labelset(&out)?;
