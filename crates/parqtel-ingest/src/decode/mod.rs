@@ -197,7 +197,8 @@ mod tests {
             }]
         });
         let metrics = OtlpDecoder::decode_metrics_json(json).unwrap();
-        assert_eq!(metrics.len(), 1);
+        // The histogram plus its classic _bucket, _sum and _count series.
+        assert_eq!(metrics.len(), 4);
         assert_eq!(metrics[0].name, "latency_ms");
         assert_eq!(metrics[0].kind, parqtel_core::MetricKind::Histogram);
         assert_eq!(metrics[0].data_points.len(), 1);
@@ -235,6 +236,57 @@ mod tests {
             }
             other => panic!("expected Histogram value, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_decode_histogram_expands_classic_series() {
+        let json = serde_json::json!({
+            "resourceMetrics": [{
+                "resource": {"attributes": []},
+                "scopeMetrics": [{"metrics": [{
+                    "name": "latency_ms",
+                    "histogram": {"dataPoints": [{
+                        "timeUnixNano": "1000",
+                        "count": 10,
+                        "sum": 4.2,
+                        "bucketCounts": [4, 5, 1],
+                        "explicitBounds": [0.5, 2.5],
+                        "attributes": [{"key": "service", "value": {"stringValue": "svc-0"}}]
+                    }]}
+                }]}]
+            }]
+        });
+        let metrics = OtlpDecoder::decode_metrics_json(json).unwrap();
+        let by_name = |n: &str| metrics.iter().find(|m| m.name == n).unwrap();
+        // Buckets are cumulative, le is Prometheus text, and the +Inf bucket equals the count.
+        let buckets: Vec<(String, f64)> = by_name("latency_ms_bucket")
+            .data_points
+            .iter()
+            .map(|d| {
+                let parqtel_core::MetricValue::Double(v) = d.value else {
+                    panic!("bucket value must be a double")
+                };
+                assert_eq!(d.labels.get("service"), Some("svc-0"));
+                (d.labels.get("le").unwrap().to_string(), v)
+            })
+            .collect();
+        assert_eq!(
+            buckets,
+            vec![
+                ("0.5".into(), 4.0),
+                ("2.5".into(), 9.0),
+                ("+Inf".into(), 10.0)
+            ]
+        );
+        let single = |n: &str| match by_name(n).data_points[..] {
+            [ref d] => match d.value {
+                parqtel_core::MetricValue::Double(v) => v,
+                _ => panic!("expected a double"),
+            },
+            _ => panic!("expected one point"),
+        };
+        assert_eq!(single("latency_ms_sum"), 4.2);
+        assert_eq!(single("latency_ms_count"), 10.0);
     }
 
     #[test]

@@ -29,7 +29,7 @@ pub(crate) fn decode_metrics(request: ExportMetricsServiceRequest) -> Result<Vec
             }
         }
     }
-    Ok(metrics)
+    Ok(with_classic_series(metrics))
 }
 
 pub(crate) fn decode_metrics_json(json: serde_json::Value) -> Result<Vec<Metric>> {
@@ -103,7 +103,67 @@ pub(crate) fn decode_metrics_json(json: serde_json::Value) -> Result<Vec<Metric>
             }
         }
     }
-    Ok(metrics)
+    Ok(with_classic_series(metrics))
+}
+
+/// Prometheus's `le` label text: `+Inf` for infinity, otherwise the shortest float form.
+fn le_label(bound: f64) -> String {
+    if bound == f64::INFINITY {
+        "+Inf".into()
+    } else {
+        bound.to_string()
+    }
+}
+
+/// Appends the classic `<name>_bucket{le}` (cumulative), `<name>_sum` and `<name>_count` series for every
+/// explicit-bucket histogram, so PromQL selectors on those names (`rate(x_bucket[5m])`, regex `.*_bucket`)
+/// find data as they do against Prometheus. The histogram itself stays stored under its own name.
+fn with_classic_series(mut metrics: Vec<Metric>) -> Vec<Metric> {
+    let mut extra = Vec::new();
+    for m in &metrics {
+        let mut buckets = Vec::new();
+        let mut sums = Vec::new();
+        let mut counts = Vec::new();
+        for dp in &m.data_points {
+            let MetricValue::Histogram(h) = &dp.value else {
+                continue;
+            };
+            let mut cumulative = 0u64;
+            for (i, c) in h.counts.iter().enumerate() {
+                cumulative += c;
+                let le = h.boundaries.get(i).copied().unwrap_or(f64::INFINITY);
+                buckets.push(DataPoint {
+                    timestamp_ns: dp.timestamp_ns,
+                    value: MetricValue::Double(cumulative as f64),
+                    labels: dp.labels.with("le", &le_label(le)),
+                });
+            }
+            sums.push(DataPoint {
+                timestamp_ns: dp.timestamp_ns,
+                value: MetricValue::Double(h.sum),
+                labels: dp.labels.clone(),
+            });
+            counts.push(DataPoint {
+                timestamp_ns: dp.timestamp_ns,
+                value: MetricValue::Double(h.count as f64),
+                labels: dp.labels.clone(),
+            });
+        }
+        for (suffix, data_points) in [("_bucket", buckets), ("_sum", sums), ("_count", counts)] {
+            if !data_points.is_empty() {
+                extra.push(Metric {
+                    name: format!("{}{suffix}", m.name),
+                    description: m.description.clone(),
+                    unit: String::new(),
+                    kind: MetricKind::Sum,
+                    resource_attributes: m.resource_attributes.clone(),
+                    data_points,
+                });
+            }
+        }
+    }
+    metrics.append(&mut extra);
+    metrics
 }
 
 fn validate_proto_metric(metric: &ProtoMetric) -> Result<()> {
