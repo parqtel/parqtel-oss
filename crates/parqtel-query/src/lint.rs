@@ -177,6 +177,22 @@ mod tests {
     }
 
     #[test]
+    fn guard_keeps_the_promql_error_when_the_walk_names_nothing() {
+        // PromQL rejects the colon in a grouping label; ParQL accepts it, and the walk names no
+        // construct for it, so the PromQL error must be the finding rather than an empty result.
+        let got = lint_promql("sum by (a:b) (x)").unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].0.contains("cannot contain ':'"), "{got:?}");
+    }
+
+    #[test]
+    fn experimental_function_is_one_experimental_finding() {
+        let got = lint_promql("double_exponential_smoothing(x[5m], 0.5, 0.5)").unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].0.contains("experimental"), "{got:?}");
+    }
+
+    #[test]
     fn syntax_error_in_both_modes_is_an_error() {
         assert!(lint_promql("sum(x by (l))").is_err());
     }
