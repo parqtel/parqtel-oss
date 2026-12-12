@@ -523,8 +523,8 @@ fn parql_default_verdicts_match_pre_registry_baseline() {
         ("x offset 5m", true),
         ("rate(x[5m] offset -1h)", true),
         ("x @ 1700000000", true),
-        ("x @ start()", false),
-        ("rate(x[5m] @ end())", false),
+        ("x @ start()", true),
+        ("rate(x[5m] @ end())", true),
         ("rate(x[5m:1m])", true),
         ("max_over_time(rate(x[5m])[30m:1m])", true),
         ("rate(x[5m])[30m:]", true),
@@ -553,7 +553,7 @@ fn parql_default_verdicts_match_pre_registry_baseline() {
         ("label_del(x, \"instance\")", true),
         ("atan2(y, x)", true),
         ("y atan2 x", true),
-        ("rate(x[300])", false),
+        ("rate(x[300])", true),
         ("1e3 + 0x1F", false),
         ("up # trailing comment", true),
         ("holt_winters(x[1h], 0.5, 0.5)", true),
@@ -646,8 +646,10 @@ fn promql_rejects_zero_and_negative_bare_range() {
 }
 
 #[test]
-fn parql_default_rejects_bare_number_range_unchanged() {
-    assert!(parse_expr("rate(x[300])").is_err());
+fn parql_accepts_bare_number_range_like_promql() {
+    let p = parse_expr_in("rate(x[300])", QueryLanguage::PromQl).unwrap();
+    let l = parse_expr("rate(x[300])").unwrap();
+    assert_eq!(format!("{p:?}"), format!("{l:?}"));
 }
 
 #[test]

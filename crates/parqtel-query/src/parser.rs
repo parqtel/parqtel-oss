@@ -989,8 +989,7 @@ impl<'a> Parser<'a> {
             }
             // `@ start()` / `@ end()`: the query window's bounds, resolved by the evaluator.
             Some(Tok::Ident(s))
-                if self.lang == QueryLanguage::PromQl
-                    && sign > 0.0
+                if sign > 0.0
                     && (s.eq_ignore_ascii_case("start") || s.eq_ignore_ascii_case("end"))
                     && matches!(self.peek_next(), Ok(Some(Tok::LParen))) =>
             {
@@ -1025,8 +1024,9 @@ impl<'a> Parser<'a> {
         let mut step_ns: Option<Dur> = None;
         match self.tok.clone() {
             // Prometheus reads a bare number as seconds and rejects `[0]`.
+            // ParQL is a superset, so it accepts the same forms; only a literal `[0]` stays lenient.
             Some(Tok::Number(_) | Tok::LParen | Tok::Sub | Tok::Add)
-                if self.lang == QueryLanguage::PromQl =>
+                if self.lang == QueryLanguage::PromQl || self.tok != Some(Tok::Number(0.0)) =>
             {
                 let d = self.parse_duration_slot()?;
                 if matches!(d, Dur::Resolved { ns, .. } if ns <= 0) {

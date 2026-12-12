@@ -1,0 +1,248 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+//! Compat guards over the pinned Prometheus surface (`compat/`):
+//! S4 registry coverage, S3 ParQL/PromQL mode contract, W10 no-panic mutation sweep, W9 eval-cost guard.
+
+use parqtel_core::LabelSet;
+use parqtel_query::ast::{shared_labels, EvalContext, SeriesData};
+use parqtel_query::eval::Evaluator;
+use parqtel_query::format::format_query_with_limit;
+use parqtel_query::lang::{lookup, Arg, Mode, QueryLanguage};
+use parqtel_query::parser::parse_expr_in;
+
+const INVENTORY: &str = include_str!("../../../compat/research/prom-inventory.json");
+const DEVIATIONS: &str = include_str!("../../../compat/KNOWN_DEVIATIONS.md");
+const PRETTIER: &str = include_str!("golden/prettier_test_go.json");
+const PRINTER: &str = include_str!("golden/printer_test_go.json");
+
+fn corpus() -> Vec<String> {
+    [PRETTIER, PRINTER]
+        .iter()
+        .flat_map(|raw| {
+            serde_json::from_str::<Vec<serde_json::Value>>(raw)
+                .unwrap()
+                .into_iter()
+                .filter_map(|c| c["input"].as_str().map(str::to_owned))
+        })
+        .collect()
+}
+
+fn names(key: &str) -> Vec<String> {
+    let inv: serde_json::Value = serde_json::from_str(INVENTORY).unwrap();
+    inv[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            f[if key == "functions" { "name" } else { "token" }]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+/// S4: every function and aggregator Prometheus pins is implemented or named in KNOWN_DEVIATIONS.md.
+#[test]
+fn every_pinned_prometheus_name_is_implemented_or_documented() {
+    let mut gaps = Vec::new();
+    for f in names("functions") {
+        let ok = lookup(&f).is_some_and(|s| s.modes.contains(&Mode::PromQl));
+        if !ok && !DEVIATIONS.contains(&format!("`{f}`")) {
+            gaps.push(f);
+        }
+    }
+    for a in names("aggregators") {
+        let q = match a.as_str() {
+            "topk" | "bottomk" | "limitk" | "limit_ratio" | "quantile" => format!("{a}(1, x)"),
+            "count_values" => "count_values(\"v\", x)".to_owned(),
+            _ => format!("{a}(x)"),
+        };
+        if parse_expr_in(&q, QueryLanguage::PromQl).is_err()
+            && !DEVIATIONS.contains(&format!("`{a}`"))
+        {
+            gaps.push(a);
+        }
+    }
+    assert!(
+        gaps.is_empty(),
+        "neither implemented nor in KNOWN_DEVIATIONS.md: {gaps:?}"
+    );
+}
+
+/// S3: a query PromQL accepts parses identically under ParQL.
+#[test]
+fn parql_accepts_every_valid_promql_query_with_same_tree() {
+    let mut accepted = 0;
+    let mut bad = Vec::new();
+    for q in corpus() {
+        let Ok(p) = parse_expr_in(&q, QueryLanguage::PromQl) else {
+            continue;
+        };
+        accepted += 1;
+        match parse_expr_in(&q, QueryLanguage::ParQl) {
+            Err(e) => bad.push(format!("{q}: {e}")),
+            Ok(l) if format_query_with_limit(&p, 10) != format_query_with_limit(&l, 10) => {
+                bad.push(format!("{q}: tree differs"))
+            }
+            Ok(_) => {}
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "ParQL diverges from PromQL on:\n{}",
+        bad.join("\n")
+    );
+    assert!(accepted > 50, "corpus too small: {accepted}");
+}
+
+/// S3: every ParQL-only function parses under ParQL and is rejected under PromQL.
+#[test]
+fn promql_rejects_parql_only_functions() {
+    let only: Vec<_> = lookup_all()
+        .into_iter()
+        .filter(|f| f.modes == [Mode::ParQl])
+        .collect();
+    assert!(!only.is_empty());
+    for f in only {
+        let args: Vec<&str> = f
+            .args
+            .iter()
+            .map(|a| match a {
+                Arg::Vector => "x",
+                Arg::Scalar => "1",
+                Arg::Matrix => "x[5m]",
+                Arg::String => "\"a\"",
+            })
+            .collect();
+        let q = format!("{}({})", f.name, args.join(", "));
+        assert!(
+            parse_expr_in(&q, QueryLanguage::ParQl).is_ok(),
+            "ParQL rejects {q}"
+        );
+        assert!(
+            parse_expr_in(&q, QueryLanguage::PromQl).is_err(),
+            "PromQL accepts {q}"
+        );
+    }
+}
+
+fn lookup_all() -> Vec<&'static parqtel_query::lang::FunctionSpec> {
+    parqtel_query::lang::generated::FUNCTIONS.iter().collect()
+}
+
+/// W10: mutated queries never panic the parser or the evaluator, in either mode.
+#[test]
+fn mutated_queries_do_not_panic() {
+    let mut data = SeriesData::new();
+    let ls =
+        shared_labels(LabelSet::try_from_iter(vec![("job".to_string(), "a".to_string())]).unwrap());
+    let samples: Vec<(i64, f64)> = (0..10).map(|i| (i * 10_000_000_000, i as f64)).collect();
+    for n in ["x", "foo", "metric", "up"] {
+        data.insert(n.into(), vec![(ls.clone(), samples.clone())]);
+    }
+    let ev = Evaluator::new(&data);
+    let ctx = EvalContext {
+        ts_ns: 90_000_000_000,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let mut state = 0x9e3779b97f4a7c15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let junk: Vec<char> = "()[]{}\"'`,.:@+-*/%^=!~<>0123456789e_ \\".chars().collect();
+    for q in corpus() {
+        let base: Vec<char> = q.chars().collect();
+        for _ in 0..8 {
+            let mut m = base.clone();
+            for _ in 0..1 + next() % 3 {
+                if m.is_empty() {
+                    break;
+                }
+                let i = (next() as usize) % m.len();
+                match next() % 3 {
+                    0 => {
+                        m.remove(i);
+                    }
+                    1 => m.insert(i, junk[(next() as usize) % junk.len()]),
+                    _ => m[i] = junk[(next() as usize) % junk.len()],
+                }
+            }
+            let s: String = m.into_iter().collect();
+            for lang in [QueryLanguage::PromQl, QueryLanguage::ParQl] {
+                if let Ok(e) = parse_expr_in(&s, lang) {
+                    let _ = format_query_with_limit(&e, 10);
+                    let _ = ev.eval(&e, ctx);
+                }
+            }
+        }
+    }
+}
+
+/// W9: the hot evaluator paths stay inside a generous wall-clock bound on 200 series x 100 samples.
+/// This catches order-of-magnitude regressions (an accidental O(n^2)), not small drifts.
+#[test]
+fn hot_paths_stay_within_bound() {
+    let mut data = SeriesData::new();
+    let mut counters = Vec::new();
+    let mut buckets = Vec::new();
+    for s in 0..200 {
+        let ls = shared_labels(
+            LabelSet::try_from_iter(vec![
+                ("i".to_string(), s.to_string()),
+                ("job".to_string(), format!("j{}", s % 5)),
+            ])
+            .unwrap(),
+        );
+        counters.push((
+            ls,
+            (0..100)
+                .map(|t| (t * 10_000_000_000, (t * s) as f64))
+                .collect::<Vec<_>>(),
+        ));
+    }
+    for (le, k) in [("0.1", 1.0), ("1", 2.0), ("+Inf", 3.0)] {
+        let ls = shared_labels(
+            LabelSet::try_from_iter(vec![("le".to_string(), le.to_string())]).unwrap(),
+        );
+        buckets.push((
+            ls,
+            (0..100)
+                .map(|t| (t * 10_000_000_000, (t as f64) * k))
+                .collect::<Vec<_>>(),
+        ));
+    }
+    data.insert("c".into(), counters);
+    data.insert("h_bucket".into(), buckets);
+    let ev = Evaluator::new(&data);
+    let ctx = EvalContext {
+        ts_ns: 990_000_000_000,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    for q in [
+        "rate(c[5m])",
+        "increase(c[5m])",
+        "histogram_quantile(0.9, rate(h_bucket[5m]))",
+        "topk(10, rate(c[5m]))",
+        "c + on(i) c",
+        "sum by (job) (rate(c[5m])) / ignoring(job) group_left sum(rate(c[5m]))",
+    ] {
+        let e = parse_expr_in(q, QueryLanguage::PromQl).unwrap();
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            ev.eval(&e, ctx).unwrap();
+        }
+        assert!(
+            t.elapsed().as_secs() < 10,
+            "{q} took {:?} for 20 evals",
+            t.elapsed()
+        );
+    }
+}
