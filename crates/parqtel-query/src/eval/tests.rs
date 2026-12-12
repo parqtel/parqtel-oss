@@ -2337,6 +2337,15 @@ fn subquery_with_omitted_step_uses_the_default_step() {
     let omitted = eval_at("count_over_time(x[1m:])");
     let explicit = eval_at("count_over_time(x[1m:1m])");
     let raw = eval_at("count_over_time(x[1m])");
+    assert_eq!(
+        omitted, 1.0,
+        "x[1m:] aligns to 1m: only t=120s is inside the 1m window"
+    );
+    assert_eq!(
+        eval_at("count_over_time(x[2m:])"),
+        2.0,
+        "x[2m:] aligns to 1m: t=60s and t=120s"
+    );
     assert_eq!(omitted, explicit, "x[1m:] must equal x[1m:1m]");
     assert_ne!(omitted, raw, "x[1m:] must not be a plain range");
 }
