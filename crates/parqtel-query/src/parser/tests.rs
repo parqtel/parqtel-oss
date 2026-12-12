@@ -1091,3 +1091,239 @@ fn hash_inside_a_matcher_value_is_kept() {
     };
     assert_eq!(s.matchers[0].value, "#");
 }
+
+/// PromQL argument types, pinned to Go's `expected type ... in call to function ... got ...`
+/// (parse.go:893) for each slot kind: instant vector, range vector, scalar, string.
+#[test]
+fn promql_argument_types_are_checked_per_slot() {
+    let cases = [
+        (
+            "abs(x[5m])",
+            "Validation error: 1:5: parse error: expected type instant vector in call to function \"abs\", got range vector",
+        ),
+        (
+            "rate(x)",
+            "Validation error: 1:6: parse error: expected type range vector in call to function \"rate\", got instant vector",
+        ),
+        (
+            "clamp(x, x, 2)",
+            "Validation error: 1:10: parse error: expected type scalar in call to function \"clamp\", got instant vector",
+        ),
+        (
+            "round(x, \"s\")",
+            "Validation error: 1:10: parse error: expected type scalar in call to function \"round\", got string",
+        ),
+        (
+            "label_replace(x, x, \"b\", \"c\", \"d\")",
+            "Validation error: 1:18: parse error: expected type string in call to function \"label_replace\", got instant vector",
+        ),
+    ];
+    for (query, want) in cases {
+        let err = parse_expr_in(query, QueryLanguage::PromQl).unwrap_err();
+        assert_eq!(err.to_string(), want, "{query}");
+    }
+}
+
+/// Valid PromQL keeps parsing under the per-slot check: scalar first argument, string arguments,
+/// range vector into a matrix slot, and a subquery into a matrix slot.
+#[test]
+fn promql_valid_argument_types_still_parse() {
+    for query in [
+        "topk(3, x)",
+        "label_replace(x, \"a\", \"b\", \"c\", \"d\")",
+        "histogram_quantile(0.9, rate(x[5m]))",
+        "sum_over_time(x[5m:1m])",
+        "clamp(x, 1, 2)",
+    ] {
+        parse_expr_in(query, QueryLanguage::PromQl).unwrap_or_else(|e| panic!("{query}: {e}"));
+    }
+}
+
+/// An offset selector inside a call keeps an instant-vector type in PromQL. `rate` takes a range
+/// vector, so `rate(x offset 1m)` is rejected by the per-slot check (parse.go:893).
+#[test]
+fn promql_offset_selector_inside_a_call_is_an_instant_vector() {
+    for query in [
+        "abs(x offset 5m)",
+        "clamp_min(x offset 1h, 0)",
+        "label_replace(up offset 5m, \"a\", \"b\", \"c\", \"d\")",
+    ] {
+        parse_expr_in(query, QueryLanguage::PromQl).unwrap_or_else(|e| panic!("{query}: {e}"));
+    }
+    let err = parse_expr_in("rate(x offset 1m)", QueryLanguage::PromQl).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Validation error: 1:6: parse error: expected type range vector in call to function \"rate\", got instant vector"
+    );
+}
+
+/// `@ t anchored|smoothed` on a selector parses in PromQL (parse.go:1099-1141), and a subquery
+/// rejects the modifier. Upstream extended_vectors.test:446 and :449 use the smoothed form.
+#[test]
+fn promql_at_timestamp_takes_anchored_or_smoothed_on_a_selector_only() {
+    for query in [
+        "metric @ 100 smoothed",
+        "metric @ 100 anchored",
+        "metric @ 100 smoothed + 0",
+    ] {
+        parse_expr_in(query, QueryLanguage::PromQl).unwrap_or_else(|e| panic!("{query}: {e}"));
+    }
+    let err = parse_expr_in("rate(m[5m:1m] @ 100 smoothed)", QueryLanguage::PromQl).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Validation error: 1:6: parse error: smoothed modifier is not supported for subqueries"
+    );
+}
+
+/// `info(v, {…})`: the second argument may have no non-empty matcher (parse.go:877), and its
+/// metric-name and type errors match Go (parse.go:866-880).
+#[test]
+fn promql_info_second_argument_bypasses_the_empty_matcher_check() {
+    for query in [
+        "info(metric_not_matching_target_info, {data=~\".*\"})",
+        "info(metric, {non_existent=~\".*\"})",
+        "info(metric, {__name__!=\"target_info\"})",
+    ] {
+        parse_expr_in(query, QueryLanguage::PromQl).unwrap_or_else(|e| panic!("{query}: {e}"));
+    }
+    let err = parse_expr_in(
+        "info(metric, target_info{data=~\".*\"})",
+        QueryLanguage::PromQl,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Validation error: 1:14: parse error: expected label selectors only, got vector selector instead"
+    );
+    let err = parse_expr_in("info(metric, 1)", QueryLanguage::PromQl).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Validation error: 1:1: parse error: expected type instant vector in call to function \"info\", got scalar"
+    );
+    // A nameless selector elsewhere still needs a non-empty matcher.
+    assert!(parse_expr_in("rate({data=~\".*\"}[5m])", QueryLanguage::PromQl).is_err());
+}
+
+/// The info() bypass covers its whole second argument. The shape check runs first, as in Go's
+/// checkAST (parse.go:867-880), so any non-bare second argument reports `expected label selectors
+/// only`. A nameless selector outside info() keeps the empty-matcher check.
+#[test]
+fn promql_info_second_argument_shape_error_comes_first() {
+    for query in [
+        "info(x, ({a=~\".*\"}))",
+        "info(x, abs({a=~\".*\"}))",
+        "info(x, {a=~\".*\"} + {b=~\".*\"})",
+    ] {
+        let err = parse_expr_in(query, QueryLanguage::PromQl).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Validation error: 1:9: parse error: expected label selectors only",
+            "{query}"
+        );
+    }
+    assert!(parse_expr_in("rate({a=~\".*\"}[5m])", QueryLanguage::PromQl).is_err());
+}
+
+/// PromQL syntax errors carry Go's `line:col: parse error:` position at the failing token, and
+/// ParQL errors keep their unpositioned text.
+#[test]
+fn promql_syntax_error_carries_go_position_and_parql_does_not() {
+    let err = parse_expr_in("sum(", QueryLanguage::PromQl).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Validation error: 1:5: parse error: incomplete expression: unexpected end of input in expression"
+    );
+    let err = parse_expr_in("x\n  +\n", QueryLanguage::PromQl).unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("Validation error: 3:1: parse error: "),
+        "{err}"
+    );
+    let err = parse_expr_in("sum(", QueryLanguage::ParQl).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Validation error: incomplete expression: unexpected end of input in expression"
+    );
+}
+
+#[test]
+fn nan_and_inf_literals_parse_as_numbers() {
+    // Upstream lexes NaN, Inf and their signed forms as number literals (generated_parser.y), so
+    // `10 atan2 NaN` is scalar-typed. Here NaN must be a Number, not a metric selector.
+    for q in ["NaN", "Inf", "-Inf", "+Inf"] {
+        let e = parse_expr(q).unwrap();
+        assert!(crate::parser::is_scalar(&e), "{q} is not a scalar literal: {e:?}");
+    }
+}
+
+#[test]
+fn nan_and_inf_label_names_keep_their_spelling() {
+    // `nan` and `inf` are number literals in expressions, but a label name inside braces is a name:
+    // the matcher must keep the source spelling, not NaN or inf from f64 formatting.
+    for name in ["nan", "Inf", "NAN"] {
+        let q = format!("foo{{{name}=\"x\"}}");
+        let e = parse_expr(&q).unwrap();
+        let crate::ast::Expr::Selector(s) = e else { panic!("{q} is not a selector") };
+        assert_eq!(s.matchers.len(), 1, "{q}");
+        assert_eq!(s.matchers[0].name, name, "{q} lost the label spelling");
+    }
+}
+
+#[test]
+fn plain_number_inside_braces_is_not_a_label_name() {
+    // A numeric token is not a label name: `{1="x"}` must still fail to parse, as before.
+    assert!(parse_expr("foo{1=\"x\"}").is_err());
+}
+
+#[test]
+fn nan_and_inf_brace_label_names_match_source_spelling() {
+    // foo{nan="x"} and foo{Inf="x"} must keep the matcher name as written.
+    for (q, want) in [("foo{nan=\"x\"}", "nan"), ("foo{Inf=\"x\"}", "Inf")] {
+        let crate::ast::Expr::Selector(s) = parse_expr(q).unwrap() else { panic!("{q}") };
+        assert_eq!(s.matchers[0].name, want, "{q}");
+    }
+}
+
+/// at_modifier.test:70: `@ 1.2344` is 1,234,400,000 ns in ParQL (nanosecond precision) but rounds to whole
+/// milliseconds in PromQL (Go timestamp.FromFloatSeconds), 1,234,000,000 ns. Each language is parsed
+/// explicitly, so either branch being wrong fails its assertion.
+#[test]
+fn at_rounds_to_milliseconds_only_in_promql() {
+    use crate::ast::{AtTime, Expr};
+    let pick = |lang| {
+        let e = crate::parser::parse_expr_in("metric_ms @ 1.2344", lang).unwrap();
+        let Expr::Selector(s) = e else { panic!("not a selector") };
+        s.at_ns
+    };
+    assert_eq!(pick(QueryLanguage::PromQl), Some(AtTime::Fixed(1_234_000_000)));
+    assert_eq!(pick(QueryLanguage::ParQl), Some(AtTime::Fixed(1_234_400_000)));
+}
+
+/// Duration literals resolve exactly. A unit literal is integer milliseconds (model.ParseDuration), and a
+/// bare number in seconds rounds to the nearest nanosecond (generated_parser.y math.Round(n * time.Second)).
+#[test]
+fn duration_literals_resolve_exactly() {
+    let range_ns = |q: &str| -> i64 {
+        match crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap() {
+            crate::ast::Expr::Range(r) => r.range_ns.ns().unwrap(),
+            other => panic!("expected a range, got {other:?}"),
+        }
+    };
+    assert_eq!(range_ns("x[1001ms]"), 1_001_000_000);
+    assert_eq!(range_ns("x[2002ms]"), 2_002_000_000);
+    assert_eq!(range_ns("x[1.0009]"), 1_000_900_000);
+}
+
+/// A duration expression converts like durations.go:107 (truncated to whole milliseconds), while a
+/// bare literal rounds to the nearest nanosecond (generated_parser.y).
+#[test]
+fn duration_expression_truncates_but_literal_rounds() {
+    let range_ns = |q: &str| -> i64 {
+        match crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap() {
+            crate::ast::Expr::Range(r) => r.range_ns.ns().unwrap(),
+            other => panic!("expected a range, got {other:?}"),
+        }
+    };
+    assert_eq!(range_ns("x[1.0009]"), 1_000_900_000);
+    assert_eq!(range_ns("x[(1.0009 + 0)]"), 1_000_000_000);
+}
