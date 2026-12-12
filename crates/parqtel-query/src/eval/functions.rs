@@ -66,12 +66,14 @@ pub(super) fn quantile_of(q: f64, sorted: &[f64]) -> f64 {
 
 pub(super) fn quantile_from_buckets(q: f64, buckets: &[(f64, f64)]) -> Option<f64> {
     // buckets: (le, count), sorted ascending; last should be +Inf.
+    // Upstream BucketQuantile (quantile.go:85-87): fewer than 2 buckets or 0 observations is NaN,
+    // and the series is kept.
     if buckets.len() < 2 {
-        return None;
+        return Some(f64::NAN);
     }
     let total = buckets.last().map(|b| b.1).unwrap_or(0.0);
     if total <= 0.0 {
-        return None;
+        return Some(f64::NAN);
     }
     let target = q * total;
     let mut prev_count = 0.0;

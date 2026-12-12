@@ -10,22 +10,39 @@ use std::collections::BTreeMap;
 impl<'a> Evaluator<'a> {
     /// Latest histogram sample for each series of `name` at ctx.ts_ns
     /// (same lookback rule as instant selectors).
-    fn hist_selector_windows(
+    /// Native histogram names a selector selects: its literal name, or, when the name is a regex
+    /// on `__name__`, every name in `hist` that satisfies those matchers.
+    fn hist_names(&self, sel: &SelectorExpr) -> Vec<String> {
+        let Some(hist) = self.hist_data else { return Vec::new() };
+        // The executor creates a (possibly empty) entry for every loaded metric, so a key alone
+        // does not mean the metric has native histogram samples.
+        let has_samples = |n: &str| hist.get(n).is_some_and(|series| !series.is_empty());
+        if let Some(name) = &sel.metric_name {
+            return if has_samples(name) { vec![name.clone()] } else { Vec::new() };
+        }
+        let name_matchers: Vec<&crate::matcher::LabelMatcher> =
+            sel.matchers.iter().filter(|m| m.name == "__name__").collect();
+        if name_matchers.is_empty() {
+            return Vec::new();
+        }
+        hist.keys()
+            .filter(|n| has_samples(n) && name_matchers.iter().all(|m| m.matches(Some(n.as_str()))))
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn hist_selector_windows(
         &self,
         sel: &SelectorExpr,
         ctx: EvalContext,
     ) -> Result<Vec<(crate::ast::SharedLabels, crate::ast::HistSample)>> {
         let ctx = ctx.at(self.resolve_at(sel.at_ns, ctx.ts_ns));
-        let out = Vec::new();
-        let Some(name) = &sel.metric_name else {
-            return Ok(out);
-        };
+        let mut out = Vec::new();
         let Some(hist) = self.hist_data else {
             return Ok(out);
         };
-        let Some(series) = hist.get(name) else {
-            return Ok(out);
-        };
+        for name in self.hist_names(sel) {
+        let Some(series) = hist.get(&name) else { continue };
         let lookback = ctx.range_ns.max(self.lookback_ns);
         let mut found = Vec::new();
         let shifted = ctx.ts_ns
@@ -36,9 +53,9 @@ impl<'a> Evaluator<'a> {
                 .map(Dur::ns)
                 .transpose()?
                 .unwrap_or(0);
-        let kept = self.kept_series(sel, name);
+        let kept = self.kept_series(sel, &name);
         for (labels, samples) in series {
-            if !Self::selects(sel, kept, labels, name) {
+            if !Self::selects(sel, kept, labels, &name) {
                 continue;
             }
             let idx = samples.partition_point(|s| s.timestamp_ns <= shifted);
@@ -55,7 +72,9 @@ impl<'a> Evaluator<'a> {
             // label per step.
             found.push((std::sync::Arc::clone(labels), s.clone()));
         }
-        Ok(found)
+        out.extend(found);
+        }
+        Ok(out)
     }
 
     pub(super) fn eval_call(&self, call: &CallExpr, ctx: EvalContext) -> Result<InstantVector> {
@@ -760,14 +779,10 @@ impl<'a> Evaluator<'a> {
         ctx: EvalContext,
         extra: Option<(&str, f64)>,
     ) -> Result<InstantVector> {
-        if let (Some(hist), Expr::Selector(sel)) = (self.hist_data, vector) {
+        if let Expr::Selector(sel) = vector {
             // If the referenced name has native histogram samples, prefer them; otherwise fall
             // through to the classic le-bucket path.
-            let has_native = sel
-                .metric_name
-                .as_ref()
-                .map(|n| hist.contains_key(n))
-                .unwrap_or(false);
+            let has_native = !self.hist_names(sel).is_empty();
             if has_native {
                 let wins = self.hist_selector_windows(sel, ctx)?;
                 let out: Vec<(crate::ast::SharedLabels, f64)> = wins
@@ -787,11 +802,15 @@ impl<'a> Evaluator<'a> {
                         }
                     })
                     .collect();
+                // The `extra` label can overwrite an input label, so two results may share a labelset.
+                reject_same_labelset(&out)?;
                 return Ok(InstantVector { series: out });
             }
         }
         let v = self.eval(vector, ctx)?;
-        Ok(classic_quantile(v, q, extra))
+        let out = classic_quantile(v, q, extra);
+        reject_same_labelset(&out.series)?;
+        Ok(out)
     }
 }
 
@@ -813,6 +832,15 @@ fn classic_quantile(v: InstantVector, q: f64, extra: Option<(&str, f64)>) -> Ins
     let mut out = Vec::new();
     for (labels, mut buckets) in hists {
         buckets.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        // Upstream coalesceBuckets (quantile.go:637): buckets with the same upper bound add their counts.
+        buckets.dedup_by(|later, kept| {
+            if later.0 == kept.0 {
+                kept.1 += later.1;
+                true
+            } else {
+                false
+            }
+        });
         if let Some(qv) = quantile_from_buckets(q, &buckets) {
             // Prometheus clears the metric name for histogram_quantile results, which
             // `filtered` does in one pass.

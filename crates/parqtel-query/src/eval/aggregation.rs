@@ -183,6 +183,22 @@ impl<'a> Evaluator<'a> {
         ctx: EvalContext,
     ) -> Result<InstantVector> {
         let v = self.eval(&agg.expr, ctx)?;
+        // count and group read only sample presence, so a selector's native histogram samples
+        // count as samples too (the float vector does not carry them).
+        let v = match (&*agg.expr, agg.op) {
+            (Expr::Selector(sel), AggregationOp::Count | AggregationOp::Group) => {
+                let mut v = v;
+                let seen: std::collections::HashSet<u64> =
+                    v.series.iter().map(|(l, _)| l.fingerprint()).collect();
+                for (labels, _) in self.hist_selector_windows(sel, ctx)? {
+                    if !seen.contains(&labels.fingerprint()) {
+                        v.series.push((labels, 1.0));
+                    }
+                }
+                v
+            }
+            _ => v,
+        };
         if matches!(
             agg.op,
             AggregationOp::TopK | AggregationOp::BottomK | AggregationOp::Quantile

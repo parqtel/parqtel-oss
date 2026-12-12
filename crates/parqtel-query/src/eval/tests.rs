@@ -2928,6 +2928,33 @@ fn sum_and_avg_over_time_use_compensated_arithmetic() {
     assert!(run(&big, "avg_over_time(metric[2m])").is_finite());
 }
 
-
-
+#[test]
+fn histogram_quantiles_rejects_results_that_share_a_labelset() {
+    // Two histograms that differ only in `start`; `histogram_quantiles(.., "start", ..)` writes
+    // the phi into `start`, so both results carry the same labelset and must be rejected.
+    let bucket = |start: &str, le: &str| {
+        crate::ast::shared_labels(
+            LabelSet::try_from_iter(vec![
+                ("start".to_string(), start.to_string()),
+                ("le".to_string(), le.to_string()),
+            ])
+            .unwrap(),
+        )
+    };
+    let counts = |v: f64| vec![(0_i64, v)];
+    let mut data = SeriesData::new();
+    data.insert(
+        "x_bucket".to_string(),
+        vec![
+            (bucket("positive", "1"), counts(1.0)),
+            (bucket("positive", "+Inf"), counts(2.0)),
+            (bucket("negative", "1"), counts(1.0)),
+            (bucket("negative", "+Inf"), counts(2.0)),
+        ],
+    );
+    let expr = crate::parser::parse_expr("histogram_quantiles(x_bucket, \"start\", 0.5)").unwrap();
+    let ctx = EvalContext { ts_ns: 0, range_ns: 0, offset_ns: 0, subquery_step_ns: None };
+    let err = Evaluator::new(&data).eval(&expr, ctx);
+    assert!(err.is_err(), "histogram_quantiles should reject colliding labelsets, got {err:?}");
+}
 
