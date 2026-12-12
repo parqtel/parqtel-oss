@@ -10,17 +10,17 @@
     "note": "parqtel-only function; no Prometheus equivalent. promql mode must reject it."
   },
   "op.trim_upper": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
-      "crates/parqtel-query/src/parser.rs (no '</' or '>/' token; grep for TRIM/trim returned nothing)"
+      "upstream native_histograms.test: 16 success-expecting statements with `</` and `>/` pass (histogram_count, histogram_sum over classic and custom-bucket histograms)"
     ],
-    "note": "Prometheus v3.16.0 histogram trim operators (generated_parser.y:298-299). Source grep only; not executed."
+    "note": "Parses and evaluates on native and custom-bucket histograms. The earlier MISSING note came from a source grep."
   },
   "op.trim_lower": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
-      "crates/parqtel-query/src/parser.rs (no '</' or '>/' token; grep for TRIM/trim returned nothing)"
+      "upstream native_histograms.test: 16 success-expecting statements with `</` and `>/` pass (histogram_count, histogram_sum over classic and custom-bucket histograms)"
     ],
-    "note": "Prometheus v3.16.0 histogram trim operators (generated_parser.y:298-299). Source grep only; not executed."
+    "note": "Parses and evaluates on native and custom-bucket histograms. The earlier MISSING note came from a source grep."
   }
 }

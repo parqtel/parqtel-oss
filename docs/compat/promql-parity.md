@@ -16,11 +16,11 @@ Catalog verdicts (`compat/research/semantics-catalog.md`) are evaluator-level re
 
 | status | P0 | P1 | P2 | total |
 |---|---|---|---|---|
-| OK | 24 | 86 | 12 | 122 |
+| OK | 24 | 88 | 11 | 123 |
 | PARTIAL | 0 | 0 | 0 | 0 |
-| MISSING | 0 | 2 | 1 | 3 |
+| MISSING | 0 | 0 | 1 | 1 |
 | EXT | 0 | 0 | 6 | 6 |
-| VERIFY | 4 | 1 | 8 | 13 |
+| VERIFY | 4 | 1 | 9 | 14 |
 | UNAUDITED | 0 | 0 | 0 | 0 |
 | **total** | 28 | 89 | 27 | **144** |
 
@@ -29,9 +29,9 @@ Catalog verdicts (`compat/research/semantics-catalog.md`) are evaluator-level re
 | kind | rows | OK | PARTIAL | MISSING | EXT | VERIFY | UNAUDITED |
 |---|---|---|---|---|---|---|---|
 | aggregation | 14 | 14 | 0 | 0 | 0 | 0 | 0 |
-| binary_op | 18 | 16 | 0 | 2 | 0 | 0 | 0 |
+| binary_op | 18 | 18 | 0 | 0 | 0 | 0 | 0 |
 | extension | 7 | 0 | 0 | 0 | 6 | 1 | 0 |
-| function | 91 | 78 | 0 | 1 | 0 | 12 | 0 |
+| function | 91 | 77 | 0 | 1 | 0 | 13 | 0 |
 | modifier | 14 | 14 | 0 | 0 | 0 | 0 | 0 |
 
 ## Top gaps (ranked)
@@ -44,25 +44,24 @@ Ranked by priority, then status (MISSING, PARTIAL, VERIFY, UNAUDITED), then the 
 | 2 | `fn.delta` | P0 | VERIFY | W3 | 1 | range.json says OK, but catalog cases disagree with Prometheus: LG4 |
 | 3 | `fn.histogram_quantile` | P0 | VERIFY | W4 | 1 | histogram.json says OK, but catalog cases disagree with Prometheus: AN4 |
 | 4 | `fn.rate` | P0 | VERIFY | W3 | 1 | range.json says OK, but catalog cases disagree with Prometheus: LG1 |
-| 5 | `op.trim_lower` | P1 | MISSING | W5 | 0 | Prometheus v3.16.0 histogram trim operators (generated_parser.y:298-299). Source grep only; not executed. |
-| 6 | `op.trim_upper` | P1 | MISSING | W5 | 0 | Prometheus v3.16.0 histogram trim operators (generated_parser.y:298-299). Source grep only; not executed. |
-| 7 | `fn.irate` | P1 | VERIFY | W3 | 2 | range.json says OK, but catalog cases disagree with Prometheus: LG2, LG7 |
-| 8 | `fn.info` | P2 | MISSING | W5 | 0 | crates/parqtel-query/src/eval/calls.rs:292 |
-| 9 | `fn.double_exponential_smoothing` | P2 | VERIFY | W3 | 1 | range.json says OK, but catalog cases disagree with Prometheus: FN2 |
-| 10 | `fn.mad_over_time` | P2 | VERIFY | W3 | 1 | range.json says OK, but catalog cases disagree with Prometheus: VF_mad_over_time |
-| 11 | `ext.unit_less_seconds_in_300` | P2 | VERIFY | W1 | 0 | parqtel-capability.json says OK, but no committed differential PASS covers this row |
-| 12 | `fn.start_timestamp` | P2 | VERIFY | W5 | 0 | math.json says OK, but no committed differential PASS covers this row |
-| 13 | `fn.ts_of_first_over_time` | P2 | VERIFY | W3 | 0 | range.json says OK, but no committed differential PASS covers this row |
-| 14 | `fn.ts_of_last_over_time` | P2 | VERIFY | W3 | 0 | range.json says OK, but no committed differential PASS covers this row |
-| 15 | `fn.ts_of_max_over_time` | P2 | VERIFY | W3 | 0 | range.json says OK, but no committed differential PASS covers this row |
-| 16 | `fn.ts_of_min_over_time` | P2 | VERIFY | W3 | 0 | range.json says OK, but no committed differential PASS covers this row |
+| 5 | `fn.irate` | P1 | VERIFY | W3 | 2 | range.json says OK, but catalog cases disagree with Prometheus: LG2, LG7 |
+| 6 | `fn.info` | P2 | MISSING | W5 | 0 | crates/parqtel-query/src/eval/calls.rs:292 |
+| 7 | `fn.double_exponential_smoothing` | P2 | VERIFY | W3 | 1 | range.json says OK, but catalog cases disagree with Prometheus: FN2 |
+| 8 | `fn.mad_over_time` | P2 | VERIFY | W3 | 1 | range.json says OK, but catalog cases disagree with Prometheus: VF_mad_over_time |
+| 9 | `ext.unit_less_seconds_in_300` | P2 | VERIFY | W1 | 0 | parqtel-capability.json says OK, but no committed differential PASS covers this row |
+| 10 | `fn.histogram_quantiles` | P2 | VERIFY | W4 | 0 | histogram.json says OK, but no committed differential PASS covers this row |
+| 11 | `fn.start_timestamp` | P2 | VERIFY | W5 | 0 | math.json says OK, but no committed differential PASS covers this row |
+| 12 | `fn.ts_of_first_over_time` | P2 | VERIFY | W3 | 0 | range.json says OK, but no committed differential PASS covers this row |
+| 13 | `fn.ts_of_last_over_time` | P2 | VERIFY | W3 | 0 | range.json says OK, but no committed differential PASS covers this row |
+| 14 | `fn.ts_of_max_over_time` | P2 | VERIFY | W3 | 0 | range.json says OK, but no committed differential PASS covers this row |
+| 15 | `fn.ts_of_min_over_time` | P2 | VERIFY | W3 | 0 | range.json says OK, but no committed differential PASS covers this row |
 
 ## Gate (G1)
 
 Inventory (hard gate): every pinned function, aggregation, operator, keyword and `@` has a row, and no row contradicts another. Parity evidence (reported, not a failure): rows still UNAUDITED, REFERENCED or VERIFY.
 
 - Inventory problems: 0
-- Parity evidence open (UNAUDITED, REFERENCED, VERIFY): 13
+- Parity evidence open (UNAUDITED, REFERENCED, VERIFY): 14
 
 ## All rows
 
@@ -123,7 +122,7 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `fn.histogram_count` | function | stable | OK | P0 | W4 | 0 | 0/0 | Value semantics match for explicit-bucket histograms. Divergence: only a bare selector is accepted (docs/guides/query-functions.md:182), ... |
 | `fn.histogram_fraction` | function | stable | OK | P1 | W4 | 0 | 0/0 | Finite-bound ranges inside the explicit buckets match the unit test. [SOURCE-READ] divergences: (1) selector-only third argument; (2) his... |
 | `fn.histogram_quantile` | function | stable | VERIFY | P0 | W4 | 7 | 0/1 | AN4 agrees (series without an le label: both engines return an empty vector; the Prometheus warning text is not produced, catalog O-notes... |
-| `fn.histogram_quantiles` | function | experimental | OK | P2 | W4 | 0 | 0/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |
+| `fn.histogram_quantiles` | function | experimental | VERIFY | P2 | W4 | 0 | 0/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |
 | `fn.histogram_stddev` | function | stable | OK | P1 | W4 | 0 | 0/0 | [SOURCE-READ] Prometheus uses mean = Sum/Count and divides the weighted squared deviation by Count; parqtel centres on the bucket-midpoin... |
 | `fn.histogram_stdvar` | function | stable | OK | P1 | W4 | 0 | 0/0 | Same implementation and the same divergences as histogram_stddev: mean from bucket midpoints instead of Sum/Count, +Inf bucket skipped, d... |
 | `fn.histogram_sum` | function | stable | OK | P0 | W4 | 0 | 0/0 | Value semantics match. Divergence is the selector-only argument: histogram_sum(rate(h[5m])) and histogram_sum(sum(h)) fail in parqtel, wh... |
@@ -210,5 +209,5 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `op.neq` | binary_op | stable | OK | P1 | W2 | 0 | 1/0 | Keeps __name__ differently from Prometheus (NI14, executor/series.rs:381). |
 | `op.pow` | binary_op | stable | OK | P1 | W2 | 0 | 0/0 | Precedence 6 is correct, but the right-hand side is parsed at prec+1 (parser.rs:444), which makes ^ left-associative. 2^3^2 gives 64; Pro... |
 | `op.sub` | binary_op | stable | OK | P1 | W2 | 1 | 0/0 | Binary subtraction has no direct catalog case. NM16 covers unary minus only. |
-| `op.trim_lower` | binary_op | stable | MISSING | P1 | W5 | 0 | 0/0 | Prometheus v3.16.0 histogram trim operators (generated_parser.y:298-299). Source grep only; not executed. |
-| `op.trim_upper` | binary_op | stable | MISSING | P1 | W5 | 0 | 0/0 | Prometheus v3.16.0 histogram trim operators (generated_parser.y:298-299). Source grep only; not executed. |
+| `op.trim_lower` | binary_op | stable | OK | P1 | W5 | 0 | 0/0 | Parses and evaluates on native and custom-bucket histograms. The earlier MISSING note came from a source grep. |
+| `op.trim_upper` | binary_op | stable | OK | P1 | W5 | 0 | 0/0 | Parses and evaluates on native and custom-bucket histograms. The earlier MISSING note came from a source grep. |

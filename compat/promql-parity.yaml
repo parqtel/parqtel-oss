@@ -4,9 +4,9 @@ schema: compat/promql-parity.yaml, row schema from brief Appendix B.2
 counts:
   status:
     EXT: 6
-    MISSING: 3
-    OK: 122
-    VERIFY: 13
+    MISSING: 1
+    OK: 123
+    VERIFY: 14
   priority:
     P0: 28
     P1: 89
@@ -380,7 +380,7 @@ rows:
   - sum_by_job_code
   - sum_without
   upstream:
-    pass: 46
+    pass: 45
     fail: 0
   catalog_cases:
     agrees:
@@ -923,7 +923,7 @@ rows:
   - ceil_edge_negative
   - ceil_happy_fraction
   upstream:
-    pass: 3
+    pass: 2
     fail: 0
   catalog_cases:
     agrees:
@@ -950,7 +950,7 @@ rows:
     - compat/research/semantics-catalog.md CR4 (NaN->NaN rule at line ~863)
   tests: []
   upstream:
-    pass: 33
+    pass: 32
     fail: 0
   catalog_cases:
     agrees:
@@ -1647,7 +1647,7 @@ rows:
   - histogram_quantile_p99
   - range_histogram_quantile
   upstream:
-    pass: 28
+    pass: 26
     fail: 0
   catalog_cases:
     agrees: []
@@ -1673,9 +1673,9 @@ rows:
     feature_flag: promql-experimental-functions
     signature: histogram_quantiles(Vector, String, Scalar, Scalar) -> Vector
   parqtel:
-    status: OK
+    status: VERIFY
     status_source: histogram.json
-    status_reason: null
+    status_reason: histogram.json says OK, but no committed differential PASS covers this row
     evidence:
     - crates/parqtel-query/src/eval/calls.rs:291-293 unknown function fallback for ordinary calls
     - crates/parqtel-query/src/eval/range_fn.rs:192-195 unsupported range function fallback when a range argument is present
@@ -1684,7 +1684,7 @@ rows:
     - /tmp/prom promql/functions.go:2601-2640 funcHistogramQuantiles
   tests: []
   upstream:
-    pass: 4
+    pass: 0
     fail: 0
   catalog_cases:
     agrees: []
@@ -1906,7 +1906,7 @@ rows:
     - crates/parqtel-query/src/eval/calls.rs:292
   tests: []
   upstream:
-    pass: 69
+    pass: 68
     fail: 0
   catalog_cases:
     agrees: []
@@ -1996,7 +1996,7 @@ rows:
   tests:
   - label_join
   upstream:
-    pass: 6
+    pass: 5
     fail: 0
   catalog_cases:
     agrees:
@@ -2034,7 +2034,7 @@ rows:
   - label_replace_nomatch
   - range_label_replace
   upstream:
-    pass: 25
+    pass: 21
     fail: 0
   catalog_cases:
     agrees:
@@ -2587,7 +2587,7 @@ rows:
   - sum_by_job
   - sum_by_job_code
   upstream:
-    pass: 81
+    pass: 80
     fail: 0
   catalog_cases:
     agrees:
@@ -3474,7 +3474,7 @@ rows:
   - sum_by_job_code
   - topk_happy_grouped
   upstream:
-    pass: 53
+    pass: 52
     fail: 0
   catalog_cases:
     agrees:
@@ -3706,7 +3706,7 @@ rows:
     - crates/parqtel-query/src/eval/binary.rs:238-249
   tests: []
   upstream:
-    pass: 47
+    pass: 44
     fail: 0
   catalog_cases:
     agrees:
@@ -3963,7 +3963,7 @@ rows:
     - crates/parqtel-query/src/eval/binary.rs:84
   tests: []
   upstream:
-    pass: 2
+    pass: 1
     fail: 0
   catalog_cases:
     agrees: []
@@ -3989,7 +3989,7 @@ rows:
     - crates/parqtel-query/src/eval/binary.rs:82
   tests: []
   upstream:
-    pass: 16
+    pass: 15
     fail: 0
   catalog_cases:
     agrees:
@@ -4105,7 +4105,7 @@ rows:
     - crates/parqtel-query/src/eval/binary.rs:85
   tests: []
   upstream:
-    pass: 6
+    pass: 5
     fail: 0
   catalog_cases:
     agrees: []
@@ -4300,11 +4300,12 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: MISSING
+    status: OK
     status_source: extra.json
     status_reason: null
     evidence:
-    - crates/parqtel-query/src/parser.rs (no '</' or '>/' token; grep for TRIM/trim returned nothing)
+    - 'upstream native_histograms.test: 16 success-expecting statements with `</` and `>/` pass (histogram_count, histogram_sum
+      over classic and custom-bucket histograms)'
   tests: []
   upstream:
     pass: 9
@@ -4313,7 +4314,7 @@ rows:
     agrees: []
     disagrees: []
     untested: []
-  delta: Prometheus v3.16.0 histogram trim operators (generated_parser.y:298-299). Source grep only; not executed.
+  delta: Parses and evaluates on native and custom-bucket histograms. The earlier MISSING note came from a source grep.
   priority: P1
   priority_source: policy
   workstream: W5
@@ -4325,11 +4326,12 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: MISSING
+    status: OK
     status_source: extra.json
     status_reason: null
     evidence:
-    - crates/parqtel-query/src/parser.rs (no '</' or '>/' token; grep for TRIM/trim returned nothing)
+    - 'upstream native_histograms.test: 16 success-expecting statements with `</` and `>/` pass (histogram_count, histogram_sum
+      over classic and custom-bucket histograms)'
   tests: []
   upstream:
     pass: 7
@@ -4338,7 +4340,7 @@ rows:
     agrees: []
     disagrees: []
     untested: []
-  delta: Prometheus v3.16.0 histogram trim operators (generated_parser.y:298-299). Source grep only; not executed.
+  delta: Parses and evaluates on native and custom-bucket histograms. The earlier MISSING note came from a source grep.
   priority: P1
   priority_source: policy
   workstream: W5

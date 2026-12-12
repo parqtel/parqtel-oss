@@ -1137,7 +1137,7 @@ pub fn run(bin: &Path, checkout: &Path, all: bool) -> Result<()> {
     };
     let mut rows: Vec<(String, Outcome)> = Vec::new();
     // Query text of every case that ran, for the machine-readable results file.
-    let mut queries: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut queries: std::collections::HashMap<String, (String, bool)> = std::collections::HashMap::new();
     for file in files {
         let text = std::fs::read_to_string(testdata.join(file)).with_context(|| format!("reading {file}"))?;
         for block in parse(&text) {
@@ -1153,7 +1153,7 @@ pub fn run(bin: &Path, checkout: &Path, all: bool) -> Result<()> {
                             server = Some(start_loaded(&bin, &http, &block.loads)?);
                         }
                         let base = server.as_ref().map(|s| s.base.clone()).context("isolated server")?;
-                        queries.insert(id.clone(), e.query.clone());
+                        queries.insert(id.clone(), (e.query.clone(), matches!(e.expect, Expect::Error)));
                         match judge(&http, &base, e)? {
                             None => Outcome::Pass,
                             Some(d) => Outcome::Fail(d),
@@ -1195,14 +1195,14 @@ pub fn run(bin: &Path, checkout: &Path, all: bool) -> Result<()> {
         let results: Vec<Value> = rows
             .iter()
             .filter_map(|(id, outcome)| {
-                let query = queries.get(id)?;
+                let (query, expect_error) = queries.get(id)?;
                 let (status, known, reason) = match outcome {
                     Outcome::Pass => ("PASS", false, ""),
                     Outcome::Fail(d) => ("FAIL", false, d.as_str()),
                     Outcome::KnownFail(d) => ("FAIL", true, d.as_str()),
                     Outcome::Skip(_) => return None,
                 };
-                Some(json!({"id": id, "query": query, "status": status, "known": known, "reason": reason}))
+                Some(json!({"id": id, "query": query, "status": status, "known": known, "reason": reason, "expect_error": expect_error}))
             })
             .collect();
         std::fs::write(&path, serde_json::to_string_pretty(&json!({"source": SOURCE, "commit": PINNED_COMMIT, "results": results}))? + "\n")

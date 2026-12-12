@@ -8,7 +8,7 @@ use parqtel_query::ast::{shared_labels, EvalContext, SeriesData};
 use parqtel_query::eval::Evaluator;
 use parqtel_query::format::format_query_with_limit;
 use parqtel_query::lang::{lookup, Arg, Mode, QueryLanguage};
-use parqtel_query::parser::parse_expr_in;
+use parqtel_query::parser::{parse_expr_experimental, parse_expr_in};
 
 const INVENTORY: &str = include_str!("../../../compat/research/prom-inventory.json");
 const DEVIATIONS: &str = include_str!("../../../compat/KNOWN_DEVIATIONS.md");
@@ -89,6 +89,47 @@ fn every_pinned_prometheus_name_is_implemented_or_documented() {
     assert!(
         gaps.is_empty(),
         "neither implemented nor in a KNOWN_DEVIATIONS.md heading: {gaps:?}"
+    );
+}
+
+/// A PromQL query that exercises one pinned binary operator or keyword, or `None` when the token is
+/// covered elsewhere (`by`, `without` and `offset` are exercised by the golden corpus).
+fn probe_for(token: &str) -> Option<String> {
+    Some(match token {
+        "atan2" | "and" | "or" | "unless" | "+" | "-" | "*" | "/" | "%" | "^" | "==" | "!="
+        | ">" | "<" | ">=" | "<=" | ">/" | "</" => format!("x {token} y"),
+        "bool" => "x > bool y".to_owned(),
+        "on" => "x + on(a) y".to_owned(),
+        "ignoring" => "x + ignoring(a) y".to_owned(),
+        "group_left" => "x + on(a) group_left y".to_owned(),
+        "group_right" => "x + on(a) group_right y".to_owned(),
+        "fill" => "x + fill(0) y".to_owned(),
+        "fill_left" => "x + fill_left(0) y".to_owned(),
+        "fill_right" => "x + fill_right(0) y".to_owned(),
+        "smoothed" => "rate(x[5m] smoothed)".to_owned(),
+        "anchored" => "rate(x[5m] anchored)".to_owned(),
+        _ => return None,
+    })
+}
+
+/// S4: every pinned binary operator and keyword parses in PromQL mode (experimental on), or is documented.
+#[test]
+fn every_pinned_operator_and_keyword_parses_or_is_documented() {
+    let documented = documented_gaps();
+    let mut gaps = Vec::new();
+    for key in ["binary_operators", "keywords"] {
+        for token in names(key) {
+            let Some(q) = probe_for(&token) else { continue };
+            if parse_expr_experimental(&q, QueryLanguage::PromQl, true).is_err()
+                && !documented.contains(&token)
+            {
+                gaps.push(format!("{token} ({q})"));
+            }
+        }
+    }
+    assert!(
+        gaps.is_empty(),
+        "pinned operators/keywords that do not parse and are undocumented: {gaps:?}"
     );
 }
 

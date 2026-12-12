@@ -173,7 +173,10 @@ def load_upstream(path: pathlib.Path | None) -> tuple[list[tuple[str, str]], lis
     passed, failed = [], []
     for r in json.loads(path.read_text())["results"]:
         if r["status"] == "PASS":
-            passed.append((r["id"], r["query"]))
+            # An eval_fail that passes means both engines errored. That says nothing about whether the
+            # functions in the query work, so it is not evidence for any row (compat spec 7.3).
+            if not r.get("expect_error"):
+                passed.append((r["id"], r["query"]))
         elif "T0" not in r.get("reason", "") and not re.search(r"\blimit(k|_ratio)\b", r["query"]):
             # Harness artefacts (T0 shift) and queries that fail only because limitk/limit_ratio are
             # unimplemented say nothing about the other functions in their text.
