@@ -487,12 +487,8 @@ pub(crate) fn name_rule(expr: &crate::ast::Expr) -> NameRule<'_> {
             if matches!(&a.grouping, crate::ast::Grouping::By(list) if list.iter().any(|l| l == "__name__"))
                 && matches!(&*a.expr, Expr::Binary(b) if b.op == crate::ast::BinaryOp::Or) =>
         {
-            let Expr::Binary(b) = &*a.expr else { unreachable!() };
-            if matches!(name_rule(&b.lhs), NameRule::Drop) || matches!(name_rule(&b.rhs), NameRule::Drop) {
-                NameRule::Drop
-            } else {
-                name_rule(&b.lhs)
-            }
+            // The `or` output carries per-series drop markers; the name decision is per series.
+            NameRule::KeepExisting
         }
         Expr::Aggregation(a)
             if matches!(&a.grouping, crate::ast::Grouping::By(list) if list.iter().any(|l| l == "__name__"))
@@ -513,11 +509,12 @@ pub(crate) fn name_rule(expr: &crate::ast::Expr) -> NameRule<'_> {
                         | crate::ast::BinaryOp::Ge
                         | crate::ast::BinaryOp::Le
                         | crate::ast::BinaryOp::And
-                        | crate::ast::BinaryOp::Or
                 ) =>
         {
             name_rule(&b.lhs)
         }
+        // `or` keeps each operand's own names; the per-series drop markers decide them.
+        Expr::Binary(b) if b.op == crate::ast::BinaryOp::Or => NameRule::KeepExisting,
         // `first_over_time` / `last_over_time` keep the name of the range they read.
         // ts_of_first/last keep the name (functions.go:1693, :1716); ts_of_max/min go through
         // aggrOverTime and drop it, like max_over_time.

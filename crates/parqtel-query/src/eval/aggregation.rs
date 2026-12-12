@@ -250,8 +250,13 @@ impl<'a> Evaluator<'a> {
         let grouping = normalize_grouping(&agg.grouping);
         let mut groups: std::collections::HashMap<u64, Vec<f64>> = std::collections::HashMap::new();
         let mut group_order: Vec<u64> = Vec::new();
+        // Groups with any member whose metric name a Drop node removed: their output keeps the marker.
+        let mut drop_name_groups: std::collections::HashSet<u64> = std::collections::HashSet::new();
         for (labels, val) in &v.series {
             let key = grouping_fingerprint(labels, &grouping);
+            if labels.get(crate::eval::DROP_NAME_LABEL).is_some() {
+                drop_name_groups.insert(key);
+            }
             match groups.get_mut(&key) {
                 Some(vals) => vals.push(*val),
                 None => {
@@ -306,6 +311,11 @@ impl<'a> Evaluator<'a> {
                 AggregationOp::TopK | AggregationOp::BottomK | AggregationOp::Quantile => None, // dispatched above
             };
             if let Some(r) = result {
+                let labels = if drop_name_groups.contains(key) {
+                    crate::ast::shared_labels(labels.with(crate::eval::DROP_NAME_LABEL, "1"))
+                } else {
+                    labels
+                };
                 out.push((labels, r));
             }
         }
