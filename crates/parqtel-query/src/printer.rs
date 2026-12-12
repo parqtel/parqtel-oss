@@ -141,7 +141,10 @@ fn offset_text(offset: Option<&Dur>) -> String {
 
 /// Binary matching text, gated as pinned getMatchingStr: `on`/`ignoring` prints only when labels
 /// are present, `on` is set, or the cardinality is a group; then `group_left`/`group_right`; then fill.
-fn matching_text(matching: Option<&(VectorMatch, MatchCardinality)>, fill: &FillValues) -> String {
+pub(crate) fn matching_text(
+    matching: Option<&(VectorMatch, MatchCardinality)>,
+    fill: &FillValues,
+) -> String {
     let mut out = String::new();
     if let Some((vm, card)) = matching {
         let grouped = !matches!(card, MatchCardinality::OneToOne);
@@ -296,7 +299,7 @@ fn quote(s: &str) -> String {
     out
 }
 
-fn binary_op_text(op: BinaryOp) -> &'static str {
+pub(crate) fn binary_op_text(op: BinaryOp) -> &'static str {
     match op {
         BinaryOp::Add => "+",
         BinaryOp::Sub => "-",

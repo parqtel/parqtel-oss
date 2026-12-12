@@ -3,6 +3,7 @@ pub mod ast;
 pub mod conformance;
 pub mod eval;
 pub mod executor;
+pub mod format;
 pub mod lang;
 pub mod lint;
 pub mod logql;
