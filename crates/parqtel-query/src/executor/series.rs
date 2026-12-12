@@ -509,6 +509,7 @@ pub(crate) fn name_rule(expr: &crate::ast::Expr) -> NameRule<'_> {
                         | crate::ast::BinaryOp::Ge
                         | crate::ast::BinaryOp::Le
                         | crate::ast::BinaryOp::And
+                        | crate::ast::BinaryOp::Unless
                 ) =>
         {
             name_rule(&b.lhs)
