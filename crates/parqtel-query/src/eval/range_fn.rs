@@ -314,7 +314,9 @@ fn apply_range_fn(
             )))
         }
     };
-    if result.is_nan() {
+    // funcIntegral returns the NaN from an Inf/-Inf window as a sample (aggrOverTime appends it), so
+    // integral keeps it. Other functions keep the existing drop, which matches their Go return paths.
+    if result.is_nan() && name != "integral" {
         Ok(None)
     } else {
         Ok(Some(result))
