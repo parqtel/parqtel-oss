@@ -46,16 +46,40 @@ fn experimental() -> bool {
 
 fn experimental_corpus() -> Vec<Q> {
     vec![
-        q("exp_mad_over_time", "mad_over_time(node_temperature_celsius[10m])"),
-        q("exp_ts_of_max_over_time", "ts_of_max_over_time(node_temperature_celsius[10m])"),
-        q("exp_ts_of_min_over_time", "ts_of_min_over_time(node_temperature_celsius[10m])"),
-        q("exp_ts_of_first_over_time", "ts_of_first_over_time(node_temperature_celsius[10m])"),
-        q("exp_ts_of_last_over_time", "ts_of_last_over_time(node_temperature_celsius[10m])"),
-        q("exp_double_exponential_smoothing", "double_exponential_smoothing(node_temperature_celsius[10m], 0.5, 0.5)"),
-        q("exp_histogram_quantiles", r#"histogram_quantiles(rate(rpc_duration_seconds_bucket{job="api",instance="i-0"}[5m]), "q", 0.5, 0.9)"#),
+        q(
+            "exp_mad_over_time",
+            "mad_over_time(node_temperature_celsius[10m])",
+        ),
+        q(
+            "exp_ts_of_max_over_time",
+            "ts_of_max_over_time(node_temperature_celsius[10m])",
+        ),
+        q(
+            "exp_ts_of_min_over_time",
+            "ts_of_min_over_time(node_temperature_celsius[10m])",
+        ),
+        q(
+            "exp_ts_of_first_over_time",
+            "ts_of_first_over_time(node_temperature_celsius[10m])",
+        ),
+        q(
+            "exp_ts_of_last_over_time",
+            "ts_of_last_over_time(node_temperature_celsius[10m])",
+        ),
+        q(
+            "exp_double_exponential_smoothing",
+            "double_exponential_smoothing(node_temperature_celsius[10m], 0.5, 0.5)",
+        ),
+        q(
+            "exp_histogram_quantiles",
+            r#"histogram_quantiles(rate(rpc_duration_seconds_bucket{job="api",instance="i-0"}[5m]), "q", 0.5, 0.9)"#,
+        ),
         // Which k series survive depends on storage order, so compare how many do.
         q("exp_limitk", "count(limitk(2, node_temperature_celsius))"),
-        q("exp_limit_ratio_all", "count(limit_ratio(1, node_temperature_celsius) and node_temperature_celsius)"),
+        q(
+            "exp_limit_ratio_all",
+            "count(limit_ratio(1, node_temperature_celsius) and node_temperature_celsius)",
+        ),
     ]
 }
 
@@ -278,7 +302,7 @@ fn run(parqtel: Option<String>, bin: Option<PathBuf>) -> Result<()> {
         .build()?;
     let server = bin
         .as_deref()
-        .map(|b| loader::Server::start(b, experimental()))
+        .map(|b| loader::Server::start(b, experimental(), true))
         .transpose()?;
     let parqtel = server.as_ref().map(|s| s.base.clone()).or(parqtel);
     if let Some(server) = &server {

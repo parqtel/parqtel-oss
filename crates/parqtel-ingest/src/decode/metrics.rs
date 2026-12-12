@@ -128,6 +128,12 @@ pub(crate) fn with_classic_series(mut metrics: Vec<Metric>) -> Vec<Metric> {
             let MetricValue::Histogram(h) = &dp.value else {
                 continue;
             };
+            // A histogram with no bounds is a single observation (the log-pipeline extractor builds
+            // these per record), not a cumulative OTLP histogram; its per-record values would make
+            // rate() meaningless.
+            if h.boundaries.is_empty() {
+                continue;
+            }
             let mut cumulative = 0u64;
             for (i, c) in h.counts.iter().enumerate() {
                 cumulative += c;

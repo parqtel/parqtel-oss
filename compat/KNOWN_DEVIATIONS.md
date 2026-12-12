@@ -79,6 +79,16 @@ Measured by `compat/harness` against Prometheus v3.16.0; each is a row left at V
   data point (`ingest.classic_histogram_series`, default on). Data ingested before this change has no classic
   series and is not backfilled. Exponential (native) histograms are unchanged. The upstream promqltest harness
   turns the setting off, because promqltest loads custom-bucket histograms without classic series.
+  Checked end to end on a running server: four points about 5 s apart give
+  `histogram_quantile(0.5, sum by (le) (rate(lat_bucket[1m])))` = 1.1667, `rate(lat_count[1m])` and
+  `rate(lat_sum[1m])` non-empty, in both `promql` and the default ParQL mode. Remaining differences from
+  Prometheus's translator: `le` is formatted with Rust `f64::to_string`, not Go `formatFloat`; `_sum` is always
+  written, also when the OTLP point has no sum (it reads 0); the `+Inf` bucket comes from the summed bucket
+  counts, not from `count`; a histogram with no explicit bounds gets no classic series, because the log
+  pipeline builds those as one observation per record.
+- Default ParQL mode rejects a regex `__name__` selector (`{__name__=~".*_bucket"}`) with "Metric name cannot be
+  empty"; this is the legacy plan (`plan.rs`) and is the same at v0.5.1. `PARQTEL_COMPAT_LANG=promql` and
+  `--query-language promql` accept it.
 
 ## `start_timestamp` is unmeasured
 

@@ -67,7 +67,7 @@ fn nonfinite_and_stale_samples_read_back_through_real_server() -> Result<()> {
     let Some(bin) = std::env::var_os("PARQTEL_COMPAT_BIN") else {
         return Ok(());
     };
-    let server = Server::start(&PathBuf::from(bin), true)?;
+    let server = Server::start(&PathBuf::from(bin), true, true)?;
     let http = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
@@ -118,7 +118,7 @@ fn snappy_content_encoding_write_is_accepted() -> Result<()> {
     let Some(bin) = std::env::var_os("PARQTEL_COMPAT_BIN") else {
         return Ok(());
     };
-    let server = Server::start(&PathBuf::from(bin), true)?;
+    let server = Server::start(&PathBuf::from(bin), true, true)?;
     let http = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()?;

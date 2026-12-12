@@ -293,6 +293,27 @@ mod tests {
         };
         assert_eq!(single("latency_ms_sum"), 4.2);
         assert_eq!(single("latency_ms_count"), 10.0);
+
+        // A histogram with no bounds (one log-pipeline observation) gets no classic series.
+        let one = parqtel_core::Metric {
+            name: "obs".into(),
+            description: String::new(),
+            unit: String::new(),
+            kind: parqtel_core::MetricKind::Histogram,
+            resource_attributes: parqtel_core::LabelSet::default(),
+            data_points: vec![parqtel_core::DataPoint::new(
+                1000,
+                parqtel_core::MetricValue::histogram(1, 2.0, Some(2.0), Some(2.0), vec![], vec![1]),
+                parqtel_core::LabelSet::default(),
+            )
+            .unwrap()],
+        };
+        let out = with_classic_series(vec![one]);
+        assert_eq!(
+            out.len(),
+            1,
+            "no _bucket, _sum or _count for an unbounded observation"
+        );
     }
 
     #[test]
