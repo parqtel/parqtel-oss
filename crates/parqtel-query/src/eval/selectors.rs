@@ -213,14 +213,14 @@ impl<'a> Evaluator<'a> {
                         let lo = points.partition_point(|(t, _)| *t <= window_start);
                         let hi = points.partition_point(|(t, _)| *t <= window_end);
                         // Stale markers never enter a window (Prometheus matrixIterSlice).
-                        let samples: Vec<crate::models::Sample> = points[lo..hi]
-                            .iter()
-                            .filter(|(_, v)| !is_stale(*v))
-                            .map(|(t, v)| crate::models::Sample {
+                        // filter() reports a zero lower size hint, so reserve the window up front.
+                        let mut samples: Vec<crate::models::Sample> = Vec::with_capacity(hi - lo);
+                        samples.extend(points[lo..hi].iter().filter(|(_, v)| !is_stale(*v)).map(
+                            |(t, v)| crate::models::Sample {
                                 timestamp_ns: *t,
                                 value: *v,
-                            })
-                            .collect();
+                            },
+                        ));
                         if !samples.is_empty() {
                             let labels = Self::named_labels(named, labels, name);
                             out.push((labels, samples));
