@@ -3011,3 +3011,36 @@ fn resets_walks_float_and_histogram_samples_of_one_metric_in_time_order() {
         vec![("float".to_string(), 2.0), ("mixed".to_string(), 2.0), ("native".to_string(), 1.0)]
     );
 }
+
+#[test]
+fn anchored_increase_and_rate_take_the_left_edge_from_the_sample_at_or_before_the_range_start() {
+    // Upstream extendedRate: the left edge is the newest sample at or before the range start, read
+    // back up to one lookback delta; samples older than the lookback do not count, and with no
+    // sample there the first in-range sample is the edge. rate divides by the range, not by the span
+    // the samples cover.
+    const S: i64 = 1_000_000_000;
+    let at = |data: &SeriesData, q: &str, ts: i64| -> Option<f64> {
+        let expr = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
+        let ctx = EvalContext { ts_ns: ts, range_ns: 0, offset_ns: 0, subquery_step_ns: None };
+        Evaluator::new(data).eval(&expr, ctx).unwrap().series.first().map(|(_, v)| *v)
+    };
+    let series = |points: Vec<(i64, f64)>| {
+        let mut d = SeriesData::new();
+        let ls = LabelSet::try_from_iter(vec![("job".to_string(), "a".to_string())]).unwrap();
+        d.insert("m".into(), vec![(crate::ast::shared_labels(ls), points)]);
+        d
+    };
+    // Window (40s, 100s]. The 30s sample is before the start and inside the 5m lookback: it is the edge.
+    let d = series(vec![(30 * S, 10.0), (50 * S, 20.0), (90 * S, 40.0)]);
+    assert_eq!(at(&d, "increase(m[1m] anchored)", 100 * S), Some(30.0));
+    assert_eq!(at(&d, "rate(m[1m] anchored)", 100 * S), Some(0.5));
+    // A sample exactly at the range start is the edge.
+    let d = series(vec![(40 * S, 10.0), (90 * S, 40.0)]);
+    assert_eq!(at(&d, "increase(m[1m] anchored)", 100 * S), Some(30.0));
+    // No sample at or before the start: the first in-range sample is the edge.
+    let d = series(vec![(50 * S, 20.0), (90 * S, 40.0)]);
+    assert_eq!(at(&d, "increase(m[1m] anchored)", 100 * S), Some(20.0));
+    // A sample older than one lookback before the start is not the edge.
+    let d = series(vec![(0, 10.0), (500 * S, 20.0), (590 * S, 40.0)]);
+    assert_eq!(at(&d, "increase(m[1m] anchored)", 600 * S), Some(20.0));
+}
