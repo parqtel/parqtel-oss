@@ -98,12 +98,14 @@ Measured by `compat/harness` against Prometheus v3.16.0; each is a row left at V
 
 ## S5 performance budget breached
 
-- Evaluator queries run 1.0x to 2.0x slower than the pre-program release `9d3d076` on the same micro-benchmark
-  (`crates/parqtel-query/examples/bench_eval_paths.rs`; range queries 1.4x to 1.9x, binary 1.6x), against a budget
-  of 5% p50 and 10% p99. The table and reproduction commands are in `compat/FINAL_REPORT.md`, section S5.
+- Evaluator queries run 1.0x to 1.7x slower than the pre-program release `9d3d076` on the same micro-benchmark
+  (`crates/parqtel-query/examples/bench_eval_paths.rs`; range queries 1.2x to 1.7x, binary 1.3x, bare selector
+  1.3x), against a budget of 5% p50 and 10% p99. The table and reproduction commands are in
+  `compat/FINAL_REPORT.md`, section S5.
 - Cause of what remains: about 11 us per `rate` step is Prometheus-correct extrapolation that the baseline did
-  not compute, and the bare instant selector (2.0x, 3 us to 6 us) carries evaluator overhead that has not been
-  traced. Window `Vec` regrowth and string-keyed match-key maps, found by profiling, are fixed.
+  not compute, and the rest is allocation and label work in the range path that profiling has not yet split
+  further. Window `Vec` regrowth, string-keyed match-key maps and SipHash on the evaluator's maps, found by
+  profiling, are fixed.
 - Trade-off: parity of name handling was chosen over latency. Not yet accepted as permanent; it is an open
   breach, not an exception.
 

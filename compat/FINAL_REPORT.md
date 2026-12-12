@@ -50,14 +50,14 @@ match on both commits.
 
 | Query | Series | Base p50 us | Now p50 us | p50 ratio | Base p99 us | Now p99 us | p99 ratio |
 |---|---|---|---|---|---|---|---|
-| selector | 200 | 3 | 5 | 1.7x | 3 | 6 | 2.2x |
-| selector_named | 40 | 4 | 4 | 1.0x | 4 | 5 | 1.2x |
-| rate | 200 | 27 | 48 | 1.8x | 28 | 52 | 1.8x |
-| increase | 200 | 27 | 48 | 1.8x | 30 | 52 | 1.8x |
-| sum_rate | 5 | 37 | 65 | 1.8x | 40 | 70 | 1.8x |
-| topk | 10 | 32 | 53 | 1.7x | 34 | 56 | 1.7x |
-| binary_on | 200 | 110 | 174 | 1.6x | 127 | 197 | 1.6x |
-| avg_over_time | 200 | 26 | 41 | 1.6x | 28 | 44 | 1.6x |
+| selector | 200 | 3 | 4 | 1.3x | 3 | 4 | 1.3x |
+| selector_named | 40 | 4 | 4 | 1.0x | 4 | 4 | 1.0x |
+| rate | 200 | 27 | 44 | 1.6x | 30 | 50 | 1.7x |
+| increase | 200 | 27 | 44 | 1.6x | 32 | 49 | 1.6x |
+| sum_rate | 5 | 37 | 61 | 1.6x | 41 | 68 | 1.7x |
+| topk | 10 | 32 | 48 | 1.5x | 40 | 56 | 1.4x |
+| binary_on | 200 | 110 | 140 | 1.3x | 128 | 160 | 1.2x |
+| avg_over_time | 200 | 26 | 37 | 1.4x | 28 | 42 | 1.5x |
 Every query is still over budget. This is an evaluator micro-benchmark, not an end-to-end server number.
 
 Fixed so far: `ad9f22b` stamps `__name__` once per query instead of copying every series' labels at every
@@ -65,21 +65,21 @@ step (bare selector 12x to 5x). `1888dfd` does the same for the drop-name marker
 so memory stays flat as steps grow (range queries from about 3.9x to about 2.9x).
 
 The `named_cache` is now keyed by metric name then stored-set address, with one lock per metric, so a hit
-allocates nothing (bare selector 5.0x to 2.3x). A sampled profile then found two larger costs: the range-window
-`Vec` grew by doubling because `filter()` has no lower size hint (fixed by reserving the window; rate 2.4x to
-1.8x), and the vector-binary match-key maps were `BTreeMap`s of `Vec<(String, String)>` keys, so every lookup
-compared strings (now `HashMap`/`HashSet`, with the duplicate-group error and the fill-only output kept in key
-order; `binary_on` 2.3x to 1.6x). No range query is above 1.8x. A full-precision floor remains: Prometheus-correct
-extrapolation costs about 11 us per `rate` step that the baseline never did.
+allocates nothing (bare selector 5.0x to 2.3x). Sampled profiles then found four larger costs, each fixed:
+the range-window `Vec` grew by doubling because `filter()` has no lower size hint (reserved up front; rate 2.4x
+to 1.8x); the vector-binary match-key maps were `BTreeMap`s of `Vec<(String, String)>`, so every lookup compared
+strings (now hash maps; `binary_on` 2.3x to 1.6x); the instant selector's output vectors had no reserve (bare
+selector 2.3x to 2.0x); and the std `SipHash` hasher dominated the same maps and the evaluator's label caches
+(now `ahash`; `binary_on` 1.6x to 1.3x, bare selector 2.0x to 1.3x). The range argument and its width are now
+resolved once per step instead of once per series.
 
 Floor and what remains (scratch build, `rate`, p50): swapping in baseline-style math (no extrapolation) gave 55 us
 against 66 us at that time, so Prometheus-correct extrapolation costs about 11 us per step, work the baseline never
 did. It cannot be removed without wrong answers, so 1.05x on `rate` needs the extrapolation itself to get faster.
-The bare `selector` row (2.0x after reserving the output vectors) is shared evaluator overhead that has not been
-traced.
+The bare `selector` row is now 1.3x.
 
-Decision pending (S5): accept the remaining 1.4x to 2.0x as a recorded breach, or keep optimizing the evaluator
-(extrapolation setup per window, bare selector). No design change is planned: the drop-name marker is about 12 us
+Decision pending (S5): accept the remaining 1.2x to 1.7x as a recorded breach (the user chose to keep optimizing; the range-argument
+hoist is done and moved `rate` by about 4 us). No design change is planned: the drop-name marker is about 12 us
 of `rate` and a `drop_name` flag on `InstantVector` cannot close the gap alone.
 
 ## Fixed in this pass

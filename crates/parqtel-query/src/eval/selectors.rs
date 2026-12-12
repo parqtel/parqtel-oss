@@ -58,10 +58,7 @@ impl<'a> Evaluator<'a> {
     /// The stored series' labels with `__name__` set to `name`, built once per query per series. The
     /// caller holds the metric's cache map for the whole series loop, so there is one lock per metric.
     fn named_labels(
-        cache: &mut std::collections::HashMap<
-            usize,
-            (crate::ast::SharedLabels, crate::ast::SharedLabels),
-        >,
+        cache: &mut ahash::AHashMap<usize, (crate::ast::SharedLabels, crate::ast::SharedLabels)>,
         labels: &crate::ast::SharedLabels,
         name: &str,
     ) -> crate::ast::SharedLabels {

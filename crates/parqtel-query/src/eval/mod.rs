@@ -27,9 +27,9 @@ mod selectors;
 /// Stamped label sets per metric name, then per stored set. The inner key is the stored `Arc`'s address;
 /// the value keeps that `Arc` alive next to its stamped set, so the address cannot be reused by another
 /// set while the entry exists. A lookup by `&str` allocates nothing; a miss allocates the name once.
-pub(super) type NamedCache = std::collections::HashMap<
+pub(super) type NamedCache = ahash::AHashMap<
     String,
-    std::collections::HashMap<usize, (crate::ast::SharedLabels, crate::ast::SharedLabels)>,
+    ahash::AHashMap<usize, (crate::ast::SharedLabels, crate::ast::SharedLabels)>,
 >;
 
 /// Evaluates an expression tree against pre-loaded series data.
@@ -53,14 +53,12 @@ pub struct Evaluator<'a> {
     /// A `Mutex` rather than a `RefCell` to keep `Evaluator` `Sync`; the lock
     /// is uncontended and taken once per series per step, against the
     /// allocations it avoids.
-    pub(super) group_cache:
-        std::sync::Mutex<std::collections::HashMap<u64, crate::ast::SharedLabels>>,
+    pub(super) group_cache: std::sync::Mutex<ahash::AHashMap<u64, crate::ast::SharedLabels>>,
     /// The `__name__`-stamped label set of each stored series, so a series is stamped once per query rather
     /// than once per evaluation step. See [`NamedCache`].
     pub(super) named_cache: std::sync::Mutex<NamedCache>,
     /// The drop-name-marked label set per distinct input set, keyed by the input set's fingerprint.
-    pub(super) drop_cache:
-        std::sync::Mutex<std::collections::HashMap<u64, crate::ast::SharedLabels>>,
+    pub(super) drop_cache: std::sync::Mutex<ahash::AHashMap<u64, crate::ast::SharedLabels>>,
     /// Query `(start, end, step)` in ns for `start()` / `end()` / `range()` / `step()`.
     /// `None` on the instant path, where start = end = the evaluation time.
     pub(super) window: Option<(i64, i64, i64)>,
@@ -73,9 +71,9 @@ impl<'a> Evaluator<'a> {
             hist_data: None,
             rolled: None,
             members: None,
-            group_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
-            named_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
-            drop_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            group_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
+            named_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
+            drop_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
             lookback_ns: 5 * 60 * 1_000_000_000,
             window: None,
         }
@@ -88,9 +86,9 @@ impl<'a> Evaluator<'a> {
             hist_data: None,
             rolled: None,
             members: None,
-            group_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
-            named_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
-            drop_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            group_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
+            named_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
+            drop_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
             lookback_ns: lookback_ns.max(1),
             window: None,
         }

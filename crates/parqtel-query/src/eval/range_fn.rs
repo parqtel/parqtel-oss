@@ -150,7 +150,8 @@ fn integral(vals: &[(i64, f64)], strategy: Option<f64>) -> f64 {
 fn apply_range_fn(
     name: &str,
     vals: &[(i64, f64)],
-    _call: &CallExpr,
+    range_expr: &RangeExpr,
+    range_ns: i64,
     ctx: EvalContext,
     lookback_ns: i64,
     scalars: &[f64],
@@ -159,7 +160,8 @@ fn apply_range_fn(
         return Ok(None);
     }
     let result = match name {
-        "rate" => extrapolated_val(vals, _call, ctx, true, true, lookback_ns)?.unwrap_or(f64::NAN),
+        "rate" => extrapolated_val(vals, range_expr, range_ns, ctx, true, true, lookback_ns)?
+            .unwrap_or(f64::NAN),
         "irate" => {
             if vals.len() < 2 {
                 return Ok(None);
@@ -176,12 +178,10 @@ fn apply_range_fn(
             }
             dv / dt
         }
-        "increase" => {
-            extrapolated_val(vals, _call, ctx, true, false, lookback_ns)?.unwrap_or(f64::NAN)
-        }
-        "delta" => {
-            extrapolated_val(vals, _call, ctx, false, false, lookback_ns)?.unwrap_or(f64::NAN)
-        }
+        "increase" => extrapolated_val(vals, range_expr, range_ns, ctx, true, false, lookback_ns)?
+            .unwrap_or(f64::NAN),
+        "delta" => extrapolated_val(vals, range_expr, range_ns, ctx, false, false, lookback_ns)?
+            .unwrap_or(f64::NAN),
         "idelta" => {
             // Last sample minus the one before it (counter resets
             // corrected to the current value, like rate's per-segment fix).
@@ -337,19 +337,13 @@ fn apply_range_fn(
 /// the legacy downsampler. The reset correction is applied before extrapolation.
 fn extrapolated_val(
     vals: &[(i64, f64)],
-    call: &CallExpr,
+    range_expr: &RangeExpr,
+    range: i64,
     ctx: EvalContext,
     counter: bool,
     rate: bool,
     lookback_ns: i64,
 ) -> Result<Option<f64>> {
-    let Some(range_expr) = call.args.iter().find_map(|a| match a {
-        Expr::Range(r) => Some(r),
-        _ => None,
-    }) else {
-        return Ok(None);
-    };
-    let range = range_expr.range_ns.ns()?;
     let anchored = range_expr.modifier == Some(crate::ast::RangeModifier::Anchored);
     let smoothed = range_expr.modifier == Some(crate::ast::RangeModifier::Smoothed);
     let end = ctx.ts_ns - ctx.offset_ns;
@@ -745,6 +739,8 @@ impl<'a> Evaluator<'a> {
             _ => Vec::new(),
         };
         let mut out = Vec::with_capacity(windows.len());
+        // The range's width is the same for every series of the step.
+        let range_ns = range_expr.range_ns.ns()?;
         // One buffer for every window of this step, refilled per series, so the loop allocates once.
         let mut vals: Vec<(i64, f64)> = Vec::new();
         for (labels, samples) in windows {
@@ -763,7 +759,15 @@ impl<'a> Evaluator<'a> {
                 }
                 vals.drain(..boundary.saturating_sub(1));
             }
-            let val = apply_range_fn(name, &vals, call, ctx, self.lookback_ns, &scalars)?;
+            let val = apply_range_fn(
+                name,
+                &vals,
+                range_expr,
+                range_ns,
+                ctx,
+                self.lookback_ns,
+                &scalars,
+            )?;
             if let Some(v) = val {
                 out.push((labels, v));
             }

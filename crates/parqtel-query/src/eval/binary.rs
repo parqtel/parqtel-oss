@@ -2,8 +2,8 @@
 
 use super::Evaluator;
 use crate::ast::*;
+use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use parqtel_core::{Error, LabelSet, Result};
-use std::collections::{HashMap, HashSet};
 
 /// Whether `e` has PromQL type scalar: a literal, a scalar-returning call, or
 /// arithmetic over scalars. Such an operand broadcasts over the other side.
@@ -94,10 +94,7 @@ fn is_metadata_label(name: &str) -> bool {
 
 /// Membership of each operand's match keys, built once per operand, so a set operator probes a hash set
 /// instead of projecting labels for every pair.
-fn key_set(
-    vm: &VectorMatch,
-    set: &InstantVector,
-) -> std::collections::HashSet<Vec<(String, String)>> {
+fn key_set(vm: &VectorMatch, set: &InstantVector) -> HashSet<Vec<(String, String)>> {
     set.series.iter().map(|(ls, _)| match_key(vm, ls)).collect()
 }
 
