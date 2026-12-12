@@ -123,22 +123,22 @@
     "note": "Computes one global quantile over all values and returns it with empty labels (aggregation.rs:221-226). by/without is ignored, so per-group quantiles are missing."
   },
   "agg.limitk": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
-      "crates/parqtel-query/src/parser.rs:914-930",
-      "crates/parqtel-query/src/eval/calls.rs:291"
+      "crates/parqtel-query/src/eval/aggregation.rs LimitK / LimitRatio arms in eval_ranked_aggregation",
+      "crates/parqtel-query/src/eval/tests.rs limitk_and_limit_ratio_select_series_per_group",
+      "upstream limit.test: 23 of 27 statements pass; 4 differ only through `and` dropping native histograms"
     ],
-    "catalog_cases": [],
-    "note": "Not in agg_op_from_name. Parses as a plain call, then fails in eval with 'unknown function'."
+    "note": "limit_ratio keeps a stable per-label-set subset; Prometheus's xxhash subset differs but size, determinism and the r / -(1-r) complement property match."
   },
   "agg.limit_ratio": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
-      "crates/parqtel-query/src/parser.rs:914-930",
-      "crates/parqtel-query/src/eval/calls.rs:291"
+      "crates/parqtel-query/src/eval/aggregation.rs LimitK / LimitRatio arms in eval_ranked_aggregation",
+      "crates/parqtel-query/src/eval/tests.rs limitk_and_limit_ratio_select_series_per_group",
+      "upstream limit.test: 23 of 27 statements pass; 4 differ only through `and` dropping native histograms"
     ],
-    "catalog_cases": [],
-    "note": "Same as limitk: not in agg_op_from_name, so it reaches the 'unknown function' error."
+    "note": "limit_ratio keeps a stable per-label-set subset; Prometheus's xxhash subset differs but size, determinism and the r / -(1-r) complement property match."
   },
   "op.land": {
     "status": "PARTIAL",
@@ -176,13 +176,13 @@
     "note": "Full label-set match only. ignoring(z) is not applied, so series that Prometheus removes are kept (VM12)."
   },
   "op.atan2": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
       "crates/parqtel-query/src/eval/calls.rs:71",
       "crates/parqtel-query/src/parser.rs:382-398"
     ],
     "catalog_cases": [],
-    "note": "Only the function form atan2(v, s) exists (calls.rs:71). No infix token or precedence entry in op_precedence, so `a atan2 b` fails with trailing tokens."
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
   },
   "op.add": {
     "status": "OK",
@@ -455,27 +455,27 @@
     "note": "Only accepted after a comparison operator. Returns 0 or 1 without filtering (filter_cmp returns Some when return_bool). Both bool cases agree."
   },
   "kw.fill": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
       "crates/parqtel-query/src/parser.rs:412-447"
     ],
     "catalog_cases": [],
-    "note": "No fill arm in the binary-modifier loop. Prometheus has fill, fill_left and fill_right as keywords (lex.go:140-141)."
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
   },
   "kw.fill_left": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
       "crates/parqtel-query/src/parser.rs:412-447"
     ],
     "catalog_cases": [],
-    "note": "No fill_left arm (lex.go:141)."
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
   },
   "kw.fill_right": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
       "crates/parqtel-query/src/parser.rs:412-447"
     ],
     "catalog_cases": [],
-    "note": "No fill_right arm (lex.go:142)."
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
   }
 }

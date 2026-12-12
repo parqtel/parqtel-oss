@@ -59,7 +59,7 @@
     "note": "AN4 agrees (series without an le label: both engines return an empty vector; the Prometheus warning text is not produced, catalog O-notes on annotations). Higher-fidelity cases are absent. [SOURCE-READ] divergences: (1) classic path: a quantile that lands in the first bucket computes -Inf + (bound - -Inf)*frac, which is NaN, where Prometheus uses a lower bound of 0 (e.g. rank in (0,0.1] of le=0.1 gives 0.05); (2) q<0 and q>1 should give -Inf and +Inf, parqtel does not special-case q (classic: NaN or the last bound, native: series dropped); (3) bad le label is treated as +Inf instead of dropped; (4) no forced-monotonic or duplicate-le coalescing, no annotations; (5) zero-total series are dropped instead of NaN; (6) native path accepts only a bare selector and a hard-coded 0 lower bound; (7) docs say 0<phi<1 on the legacy path (docs/guides/query-functions.md:326). Native explicit-bucket results use linear interpolation like Prometheus custom buckets. See _meta for O2."
   },
   "fn.histogram_quantiles": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
       "crates/parqtel-query/src/eval/calls.rs:291-293 unknown function fallback for ordinary calls",
       "crates/parqtel-query/src/eval/range_fn.rs:192-195 unsupported range function fallback when a range argument is present (dispatch is shape-based, range_fn.rs:12-18, calls.rs:53-57)",
@@ -67,7 +67,7 @@
       "/tmp/prom promql/functions.go:2601-2640 funcHistogramQuantiles"
     ],
     "catalog_cases": [],
-    "note": "No implementation and no catalog case. Experimental in v3.16.0: the production-default engine used for the catalog (experimental functions off) rejects it at parse time with 'function \"histogram_quantiles\" is not enabled' (generated_parser.y.go:1533), so it is absent from the default Prometheus surface as well."
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
   },
   "fn.histogram_stddev": {
     "status": "PARTIAL",

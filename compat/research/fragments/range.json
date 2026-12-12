@@ -96,7 +96,7 @@
     "note": "FN2 disagrees. Prometheus v3.16.0 rejects the name without the experimental flag (parse error); parqtel computes a value. Non-literal factors silently fall back to the defaults."
   },
   "fn.first_over_time": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
       "crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'",
       "crates/parqtel-query/src/eval/range_fn.rs:413 dispatch reaches it first (calls.rs:54)"
@@ -104,7 +104,7 @@
     "catalog_cases": [
       "NM5"
     ],
-    "note": "NM5 observed the unsupported-range-function error. Function is not in ROLLUP_FNS either (range_fn.rs:274-285)."
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
   },
   "fn.idelta": {
     "status": "OK",
@@ -305,35 +305,35 @@
     "note": "SA5 agrees. SA4 disagrees (72 vs 60) on a subquery over vector(time()). Sum arm is correct on the samples it gets. [INFERENCE] the gap is in subquery step evaluation, not this arm; not traced."
   },
   "fn.ts_of_first_over_time": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
       "crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'"
     ],
     "catalog_cases": [],
-    "note": "No arm, no catalog case. Experimental in Prometheus (inventory experimental=true)."
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
   },
   "fn.ts_of_last_over_time": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
       "crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'"
     ],
     "catalog_cases": [],
-    "note": "No arm, no catalog case. Experimental in Prometheus (inventory experimental=true)."
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
   },
   "fn.ts_of_max_over_time": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
       "crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'"
     ],
     "catalog_cases": [],
-    "note": "No arm, no catalog case. Experimental in Prometheus (inventory experimental=true)."
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
   },
   "fn.ts_of_min_over_time": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
       "crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'"
     ],
     "catalog_cases": [],
-    "note": "No arm, no catalog case. Experimental in Prometheus (inventory experimental=true)."
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
   }
 }

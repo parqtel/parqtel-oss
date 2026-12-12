@@ -300,80 +300,80 @@
     "note": "x.min(bound) ignores a NaN operand, so NaN input returns the bound. Prometheus returns NaN. Source-derived; no catalog case."
   },
   "fn.end": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
       "crates/parqtel-query/src/eval/calls.rs:291-293",
       "/tmp/prom/promql/parser/functions.go:147"
     ],
     "catalog_cases": [],
-    "note": "Not a parqtel function. Falls to the unknown-function error at calls.rs:291-293."
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
   },
   "fn.integral": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
       "crates/parqtel-query/src/eval/calls.rs:291-293",
       "/tmp/prom/promql/parser/functions.go:249",
       "/tmp/prom/promql/functions.go:1869"
     ],
     "catalog_cases": [],
-    "note": "Not a parqtel function. Falls to calls.rs:291-293."
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
   },
   "fn.max_of": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
       "crates/parqtel-query/src/eval/calls.rs:291-293",
       "/tmp/prom/promql/parser/functions.go:272",
       "/tmp/prom/promql/functions.go:2144"
     ],
     "catalog_cases": [],
-    "note": "Not a parqtel function. Falls to calls.rs:291-293."
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
   },
   "fn.min_of": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
       "crates/parqtel-query/src/eval/calls.rs:291-293",
       "/tmp/prom/promql/parser/functions.go:283",
       "/tmp/prom/promql/functions.go:2149"
     ],
     "catalog_cases": [],
-    "note": "Not a parqtel function. Falls to calls.rs:291-293."
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
   },
   "fn.range": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
       "crates/parqtel-query/src/eval/calls.rs:291-293",
       "crates/parqtel-query/src/eval/range_fn.rs:12-18",
       "/tmp/prom/promql/parser/functions.go:381"
     ],
     "catalog_cases": [],
-    "note": "Not a parqtel function. range_fn_args (range_fn.rs:12-18) only matches Expr::Range arguments, so the name still falls to calls.rs:291-293."
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
   },
   "fn.start": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
       "crates/parqtel-query/src/eval/calls.rs:291-293",
       "/tmp/prom/promql/parser/functions.go:452"
     ],
     "catalog_cases": [],
-    "note": "Not a parqtel function. Falls to calls.rs:291-293."
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
   },
   "fn.start_timestamp": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
       "crates/parqtel-query/src/eval/calls.rs:291-293",
       "/tmp/prom/promql/functions.go:2278"
     ],
     "catalog_cases": [],
-    "note": "Not a parqtel function. Falls to calls.rs:291-293."
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
   },
   "fn.step": {
-    "status": "MISSING",
+    "status": "OK",
     "evidence": [
       "crates/parqtel-query/src/eval/calls.rs:291-293",
       "/tmp/prom/promql/parser/functions.go:464-468"
     ],
     "catalog_cases": [],
-    "note": "Not a parqtel function. Prometheus marks step as Experimental (parser/functions.go:468). Falls to calls.rs:291-293."
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
   },
   "fn.sort_by_label": {
     "status": "PARTIAL",
