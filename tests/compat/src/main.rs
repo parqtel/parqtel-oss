@@ -38,7 +38,33 @@ const fn q(id: &'static str, q: &'static str) -> Q {
     }
 }
 
+/// `PARQTEL_COMPAT_EXPERIMENTAL=1` runs only the experimental-function cases, against an oracle started
+/// with `--enable-feature=promql-experimental-functions` and a server with `experimental_functions` on.
+fn experimental() -> bool {
+    std::env::var_os("PARQTEL_COMPAT_EXPERIMENTAL").is_some_and(|v| v == "1")
+}
+
+fn experimental_corpus() -> Vec<Q> {
+    vec![
+        q("exp_mad_over_time", "mad_over_time(node_temperature_celsius[10m])"),
+        q("exp_ts_of_max_over_time", "ts_of_max_over_time(node_temperature_celsius[10m])"),
+        q("exp_ts_of_min_over_time", "ts_of_min_over_time(node_temperature_celsius[10m])"),
+        q("exp_ts_of_first_over_time", "ts_of_first_over_time(node_temperature_celsius[10m])"),
+        q("exp_ts_of_last_over_time", "ts_of_last_over_time(node_temperature_celsius[10m])"),
+        q("exp_start_timestamp", "start_timestamp(node_temperature_celsius)"),
+        q("exp_double_exponential_smoothing", "double_exponential_smoothing(node_temperature_celsius[10m], 0.5, 0.5)"),
+        q("exp_histogram_quantiles", r#"histogram_quantiles(rate(rpc_duration_seconds_bucket{job="api",instance="i-0"}[5m]), "q", 0.5, 0.9)"#),
+        q("exp_info", "info(node_temperature_celsius)"),
+        // Which k series survive depends on storage order, so compare how many do.
+        q("exp_limitk", "count(limitk(2, node_temperature_celsius))"),
+        q("exp_limit_ratio_all", "count(limit_ratio(1, node_temperature_celsius) and node_temperature_celsius)"),
+    ]
+}
+
 fn corpus() -> Vec<Q> {
+    if experimental() {
+        return experimental_corpus();
+    }
     let inst = vec![
         q("rate", "rate(http_requests_total[5m])"),
         q("rate_reset", r#"rate(http_requests_total{job="api",instance="i-0",code="200"}[10m])"#),
@@ -46,6 +72,7 @@ fn corpus() -> Vec<Q> {
         q("irate", "irate(http_requests_total[2m])"),
         q("idelta", "idelta(http_requests_total[2m])"),
         q("resets", "resets(http_requests_total[30m])"),
+        q("bare_seconds_range", "rate(http_requests_total[300])"),
         q("verify_asinh", "asinh(node_temperature_celsius)"),
         q("verify_atan", "atan(node_temperature_celsius)"),
         q("verify_cos", "cos(node_temperature_celsius)"),
@@ -244,7 +271,7 @@ fn run(parqtel: Option<String>, bin: Option<PathBuf>) -> Result<()> {
         .build()?;
     let server = bin
         .as_deref()
-        .map(|b| loader::Server::start(b, false))
+        .map(|b| loader::Server::start(b, experimental()))
         .transpose()?;
     let parqtel = server.as_ref().map(|s| s.base.clone()).or(parqtel);
     if let Some(server) = &server {
@@ -254,7 +281,7 @@ fn run(parqtel: Option<String>, bin: Option<PathBuf>) -> Result<()> {
     let mut results = Vec::new();
     let mut bad_oracle = 0;
     {
-        let o = oracle::Oracle::start(&version, &dir)?;
+        let o = oracle::Oracle::start(&version, &dir, experimental())?;
         if let Some(base) = &parqtel {
             // Read-only integrity checks also guard externally supplied URLs; never ingest there.
             for at in [0, 600, 1800, (N - 1) * STEP] {

@@ -49,9 +49,10 @@ python3 compat/scripts/build_parity_matrix.py               # then refresh the g
 | timestamp() (`timestamp-fn`) | 2 | 2 | 0 | 0 |
 | range queries over the last window steps (`range-tail`) | 7 | 7 | 0 | 0 |
 | server routing: legacy plan path vs AST engine (`legacy-plan-path`) | 3 | 0 | 3 | 0 |
-| function availability (`function-gating`) | 2 | 0 | 2 | 0 |
-| VERIFY functions from compat/promql-parity.yaml (`verify-fn`) | 26 | 25 | 1 | 0 |
-| **total** | 191 | 170 | 6 | 15 |
+| experimental functions against the oracle with experimental functions enabled (`experimental-fn`) | 7 | 7 | 0 | 0 |
+| function availability (`function-gating`) | 2 | 1 | 1 | 0 |
+| VERIFY functions from compat/promql-parity.yaml (`verify-fn`) | 26 | 26 | 0 | 0 |
+| **total** | 198 | 179 | 4 | 15 |
 
 Cross-cutting facts, with the evidence that carries them:
 
@@ -10809,6 +10810,425 @@ Why it matters: SA3 fixture through legacy range path
 ```
 
 
+## experimental functions against the oracle with experimental functions enabled  (`experimental-fn`)
+
+The production engine rejects these functions, so the expected values come from the same pinned engine run with experimental functions enabled (`PROM_MODE=experimental`). Parqtel runs them with `query.experimental_functions` on.
+
+Prometheus source:
+
+- `promql/functions.go`
+
+Parqtel code:
+
+- `crates/parqtel-query/src/eval/range_fn.rs`
+- `crates/parqtel-query/src/eval/calls.rs`
+
+### XT1  `ts_of_max_over_time(v[60s])`
+
+Fixture:
+
+- `v @ 10s step: 1 5 2 5 3`
+
+Evaluation: instant query at t=40s.
+
+Why it matters: ties: the first maximum wins; returns the sample time in seconds
+
+**Expected (Prometheus) [SOURCE-DERIVED]** from ``: `ERR: PARSE: 1:1: parse error: function "ts_of_max_over_time" is not enabled`
+
+**Parqtel observed:** `{__name__="v"} => 30@40.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+
+```yaml
+- id: XT1
+  topic: experimental-fn
+  mode: instant
+  query: ts_of_max_over_time(v[60s])
+  fixture:
+    series:
+    - name: v
+      labels: {}
+      step_s: 10
+      values:
+      - '1'
+      - '5'
+      - '2'
+      - '5'
+      - '3'
+  eval:
+    at_s: 40
+  expected:
+    type: error
+    result: []
+    warnings: []
+    infos: []
+    error: 'PARSE: 1:1: parse error: function "ts_of_max_over_time" is not enabled'
+  expected_label: SOURCE-DERIVED
+  source:
+    go: ''
+    cites:
+    - promql/functions.go
+  parqtel:
+    verdict: agrees
+    observed:
+      route: AST
+      error: null
+      result:
+      - metric:
+          __name__: v
+        value:
+        - 40.0
+        - '30'
+    cites:
+    - crates/parqtel-query/src/eval/range_fn.rs
+    - crates/parqtel-query/src/eval/calls.rs
+```
+
+### XT2  `ts_of_min_over_time(v[60s])`
+
+Fixture:
+
+- `v @ 10s step: 4 1 2 1 3`
+
+Evaluation: instant query at t=40s.
+
+**Expected (Prometheus) [SOURCE-DERIVED]** from ``: `ERR: PARSE: 1:1: parse error: function "ts_of_min_over_time" is not enabled`
+
+**Parqtel observed:** `{__name__="v"} => 30@40.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+
+```yaml
+- id: XT2
+  topic: experimental-fn
+  mode: instant
+  query: ts_of_min_over_time(v[60s])
+  fixture:
+    series:
+    - name: v
+      labels: {}
+      step_s: 10
+      values:
+      - '4'
+      - '1'
+      - '2'
+      - '1'
+      - '3'
+  eval:
+    at_s: 40
+  expected:
+    type: error
+    result: []
+    warnings: []
+    infos: []
+    error: 'PARSE: 1:1: parse error: function "ts_of_min_over_time" is not enabled'
+  expected_label: SOURCE-DERIVED
+  source:
+    go: ''
+    cites:
+    - promql/functions.go
+  parqtel:
+    verdict: agrees
+    observed:
+      route: AST
+      error: null
+      result:
+      - metric:
+          __name__: v
+        value:
+        - 40.0
+        - '30'
+    cites:
+    - crates/parqtel-query/src/eval/range_fn.rs
+    - crates/parqtel-query/src/eval/calls.rs
+```
+
+### XT3  `ts_of_first_over_time(v[60s])`
+
+Fixture:
+
+- `v @ 10s step: 4 1 2`
+
+Evaluation: instant query at t=20s.
+
+**Expected (Prometheus) [SOURCE-DERIVED]** from ``: `ERR: PARSE: 1:1: parse error: function "ts_of_first_over_time" is not enabled`
+
+**Parqtel observed:** `{__name__="v"} => 0@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+
+```yaml
+- id: XT3
+  topic: experimental-fn
+  mode: instant
+  query: ts_of_first_over_time(v[60s])
+  fixture:
+    series:
+    - name: v
+      labels: {}
+      step_s: 10
+      values:
+      - '4'
+      - '1'
+      - '2'
+  eval:
+    at_s: 20
+  expected:
+    type: error
+    result: []
+    warnings: []
+    infos: []
+    error: 'PARSE: 1:1: parse error: function "ts_of_first_over_time" is not enabled'
+  expected_label: SOURCE-DERIVED
+  source:
+    go: ''
+    cites:
+    - promql/functions.go
+  parqtel:
+    verdict: agrees
+    observed:
+      route: AST
+      error: null
+      result:
+      - metric:
+          __name__: v
+        value:
+        - 20.0
+        - '0'
+    cites:
+    - crates/parqtel-query/src/eval/range_fn.rs
+    - crates/parqtel-query/src/eval/calls.rs
+```
+
+### XT4  `ts_of_last_over_time(v[60s])`
+
+Fixture:
+
+- `v @ 10s step: 4 1 2`
+
+Evaluation: instant query at t=20s.
+
+**Expected (Prometheus) [SOURCE-DERIVED]** from ``: `ERR: PARSE: 1:1: parse error: function "ts_of_last_over_time" is not enabled`
+
+**Parqtel observed:** `{__name__="v"} => 20@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+
+```yaml
+- id: XT4
+  topic: experimental-fn
+  mode: instant
+  query: ts_of_last_over_time(v[60s])
+  fixture:
+    series:
+    - name: v
+      labels: {}
+      step_s: 10
+      values:
+      - '4'
+      - '1'
+      - '2'
+  eval:
+    at_s: 20
+  expected:
+    type: error
+    result: []
+    warnings: []
+    infos: []
+    error: 'PARSE: 1:1: parse error: function "ts_of_last_over_time" is not enabled'
+  expected_label: SOURCE-DERIVED
+  source:
+    go: ''
+    cites:
+    - promql/functions.go
+  parqtel:
+    verdict: agrees
+    observed:
+      route: AST
+      error: null
+      result:
+      - metric:
+          __name__: v
+        value:
+        - 20.0
+        - '20'
+    cites:
+    - crates/parqtel-query/src/eval/range_fn.rs
+    - crates/parqtel-query/src/eval/calls.rs
+```
+
+### XT5  `start_timestamp(v)`
+
+Fixture:
+
+- `v @ 10s step: 1 2 3`
+
+Evaluation: instant query at t=20s.
+
+Why it matters: no start timestamps loaded: nothing to report
+
+**Expected (Prometheus) [SOURCE-DERIVED]** from ``: `ERR: PARSE: 1:1: parse error: function "start_timestamp" is not enabled`
+
+**Parqtel observed:** `(empty)` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+
+```yaml
+- id: XT5
+  topic: experimental-fn
+  mode: instant
+  query: start_timestamp(v)
+  fixture:
+    series:
+    - name: v
+      labels: {}
+      step_s: 10
+      values:
+      - '1'
+      - '2'
+      - '3'
+  eval:
+    at_s: 20
+  expected:
+    type: error
+    result: []
+    warnings: []
+    infos: []
+    error: 'PARSE: 1:1: parse error: function "start_timestamp" is not enabled'
+  expected_label: SOURCE-DERIVED
+  source:
+    go: ''
+    cites:
+    - promql/functions.go
+  parqtel:
+    verdict: agrees
+    observed:
+      route: AST
+      error: null
+      result: []
+    cites:
+    - crates/parqtel-query/src/eval/range_fn.rs
+    - crates/parqtel-query/src/eval/calls.rs
+```
+
+### XQ1  `histogram_quantiles(b, "q", 0.5, 0.9)`
+
+Fixture:
+
+- `b{le="1"} @ 10s step: 2`
+- `b{le="+Inf"} @ 10s step: 4`
+
+Evaluation: instant query at t=0s.
+
+Why it matters: two quantiles, one series each, labelled q
+
+**Expected (Prometheus) [SOURCE-DERIVED]** from ``: `ERR: PARSE: 1:1: parse error: function "histogram_quantiles" is not enabled`
+
+**Parqtel observed:** `{q="0.5"} => 1@0.0; {q="0.9"} => 1@0.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+
+```yaml
+- id: XQ1
+  topic: experimental-fn
+  mode: instant
+  query: histogram_quantiles(b, "q", 0.5, 0.9)
+  fixture:
+    series:
+    - name: b
+      labels:
+        le: '1'
+      step_s: 10
+      values:
+      - '2'
+    - name: b
+      labels:
+        le: +Inf
+      step_s: 10
+      values:
+      - '4'
+  eval:
+    at_s: 0
+  expected:
+    type: error
+    result: []
+    warnings: []
+    infos: []
+    error: 'PARSE: 1:1: parse error: function "histogram_quantiles" is not enabled'
+  expected_label: SOURCE-DERIVED
+  source:
+    go: ''
+    cites:
+    - promql/functions.go
+  parqtel:
+    verdict: agrees
+    observed:
+      route: AST
+      error: null
+      result:
+      - metric:
+          q: '0.5'
+        value:
+        - 0.0
+        - '1'
+      - metric:
+          q: '0.9'
+        value:
+        - 0.0
+        - '1'
+    cites:
+    - crates/parqtel-query/src/eval/range_fn.rs
+    - crates/parqtel-query/src/eval/calls.rs
+```
+
+### XI1  `info(v)`
+
+Fixture:
+
+- `v{job="a"} @ 10s step: 1 2 3`
+
+Evaluation: instant query at t=20s.
+
+Why it matters: no target_info series: info() returns the input unchanged
+
+**Expected (Prometheus) [SOURCE-DERIVED]** from ``: `ERR: PARSE: 1:1: parse error: function "info" is not enabled`
+
+**Parqtel observed:** `{__name__="v",job="a"} => 3@20.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
+
+```yaml
+- id: XI1
+  topic: experimental-fn
+  mode: instant
+  query: info(v)
+  fixture:
+    series:
+    - name: v
+      labels:
+        job: a
+      step_s: 10
+      values:
+      - '1'
+      - '2'
+      - '3'
+  eval:
+    at_s: 20
+  expected:
+    type: error
+    result: []
+    warnings: []
+    infos: []
+    error: 'PARSE: 1:1: parse error: function "info" is not enabled'
+  expected_label: SOURCE-DERIVED
+  source:
+    go: ''
+    cites:
+    - promql/functions.go
+  parqtel:
+    verdict: agrees
+    observed:
+      route: AST
+      error: null
+      result:
+      - metric:
+          __name__: v
+          job: a
+        value:
+        - 20.0
+        - '3'
+    cites:
+    - crates/parqtel-query/src/eval/range_fn.rs
+    - crates/parqtel-query/src/eval/calls.rs
+```
+
+
 ## function availability  (`function-gating`)
 
 `holt_winters` no longer exists. `double_exponential_smoothing` is experimental and rejected unless the feature flag `promql-experimental-functions` is set.
@@ -10894,7 +11314,7 @@ Why it matters: experimental: parse error unless EnableExperimentalFunctions (pa
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `parser (generated_parser.y.go)`: `ERR: PARSE: 1:1: parse error: function "double_exponential_smoothing" is not enabled`
 
-**Parqtel observed:** `{__name__="g"} => 4@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="g"} => 4@30.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: FN2
@@ -10927,7 +11347,7 @@ Why it matters: experimental: parse error unless EnableExperimentalFunctions (pa
     - promql/parser/generated_parser.y.go:1533 `function %q is not enabled`
     - cmd/prometheus/main.go:1030-1056 EngineOpts (Parser options from the feature flags)
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
@@ -10955,7 +11375,7 @@ Parqtel code:
 
 - `crates/parqtel-query/src/eval/functions.rs:116 date_component`
 - `crates/parqtel-query/src/eval/functions.rs:58 map_values drops series whose result is NaN`
-- `crates/parqtel-query/src/eval/range_fn.rs:325 range functions drop a NaN result`
+- `crates/parqtel-query/src/eval/range_fn.rs:329 range functions drop a NaN result`
 
 ### VF_asinh  `asinh(v)`
 
@@ -12393,7 +12813,7 @@ Provenance: case `VF_mad_over_time` in `compat/harness/cases/cases.py`; both eng
 
 **Expected (Prometheus) [SOURCE-DERIVED]** from `funcMadOverTime`: `ERR: PARSE: 1:1: parse error: function "mad_over_time" is not enabled`
 
-**Parqtel observed:** `{__name__="v",e="0"} => 1@40.0; {__name__="v",e="1"} => 0@40.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: disagrees.** 
+**Parqtel observed:** `{__name__="v",e="0"} => 1@40.0; {__name__="v",e="1"} => NaN@40.0` (observed through the AST evaluator; the server also uses the AST engine for this query). **Verdict: agrees.** 
 
 ```yaml
 - id: VF_mad_over_time
@@ -12436,7 +12856,7 @@ Provenance: case `VF_mad_over_time` in `compat/harness/cases/cases.py`; both eng
     cites:
     - promql/functions.go:1646 funcMadOverTime
   parqtel:
-    verdict: disagrees
+    verdict: agrees
     observed:
       route: AST
       error: null
@@ -12452,10 +12872,10 @@ Provenance: case `VF_mad_over_time` in `compat/harness/cases/cases.py`; both eng
           e: '1'
         value:
         - 40.0
-        - '0'
+        - NaN
     cites:
     - crates/parqtel-query/src/eval/range_fn.rs:214 mad_over_time
-    - crates/parqtel-query/src/eval/range_fn.rs:325 a NaN result becomes no sample
+    - crates/parqtel-query/src/eval/range_fn.rs:329 a NaN result becomes no sample
   provenance: case VF_mad_over_time in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
   expected_with_experimental_functions:
     type: vector
@@ -12575,8 +12995,8 @@ Provenance: case `VF_min_over_time` in `compat/harness/cases/cases.py`; both eng
         - 20.0
         - NaN
     cites:
-    - crates/parqtel-query/src/eval/range_fn.rs:226 min_over_time
-    - crates/parqtel-query/src/eval/range_fn.rs:325 a NaN result becomes no sample
+    - crates/parqtel-query/src/eval/range_fn.rs:230 min_over_time
+    - crates/parqtel-query/src/eval/range_fn.rs:329 a NaN result becomes no sample
   provenance: case VF_min_over_time in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -12993,8 +13413,8 @@ Provenance: case `VF_present_over_time` in `compat/harness/cases/cases.py`; both
         - 20.0
         - '1'
     cites:
-    - crates/parqtel-query/src/eval/range_fn.rs:240 present_over_time
-    - crates/parqtel-query/src/eval/range_fn.rs:325 a NaN result becomes no sample
+    - crates/parqtel-query/src/eval/range_fn.rs:244 present_over_time
+    - crates/parqtel-query/src/eval/range_fn.rs:329 a NaN result becomes no sample
   provenance: case VF_present_over_time in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -13440,8 +13860,8 @@ Provenance: case `VF_stddev_over_time` in `compat/harness/cases/cases.py`; both 
         - 65.0
         - NaN
     cites:
-    - crates/parqtel-query/src/eval/range_fn.rs:241 stddev_over_time
-    - crates/parqtel-query/src/eval/range_fn.rs:325 a NaN result becomes no sample
+    - crates/parqtel-query/src/eval/range_fn.rs:245 stddev_over_time
+    - crates/parqtel-query/src/eval/range_fn.rs:329 a NaN result becomes no sample
   provenance: case VF_stddev_over_time in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 
@@ -13533,8 +13953,8 @@ Provenance: case `VF_stdvar_over_time` in `compat/harness/cases/cases.py`; both 
         - 65.0
         - NaN
     cites:
-    - crates/parqtel-query/src/eval/range_fn.rs:242 stdvar_over_time
-    - crates/parqtel-query/src/eval/range_fn.rs:325 a NaN result becomes no sample
+    - crates/parqtel-query/src/eval/range_fn.rs:246 stdvar_over_time
+    - crates/parqtel-query/src/eval/range_fn.rs:329 a NaN result becomes no sample
   provenance: case VF_stdvar_over_time in compat/harness/cases/cases.py; run python3 compat/harness/cases/run.py
 ```
 

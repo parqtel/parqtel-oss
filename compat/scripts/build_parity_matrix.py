@@ -120,6 +120,8 @@ def matches(kind: str, token: str, query: str) -> bool:
         if token == "@":
             return "@" in query
         return re.search(rf"(?<![\w.]){re.escape(token)}(?![\w.])", query) is not None
+    if kind == "extension" and token == "unit-less seconds in [300]":
+        return re.search(r"\[\d+(\.\d+)?\]", query) is not None
     return False
 
 

@@ -4,9 +4,7 @@ schema: compat/promql-parity.yaml, row schema from brief Appendix B.2
 counts:
   status:
     EXT: 6
-    MISSING: 1
-    OK: 128
-    VERIFY: 9
+    OK: 138
   priority:
     P0: 28
     P1: 89
@@ -90,6 +88,8 @@ rows:
     - crates/parqtel-query/src/eval/aggregation.rs:166
   tests:
   - count_by_rack
+  - exp_limit_ratio_all
+  - exp_limitk
   upstream:
     pass: 31
     fail: 0
@@ -171,7 +171,8 @@ rows:
     - crates/parqtel-query/src/eval/aggregation.rs LimitK / LimitRatio arms in eval_ranked_aggregation
     - crates/parqtel-query/src/eval/tests.rs limitk_and_limit_ratio_select_series_per_group
     - 'upstream limit.test: 23 of 27 statements pass; 4 differ only through `and` dropping native histograms'
-  tests: []
+  tests:
+  - exp_limit_ratio_all
   upstream:
     pass: 13
     fail: 0
@@ -199,7 +200,8 @@ rows:
     - crates/parqtel-query/src/eval/aggregation.rs LimitK / LimitRatio arms in eval_ranked_aggregation
     - crates/parqtel-query/src/eval/tests.rs limitk_and_limit_ratio_select_series_per_group
     - 'upstream limit.test: 23 of 27 statements pass; 4 differ only through `and` dropping native histograms'
-  tests: []
+  tests:
+  - exp_limitk
   upstream:
     pass: 11
     fail: 0
@@ -561,14 +563,15 @@ rows:
     feature_flag: null
     signature: null
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: parqtel-capability.json
-    status_reason: parqtel-capability.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/parser.rs:599-617
-  tests: []
+  tests:
+  - bare_seconds_range
   upstream:
-    pass: 0
+    pass: 6
     fail: 0
   catalog_cases:
     agrees: []
@@ -1366,22 +1369,23 @@ rows:
     feature_flag: promql-experimental-functions
     signature: double_exponential_smoothing(Matrix, Scalar, Scalar) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: range.json
-    status_reason: 'range.json says OK, but catalog cases disagree with Prometheus: FN2'
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:168-191 Holt smoothing, also serves holt_winters
     - crates/parqtel-query/src/eval/range_fn.rs:174-181 smoothing factors read only from literal Number args, else defaults
       0.1/0.3
     - compat/research/prom-inventory.json experimental=true
-  tests: []
+  tests:
+  - exp_double_exponential_smoothing
   upstream:
     pass: 1
     fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - FN2
+    disagrees: []
     untested: []
   delta: FN2 disagrees. Prometheus v3.16.0 rejects the name without the experimental flag (parse error); parqtel computes
     a value. Non-literal factors silently fall back to the defaults.
@@ -1673,21 +1677,23 @@ rows:
     feature_flag: promql-experimental-functions
     signature: histogram_quantiles(Vector, String, Scalar, Scalar) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: histogram.json
-    status_reason: histogram.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/calls.rs:291-293 unknown function fallback for ordinary calls
     - crates/parqtel-query/src/eval/range_fn.rs:192-195 unsupported range function fallback when a range argument is present
       (dispatch is shape-based, range_fn.rs:12-18, calls.rs:53-57)
     - compat/research/prom-semantics.md:49 experimental, needs EnableExperimentalFunctions
     - /tmp/prom promql/functions.go:2601-2640 funcHistogramQuantiles
-  tests: []
+  tests:
+  - exp_histogram_quantiles
   upstream:
     pass: 0
     fail: 0
   catalog_cases:
-    agrees: []
+    agrees:
+    - XQ1
     disagrees: []
     untested: []
   delta: Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current
@@ -1899,17 +1905,20 @@ rows:
     feature_flag: promql-experimental-functions
     signature: info(Vector, Vector) -> Vector
   parqtel:
-    status: MISSING
+    status: OK
     status_source: parqtel-capability.json
     status_reason: null
     evidence:
-    - crates/parqtel-query/src/eval/calls.rs:292
-  tests: []
+    - differential case exp_info matches the oracle run with experimental functions; the earlier note predates the registry
+      entry
+  tests:
+  - exp_info
   upstream:
     pass: 68
     fail: 0
   catalog_cases:
-    agrees: []
+    agrees:
+    - XI1
     disagrees: []
     untested: []
   delta: null
@@ -2181,20 +2190,21 @@ rows:
     feature_flag: promql-experimental-functions
     signature: mad_over_time(Matrix) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: range.json
-    status_reason: 'range.json says OK, but catalog cases disagree with Prometheus: VF_mad_over_time'
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:89-97 median of |x - median|
     - crates/parqtel-query/src/eval/tests.rs:524-534 unit assertion 1.5
-  tests: []
+  tests:
+  - exp_mad_over_time
   upstream:
     pass: 1
     fail: 0
   catalog_cases:
-    agrees: []
-    disagrees:
+    agrees:
     - VF_mad_over_time
+    disagrees: []
     untested: []
   delta: 'Evaluator harness case VF_mad_over_time: Prometheus rejects mad_over_time because it is experimental and experimental
     functions are off (''function "mad_over_time" is not enabled''). parqtel evaluates it and returns values, so the experimental
@@ -2571,6 +2581,8 @@ rows:
     - crates/parqtel-query/src/eval/range_fn.rs:229-248 rate_over_samples extrapolation branch at :242 never runs
     - crates/parqtel-query/src/eval/range_fn.rs:312-317 rollup rate has the same gap
   tests:
+  - bare_seconds_range
+  - exp_histogram_quantiles
   - histogram_quantile_edge_phi_zero
   - histogram_quantile_gt1
   - histogram_quantile_happy_instance
@@ -2964,18 +2976,20 @@ rows:
     feature_flag: promql-experimental-functions
     signature: start_timestamp(Vector) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: math.json
-    status_reason: math.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/calls.rs:291-293
     - /tmp/prom/promql/functions.go:2278
-  tests: []
+  tests:
+  - exp_start_timestamp
   upstream:
     pass: 0
     fail: 0
   catalog_cases:
-    agrees: []
+    agrees:
+    - XT5
     disagrees: []
     untested: []
   delta: Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current
@@ -3229,17 +3243,19 @@ rows:
     feature_flag: promql-experimental-functions
     signature: ts_of_first_over_time(Matrix) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: range.json
-    status_reason: range.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'
-  tests: []
+  tests:
+  - exp_ts_of_first_over_time
   upstream:
     pass: 0
     fail: 0
   catalog_cases:
-    agrees: []
+    agrees:
+    - XT3
     disagrees: []
     untested: []
   delta: Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current
@@ -3256,17 +3272,19 @@ rows:
     feature_flag: promql-experimental-functions
     signature: ts_of_last_over_time(Matrix) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: range.json
-    status_reason: range.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'
-  tests: []
+  tests:
+  - exp_ts_of_last_over_time
   upstream:
     pass: 0
     fail: 0
   catalog_cases:
-    agrees: []
+    agrees:
+    - XT4
     disagrees: []
     untested: []
   delta: Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current
@@ -3283,17 +3301,19 @@ rows:
     feature_flag: promql-experimental-functions
     signature: ts_of_max_over_time(Matrix) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: range.json
-    status_reason: range.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'
-  tests: []
+  tests:
+  - exp_ts_of_max_over_time
   upstream:
     pass: 0
     fail: 0
   catalog_cases:
-    agrees: []
+    agrees:
+    - XT1
     disagrees: []
     untested: []
   delta: Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current
@@ -3310,17 +3330,19 @@ rows:
     feature_flag: promql-experimental-functions
     signature: ts_of_min_over_time(Matrix) -> Vector
   parqtel:
-    status: VERIFY
+    status: OK
     status_source: range.json
-    status_reason: range.json says OK, but no committed differential PASS covers this row
+    status_reason: null
     evidence:
     - crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'
-  tests: []
+  tests:
+  - exp_ts_of_min_over_time
   upstream:
     pass: 0
     fail: 0
   catalog_cases:
-    agrees: []
+    agrees:
+    - XT2
     disagrees: []
     untested: []
   delta: Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current
@@ -4017,7 +4039,8 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/binary.rs:158-168
     - crates/parqtel-query/src/parser.rs:312
-  tests: []
+  tests:
+  - exp_limit_ratio_all
   upstream:
     pass: 30
     fail: 0

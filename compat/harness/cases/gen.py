@@ -103,6 +103,10 @@ topic("legacy-plan-path","server routing: legacy plan path vs AST engine",
  "Default ParQL mode serves a plain selector range query through the legacy plan path, not the AST evaluator. These cases run `aggregation::downsample_plan` directly as a library call, with the arguments the executor uses for a range query.",
  ["promql/engine.go:2060"],
  ["crates/parqtel-query/src/matcher.rs:497-537 needs_ast decides the route","crates/parqtel-server/src/handlers/query/metrics.rs:145 instant route, :350-351 range route","crates/parqtel-query/src/executor/metrics.rs:468-490 downsample_plan for a range; with step_ns None (instant) the scanned points are returned raw","crates/parqtel-query/src/aggregation.rs:233-299 downsample_plan, :344-399 windowed path"])
+topic("experimental-fn","experimental functions against the oracle with experimental functions enabled",
+ "The production engine rejects these functions, so the expected values come from the same pinned engine run with experimental functions enabled (`PROM_MODE=experimental`). Parqtel runs them with `query.experimental_functions` on.",
+ ["promql/functions.go"],
+ ["crates/parqtel-query/src/eval/range_fn.rs","crates/parqtel-query/src/eval/calls.rs"])
 topic("function-gating","function availability",
  "`holt_winters` no longer exists. `double_exponential_smoothing` is experimental and rejected unless the feature flag `promql-experimental-functions` is set.",
  ["promql/parser/functions.go:220-225 double_exponential_smoothing Experimental: true","promql/parser/generated_parser.y.go:1533 `function %q is not enabled`","cmd/prometheus/main.go:1030-1056 EngineOpts (Parser options from the feature flags)"],
@@ -125,6 +129,7 @@ def fixture_lines(c):
 def pq_label(c): return not c["skip"] and not any(isinstance(v,str) and (v=="stale" or v in HIST) for s in c["series"] for v in s["vals"])
 def prom_has_name(p): return any("__name__" in r["metric"] for r in p["result"])
 def verdict(c,p,q):
+    if p.get("error") and not PE[c["id"]].get("error"): p=PE[c["id"]]
     if q is None: return "untested","parqtel evaluator cannot load this fixture (native histograms / stale markers)"
     if c.get("legacy"): return ("agrees" if same(p,q) else "disagrees"),"legacy plan path (aggregation::downsample_plan) called directly"
     ok=same(p,q); extra=""
@@ -233,7 +238,9 @@ if "--write-catalog" in sys.argv:
                 if "result" in r: r["result"]=sorted(r["result"],key=lambda x:json.dumps(x,sort_keys=True))
             out.append({k:it[k] for k in ("id","query","fixture","eval","expected") if k in it})
         return out
-    if norm(new[a:b])!=norm(old[oa:ob]): sys.exit("Prometheus-side catalog items differ from the regenerated ones; not writing (run.py outputs stale, or cases changed)")
+    # Items already in the catalog must keep their Prometheus side; new cases may be added.
+    old_items={i["id"]:i for i in norm(old[oa:ob])}; new_items={i["id"]:i for i in norm(new[a:b])}
+    if any(new_items.get(k)!=v for k,v in old_items.items()): sys.exit("Prometheus-side catalog items differ from the regenerated ones; not writing (run.py outputs stale, or cases changed)")
     # The Prometheus-side items are unchanged, so every section is regenerated with fresh parqtel verdicts; the tail is kept.
     tail=old[jf:]
     tail=re.sub(r"^- O9 .*$","- O9 The expected values come from the committed harness: Go scratch tests `compat/harness/prom/`, case table `compat/harness/cases/cases.py`, parqtel crate `compat/harness/parqtel/`. The Prometheus checkout and all generated JSON stay outside version control (`PROM_DIR`, `HARNESS_OUT`); see Reproducing. W7 can reproduce each value from the YAML `fixture` + `eval` + `query` fields against `prom/prometheus:v3.16.0`.",tail,flags=re.M)

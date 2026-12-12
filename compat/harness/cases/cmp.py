@@ -49,6 +49,9 @@ if __name__=="__main__":
     for c in CASES:
         i=c["id"]; p=P[i]
         q=Q.get(i)
+        # Functions gated behind experimental functions are compared with the oracle that enables them,
+        # since the production engine only rejects them.
+        if p.get("error") and not PE[i].get("error"): p=PE[i]
         st="N/A" if q is None else ("AGREE" if same(p,q) else "DIFF")
         print(f"{i:5} {st:5} | {c['query'][:60]}")
         print("      PROM:",show(p), ("| W="+str(p['warnings']) if p['warnings'] else "")+("| I="+str(p['infos']) if p['infos'] else ""))

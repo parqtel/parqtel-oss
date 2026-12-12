@@ -1,7 +1,7 @@
 {
   "source": "parqtel working tree (query source, excluding tests); Prometheus v3.16.0 at /tmp/prom",
   "status_meaning": {"OK": "implemented for the listed construct", "PARTIAL": "accepted but observable semantic limits", "MISSING": "not implemented or rejected", "EXT": "ParQL-only accepted syntax/function", "VERIFY": "unresolved"},
-  "counts": {"OK": 18, "PARTIAL": 6, "MISSING": 24, "EXT": 5, "VERIFY": 0, "total": 53},
+  "counts": {"OK": 19, "PARTIAL": 6, "MISSING": 23, "EXT": 5, "VERIFY": 0, "total": 53},
   "rows": [
     {"category":"pending_verify","name":"end","status":"MISSING","evidence":"crates/parqtel-query/src/parser.rs:798; crates/parqtel-query/src/eval/calls.rs:292"},
     {"category":"pending_verify","name":"range","status":"MISSING","evidence":"crates/parqtel-query/src/parser.rs:798; crates/parqtel-query/src/eval/calls.rs:292"},
@@ -13,7 +13,7 @@
     {"category":"pending_verify","name":"ts_of_min_over_time","status":"MISSING","evidence":"crates/parqtel-query/src/eval/range_fn.rs:194; crates/parqtel-query/src/eval/calls.rs:292"},
     {"category":"confirmed_missing","name":"first_over_time","status":"MISSING","evidence":"crates/parqtel-query/src/eval/range_fn.rs:194"},
     {"category":"confirmed_missing","name":"histogram_quantiles","status":"MISSING","evidence":"crates/parqtel-query/src/eval/calls.rs:292"},
-    {"category":"confirmed_missing","name":"info","status":"MISSING","evidence":"crates/parqtel-query/src/eval/calls.rs:292"},
+    {"category":"implemented","name":"info","status":"OK","evidence":"differential case exp_info matches the oracle run with experimental functions; the earlier note predates the registry entry"},
     {"category":"confirmed_missing","name":"integral","status":"MISSING","evidence":"crates/parqtel-query/src/eval/calls.rs:292"},
     {"category":"confirmed_missing","name":"ts_of_last_over_time","status":"MISSING","evidence":"crates/parqtel-query/src/eval/range_fn.rs:194; crates/parqtel-query/src/eval/calls.rs:292"},
     {"category":"confirmed_missing","name":"max_of","status":"MISSING","evidence":"crates/parqtel-query/src/eval/calls.rs:292"},

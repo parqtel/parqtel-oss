@@ -23,7 +23,7 @@ pub struct Oracle {
 
 impl Oracle {
     /// `fixture_dir` holds `metrics.om`; mounted read-only.
-    pub fn start(version: &str, fixture_dir: &Path) -> Result<Self> {
+    pub fn start(version: &str, fixture_dir: &Path, experimental: bool) -> Result<Self> {
         let image = format!("prom/prometheus:{version}");
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
         let tag = format!("{}-{stamp}", std::process::id());
@@ -52,7 +52,7 @@ impl Oracle {
             // The fixture is dated 2026-01-01; the 15d default would drop it.
             "--storage.tsdb.retention.time=10y",
             "--web.listen-address=:9090",
-        ])?;
+        ].into_iter().chain(experimental.then_some("--enable-feature=promql-experimental-functions")).collect::<Vec<_>>())?;
         println!("docker run -d {image}: container {}", &id[..12.min(id.len())]);
 
         let port = docker(&["port", &o.name, "9090/tcp"])?;
