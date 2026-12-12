@@ -1073,3 +1073,21 @@ fn window_free_negative_offset_step_is_pending() {
         other => panic!("not a selector: {other:?}"),
     }
 }
+
+/// A `#` starts a line comment that the lexer discards like whitespace (pinned lexLineComment).
+#[test]
+fn line_comment_is_discarded_and_the_expression_parses_across_it() {
+    let with_comment = parse_expr_in("x # c\n+ y", QueryLanguage::PromQl).unwrap();
+    let plain = parse_expr_in("x + y", QueryLanguage::PromQl).unwrap();
+    assert_eq!(format!("{with_comment:?}"), format!("{plain:?}"));
+}
+
+/// A `#` inside a quoted matcher value is part of the string, not the start of a comment.
+#[test]
+fn hash_inside_a_matcher_value_is_kept() {
+    let e = parse_expr_in(r##"{a="#"}"##, QueryLanguage::PromQl).unwrap();
+    let Expr::Selector(s) = e else {
+        panic!("selector expected");
+    };
+    assert_eq!(s.matchers[0].value, "#");
+}
