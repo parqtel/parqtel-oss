@@ -9,6 +9,7 @@ authors.workspace = true
 [dependencies]
 parqtel-core = { workspace = true }
 ahash = { workspace = true }
+twox-hash = { workspace = true }
 async-trait = { workspace = true }
 regex = "1"
 serde = { workspace = true }

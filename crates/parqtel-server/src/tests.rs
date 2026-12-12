@@ -25,6 +25,15 @@ async fn setup_test_app() -> axum::Router {
     build_router(setup_test_state().await)
 }
 
+/// The test router with `[query]` language settings applied before the state is built.
+async fn setup_test_app_with_query(
+    configure: impl FnOnce(&mut parqtel_core::config::QueryConfig),
+) -> axum::Router {
+    let mut config = temp_config();
+    configure(&mut config.query);
+    build_router(setup_test_state_from(config).await)
+}
+
 #[cfg(test)]
 #[tokio::test(flavor = "current_thread")]
 async fn reader_router_omits_ingest_while_writer_serves_it() {
@@ -90,6 +99,65 @@ async fn reader_router_omits_ingest_while_writer_serves_it() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
+/// `query.experimental_functions` reaches the instant handler's PromQL parse: with it off,
+/// `info(...)` is a parse error; with it on, the parse succeeds (the query then runs against the
+/// empty store, so the body is a success either way once parsed).
+#[tokio::test]
+async fn experimental_setting_gates_promql_instant_queries() {
+    for (on, expect_error) in [(false, true), (true, false)] {
+        let mut config = temp_config();
+        config.query.experimental_functions = on;
+        let router = build_router(setup_test_state_from(config).await);
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/query?query=info(up)&lang=promql")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let is_error = body["status"] == "error";
+        assert_eq!(
+            is_error, expect_error,
+            "experimental_functions={on}: expected error={expect_error}, body={body}"
+        );
+    }
+}
+
+/// The `anchored` range modifier reaches the range handler's PromQL parse through the same
+/// setting: off, the query is an error; on, it parses.
+#[tokio::test]
+async fn experimental_setting_gates_promql_range_modifiers() {
+    for (on, expect_error) in [(false, true), (true, false)] {
+        let mut config = temp_config();
+        config.query.experimental_functions = on;
+        let router = build_router(setup_test_state_from(config).await);
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/query_range?query=rate(up%5B5m%5D%20anchored)&start=0&end=60&step=15&lang=promql")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let is_error = body["status"] == "error";
+        assert_eq!(
+            is_error, expect_error,
+            "experimental_functions={on}: expected error={expect_error}, body={body}"
+        );
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn figment_env_selects_node_role() {
@@ -104,6 +172,25 @@ fn figment_env_selects_node_role() {
     let config: Config = figment.extract().unwrap();
     std::env::remove_var("PARQTEL__SERVER__ROLE");
     assert_eq!(config.server.role, parqtel_core::config::NodeRole::Reader);
+}
+
+#[test]
+fn figment_env_selects_query_language_and_override_policy() {
+    use figment::{
+        providers::{Env, Serialized},
+        Figment,
+    };
+    use parqtel_core::config::QueryLanguageSetting;
+
+    std::env::set_var("PARQTEL__QUERY__LANGUAGE", "promql");
+    std::env::set_var("PARQTEL__QUERY__ALLOW_LANGUAGE_OVERRIDE", "false");
+    let figment = Figment::from(Serialized::defaults(Config::default()))
+        .merge(Env::prefixed("PARQTEL__").split("__"));
+    let config: Config = figment.extract().unwrap();
+    std::env::remove_var("PARQTEL__QUERY__LANGUAGE");
+    std::env::remove_var("PARQTEL__QUERY__ALLOW_LANGUAGE_OVERRIDE");
+    assert_eq!(config.query.language, QueryLanguageSetting::Promql);
+    assert!(!config.query.allow_language_override);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1085,6 +1172,212 @@ async fn test_query_range_widens_a_tiny_step_on_both_engines() {
 }
 
 #[tokio::test]
+async fn test_malformed_function_arity_is_bad_data_on_every_route() {
+    let app = setup_test_app().await;
+    for query in [
+        "clamp(x,1)",
+        "clamp(x,1,2,3)",
+        "histogram_fraction(1)",
+        "histogram_quantile()",
+        "abs()",
+        "label_replace(x,\"a\")",
+        "sum(clamp(x,1))",
+    ] {
+        let q = urlencoding::encode(query);
+        for uri in [
+            format!("/api/v1/query?query={q}"),
+            format!("/api/v1/query_range?query={q}&start=0&end=100&step=10s"),
+        ] {
+            let (status, body) = range_json(&app, &uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert_eq!(body["errorType"], "bad_data", "{uri}: {body}");
+        }
+    }
+    // Valid calls on the same routes are unaffected.
+    for uri in [
+        "/api/v1/query?query=clamp(vector(1),0,2)",
+        "/api/v1/query_range?query=clamp(vector(1),2,0)&start=0&end=100&step=10s",
+    ] {
+        let (status, body) = range_json(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    }
+}
+
+async fn query_lang(
+    app: &axum::Router,
+    uri: &str,
+    header: Option<&str>,
+) -> (StatusCode, Option<String>, Value) {
+    let mut req = Request::builder().uri(uri);
+    if let Some(h) = header {
+        req = req.header("x-parqtel-query-language", h);
+    }
+    let res = app
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let lang = res
+        .headers()
+        .get("x-parqtel-query-language")
+        .map(|v| v.to_str().unwrap().to_string());
+    let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    (status, lang, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test]
+async fn test_query_language_selection_and_strict_rejection() {
+    let app = setup_test_app().await;
+    let range = "start=0&end=100&step=10s";
+    let ld = urlencoding::encode(r#"label_del(up, "a", "b")"#).into_owned();
+
+    // Default is ParQL; param, header and alias each select PromQL or ParQL.
+    let ok: [(String, Option<&str>, &str); 9] = [
+        ("/api/v1/query?query=up".into(), None, "parql"),
+        ("/api/v1/query?query=up&lang=promql".into(), None, "promql"),
+        ("/api/v1/query?query=up".into(), Some("promql"), "promql"),
+        ("/promql/api/v1/query?query=up".into(), None, "promql"),
+        ("/parql/api/v1/query?query=up".into(), None, "parql"),
+        // A request param or header overrides the route pin.
+        (
+            "/promql/api/v1/query?query=up&lang=parql".into(),
+            None,
+            "parql",
+        ),
+        (
+            "/parql/api/v1/query?query=up".into(),
+            Some("promql"),
+            "promql",
+        ),
+        (
+            format!("/promql/api/v1/query_range?query=up&{range}"),
+            None,
+            "promql",
+        ),
+        (
+            "/parql/api/v1/query?query=up&lang=parql".into(),
+            Some("parql"),
+            "parql",
+        ),
+    ];
+    for (uri, header, want) in ok {
+        let (status, lang, body) = query_lang(&app, &uri, header).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(lang.as_deref(), Some(want), "{uri}");
+    }
+
+    // Param and header that disagree, or an unknown name, are bad_data. The error reports the
+    // route's language, or ParQL.
+    let bad: [(String, Option<&str>, &str); 3] = [
+        ("/api/v1/query?query=up&lang=sql".into(), None, "parql"),
+        (
+            "/api/v1/query?query=up&lang=promql".into(),
+            Some("parql"),
+            "parql",
+        ),
+        (
+            "/promql/api/v1/query?query=up&lang=parql".into(),
+            Some("promql"),
+            "promql",
+        ),
+    ];
+    for (uri, header, want) in bad {
+        let (status, lang, body) = query_lang(&app, &uri, header).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["errorType"], "bad_data", "{uri}: {body}");
+        assert_eq!(lang.as_deref(), Some(want), "{uri}");
+    }
+
+    // PromQL rejects ParQL-only syntax on every path, legacy or AST, and the route still reports promql.
+    let strict: [(String, Option<&str>); 4] = [
+        (format!("/api/v1/query?query={ld}&lang=promql"), None),
+        (format!("/promql/api/v1/query?query={ld}"), None),
+        (format!("/api/v1/query?query={ld}"), Some("promql")),
+        (
+            format!("/promql/api/v1/query_range?query={ld}&{range}"),
+            None,
+        ),
+    ];
+    for (uri, header) in strict {
+        let (status, lang, body) = query_lang(&app, &uri, header).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["errorType"], "bad_data", "{uri}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("ParQL extension"),
+            "{uri}: {body}"
+        );
+        assert_eq!(lang.as_deref(), Some("promql"), "{uri}");
+    }
+    // The same expression is accepted by the default ParQL route.
+    let (status, lang, body) = query_lang(&app, &format!("/api/v1/query?query={ld}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(lang.as_deref(), Some("parql"));
+}
+
+#[tokio::test]
+async fn test_query_language_configured_default_and_overrides() {
+    use parqtel_core::config::QueryLanguageSetting;
+
+    let app = setup_test_app_with_query(|q| q.language = QueryLanguageSetting::Promql).await;
+    let range = "start=0&end=100&step=10s";
+    for (uri, header, want) in [
+        ("/api/v1/query?query=up", None, "promql"),
+        ("/api/v1/query?query=up&lang=parql", None, "parql"),
+        ("/parql/api/v1/query?query=up", None, "parql"),
+        ("/promql/api/v1/query?query=up", Some("parql"), "parql"),
+        (
+            "/api/v1/query_range?query=up&start=0&end=100&step=10s",
+            None,
+            "promql",
+        ),
+    ] {
+        let (status, lang, body) = query_lang(&app, uri, header).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(lang.as_deref(), Some(want), "{uri}");
+    }
+    let (status, lang, body) = query_lang(
+        &app,
+        &format!("/promql/api/v1/query_range?query=up&lang=parql&{range}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(lang.as_deref(), Some("parql"));
+
+    let fixed = setup_test_app_with_query(|q| {
+        q.language = QueryLanguageSetting::Promql;
+        q.allow_language_override = false;
+    })
+    .await;
+    for (uri, header) in [
+        ("/api/v1/query?query=up&lang=parql", None),
+        ("/api/v1/query?query=up", Some("parql")),
+        ("/parql/api/v1/query?query=up", None),
+        ("/promql/api/v1/query?query=up&lang=parql", None),
+        ("/api/v1/query?query=up&lang=sql", None),
+        (
+            "/parql/api/v1/query_range?query=up&start=0&end=100&step=10s",
+            None,
+        ),
+    ] {
+        let (status, lang, body) = query_lang(&fixed, uri, header).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(lang.as_deref(), Some("promql"), "{uri}");
+    }
+
+    let fixed_parql = setup_test_app_with_query(|q| q.allow_language_override = false).await;
+    let (status, lang, body) = query_lang(
+        &fixed_parql,
+        "/promql/api/v1/query?query=up&lang=promql",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(lang.as_deref(), Some("parql"));
+}
+
+#[tokio::test]
 async fn test_query_range_rejects_invalid_ranges() {
     let app = setup_test_app().await;
     for uri in [
@@ -1366,6 +1659,80 @@ async fn test_otlp_http_accepts_gzip_request_bodies() {
         StatusCode::OK,
         "gzip protobuf"
     );
+}
+
+/// A Prometheus remote-write request with `Content-Encoding: snappy` reaches the handler through
+/// the router and is accepted. The path-scoped middleware keeps the gzip-only decompression layer
+/// from refusing it with 415. Pins the fix in the default suite, without the compat binary.
+#[tokio::test]
+async fn remote_write_accepts_snappy_content_encoding() {
+    // WriteRequest { timeseries: [ TimeSeries { labels: [__name__=probe], samples: [1.0 @ T0] } ] }
+    // encoded by hand: the handler's own decoder reads these fields.
+    fn varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                return;
+            }
+            out.push(b | 0x80);
+        }
+    }
+    fn len(tag: u8, payload: &[u8], out: &mut Vec<u8>) {
+        out.push(tag);
+        varint(payload.len() as u64, out);
+        out.extend_from_slice(payload);
+    }
+    let mut label = Vec::new();
+    len(0x0a, b"__name__", &mut label);
+    len(0x12, b"snappy_probe", &mut label);
+    let mut sample = vec![0x09];
+    sample.extend_from_slice(&1.0_f64.to_le_bytes());
+    sample.push(0x10);
+    varint(1_767_225_600_000, &mut sample);
+    let mut series = Vec::new();
+    len(0x0a, &label, &mut series);
+    len(0x12, &sample, &mut series);
+    let mut request = Vec::new();
+    len(0x0a, &series, &mut request);
+    let body = snap::raw::Encoder::new().compress_vec(&request).unwrap();
+
+    let app = setup_test_app().await;
+    let status = post(
+        app,
+        "/api/v1/write",
+        "application/x-protobuf",
+        Some("snappy"),
+        body,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "snappy remote-write must be accepted"
+    );
+}
+
+/// The middleware only touches `/api/v1/write`; a gzip-encoded OTLP JSON body still decompresses
+/// and is ingested.
+#[tokio::test]
+async fn gzip_otlp_json_still_decodes_after_snappy_passthrough() {
+    use std::io::Write;
+    let body = br#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"gzip_probe","gauge":{"dataPoints":[{"timeUnixNano":"1767225600000000000","asDouble":2.0,"attributes":[]}]}}]}]}]}"#;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(body).unwrap();
+    let gz = enc.finish().unwrap();
+    let app = setup_test_app().await;
+    let status = post(
+        app,
+        "/v1/metrics/json",
+        "application/json",
+        Some("gzip"),
+        gz,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "gzip OTLP JSON must still decode");
 }
 
 #[tokio::test]
@@ -2841,4 +3208,559 @@ async fn dataset_stats_count_the_service_and_report_unknown_blocks() {
         unknown.get("rows").is_none(),
         "no count when it would be low"
     );
+}
+
+/// `/api/v1/series` returns the label set of every series matching any `match[]`, from the Prometheus
+/// envelope. Two repeated `match[]` values must both contribute (serde_urlencoded would keep only one).
+#[tokio::test(flavor = "current_thread")]
+async fn series_returns_label_sets_for_every_repeated_match() {
+    use parqtel_core::{LabelSet, MetricValue};
+    let state = setup_test_state_from(temp_config()).await;
+    let app = build_router(state.clone());
+    let mk = |host: &str, value: f64| parqtel_core::DataPoint {
+        timestamp_ns: 60_000_000_000,
+        value: MetricValue::Double(value),
+        labels: LabelSet::try_from_iter([("host", host)]).unwrap(),
+    };
+    state
+        .inner
+        .query_executor
+        .memory_buffer()
+        .push_metrics("cpu", &[mk("a", 1.0), mk("b", 2.0)])
+        .await;
+    let uri = "/api/v1/series?match%5B%5D=cpu%7Bhost%3D%22a%22%7D&match%5B%5D=cpu%7Bhost%3D%22b%22%7D&start=0&end=120";
+    let (status, body) = range_json(&app, uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "success", "{body}");
+    let series = body["data"].as_array().unwrap();
+    assert_eq!(
+        series.len(),
+        2,
+        "both repeated match[] selectors contribute: {body}"
+    );
+    for item in series {
+        // Prometheus series keeps __name__ (count_over_time alone would drop it).
+        assert_eq!(item["__name__"], "cpu", "{body}");
+    }
+    let hosts: Vec<&str> = series.iter().map(|s| s["host"].as_str().unwrap()).collect();
+    assert!(hosts.contains(&"a") && hosts.contains(&"b"), "{hosts:?}");
+
+    // POST takes the same parameters from a form body (Grafana sends this form).
+    let form = "match%5B%5D=cpu%7Bhost%3D%22a%22%7D&start=0&end=120";
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/series")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(form))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"].as_array().unwrap().len(), 1, "{body}");
+
+    // A match[] that is not a bare selector is rejected, not spliced into a query.
+    // Unparseable input, and a parseable expression that is not a bare selector (count(...)).
+    for bad in ["cpu%29%20or%20vector%281", "count%28cpu%29"] {
+        let uri = format!("/api/v1/series?match%5B%5D={bad}&start=0&end=120");
+        let (status, body) = range_json(&app, &uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+}
+
+/// `status/buildinfo` returns the Prometheus envelope with Parqtel's own version, and `features` an
+/// empty data object (Parqtel has no feature registry).
+#[tokio::test]
+async fn status_buildinfo_and_features_return_the_prometheus_envelope() {
+    let app = setup_test_app().await;
+    let (status, body) = range_json(&app, "/api/v1/status/buildinfo").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "success", "{body}");
+    assert_eq!(body["data"]["version"], env!("CARGO_PKG_VERSION"), "{body}");
+    let (status, body) = range_json(&app, "/api/v1/features").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "success", "{body}");
+    assert!(body["data"].as_object().unwrap().is_empty(), "{body}");
+}
+
+/// One `match[]` regex that matches two metrics returns each series with its own `__name__`, and a
+/// selector without a name (`{host="a"}`) still reports the stored name. `sel.metric_name` is `None`
+/// for both, so the name must come from the stored series.
+#[tokio::test(flavor = "current_thread")]
+async fn series_reports_each_metrics_own_name_for_nameless_selectors() {
+    use parqtel_core::{LabelSet, MetricValue};
+    let state = setup_test_state_from(temp_config()).await;
+    let app = build_router(state.clone());
+    let mk = |host: &str| parqtel_core::DataPoint {
+        timestamp_ns: 60_000_000_000,
+        value: MetricValue::Double(1.0),
+        labels: LabelSet::try_from_iter([("host", host)]).unwrap(),
+    };
+    for name in ["cpu", "mem"] {
+        state
+            .inner
+            .query_executor
+            .memory_buffer()
+            .push_metrics(name, &[mk("a")])
+            .await;
+    }
+    // {__name__=~"cpu|mem"} and {host="a"}, URL-encoded.
+    for sel in ["%7B__name__%3D~%22cpu%7Cmem%22%7D", "%7Bhost%3D%22a%22%7D"] {
+        let uri = format!("/api/v1/series?match%5B%5D={sel}&start=0&end=120");
+        let (status, body) = range_json(&app, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{sel}: {body}");
+        let mut names: Vec<&str> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["__name__"].as_str().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["cpu", "mem"], "{sel}: {body}");
+    }
+}
+
+/// A sample exactly at `start` is in the window (Prometheus includes it). The engine's range is
+/// left-open, so the series helper widens the window by 1 ms to include it.
+#[tokio::test(flavor = "current_thread")]
+async fn series_includes_a_sample_exactly_at_start() {
+    use parqtel_core::{LabelSet, MetricValue};
+    let state = setup_test_state_from(temp_config()).await;
+    let app = build_router(state.clone());
+    let at_start = parqtel_core::DataPoint {
+        timestamp_ns: 60_000_000_000,
+        value: MetricValue::Double(1.0),
+        labels: LabelSet::try_from_iter([("host", "a")]).unwrap(),
+    };
+    state
+        .inner
+        .query_executor
+        .memory_buffer()
+        .push_metrics("cpu", &[at_start])
+        .await;
+    // start=60 s is exactly the sample's timestamp.
+    let uri = "/api/v1/series?match%5B%5D=cpu&start=60&end=120";
+    let (status, body) = range_json(&app, uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"].as_array().unwrap().len(),
+        1,
+        "sample at start is included: {body}"
+    );
+}
+
+/// `label/:name/values` with `match[]` returns that label's values only from the series the selector
+/// matches. The selector here keeps `host=a`, so `b` must not appear.
+#[tokio::test(flavor = "current_thread")]
+async fn label_values_with_match_returns_only_matched_series_values() {
+    use parqtel_core::{LabelSet, MetricValue};
+    let state = setup_test_state_from(temp_config()).await;
+    let app = build_router(state.clone());
+    let mk = |host: &str| parqtel_core::DataPoint {
+        timestamp_ns: 60_000_000_000,
+        value: MetricValue::Double(1.0),
+        labels: LabelSet::try_from_iter([("host", host)]).unwrap(),
+    };
+    state
+        .inner
+        .query_executor
+        .memory_buffer()
+        .push_metrics("cpu", &[mk("a"), mk("b")])
+        .await;
+    let uri = "/api/v1/label/host/values?match%5B%5D=cpu%7Bhost%3D%22a%22%7D&start=0&end=120";
+    let (status, body) = range_json(&app, uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "success", "{body}");
+    assert_eq!(
+        body["data"],
+        serde_json::json!(["a"]),
+        "only the matched series' values: {body}"
+    );
+}
+
+/// Two repeated `match[]` values on label values, and the `__name__` route with `match[]`. Both use the
+/// same selector path as `series`. `cpu{host="a"}` keeps only host a; the __name__ route returns only the
+/// metric names the selectors match.
+#[tokio::test(flavor = "current_thread")]
+async fn label_values_and_name_route_honour_repeated_match() {
+    use parqtel_core::{LabelSet, MetricValue};
+    let state = setup_test_state_from(temp_config()).await;
+    let app = build_router(state.clone());
+    let mk = |host: &str| parqtel_core::DataPoint {
+        timestamp_ns: 60_000_000_000,
+        value: MetricValue::Double(1.0),
+        labels: LabelSet::try_from_iter([("host", host)]).unwrap(),
+    };
+    for (name, hosts) in [("cpu", vec!["a", "b"]), ("mem", vec!["c"])] {
+        let pts: Vec<_> = hosts.iter().map(|h| mk(h)).collect();
+        state
+            .inner
+            .query_executor
+            .memory_buffer()
+            .push_metrics(name, &pts)
+            .await;
+    }
+
+    // Two repeated match[] on label values: cpu{host="a"} and mem, so host values a and c.
+    let uri = "/api/v1/label/host/values?match%5B%5D=cpu%7Bhost%3D%22a%22%7D&match%5B%5D=mem&start=0&end=120";
+    let (status, body) = range_json(&app, uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"], serde_json::json!(["a", "c"]), "{body}");
+
+    // __name__ route with match[]: cpu{host="a"} alone returns only the cpu metric name.
+    let uri = "/api/v1/label/__name__/values?match%5B%5D=cpu%7Bhost%3D%22a%22%7D&start=0&end=120";
+    let (status, body) = range_json(&app, uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"], serde_json::json!(["cpu"]), "{body}");
+}
+
+/// A malformed `start` is a 400 `bad_data` on every match[] endpoint: Prometheus rejects it, and it is
+/// not silently treated as 0. Every URI is checked before asserting, so a failure names each endpoint
+/// that accepted the bad time.
+#[tokio::test]
+async fn malformed_match_start_is_bad_data_on_every_match_endpoint() {
+    let app = setup_test_app().await;
+    let uris = [
+        "/api/v1/series?match%5B%5D=cpu&start=abc",
+        "/api/v1/label/host/values?match%5B%5D=cpu&start=abc",
+        "/api/v1/label/__name__/values?match%5B%5D=cpu&start=abc",
+    ];
+    let mut accepted = Vec::new();
+    for uri in uris {
+        let (status, _) = range_json(&app, uri).await;
+        if status != StatusCode::BAD_REQUEST {
+            accepted.push(uri);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "these match[] endpoints accepted start=abc: {accepted:?}"
+    );
+}
+
+/// The scrape- and alert-model endpoints answer 500 (errorType unavailable) with the Prometheus error envelope and a reason,
+/// not 404, so a client knows the endpoint exists and is not supported.
+#[tokio::test]
+async fn scrape_model_endpoints_answer_500_unavailable_with_a_reason() {
+    let app = setup_test_app().await;
+    for uri in [
+        "/api/v1/targets",
+        "/api/v1/targets/metadata",
+        "/api/v1/scrape_pools",
+        "/api/v1/alertmanagers",
+        "/api/v1/status/walreplay",
+        "/api/v1/status/tsdb",
+    ] {
+        let (status, body) = range_json(&app, uri).await;
+        // Prometheus maps errorType `unavailable` to HTTP 500 (getDefaultErrorCode, default case).
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{uri}: {body}");
+        assert_eq!(body["status"], "error", "{uri}: {body}");
+        assert_eq!(body["errorType"], "unavailable", "{uri}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("not supported"),
+            "{uri}: {body}"
+        );
+    }
+}
+
+/// Drives `/api/v1/format_query` and returns the parsed JSON body.
+async fn format_query_body(
+    router: axum::Router,
+    request: Request<Body>,
+) -> (axum::http::StatusCode, Value) {
+    let response = router.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn format_query_get_returns_the_canonical_form() {
+    let router = setup_test_app().await;
+    let (status, body) = format_query_body(
+        router,
+        Request::builder()
+            .uri("/api/v1/format_query?query=sum%20by(job,foo)%20(rate(x%5B5m%5D))")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "success");
+    assert_eq!(body["data"], "sum by (job, foo) (rate(x[5m]))");
+}
+
+#[tokio::test]
+async fn format_query_post_form_value_wins_over_the_url_query() {
+    let router = setup_test_app().await;
+    let (status, body) = format_query_body(
+        router,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/format_query?query=up")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("query=up%7Bjob%3D%22a%22%2Cenv%21%3D%22b%22%7D"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["data"], r#"up{env!="b",job="a"}"#);
+}
+
+#[tokio::test]
+async fn format_query_parse_error_is_bad_data_naming_the_parameter() {
+    let router = setup_test_app().await;
+    let (status, body) = format_query_body(
+        router,
+        Request::builder()
+            .uri("/api/v1/format_query?query=sum%20by(job,foo)%20(")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(body["errorType"], "bad_data");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("invalid parameter \"query\": "),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn format_query_missing_parameter_is_its_own_bad_data() {
+    let router = setup_test_app().await;
+    let (status, body) = format_query_body(
+        router,
+        Request::builder()
+            .uri("/api/v1/format_query")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(body["errorType"], "bad_data");
+    assert_eq!(
+        body["error"], "invalid parameter \"query\": missing query parameter",
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn format_query_experimental_function_follows_the_server_flag() {
+    for (on, expect_error) in [(false, true), (true, false)] {
+        let mut config = temp_config();
+        config.query.experimental_functions = on;
+        let router = build_router(setup_test_state_from(config).await);
+        let (status, body) = format_query_body(
+            router,
+            Request::builder()
+                .uri("/api/v1/format_query?query=double_exponential_smoothing(x%5B5m%5D%2C%200.5%2C%200.5)&lang=promql")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let is_error = body["status"] == "error";
+        assert_eq!(
+            is_error, expect_error,
+            "experimental_functions={on}: status={status} body={body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn format_query_splits_a_query_over_100_characters() {
+    let router = setup_test_app().await;
+    let long = "sum by (job, instance, region, zone, cluster) (rate(http_requests_total{job=\"api-server\",env=\"production\"}[5m]))";
+    let encoded = long
+        .replace(' ', "%20")
+        .replace('(', "%28")
+        .replace(')', "%29")
+        .replace('{', "%7B")
+        .replace('}', "%7D")
+        .replace('"', "%22")
+        .replace('=', "%3D")
+        .replace(',', "%2C")
+        .replace('[', "%5B")
+        .replace(']', "%5D");
+    let (status, body) = format_query_body(
+        router,
+        Request::builder()
+            .uri(format!("/api/v1/format_query?query={encoded}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    let data = body["data"].as_str().unwrap();
+    assert!(
+        data.contains('\n'),
+        "a query over 100 characters must split: {data}"
+    );
+    assert!(
+        data.starts_with("sum by (job, instance, region, zone, cluster) (\n"),
+        "{data}"
+    );
+}
+
+/// `parse_query` answers the translated tree for a valid query and `bad_data` 400 for a parse error.
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread")]
+async fn parse_query_returns_the_parse_tree_and_bad_data_on_error() {
+    let app = setup_test_app().await;
+    let ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/parse_query?query=x%7Ba%3D%22b%22%7D")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let body = to_bytes(ok.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["status"], "success");
+    assert_eq!(v["data"]["type"], "vectorSelector");
+    assert_eq!(v["data"]["name"], "x");
+    // `a="b"` first, then the __name__ matcher from the name outside the braces (parse.go:466-476).
+    assert_eq!(v["data"]["matchers"][1]["name"], "__name__");
+
+    let bad = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/parse_query?query=sum(")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(bad.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["errorType"], "bad_data");
+}
+
+#[tokio::test]
+async fn test_metadata_reports_stored_kind_per_metric() {
+    let state = AppState::default_for_tests().await;
+    let now = 1_788_300_000_000_000_000i64;
+    let point = |t: i64| parqtel_core::DataPoint {
+        timestamp_ns: t,
+        value: parqtel_core::MetricValue::Double(1.0),
+        labels: parqtel_core::LabelSet::default(),
+    };
+    let metric = |name: &str, kind: parqtel_core::MetricKind| parqtel_core::Metric {
+        name: name.into(),
+        description: String::new(),
+        unit: String::new(),
+        kind,
+        resource_attributes: parqtel_core::LabelSet::default(),
+        data_points: vec![point(now)],
+    };
+    let ingested = state
+        .inner
+        .ingestion_service
+        .ingest_metrics(vec![
+            metric("meta_gauge", parqtel_core::MetricKind::Gauge),
+            metric("meta_counter", parqtel_core::MetricKind::Sum),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(ingested, 2);
+    // Flush so both names are in a block the index knows about, as the flush test does.
+    state.inner.ingestion_service.shutdown().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let app = build_router(state.clone());
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/metadata")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["status"], "success");
+    assert_eq!(body["data"]["meta_gauge"][0]["type"], "gauge", "{body}");
+    assert_eq!(body["data"]["meta_counter"][0]["type"], "counter", "{body}");
+    assert_eq!(body["data"]["meta_gauge"][0]["help"], "", "{body}");
+
+    // A name ingested after the flush sits only in the buffer, so it reports `unknown`.
+    let buffered = state
+        .inner
+        .ingestion_service
+        .ingest_metrics(vec![metric(
+            "meta_buffered",
+            parqtel_core::MetricKind::Gauge,
+        )])
+        .await
+        .unwrap();
+    assert_eq!(buffered, 1);
+    let get = |uri: &str| {
+        let app = build_router(state.clone());
+        let uri = uri.to_string();
+        async move {
+            let r = app
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = r.status();
+            let v: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(r.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            (status, v)
+        }
+    };
+    let (_, all) = get("/api/v1/metadata").await;
+    assert_eq!(all["data"]["meta_buffered"][0]["type"], "unknown", "{all}");
+
+    // `metric` selects exactly one name.
+    let (_, one) = get("/api/v1/metadata?metric=meta_counter").await;
+    assert_eq!(one["data"].as_object().unwrap().len(), 1, "{one}");
+    assert_eq!(one["data"]["meta_counter"][0]["type"], "counter", "{one}");
+
+    // `limit` caps the number of names (api.go: limit >= 0).
+    let (_, capped) = get("/api/v1/metadata?limit=1").await;
+    assert_eq!(capped["data"].as_object().unwrap().len(), 1, "{capped}");
+
+    // `limit_per_metric` > 0 keeps the single entry per name; 0 means no cap (api.go).
+    let (_, per) = get("/api/v1/metadata?limit_per_metric=0").await;
+    assert_eq!(per["data"]["meta_gauge"][0]["type"], "gauge", "{per}");
+    let (_, one_per) = get("/api/v1/metadata?limit_per_metric=1").await;
+    assert_eq!(
+        one_per["data"]["meta_gauge"][0]["type"], "gauge",
+        "{one_per}"
+    );
+
+    // A non-numeric limit is bad_data, as api.go returns.
+    let (status, bad) = get("/api/v1/metadata?limit=abc").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    assert_eq!(bad["errorType"], "bad_data", "{bad}");
 }

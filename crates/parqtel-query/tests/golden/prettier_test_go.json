@@ -1,0 +1,312 @@
+[
+ {
+  "test": "TestAggregateExprPretty",
+  "input": "sum(foo)",
+  "expected": "sum(foo)"
+ },
+ {
+  "test": "TestAggregateExprPretty",
+  "input": "sum by() (task:errors:rate10s{job=\"s\"})",
+  "expected": "sum(\n  task:errors:rate10s{job=\"s\"}\n)"
+ },
+ {
+  "test": "TestAggregateExprPretty",
+  "input": "sum without(job,foo) (task:errors:rate10s{job=\"s\"})",
+  "expected": "sum without (job, foo) (\n  task:errors:rate10s{job=\"s\"}\n)"
+ },
+ {
+  "test": "TestAggregateExprPretty",
+  "input": "sum(task:errors:rate10s{job=\"s\"}) without(job,foo)",
+  "expected": "sum without (job, foo) (\n  task:errors:rate10s{job=\"s\"}\n)"
+ },
+ {
+  "test": "TestAggregateExprPretty",
+  "input": "sum by(job,foo) (task:errors:rate10s{job=\"s\"})",
+  "expected": "sum by (job, foo) (\n  task:errors:rate10s{job=\"s\"}\n)"
+ },
+ {
+  "test": "TestAggregateExprPretty",
+  "input": "sum (task:errors:rate10s{job=\"s\"}) by(job,foo)",
+  "expected": "sum by (job, foo) (\n  task:errors:rate10s{job=\"s\"}\n)"
+ },
+ {
+  "test": "TestAggregateExprPretty",
+  "input": "topk(10, ask:errors:rate10s{job=\"s\"})",
+  "expected": "topk(\n  10,\n  ask:errors:rate10s{job=\"s\"}\n)"
+ },
+ {
+  "test": "TestAggregateExprPretty",
+  "input": "sum by(job,foo) (sum by(job,foo) (task:errors:rate10s{job=\"s\"}))",
+  "expected": "sum by (job, foo) (\n  sum by (job, foo) (\n    task:errors:rate10s{job=\"s\"}\n  )\n)"
+ },
+ {
+  "test": "TestAggregateExprPretty",
+  "input": "sum by(job,foo) (sum by(job,foo) (sum by(job,foo) (task:errors:rate10s{job=\"s\"})))",
+  "expected": "sum by (job, foo) (\n  sum by (job, foo) (\n    sum by (job, foo) (\n      task:errors:rate10s{job=\"s\"}\n    )\n  )\n)"
+ },
+ {
+  "test": "TestAggregateExprPretty",
+  "input": "sum by(job,foo)\n(sum by(job,foo) (task:errors:rate10s{job=\"s\"}))",
+  "expected": "sum by (job, foo) (\n  sum by (job, foo) (\n    task:errors:rate10s{job=\"s\"}\n  )\n)"
+ },
+ {
+  "test": "TestAggregateExprPretty",
+  "input": "sum by(job,foo)\n(sum(task:errors:rate10s{job=\"s\"}) without(job,foo))",
+  "expected": "sum by (job, foo) (\n  sum without (job, foo) (\n    task:errors:rate10s{job=\"s\"}\n  )\n)"
+ },
+ {
+  "test": "TestAggregateExprPretty",
+  "input": "sum by(job,foo) # Comment 1.\n(sum by(job,foo) ( # Comment 2.\ntask:errors:rate10s{job=\"s\"}))",
+  "expected": "sum by (job, foo) (\n  sum by (job, foo) (\n    task:errors:rate10s{job=\"s\"}\n  )\n)"
+ },
+ {
+  "test": "TestBinaryExprPretty",
+  "input": "a+b",
+  "expected": "a + b"
+ },
+ {
+  "test": "TestBinaryExprPretty",
+  "input": "a == bool 1",
+  "expected": "  a\n== bool\n  1"
+ },
+ {
+  "test": "TestBinaryExprPretty",
+  "input": "a + ignoring(job) b",
+  "expected": "  a\n+ ignoring (job)\n  b"
+ },
+ {
+  "test": "TestBinaryExprPretty",
+  "input": "foo_1 + foo_2",
+  "expected": "  foo_1\n+\n  foo_2"
+ },
+ {
+  "test": "TestBinaryExprPretty",
+  "input": "foo_1 + foo_2 + foo_3",
+  "expected": "    foo_1\n  +\n    foo_2\n+\n  foo_3"
+ },
+ {
+  "test": "TestBinaryExprPretty",
+  "input": "foo + baar + foo_3",
+  "expected": "  foo + baar\n+\n  foo_3"
+ },
+ {
+  "test": "TestBinaryExprPretty",
+  "input": "foo_1 + foo_2 + foo_3 + foo_4",
+  "expected": "      foo_1\n    +\n      foo_2\n  +\n    foo_3\n+\n  foo_4"
+ },
+ {
+  "test": "TestBinaryExprPretty",
+  "input": "foo_1 + ignoring(foo) foo_2 + ignoring(job) group_left foo_3 + on(instance) group_right foo_4",
+  "expected": "      foo_1\n    + ignoring (foo)\n      foo_2\n  + ignoring (job) group_left ()\n    foo_3\n+ on (instance) group_right ()\n  foo_4"
+ },
+ {
+  "test": "TestCallExprPretty",
+  "input": "rate(foo[1m])",
+  "expected": "rate(\n  foo[1m]\n)"
+ },
+ {
+  "test": "TestCallExprPretty",
+  "input": "sum_over_time(foo[1m])",
+  "expected": "sum_over_time(\n  foo[1m]\n)"
+ },
+ {
+  "test": "TestCallExprPretty",
+  "input": "rate(long_vector_selector[10m:1m] @ start() offset 1m)",
+  "expected": "rate(\n  long_vector_selector[10m:1m] @ start() offset 1m\n)"
+ },
+ {
+  "test": "TestCallExprPretty",
+  "input": "histogram_quantile(0.9, rate(foo[1m]))",
+  "expected": "histogram_quantile(\n  0.9,\n  rate(\n    foo[1m]\n  )\n)"
+ },
+ {
+  "test": "TestCallExprPretty",
+  "input": "max_over_time(rate(demo_api_request_duration_seconds_count[1m])[1m:] @ start() offset 1m)",
+  "expected": "max_over_time(\n  rate(\n    demo_api_request_duration_seconds_count[1m]\n  )[1m:] @ start() offset 1m\n)"
+ },
+ {
+  "test": "TestCallExprPretty",
+  "input": "label_replace(up{job=\"api-server\",service=\"a:c\"}, \"foo\", \"$1\", \"service\", \"(.*):.*\")",
+  "expected": "label_replace(\n  up{job=\"api-server\",service=\"a:c\"},\n  \"foo\",\n  \"$1\",\n  \"service\",\n  \"(.*):.*\"\n)"
+ },
+ {
+  "test": "TestCallExprPretty",
+  "input": "label_replace(label_replace(up{job=\"api-server\",service=\"a:c\"}, \"foo\", \"$1\", \"service\", \"(.*):.*\"), \"foo\", \"$1\", \"service\", \"(.*):.*\")",
+  "expected": "label_replace(\n  label_replace(\n    up{job=\"api-server\",service=\"a:c\"},\n    \"foo\",\n    \"$1\",\n    \"service\",\n    \"(.*):.*\"\n  ),\n  \"foo\",\n  \"$1\",\n  \"service\",\n  \"(.*):.*\"\n)"
+ },
+ {
+  "test": "TestParenExprPretty",
+  "input": "(foo)",
+  "expected": "(foo)"
+ },
+ {
+  "test": "TestParenExprPretty",
+  "input": "(_foo_long_)",
+  "expected": "(\n  _foo_long_\n)"
+ },
+ {
+  "test": "TestParenExprPretty",
+  "input": "((foo_long))",
+  "expected": "(\n  (foo_long)\n)"
+ },
+ {
+  "test": "TestParenExprPretty",
+  "input": "((_foo_long_))",
+  "expected": "(\n  (\n    _foo_long_\n  )\n)"
+ },
+ {
+  "test": "TestParenExprPretty",
+  "input": "(((foo_long)))",
+  "expected": "(\n  (\n    (foo_long)\n  )\n)"
+ },
+ {
+  "test": "TestStepInvariantExpr",
+  "input": "a @ 1",
+  "expected": "a @ 1.000"
+ },
+ {
+  "test": "TestStepInvariantExpr",
+  "input": "a @ start()",
+  "expected": "a @ start()"
+ },
+ {
+  "test": "TestStepInvariantExpr",
+  "input": "vector_selector @ start()",
+  "expected": "vector_selector @ start()"
+ },
+ {
+  "test": "TestExprPretty",
+  "input": "(1 + 2)",
+  "expected": "(1 + 2)"
+ },
+ {
+  "test": "TestExprPretty",
+  "input": "(foo + bar)",
+  "expected": "(\n  foo + bar\n)"
+ },
+ {
+  "test": "TestExprPretty",
+  "input": "(foo_long + bar_long)",
+  "expected": "(\n    foo_long\n  +\n    bar_long\n)"
+ },
+ {
+  "test": "TestExprPretty",
+  "input": "(foo_long + bar_long + bar_2_long)",
+  "expected": "(\n      foo_long\n    +\n      bar_long\n  +\n    bar_2_long\n)"
+ },
+ {
+  "test": "TestExprPretty",
+  "input": "((foo_long + bar_long) + bar_2_long)",
+  "expected": "(\n    (\n        foo_long\n      +\n        bar_long\n    )\n  +\n    bar_2_long\n)"
+ },
+ {
+  "test": "TestExprPretty",
+  "input": "(1111 + 2222)",
+  "expected": "(\n    1111\n  +\n    2222\n)"
+ },
+ {
+  "test": "TestExprPretty",
+  "input": "(sum_over_time(foo[1m]))",
+  "expected": "(\n  sum_over_time(\n    foo[1m]\n  )\n)"
+ },
+ {
+  "test": "TestExprPretty",
+  "input": "histogram_quantile(0.9, rate(foo[1m] @ start()))",
+  "expected": "histogram_quantile(\n  0.9,\n  rate(\n    foo[1m] @ start()\n  )\n)"
+ },
+ {
+  "test": "TestExprPretty",
+  "input": "(label_replace(up{job=\"api-server\",service=\"a:c\"}, \"foo\", \"$1\", \"service\", \"(.*):.*\"))",
+  "expected": "(\n  label_replace(\n    up{job=\"api-server\",service=\"a:c\"},\n    \"foo\",\n    \"$1\",\n    \"service\",\n    \"(.*):.*\"\n  )\n)"
+ },
+ {
+  "test": "TestExprPretty",
+  "input": "(label_replace(label_replace(up{job=\"api-server\",service=\"a:c\"}, \"foo\", \"$1\", \"service\", \"(.*):.*\"), \"foo\", \"$1\", \"service\", \"(.*):.*\"))",
+  "expected": "(\n  label_replace(\n    label_replace(\n      up{job=\"api-server\",service=\"a:c\"},\n      \"foo\",\n      \"$1\",\n      \"service\",\n      \"(.*):.*\"\n    ),\n    \"foo\",\n    \"$1\",\n    \"service\",\n    \"(.*):.*\"\n  )\n)"
+ },
+ {
+  "test": "TestExprPretty",
+  "input": "(label_replace(label_replace((up{job=\"api-server\",service=\"a:c\"}), \"foo\", \"$1\", \"service\", \"(.*):.*\"), \"foo\", \"$1\", \"service\", \"(.*):.*\"))",
+  "expected": "(\n  label_replace(\n    label_replace(\n      (\n        up{job=\"api-server\",service=\"a:c\"}\n      ),\n      \"foo\",\n      \"$1\",\n      \"service\",\n      \"(.*):.*\"\n    ),\n    \"foo\",\n    \"$1\",\n    \"service\",\n    \"(.*):.*\"\n  )\n)"
+ },
+ {
+  "test": "TestExprPretty",
+  "input": "(node_filesystem_avail_bytes{job=\"node\",fstype!=\"\"} / node_filesystem_size_bytes{job=\"node\",fstype!=\"\"} * 100 < 40 and predict_linear(node_filesystem_avail_bytes{job=\"node\",fstype!=\"\"}[6h], 24*60*60) < 0 and node_filesystem_readonly{job=\"node\",fstype!=\"\"} == 0)",
+  "expected": "(\n            node_filesystem_avail_bytes{fstype!=\"\",job=\"node\"}\n          /\n            node_filesystem_size_bytes{fstype!=\"\",job=\"node\"}\n        *\n          100\n      <\n        40\n    and\n        predict_linear(\n          node_filesystem_avail_bytes{fstype!=\"\",job=\"node\"}[6h],\n            24 * 60\n          *\n            60\n        )\n      <\n        0\n  and\n      node_filesystem_readonly{fstype!=\"\",job=\"node\"}\n    ==\n      0\n)"
+ },
+ {
+  "test": "TestExprPretty",
+  "input": "(node_filesystem_avail_bytes{job=\"node\",fstype!=\"\"} / node_filesystem_size_bytes{job=\"node\",fstype!=\"\"} * 100 < 20 and predict_linear(node_filesystem_avail_bytes{job=\"node\",fstype!=\"\"}[6h], 4*60*60) < 0 and node_filesystem_readonly{job=\"node\",fstype!=\"\"} == 0)",
+  "expected": "(\n            node_filesystem_avail_bytes{fstype!=\"\",job=\"node\"}\n          /\n            node_filesystem_size_bytes{fstype!=\"\",job=\"node\"}\n        *\n          100\n      <\n        20\n    and\n        predict_linear(\n          node_filesystem_avail_bytes{fstype!=\"\",job=\"node\"}[6h],\n            4 * 60\n          *\n            60\n        )\n      <\n        0\n  and\n      node_filesystem_readonly{fstype!=\"\",job=\"node\"}\n    ==\n      0\n)"
+ },
+ {
+  "test": "TestExprPretty",
+  "input": "(node_timex_offset_seconds > 0.05 and deriv(node_timex_offset_seconds[5m]) >= 0) or (node_timex_offset_seconds < -0.05 and deriv(node_timex_offset_seconds[5m]) <= 0)",
+  "expected": "  (\n        node_timex_offset_seconds\n      >\n        0.05\n    and\n        deriv(\n          node_timex_offset_seconds[5m]\n        )\n      >=\n        0\n  )\nor\n  (\n        node_timex_offset_seconds\n      <\n        -0.05\n    and\n        deriv(\n          node_timex_offset_seconds[5m]\n        )\n      <=\n        0\n  )"
+ },
+ {
+  "test": "TestExprPretty",
+  "input": "1 - ((node_memory_MemAvailable_bytes{job=\"node\"} or (node_memory_Buffers_bytes{job=\"node\"} + node_memory_Cached_bytes{job=\"node\"} + node_memory_MemFree_bytes{job=\"node\"} + node_memory_Slab_bytes{job=\"node\"}) ) / node_memory_MemTotal_bytes{job=\"node\"})",
+  "expected": "  1\n-\n  (\n      (\n          node_memory_MemAvailable_bytes{job=\"node\"}\n        or\n          (\n                  node_memory_Buffers_bytes{job=\"node\"}\n                +\n                  node_memory_Cached_bytes{job=\"node\"}\n              +\n                node_memory_MemFree_bytes{job=\"node\"}\n            +\n              node_memory_Slab_bytes{job=\"node\"}\n          )\n      )\n    /\n      node_memory_MemTotal_bytes{job=\"node\"}\n  )"
+ },
+ {
+  "test": "TestExprPretty",
+  "input": "min by (job, integration) (rate(alertmanager_notifications_failed_total{job=\"alertmanager\", integration=~\".*\"}[5m]) / rate(alertmanager_notifications_total{job=\"alertmanager\", integration=\"~.*\"}[5m])) > 0.01",
+  "expected": "  min by (job, integration) (\n      rate(\n        alertmanager_notifications_failed_total{integration=~\".*\",job=\"alertmanager\"}[5m]\n      )\n    /\n      rate(\n        alertmanager_notifications_total{integration=\"~.*\",job=\"alertmanager\"}[5m]\n      )\n  )\n>\n  0.01"
+ },
+ {
+  "test": "TestExprPretty",
+  "input": "(count by (job) (changes(process_start_time_seconds{job=\"alertmanager\"}[10m]) > 4) / count by (job) (up{job=\"alertmanager\"})) >= 0.5",
+  "expected": "  (\n      count by (job) (\n          changes(\n            process_start_time_seconds{job=\"alertmanager\"}[10m]\n          )\n        >\n          4\n      )\n    /\n      count by (job) (\n        up{job=\"alertmanager\"}\n      )\n  )\n>=\n  0.5"
+ },
+ {
+  "test": "TestUnaryPretty",
+  "input": "-1",
+  "expected": "-1"
+ },
+ {
+  "test": "TestUnaryPretty",
+  "input": "-vector_selector",
+  "expected": "-vector_selector"
+ },
+ {
+  "test": "TestUnaryPretty",
+  "input": "(-vector_selector)",
+  "expected": "(\n  -vector_selector\n)"
+ },
+ {
+  "test": "TestUnaryPretty",
+  "input": "-histogram_quantile(0.9,rate(foo[1m]))",
+  "expected": "-histogram_quantile(\n  0.9,\n  rate(\n    foo[1m]\n  )\n)"
+ },
+ {
+  "test": "TestUnaryPretty",
+  "input": "-histogram_quantile(0.99, sum by (le) (rate(foo[1m])))",
+  "expected": "-histogram_quantile(\n  0.99,\n  sum by (le) (\n    rate(\n      foo[1m]\n    )\n  )\n)"
+ },
+ {
+  "test": "TestUnaryPretty",
+  "input": "-histogram_quantile(0.9, -rate(foo[1m] @ start()))",
+  "expected": "-histogram_quantile(\n  0.9,\n  -rate(\n    foo[1m] @ start()\n  )\n)"
+ },
+ {
+  "test": "TestUnaryPretty",
+  "input": "(-histogram_quantile(0.9, -rate(foo[1m] @ start())))",
+  "expected": "(\n  -histogram_quantile(\n    0.9,\n    -rate(\n      foo[1m] @ start()\n    )\n  )\n)"
+ },
+ {
+  "test": "TestDurationExprPretty",
+  "input": "rate(foo[2*1h])",
+  "expected": "rate(\n  foo[2 * 1h]\n)"
+ },
+ {
+  "test": "TestDurationExprPretty",
+  "input": "rate(foo[2*1h])",
+  "expected": "rate(\n  foo[2 * 1h]\n)"
+ },
+ {
+  "test": "TestDurationExprPretty",
+  "input": "rate(foo[-5m+35m])",
+  "expected": "rate(\n  foo[-5m + 35m]\n)"
+ }
+]

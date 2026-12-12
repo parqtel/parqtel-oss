@@ -34,6 +34,10 @@ fn new_function_families_route_to_ast() {
         assert!(needs_ast(q), "AST routing expected for: {q}");
     }
     // Legacy-compatible shapes still use the plan engine.
+    // The legacy plan cannot pin a selector to a fixed time.
+    for q in ["x @ 100", "rate(x[5m] @ 100)", "sum_over_time(x[5m] @ 100)"] {
+        assert!(needs_ast(q), "AST routing expected for: {q}");
+    }
     assert!(!needs_ast("x"));
     assert!(!needs_ast(r#"x{a="b"}"#));
 }
@@ -176,4 +180,57 @@ fn test_invalid_selector() {
     assert!(parse_selector("").is_err());
     assert!(parse_selector("m{a=").is_err());
     assert!(parse_selector("m{a").is_err());
+}
+
+#[test]
+fn parse_query_rejects_wrong_arity_instead_of_reading_a_selector() {
+    for q in [
+        "clamp(x, 1)",
+        "histogram_fraction(1)",
+        "histogram_quantile()",
+        "abs()",
+        r#"label_replace(x, "a")"#,
+    ] {
+        let err = parse_query(q).expect_err(q).to_string();
+        assert!(err.contains("argument"), "{q}: {err}");
+    }
+}
+
+#[test]
+fn parse_query_keeps_legacy_only_syntax() {
+    // Not valid in the AST parser, still accepted by the legacy one.
+    assert!(parse_query("sum(cpu by (host))").is_ok());
+    assert!(parse_query("abs(cpu)").is_ok());
+}
+
+#[test]
+fn unary_operators_take_the_ast_path_in_both_languages() {
+    use crate::lang::QueryLanguage;
+    for q in ["-x", "+x", "-x{a=\"b\"}", "-rate(x[5m])"] {
+        let expr = crate::parser::parse_expr(q).unwrap();
+        for lang in [QueryLanguage::PromQl, QueryLanguage::ParQl] {
+            assert!(
+                needs_ast_expr(&expr, lang),
+                "AST routing expected for {q} in {lang:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn regex_matcher_is_fully_anchored_like_promql() {
+    // PromQL anchors label regexes: `.+_info` must not match a name that only contains `_info`.
+    let m = LabelMatcher::new("__name__".into(), MatchOp::RegexMatch, ".+_info".into()).unwrap();
+    assert!(m.matches(Some("build_info")));
+    assert!(!m.matches(Some("metric_info_total")));
+}
+
+#[test]
+fn parse_selector_regex_is_full_match_for_endpoint_callers() {
+    // Dashboards, SimpleJSON and log queries share parse_selector: a bare substring
+    // pattern no longer matches, a full-match pattern still does.
+    let (_, m) = parse_selector(r#"http_requests{path=~"api"}"#).unwrap();
+    assert!(!m[0].matches(Some("api/v1/query")));
+    let (_, m) = parse_selector(r#"http_requests{path=~"api.*"}"#).unwrap();
+    assert!(m[0].matches(Some("api/v1/query")));
 }

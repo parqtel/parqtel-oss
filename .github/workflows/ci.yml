@@ -35,6 +35,7 @@ jobs:
       docker: ${{ steps.filter.outputs.docker }}
       rust: ${{ steps.filter.outputs.rust }}
       docs: ${{ steps.filter.outputs.docs }}
+      compat: ${{ steps.filter.outputs.compat }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -66,6 +67,10 @@ jobs:
               - '**/*.md'
               - 'scripts/checks/check_docs.py'
               - 'crates/parqtel-server/src/router.rs'
+            compat:
+              - 'compat/**'
+              - 'docs/compat/**'
+              - '.github/workflows/ci.yml'
 
   # ── Lint ──────────────────────────────────────────────────────────────────
   lint:
@@ -114,10 +119,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-rust
+        with:
+          # xtask gen-functions --check formats the generated source with rustfmt.
+          components: rustfmt
       - name: Run tests
         run: cargo test --workspace --locked
       - name: Run doc tests
         run: cargo test --workspace --doc --locked
+      - name: Function registry outputs are current (parser table, UI catalog, docs, OpenAPI enum)
+        run: cargo run --locked -q -p xtask -- gen-functions --check
+
+  # ── Parity matrix ──────────────────────────────────────────────────────────
+  parity-matrix:
+    name: Parity Matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: changes
+    # Always run on pull_request (a skipped required check is never satisfied);
+    # on pushes to main only when compat inputs or outputs change.
+    if: needs.changes.outputs.compat == 'true' || github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Matrix matches the committed differential and upstream evidence
+        # The evidence filenames carry the build commit; a re-record edits them here too.
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 compat/scripts/build_parity_matrix.py --check \
+            --results compat/evidence/differential-promql-0fab581.json \
+            --upstream compat/evidence/upstream-promqltest-0fab581.json
 
   # ── MSRV Check ───────────────────────────────────────────────────────────
   msrv:

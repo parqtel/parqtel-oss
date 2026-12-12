@@ -26,6 +26,10 @@ pub(crate) struct Cli {
     #[arg(long, global = true, env = "PARQTEL_ROLE", value_parser = ["all", "writer", "reader", "compactor"])]
     pub(crate) role: Option<String>,
 
+    /// Default metric query language: parql | promql (overrides [query] language)
+    #[arg(long, global = true, value_parser = ["parql", "promql"])]
+    pub(crate) query_language: Option<String>,
+
     /// Cross-node identity for the shared block catalog (default: HOSTNAME)
     #[arg(long, global = true, env = "PARQTEL_NODE_ID")]
     pub(crate) node_id: Option<String>,
@@ -57,6 +61,27 @@ pub(crate) enum Commands {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Rewrite a ParQL expression to PromQL where a lossless form exists. Refuses (non-zero
+    /// exit, no output) constructs that have none.
+    Translate {
+        /// Source language; only `parql` is supported
+        #[arg(long, default_value = "parql")]
+        from: String,
+        /// Target language; only `promql` is supported
+        #[arg(long, default_value = "promql")]
+        to: String,
+        /// ParQL expression to translate
+        expr: String,
+    },
+    /// Report the constructs that make an expression fail in PromQL. Exits non-zero when there
+    /// are findings or a syntax error; exits zero with no output when PromQL accepts it.
+    Lint {
+        /// Language to lint against; only `promql` is supported
+        #[arg(long, default_value = "promql")]
+        lang: String,
+        /// Expression to lint
+        expr: String,
+    },
 }
 
 #[cfg(test)]
@@ -87,5 +112,13 @@ mod tests {
         assert_eq!(cli.role.as_deref(), Some("writer"));
         assert_eq!(cli.node_id.as_deref(), Some("writer-1"));
         assert!(matches!(cli.command, Some(Commands::Serve)));
+    }
+
+    #[test]
+    fn query_language_flag_is_global_and_validated() {
+        let cli = Cli::try_parse_from(["parqtel", "serve", "--query-language", "promql"])
+            .expect("query language parses after serve");
+        assert_eq!(cli.query_language.as_deref(), Some("promql"));
+        assert!(Cli::try_parse_from(["parqtel", "--query-language", "sql", "serve"]).is_err());
     }
 }

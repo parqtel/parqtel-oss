@@ -25,6 +25,8 @@ pub struct IngestionService {
     memory_buffer: Option<MemoryBuffer>,
     contention: Option<Arc<ContentionMetrics>>,
     series_limiter: Arc<SeriesLimiter>,
+    /// Whether explicit-bucket histograms also get classic `_bucket`/`_sum`/`_count` series.
+    classic_histogram_series: bool,
     /// Block layout and index channel for startup recovery; the same values the
     /// rotator was built with, kept here so recovery never reaches into it.
     recovery_config: BlockConfig,
@@ -99,6 +101,7 @@ impl IngestionService {
             memory_buffer: None,
             contention: None,
             series_limiter: Arc::new(SeriesLimiter::new(0)),
+            classic_histogram_series: true,
             recovery_config,
             recovery_index_tx,
         }
@@ -155,6 +158,12 @@ impl IngestionService {
     /// Cap distinct series per metric. `0` disables the cap.
     pub fn with_series_limit(mut self, limit: usize) -> Self {
         self.series_limiter = Arc::new(SeriesLimiter::new(limit));
+        self
+    }
+
+    /// Whether explicit-bucket histograms also get classic `_bucket`/`_sum`/`_count` series (default on).
+    pub fn with_classic_histogram_series(mut self, enabled: bool) -> Self {
+        self.classic_histogram_series = enabled;
         self
     }
 
@@ -247,6 +256,11 @@ impl IngestionService {
     }
 
     async fn process_metrics(&self, metrics: Vec<Metric>) -> Result<u64> {
+        let metrics = if self.classic_histogram_series {
+            crate::decode::with_classic_series(metrics)
+        } else {
+            metrics
+        };
         let mut count = 0;
         let contention = self.contention.clone();
         for mut m in metrics {

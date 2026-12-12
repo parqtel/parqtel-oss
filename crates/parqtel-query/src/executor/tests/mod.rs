@@ -134,3 +134,38 @@ fn point(ts: i64, host: &str, v: MetricValue) -> parqtel_core::DataPoint {
     )
     .unwrap()
 }
+
+/// One `metric` series with samples at 10s (2) and 20s (3), persisted like `setup_with_data`, so
+/// a smoothed query at 15s must read the sample after the instant from storage.
+async fn setup_smoothed_metric() -> (QueryExecutor, tempfile::TempDir) {
+    let dir = tempdir().unwrap();
+    let config = BlockConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let engine = Arc::new(ParquetStorageEngine::new(config));
+    let storage: Arc<dyn StorageEngine> = engine.clone();
+    let metric = parqtel_core::Metric {
+        name: "metric".into(),
+        kind: parqtel_core::MetricKind::Gauge,
+        data_points: vec![
+            point(10_000_000_000, "a", MetricValue::Double(2.0)),
+            point(20_000_000_000, "a", MetricValue::Double(3.0)),
+        ],
+        ..Default::default()
+    };
+    storage.write_metrics_batch(vec![metric]).await.unwrap();
+    let _snapshot = storage.metric_index_snapshot().await.unwrap();
+    persist_engine_index(engine.metrics_index()).await;
+    let mut index = BlockIndex::new(dir.path());
+    index.load().unwrap();
+    let log_dir = dir.path().join("logs");
+    persist_engine_index(engine.logs_index()).await;
+    let mut log_index = BlockIndex::new(&log_dir);
+    log_index.load().unwrap();
+    let index = Arc::new(RwLock::new(index));
+    let log_index = Arc::new(RwLock::new(log_index));
+    let trace_data_dir = dir.path().join("traces");
+    std::fs::create_dir_all(&trace_data_dir).ok();
+    (QueryExecutor::new(index, log_index, trace_data_dir), dir)
+}

@@ -75,7 +75,7 @@ stdvar(cpu_usage)
 
 ### quantile / count_values
 
-`quantile(φ, v)` is the φ-quantile of the values of all series. `count_values("label", v)` returns one series per distinct value, with the value in `label` and the number of series holding it. **Both ignore `by`/`without`** and always aggregate across all input series.
+`quantile(φ, v)` is the φ-quantile of the values of each group. `count_values("label", v)` returns one series per distinct value in each group, with the value in `label` and the number of series holding it. Both honor `by`/`without`: `count_values by (g) ("v", x)` counts per `g`.
 
 ```
 quantile(0.99, http_request_duration_ms)
@@ -88,7 +88,7 @@ count_values("value", up)
 
 Operate on the raw samples inside the `[range]` window that ends at each evaluation step.
 
-**Range syntax.** A duration is one or more `number+unit` parts using `ms`, `s`, `m`, `h`, `d` or `w`, for example `5m`, `1h30m`, `250ms`, `2d`. A bare number of seconds (`[300]`) works only on the legacy path for a plain `rate`/`irate`/`increase`/`delta` over one selector; use a unit everywhere else.
+**Range syntax.** A duration is one or more `number+unit` parts using `ms`, `s`, `m`, `h`, `d` or `w`, for example `5m`, `1h30m`, `250ms`, `2d`. A bare number of seconds (`[300]`) and duration expressions (`[2*1h]`) are accepted in both `promql` and `parql` modes.
 
 **Subqueries.** `expr[range:step]` evaluates `expr` at every `step` inside `range`, for example `max_over_time(rate(http_requests_total[1m])[10m:1m])`. The step defaults to 1 minute. A subquery is only valid as the argument of a range function.
 
@@ -143,7 +143,7 @@ Aggregate the samples of each series inside the window.
 | `last_over_time` | Newest sample |
 | `present_over_time` | `1` for every series that has samples |
 | `stddev_over_time`, `stdvar_over_time` | Population standard deviation and variance |
-| `quantile_over_time(φ, x[r])` | φ-quantile, `0 <= φ <= 1`; φ must be a number literal |
+| `quantile_over_time(φ, x[r])` | φ-quantile, `0 <= φ <= 1`; φ may be any scalar expression |
 | `mad_over_time` | Median absolute deviation |
 | `absent_over_time` | `1` (with the selector's equality labels) when no series has samples |
 
@@ -163,7 +163,7 @@ predict_linear(disk_free[1h], 14400)    # value 4h (14400 s) from the evaluation
 double_exponential_smoothing(trendy[1h], 0.1, 0.3)   # alias: holt_winters
 ```
 
-`predict_linear` takes its horizon, and `double_exponential_smoothing` its smoothing and trend factors, **as number literals**. An expression such as `4*3600` is not folded and is read as `0`. The factors default to `0.1` and `0.3` and are clamped to `[0, 1]`.
+`predict_linear` takes its horizon, and `double_exponential_smoothing` its smoothing and trend factors, as scalar expressions evaluated at each step. The factors default to `0.1` and `0.3` and are clamped to `[0, 1]`.
 
 ---
 
@@ -234,13 +234,13 @@ topk(5, sum by (service.name) (rate(http_requests_total[5m])))
 curl "http://localhost:9090/api/v1/query?query=topk(5,%20http_requests_total)"
 ```
 
-**`by`/`without` is ignored.** `topk(1, x) by (service)` returns one series overall, not one per service. Aggregate first, as in the last example, to rank groups.
+`by`/`without` ranks per group: `topk by (service) (1, x)` and `topk(1, x) by (service)` both return the top series of each service.
 
 ---
 
 ## Grouping Clauses
 
-`by` and `without` collapse the label space before aggregating. They apply to `sum`, `avg`, `min`, `max`, `count`, `group`, `stddev` and `stdvar`. They are accepted but have no effect on `topk`, `bottomk`, `quantile` and `count_values`.
+`by` and `without` collapse the label space before aggregating. They apply to every aggregation, including `topk`, `bottomk`, `quantile` and `count_values`.
 
 ### by
 
@@ -304,8 +304,8 @@ label_del(v, "label_1", "label_2")      # non-standard: removes the named labels
 Arithmetic `+ - * / % ^`, comparison `== != > < >= <=` (add `bool` to return `0`/`1` instead of filtering) and set operators `and`, `or`, `unless`. Precedence from high to low: `^`; `* / %`; `+ -`; comparisons; `and`, `unless`; `or`.
 
 - **Vector matching.** `on(labels)` and `ignoring(labels)` choose the matching labels. `group_left(extra)` and `group_right(extra)` allow many-to-one matching and must follow `on` or `ignoring`. With no modifier, series match on all labels except `__name__`. A one-to-one match with more than one candidate on the right is dropped. The result keeps the left-hand labels (or only the `on` labels) without `__name__`; `group_left` adds the listed labels from the right-hand side.
-- **Scalar operands must be number literals.** `2 * x` and `x > 5` work. `x * (2+3)` and `x * scalar(sum(x))` return nothing, because the right side is evaluated as a vector with no labels.
-- **Set operators ignore `on`/`ignoring`.** `and`, `or` and `unless` compare the full label sets of both sides.
+- **Scalar operands** may be any scalar expression: `2 * x`, `x > 5`, `x * (2+3)` and `x * scalar(sum(x))` all work.
+- **Set operators honor `on`/`ignoring`.** `and`, `or` and `unless` match on the labels the modifier names, or on the full label set without one.
 
 ```
 errors_total * on(service.name) group_left(team) team_info
@@ -330,19 +330,131 @@ cpu_usage > bool 80
 
 ---
 
-## Not Yet Supported
+## Function Reference
 
-- **`offset`.** The parser accepts `x offset 5m` and `x[5m] offset 1h` but the evaluator never applies the offset. A bare `x offset 5m` returns an error or no data, and `rate(x[5m] offset 1h)` returns the same values as `rate(x[5m])`. Query the earlier time range with `start`/`end` instead.
-- **`@` modifier** (`metric @ 100`): rejected by the parser. Use `time`/`start`/`end` on the query API.
-- **`timestamp()`** returns the evaluation timestamp for each present series, not the time of its last sample.
-- **Non-literal scalars in binary operators** (see [Binary Operators](#binary-operators)) and in `predict_linear`, `quantile_over_time` and `double_exponential_smoothing` arguments.
-- **`by`/`without` on `topk`, `bottomk`, `quantile` and `count_values`** is ignored.
-- **`on()`/`ignoring()` on `and`, `or`, `unless`** is ignored.
-- **`stddev`/`stdvar` of a one-series group** returns no sample instead of `0`.
-- **Binary `atan2`** (`y atan2 x`). The function form `atan2(v, x)` works.
-- **Newer Prometheus functions** such as `limitk`, `limit_ratio`, `first_over_time` and the `ts_of_*_over_time` family return an `unknown function` or `unsupported range function` error.
+Every function the engine registers, generated from `crates/parqtel-query/src/lang/functions.yaml`
+(`cargo run -p xtask -- gen-functions`). "Modes" are the query languages that accept it; a function marked
+experimental needs `query.experimental_functions`. The sections above describe behavior; this table is the
+complete list.
 
-Implemented: binary operators with `on()`/`ignoring()`/`group_left()`/`group_right()` matching and `bool`, the `_over_time` family, `predict_linear`, `deriv`, `idelta`, `absent`, `changes`, `resets`, the date function family, subqueries inside range functions, `label_replace`, `label_join` and the native-histogram functions.
+<!-- @generated:function-reference begin -->
+| Function | Arguments | Modes | Source | Rollup |
+|---|---|---|---|---|
+| `abs` | instant vector | promql, parql | Prometheus | no |
+| `absent` | instant vector | promql, parql | Prometheus | no |
+| `absent_over_time` | range vector | promql, parql | Prometheus | no |
+| `acos` | instant vector | promql, parql | Prometheus | no |
+| `acosh` | instant vector | promql, parql | Prometheus | no |
+| `asin` | instant vector | promql, parql | Prometheus | no |
+| `asinh` | instant vector | promql, parql | Prometheus | no |
+| `atan` | instant vector | promql, parql | Prometheus | no |
+| `atan2` | instant vector, scalar | parql | ParQL only | no |
+| `atanh` | instant vector | promql, parql | Prometheus | no |
+| `avg_over_time` | range vector | promql, parql | Prometheus | yes |
+| `ceil` | instant vector | promql, parql | Prometheus | no |
+| `changes` | range vector | promql, parql | Prometheus | no |
+| `clamp` | instant vector, scalar, scalar | promql, parql | Prometheus | no |
+| `clamp_max` | instant vector, scalar | promql, parql | Prometheus | no |
+| `clamp_min` | instant vector, scalar | promql, parql | Prometheus | no |
+| `cos` | instant vector | promql, parql | Prometheus | no |
+| `cosh` | instant vector | promql, parql | Prometheus | no |
+| `count_over_time` | range vector | promql, parql | Prometheus | yes |
+| `day_of_month` | instant vector, ... | promql, parql | Prometheus | no |
+| `day_of_month_iso` | instant vector, ... | parql | ParQL only | no |
+| `day_of_week` | instant vector, ... | promql, parql | Prometheus | no |
+| `day_of_year` | instant vector, ... | promql, parql | Prometheus | no |
+| `days_in_month` | instant vector, ... | promql, parql | Prometheus | no |
+| `deg` | instant vector | promql, parql | Prometheus | no |
+| `delta` | range vector | promql, parql | Prometheus | yes |
+| `deriv` | range vector | promql, parql | Prometheus | no |
+| `double_exponential_smoothing` | range vector, scalar, scalar | promql, parql | Prometheus (experimental) | no |
+| `end` | none | promql, parql | Prometheus (experimental) | no |
+| `exp` | instant vector | promql, parql | Prometheus | no |
+| `first_over_time` | range vector | promql, parql | Prometheus | no |
+| `floor` | instant vector | promql, parql | Prometheus | no |
+| `histogram_avg` | instant vector | promql, parql | Prometheus | no |
+| `histogram_count` | instant vector | promql, parql | Prometheus | no |
+| `histogram_fraction` | scalar, scalar, instant vector | promql, parql | Prometheus | no |
+| `histogram_quantile` | scalar, instant vector | promql, parql | Prometheus | no |
+| `histogram_quantiles` | instant vector, string, scalar, scalar, ... | promql, parql | Prometheus (experimental) | no |
+| `histogram_stddev` | instant vector | promql, parql | Prometheus | no |
+| `histogram_stdvar` | instant vector | promql, parql | Prometheus | no |
+| `histogram_sum` | instant vector | promql, parql | Prometheus | no |
+| `holt_winters` | range vector, scalar, scalar | parql | ParQL only | no |
+| `hour` | instant vector, ... | promql, parql | Prometheus | no |
+| `idelta` | range vector | promql, parql | Prometheus | no |
+| `increase` | range vector | promql, parql | Prometheus | yes |
+| `info` | instant vector, instant vector, ... | promql, parql | Prometheus (experimental) | no |
+| `integral` | range vector, scalar, ... | promql, parql | Prometheus (experimental) | no |
+| `irate` | range vector | promql, parql | Prometheus | no |
+| `label_del` | instant vector, ... | parql | ParQL only | no |
+| `label_join` | instant vector, string, string, string, ... | promql, parql | Prometheus | no |
+| `label_replace` | instant vector, string, string, string, string | promql, parql | Prometheus | no |
+| `last_over_time` | range vector | promql, parql | Prometheus | yes |
+| `ln` | instant vector | promql, parql | Prometheus | no |
+| `log10` | instant vector | promql, parql | Prometheus | no |
+| `log2` | instant vector | promql, parql | Prometheus | no |
+| `mad_over_time` | range vector | promql, parql | Prometheus (experimental) | no |
+| `max_of` | scalar, scalar | promql, parql | Prometheus (experimental) | no |
+| `max_over_time` | range vector | promql, parql | Prometheus | yes |
+| `min_of` | scalar, scalar | promql, parql | Prometheus (experimental) | no |
+| `min_over_time` | range vector | promql, parql | Prometheus | yes |
+| `minute` | instant vector, ... | promql, parql | Prometheus | no |
+| `month` | instant vector, ... | promql, parql | Prometheus | no |
+| `pi` | none | promql, parql | Prometheus | no |
+| `predict_linear` | range vector, scalar | promql, parql | Prometheus | no |
+| `present_over_time` | range vector | promql, parql | Prometheus | yes |
+| `quantile_over_time` | scalar, range vector | promql, parql | Prometheus | no |
+| `rad` | instant vector | promql, parql | Prometheus | no |
+| `range` | none | promql, parql | Prometheus (experimental) | no |
+| `rate` | range vector | promql, parql | Prometheus | yes |
+| `resets` | range vector | promql, parql | Prometheus | no |
+| `round` | instant vector, scalar, ... | promql, parql | Prometheus | no |
+| `scalar` | instant vector | promql, parql | Prometheus | no |
+| `sgn` | instant vector | promql, parql | Prometheus | no |
+| `sin` | instant vector | promql, parql | Prometheus | no |
+| `sinh` | instant vector | promql, parql | Prometheus | no |
+| `sort` | instant vector | promql, parql | Prometheus | no |
+| `sort_by_label` | instant vector, string, ... | promql, parql | Prometheus (experimental) | no |
+| `sort_by_label_desc` | instant vector, string, ... | promql, parql | Prometheus (experimental) | no |
+| `sort_desc` | instant vector | promql, parql | Prometheus | no |
+| `sqrt` | instant vector | promql, parql | Prometheus | no |
+| `start` | none | promql, parql | Prometheus (experimental) | no |
+| `start_timestamp` | instant vector | promql, parql | Prometheus (experimental) | no |
+| `stddev_over_time` | range vector | promql, parql | Prometheus | no |
+| `stdvar_over_time` | range vector | promql, parql | Prometheus | no |
+| `step` | none | promql, parql | Prometheus (experimental) | no |
+| `sum_over_time` | range vector | promql, parql | Prometheus | yes |
+| `tan` | instant vector | promql, parql | Prometheus | no |
+| `tanh` | instant vector | promql, parql | Prometheus | no |
+| `time` | none | promql, parql | Prometheus | no |
+| `timestamp` | instant vector | promql, parql | Prometheus | no |
+| `ts_of_first_over_time` | range vector | promql, parql | Prometheus (experimental) | no |
+| `ts_of_last_over_time` | range vector | promql, parql | Prometheus (experimental) | no |
+| `ts_of_max_over_time` | range vector | promql, parql | Prometheus (experimental) | no |
+| `ts_of_min_over_time` | range vector | promql, parql | Prometheus (experimental) | no |
+| `vector` | scalar | promql, parql | Prometheus | no |
+| `year` | instant vector, ... | promql, parql | Prometheus | no |
+<!-- @generated:function-reference end -->
+
+---
+
+## Known Gaps
+
+The parity gaps that remain against Prometheus v3.16.0 are listed, with how each was measured, in
+[`compat/KNOWN_DEVIATIONS.md`](../../compat/KNOWN_DEVIATIONS.md). The main ones for a query author:
+
+- **Bare set-operator results over native histograms.** `count`, `group`, `limitk` and `limit_ratio` over `and`, `or`
+  and `unless` count native-histogram series, but a bare `m and m` or `sum(m and m)` carries only the float series.
+- **`limitk` and `limit_ratio` over a native-histogram metric** add each histogram series as a presence-only `1`,
+  which `sum` then reads.
+- **`start_timestamp()`** is accepted, but the test harness cannot load start timestamps, so its results are unchecked.
+- **Performance.** Range queries run 1.2x to 1.6x the pre-1.0 evaluator on the same benchmark; see the S5 entry there.
+
+Offsets (`x offset 5m`, `rate(x[5m] offset 1h)`), the `@` modifier, `limitk`, `limit_ratio`, `first_over_time`, the
+`ts_of_*_over_time` family, `by`/`without` on `topk`, `bottomk` and `quantile`, `on()`/`ignoring()` on set operators,
+binary `atan2`, and non-literal scalar arguments (`x * (2+3)`, `x * scalar(sum(x))`, `predict_linear(x[1h], 4*3600)`)
+are supported. `timestamp(x)` returns the time of the series' newest sample.
 
 ## Querying past raw retention
 

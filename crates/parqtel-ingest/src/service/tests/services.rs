@@ -564,3 +564,36 @@ async fn test_all_or_nothing_ingest_refuses_a_partly_admitted_batch() {
         1
     );
 }
+
+fn histogram_body() -> Bytes {
+    Bytes::from(
+        json!({"resourceMetrics": [{"resource": {"attributes": []}, "scopeMetrics": [{"metrics": [{
+            "name": "lat",
+            "histogram": {"dataPoints": [{
+                "timeUnixNano": "1000", "count": 3, "sum": 1.5,
+                "bucketCounts": [1, 2], "explicitBounds": [1.0]
+            }]}
+        }]}]}]})
+        .to_string(),
+    )
+}
+
+#[tokio::test]
+async fn classic_histogram_series_follow_the_setting() {
+    for (enabled, expected) in [
+        (true, vec!["lat", "lat_bucket", "lat_count", "lat_sum"]),
+        (false, vec!["lat"]),
+    ] {
+        let dir = tempdir().unwrap();
+        let (tx, rx) = mpsc::unbounded_channel::<PendingIndex>();
+        spawn_index_task(rx);
+        let buffer = parqtel_core::MemoryBuffer::new();
+        let svc = IngestionService::new(tiny_metrics_config(dir.path()), tx)
+            .with_memory_buffer(buffer.clone())
+            .with_classic_histogram_series(enabled);
+        svc.ingest_json(histogram_body()).await.unwrap();
+        let mut names = buffer.metric_names().await;
+        names.sort();
+        assert_eq!(names, expected, "classic_histogram_series = {enabled}");
+    }
+}

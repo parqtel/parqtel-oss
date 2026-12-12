@@ -297,6 +297,28 @@ async fn test_execute_with_real_data() {
     assert_eq!(res.total_series_count, 2); // h1 and h2
 }
 
+/// Prometheus drops `__name__` from `rate`/`abs` output but a bare selector
+/// (the control) keeps it. The legacy plan path used to add it to every result.
+#[tokio::test]
+async fn test_execute_drops_metric_name_for_functions_only() {
+    use crate::plan::AggregationOp;
+    let (exec, _dir) = setup_with_data().await;
+    for (op, keeps_name) in [
+        (Some(AggregationOp::Rate), false),
+        (Some(AggregationOp::Abs), false),
+        (None, true),
+    ] {
+        let plan =
+            QueryPlan::new("cpu".into(), vec![], 0, 5000, Some(5000), 10, 100, op, None).unwrap();
+        let res = exec.execute(plan).await.unwrap();
+        assert_eq!(res.series.len(), 2, "{op:?}");
+        assert!(res.series.iter().any(|ts| !ts.samples.is_empty()), "{op:?}");
+        for ts in &res.series {
+            assert_eq!(ts.labels.get("__name__").is_some(), keeps_name, "{op:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_execute_with_label_matcher() {
     let (exec, _dir) = setup_with_data().await;
@@ -627,7 +649,7 @@ async fn reference_ast(
             &Default::default(),
             &Default::default(),
             exec.lookback_ns,
-            (start_ns, end_ns, step_ns),
+            (start_ns, end_ns, step_ns, step_ns),
         )
         .unwrap(),
         execution_time: std::time::Duration::ZERO,
@@ -798,6 +820,41 @@ async fn series_limited_scans_match_full_scan_across_blocks_and_buffer() {
         canonical_result(&got_plan),
         canonical_result(&expected_plan)
     );
+}
+
+/// An instant plan has no step; point-wise transforms must still apply.
+#[tokio::test]
+async fn test_instant_plan_applies_abs_ceil_floor_to_negatives() {
+    use crate::plan::AggregationOp::{Abs, Ceil, Floor};
+    let (exec, _dir) = q4_executor(
+        vec![(true, vec![point(10, "a", MetricValue::Double(-1.5))])],
+        Vec::new(),
+        10,
+    )
+    .await;
+    for (op, want) in [(Abs, 1.5), (Ceil, -1.0), (Floor, -2.0)] {
+        let plan = QueryPlan::new_full(
+            "q4_metric".into(),
+            vec![],
+            0,
+            100,
+            None,
+            10,
+            100,
+            Some(op),
+            None,
+            None,
+            vec![],
+            vec![],
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let res = exec.execute(plan).await.unwrap();
+        assert_eq!(res.series[0].samples[0].value, want, "{op:?}");
+    }
 }
 
 #[tokio::test]
@@ -1657,4 +1714,206 @@ async fn nested_selectors_fit_the_budget_of_the_broadest() {
     );
     let err = run(nested, needed - 1).await.unwrap_err().to_string();
     assert!(err.contains("query.max_raw_samples"), "{err}");
+}
+
+/// An instant query (no requested step) is a single point: range() and step() are both 0, as
+/// in Prometheus. The instant handler passes end = start + 1 with no step.
+#[tokio::test]
+async fn instant_range_and_step_are_zero() {
+    let (exec, _dir) = setup_with_data().await;
+    for q in ["vector(range())", "vector(step())"] {
+        let expr = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
+        let res = exec
+            .execute_ast(&expr, 5_000_000_000, 5_000_000_001, None)
+            .await
+            .unwrap();
+        let values: Vec<f64> = res
+            .series
+            .iter()
+            .flat_map(|s| s.samples.iter().map(|x| x.value))
+            .collect();
+        assert!(!values.is_empty(), "{q} returned no samples");
+        assert!(
+            values.iter().all(|v| *v == 0.0),
+            "{q} must be 0 for an instant query, got {values:?}"
+        );
+    }
+}
+
+/// Upstream extended_vectors.test:404-407 (`load 10s`, `metric 1+1x10`): a bare `smoothed`
+/// selector at 15s interpolates between the stored samples at 10s (2) and 20s (3) -> 2.5.
+/// Driven through execute_ast so the executor's scan must supply the sample after the instant.
+#[tokio::test]
+async fn bare_smoothed_selector_reads_the_next_sample_from_storage() {
+    let (exec, _dir) = setup_smoothed_metric().await;
+    let expr = crate::parser::parse_expr_in("metric smoothed", crate::lang::QueryLanguage::PromQl)
+        .unwrap();
+    let res = exec
+        .execute_ast(&expr, 15_000_000_000, 15_000_000_001, None)
+        .await
+        .unwrap();
+    let values: Vec<f64> = res
+        .series
+        .iter()
+        .flat_map(|s| s.samples.iter().map(|x| x.value))
+        .collect();
+    assert_eq!(values.len(), 1, "expected one series, got {values:?}");
+    assert!(
+        (values[0] - 2.5).abs() < 1e-9,
+        "smoothed at 15s = {}, want 2.5",
+        values[0]
+    );
+}
+
+/// `-x` must reach the output negated through the executor, not only in the evaluator.
+#[tokio::test]
+async fn test_execute_ast_negates_unary_minus_end_to_end() {
+    let (exec, _dir) = setup_with_data().await;
+    let plain = crate::parser::parse_expr("cpu").unwrap();
+    let neg = crate::parser::parse_expr("-cpu").unwrap();
+    let plain = exec.execute_ast(&plain, 0, 4000, Some(1000)).await.unwrap();
+    let neg = exec.execute_ast(&neg, 0, 4000, Some(1000)).await.unwrap();
+    assert_eq!(plain.series.len(), neg.series.len());
+    let mut checked = 0;
+    for (p, n) in plain.series.iter().zip(neg.series.iter()) {
+        assert_eq!(p.samples.len(), n.samples.len());
+        for (ps, ns) in p.samples.iter().zip(n.samples.iter()) {
+            assert_eq!(ps.timestamp_ns, ns.timestamp_ns);
+            assert_eq!(ns.value, -ps.value);
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no samples compared");
+}
+
+/// `+x` keeps `__name__` (engine.go sets DropName only for `-`); `-x` drops it.
+#[tokio::test]
+async fn test_execute_ast_unary_plus_keeps_name_and_minus_drops_it() {
+    let (exec, _dir) = setup_with_data().await;
+    let pos = crate::parser::parse_expr("+cpu").unwrap();
+    let neg = crate::parser::parse_expr("-cpu").unwrap();
+    let pos = exec.execute_ast(&pos, 0, 4000, Some(1000)).await.unwrap();
+    let neg = exec.execute_ast(&neg, 0, 4000, Some(1000)).await.unwrap();
+    assert!(!pos.series.is_empty());
+    for ts in &pos.series {
+        assert!(ts.labels.get("__name__").is_some(), "+x must keep __name__");
+    }
+    for ts in &neg.series {
+        assert!(ts.labels.get("__name__").is_none(), "-x must drop __name__");
+    }
+}
+
+/// `limitk` and `limit_ratio` return input series unchanged, so like `topk` they keep `__name__`
+/// (engine.go aggregationK / aggregationLimitRatio never touch the name); `sum` drops it.
+#[tokio::test]
+async fn test_execute_ast_limit_aggregations_keep_the_metric_name() {
+    let (exec, _dir) = setup_with_data().await;
+    for (q, keeps) in [
+        ("limitk(10, cpu)", true),
+        ("limit_ratio(1, cpu)", true),
+        ("topk(10, cpu)", true),
+        ("sum by (host) (cpu)", false),
+    ] {
+        let expr = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
+        let r = exec.execute_ast(&expr, 0, 4000, Some(1000)).await.unwrap();
+        assert!(!r.series.is_empty(), "{q}: empty");
+        for ts in &r.series {
+            assert_eq!(ts.labels.get("__name__").is_some(), keeps, "{q}");
+        }
+    }
+}
+
+/// A window-dependent duration resolves through the executor. On an instant query `range()` is
+/// 0, so `max_of(range(), 5s)` is 5s, and the query runs with that window.
+#[tokio::test]
+async fn test_execute_ast_resolves_window_durations_on_the_instant_path() {
+    let (exec, _dir) = setup_with_data().await;
+    let expr = crate::parser::parse_expr_in(
+        "avg_over_time(cpu[max_of(range(), 5s)])",
+        crate::lang::QueryLanguage::PromQl,
+    )
+    .expect("a window-free parse keeps the duration pending");
+    // Instant query: end == start + 1, no step.
+    let resolved = expr
+        .resolve_durations(crate::ast::duration_window(4000, 4001, None))
+        .expect("resolves on the instant window");
+    let crate::ast::Expr::Call(call) = &resolved else {
+        panic!("not a call: {resolved:?}");
+    };
+    match &call.args[0] {
+        crate::ast::Expr::Range(r) => assert_eq!(r.range_ns.ns().unwrap(), 5_000_000_000),
+        other => panic!("not a range: {other:?}"),
+    }
+    exec.execute_ast(&expr, 4000, 4001, None)
+        .await
+        .expect("an unresolved window-dependent duration runs through execute_ast");
+}
+
+/// `range()` is 0 on an instant query, and a range must be positive, so the query is rejected
+/// at resolution rather than evaluated over an empty window.
+#[tokio::test]
+async fn test_execute_ast_rejects_a_zero_range_from_range_on_an_instant_window() {
+    let (exec, _dir) = setup_with_data().await;
+    let expr = crate::parser::parse_expr_in(
+        "avg_over_time(cpu[range()])",
+        crate::lang::QueryLanguage::PromQl,
+    )
+    .expect("a window-free parse keeps the duration pending");
+    let err = exec
+        .execute_ast(&expr, 4000, 4001, None)
+        .await
+        .expect_err("range() is 0 on an instant query and must be rejected");
+    assert!(
+        err.to_string().contains("duration must be greater than 0"),
+        "unexpected error: {err}"
+    );
+}
+
+/// A negative range or step is rejected at resolution. An offset may be negative (it looks forward).
+#[tokio::test]
+async fn test_execute_ast_negative_range_rejected_but_negative_offset_allowed() {
+    let (exec, _dir) = setup_with_data().await;
+    let neg_range = crate::parser::parse_expr_in(
+        "avg_over_time(cpu[-step()])",
+        crate::lang::QueryLanguage::PromQl,
+    )
+    .expect("parses without a window");
+    assert!(
+        exec.execute_ast(&neg_range, 0, 4000, Some(1000))
+            .await
+            .is_err(),
+        "a negative range must be rejected"
+    );
+    let neg_offset =
+        crate::parser::parse_expr_in("cpu offset -step()", crate::lang::QueryLanguage::PromQl)
+            .expect("parses without a window");
+    exec.execute_ast(&neg_offset, 0, 4000, Some(1000))
+        .await
+        .expect("a negative offset is allowed");
+}
+
+/// A block listing `cpu` at a missing path must not hide the real block that also lists it:
+/// the first block is skipped as vanished, so the second pass must still read `cpu` from the real one.
+#[tokio::test]
+async fn metric_kind_survives_a_vanished_first_block() {
+    let (exec, _dir) = setup_with_data().await;
+    let real = exec
+        .index
+        .read()
+        .await
+        .blocks
+        .iter()
+        .find(|b| b.metric_names.contains("cpu"))
+        .cloned()
+        .expect("setup writes a block holding cpu");
+    let mut ghost = real.clone();
+    ghost.path = PathBuf::from("/nonexistent/compacted-away.parquet");
+    exec.index.write().await.blocks.insert(0, ghost);
+
+    let kinds = exec.list_metric_kinds().await.unwrap();
+    assert_eq!(
+        kinds.get("cpu").map(String::as_str),
+        Some("Gauge"),
+        "{kinds:?}"
+    );
 }

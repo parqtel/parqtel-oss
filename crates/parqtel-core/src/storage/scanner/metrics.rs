@@ -881,6 +881,37 @@ impl Scanner {
         Ok(Self::scan_block_filtered(meta, &metric_name, start_ns, end_ns, &selector)?.points)
     }
 
+    /// Kind of every metric across `blocks`. Each block takes a scan slot before its read, as the
+    /// other scans do, so metadata obeys `max_concurrent_scans`.
+    pub async fn metric_kinds_all(blocks: Vec<BlockMetadata>) -> Result<HashMap<String, String>> {
+        let mut tasks = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let permit = acquire_scan_slot().await?;
+            tasks.push(tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                Self::metric_kinds(&block.path)
+            }));
+        }
+        let mut kinds = HashMap::new();
+        for task in tasks {
+            let found = match task
+                .await
+                .map_err(|e| Error::Internal(format!("metric kind scan task panicked: {e}")))?
+            {
+                Ok(found) => found,
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    tracing::warn!("Block file not found during metric kind scan, skipping");
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            for (name, kind) in found {
+                kinds.entry(name).or_insert(kind);
+            }
+        }
+        Ok(kinds)
+    }
+
     /// Kind (`Gauge`, `Sum`, ...) of every metric in a raw block, read from its
     /// `metric_kind` column.
     pub fn metric_kinds(path: &std::path::Path) -> Result<HashMap<String, String>> {

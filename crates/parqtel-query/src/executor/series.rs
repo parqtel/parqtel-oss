@@ -131,13 +131,25 @@ fn build_series_data_with_summary(
                     let h = *h;
                     hist_pts.push(crate::ast::HistSample {
                         timestamp_ns: t,
-                        count: h.count,
+                        count: h.count as f64,
                         sum: h.sum,
                         boundaries: h.boundaries,
-                        counts: h.counts,
+                        counts: h.counts.into_iter().map(|c| c as f64).collect(),
+                        exp: None,
                     })
                 }
-                other => num_pts.push((t, v_to_f64(&other))),
+                MetricValue::NativeHistogram(h) => hist_pts.push(crate::ast::HistSample {
+                    timestamp_ns: t,
+                    count: h.count,
+                    sum: h.sum,
+                    boundaries: Vec::new(),
+                    counts: Vec::new(),
+                    exp: Some(Box::new(crate::native_hist::ExpBuckets::from_value(&h))),
+                }),
+                other
+                @ (MetricValue::Double(_) | MetricValue::Int(_) | MetricValue::Summary(_)) => {
+                    num_pts.push((t, v_to_f64(&other)))
+                }
             }
         }
         // One Arc per series, shared by every step that evaluates it: cloning it
@@ -247,6 +259,7 @@ pub(super) fn v_to_f64(v: &MetricValue) -> f64 {
         MetricValue::Int(i) => *i as f64,
         MetricValue::Histogram(h) => h.sum,
         MetricValue::Summary(s) => s.sum,
+        MetricValue::NativeHistogram(h) => h.sum,
     }
 }
 
@@ -355,12 +368,13 @@ pub(super) fn evaluate_steps_to_series(
     rolled: &crate::ast::RollupData,
     members: &crate::matcher::SelectorMembers,
     lookback_ns: i64,
-    (start_ns, end_ns, step): (i64, i64, i64),
+    (start_ns, end_ns, step, requested_step): (i64, i64, i64, i64),
 ) -> Result<Vec<TimeSeries>> {
     let eval = crate::eval::Evaluator::with_lookback(data, lookback_ns)
         .with_hist_data(hist_data)
         .with_rolled(rolled)
-        .with_members(members);
+        .with_members(members)
+        .with_window(start_ns, end_ns, requested_step);
 
     // Fold each step into the result as it is produced. Collecting every step
     // first kept one instant vector per step live until the last step
@@ -368,18 +382,47 @@ pub(super) fn evaluate_steps_to_series(
     // 1 000 series, on top of the output itself. Streaming makes peak memory
     // one step's vector, so O(series) rather than O(steps x series).
     use std::collections::BTreeMap;
+    let rule = name_rule(expr);
+    let sorted = is_sort(expr);
     let mut out_series: BTreeMap<u64, TimeSeries> = BTreeMap::new();
+    // First-appearance order of each series; only `sort*` output reads it.
+    let mut order: Vec<u64> = Vec::new();
     eval.eval_steps_into(expr, start_ns, end_ns, step, |ts, iv| {
+        // Two output series with one labelset at one step is an error (Prometheus). Output
+        // labels drop __name__ first, so series that differ only by name collide here.
+        let mut step_labels: std::collections::HashSet<Vec<(String, String)>> =
+            std::collections::HashSet::with_capacity(iv.series.len());
+        for (labels, _) in &iv.series {
+            let stripped = output_labels(labels, rule);
+            let mut key: Vec<(String, String)> = stripped
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            key.sort();
+            if !step_labels.insert(key) {
+                return Err(parqtel_core::Error::Validation(
+                    "vector cannot contain metrics with the same labelset".into(),
+                ));
+            }
+        }
         for (labels, value) in &iv.series {
             // Hashed from the label *contents*, not cached by Arc address: the
             // step's vector is dropped at the end of this call, so a freed Arc's
             // address can be reused by the next step's allocation and a
             // pointer-keyed cache would return a stale fingerprint and merge
             // two distinct series.
-            let fp = labels.fingerprint();
-            let ts_entry = out_series.entry(fp).or_insert_with(|| TimeSeries {
-                labels: strip_metric_name(labels),
-                samples: Vec::new(),
+            // Key on the output labels: two series that differ only by a name the rule drops are one
+            // output series (engine.go keys the merged result on its output labelset).
+            let out_labels = output_labels(labels, rule);
+            let fp = out_labels.fingerprint();
+            let ts_entry = out_series.entry(fp).or_insert_with(|| {
+                if sorted {
+                    order.push(fp);
+                }
+                TimeSeries {
+                    labels: out_labels,
+                    samples: Vec::new(),
+                }
             });
             ts_entry.samples.push(crate::models::Sample {
                 timestamp_ns: ts,
@@ -390,7 +433,192 @@ pub(super) fn evaluate_steps_to_series(
         // step is evaluated.
         Ok(())
     })?;
+    if sorted {
+        return Ok(order
+            .into_iter()
+            .filter_map(|fp| out_series.remove(&fp))
+            .collect());
+    }
     Ok(out_series.into_values().collect())
+}
+
+/// What the result of an expression does to the metric name of each series.
+#[derive(Clone, Copy)]
+pub(crate) enum NameRule<'a> {
+    /// Drop `__name__` (arithmetic, most functions and aggregations).
+    Drop,
+    /// Set `__name__` to this metric name, unless the series already names one.
+    Stamp(&'a str),
+    /// Keep the `__name__` the evaluator stamped on the series (a nameless selector).
+    KeepExisting,
+}
+
+/// How `expr` treats the metric name of its series. Stored series carry no `__name__`
+/// label (the metric name is the series key), so a named selector re-attaches its name, and a
+/// nameless selector keeps the name the evaluator stamped on it. Prometheus keeps names through
+/// selectors, `label_replace`, `label_join`, `sort*`, `topk`/`bottomk`, filtering comparisons
+/// and `first_over_time`/`last_over_time`; every other function, aggregation or operator drops it.
+pub(crate) fn name_rule(expr: &crate::ast::Expr) -> NameRule<'_> {
+    use crate::ast::{AggregationOp, Expr};
+    match expr {
+        Expr::Selector(s) => match s.metric_name.as_deref() {
+            Some(n) => NameRule::Stamp(n),
+            None => NameRule::KeepExisting,
+        },
+        Expr::Paren(e) => name_rule(e),
+        // engine.go sets DropName only for SUB, so `+x` keeps its name.
+        Expr::Unary(crate::ast::UnaryOp::Pos, e) => name_rule(e),
+        // engine.go UnaryExpr sets DropName for SUB, so `-x` drops __name__ before the same-labelset check.
+        Expr::Unary(crate::ast::UnaryOp::Neg, _) => NameRule::Drop,
+        // evalLabelReplace / evalLabelJoin (functions.go): a destination of __name__ sets DropName false.
+        Expr::Call(c)
+            if matches!(c.name.as_str(), "label_replace" | "label_join")
+                && matches!(c.args.get(1), Some(Expr::Str(d)) if d == "__name__") =>
+        {
+            NameRule::KeepExisting
+        }
+        Expr::Call(c)
+            if matches!(
+                c.name.as_str(),
+                "label_replace"
+                    | "label_join"
+                    | "info"
+                    | "sort"
+                    | "sort_desc"
+                    | "sort_by_label"
+                    | "sort_by_label_desc"
+            ) =>
+        {
+            c.args.first().map_or(NameRule::Drop, name_rule)
+        }
+        // The four selecting aggregations return input series unchanged, so they keep the inner name.
+        Expr::Aggregation(a)
+            if matches!(
+                a.op,
+                AggregationOp::TopK
+                    | AggregationOp::BottomK
+                    | AggregationOp::LimitK
+                    | AggregationOp::LimitRatio
+            ) =>
+        {
+            name_rule(&a.expr)
+        }
+        // `sum by (__name__)` keeps the grouped name, so the output takes the inner expression's rule.
+        // `a or b` inside it drops the name when either operand drops it (name_label_dropping.test:119).
+        Expr::Aggregation(a)
+            if matches!(&a.grouping, crate::ast::Grouping::By(list) if list.iter().any(|l| l == "__name__"))
+                && matches!(&*a.expr, Expr::Binary(b) if b.op == crate::ast::BinaryOp::Or) =>
+        {
+            // The `or` output carries per-series drop markers; the name decision is per series.
+            NameRule::KeepExisting
+        }
+        Expr::Aggregation(a)
+            if matches!(&a.grouping, crate::ast::Grouping::By(list) if list.iter().any(|l| l == "__name__"))
+                && !matches!(&*a.expr, Expr::Binary(b) if matches!(b.op, crate::ast::BinaryOp::And | crate::ast::BinaryOp::Unless)) =>
+        {
+            name_rule(&a.expr)
+        }
+        // Filtering comparisons and set operators keep the left-hand name; arithmetic
+        // and `bool` comparisons drop it (Prometheus shouldDropMetricName).
+        Expr::Binary(b)
+            if !b.return_bool
+                && matches!(
+                    b.op,
+                    crate::ast::BinaryOp::Eq
+                        | crate::ast::BinaryOp::Ne
+                        | crate::ast::BinaryOp::Gt
+                        | crate::ast::BinaryOp::Lt
+                        | crate::ast::BinaryOp::Ge
+                        | crate::ast::BinaryOp::Le
+                        | crate::ast::BinaryOp::And
+                        | crate::ast::BinaryOp::Unless
+                ) =>
+        {
+            name_rule(&b.lhs)
+        }
+        // `or` keeps each operand's own names; the per-series drop markers decide them.
+        Expr::Binary(b) if b.op == crate::ast::BinaryOp::Or => NameRule::KeepExisting,
+        // `first_over_time` / `last_over_time` keep the name of the range they read. Every other range
+        // function, `ts_of_*_over_time` included, drops it (engine.go:2862 dropName).
+        Expr::Call(c) if matches!(c.name.as_str(), "first_over_time" | "last_over_time") => c
+            .args
+            .iter()
+            .find_map(|a| match a {
+                Expr::Range(r) => Some(name_rule(&r.expr)),
+                _ => None,
+            })
+            .unwrap_or(NameRule::Drop),
+        _ => NameRule::Drop,
+    }
+}
+
+/// Whether `expr` ends in a `sort*` call, whose result order is part of the answer.
+fn is_sort(expr: &crate::ast::Expr) -> bool {
+    match expr {
+        crate::ast::Expr::Paren(e) => is_sort(e),
+        crate::ast::Expr::Call(c) => matches!(
+            c.name.as_str(),
+            "sort" | "sort_desc" | "sort_by_label" | "sort_by_label_desc"
+        ),
+        // engine.go:2250: an instant topk/bottomk keeps its ranked order (range output is sorted
+        // by labels downstream, as Prometheus sorts matrices).
+        crate::ast::Expr::Aggregation(a) => matches!(
+            a.op,
+            crate::ast::AggregationOp::TopK | crate::ast::AggregationOp::BottomK
+        ),
+        _ => false,
+    }
+}
+
+/// Result labels under `rule`: a stamped name unless the series already names one, the
+/// evaluator's own name kept as-is, or the name dropped. A fill-only series is always nameless.
+fn output_labels(labels: &LabelSet, rule: NameRule<'_>) -> LabelSet {
+    if labels.get(crate::eval::DROP_NAME_LABEL).is_some() {
+        return strip_drop_name(labels);
+    }
+    // A fill-only series of a filtering comparison has no metric name: keep it nameless.
+    if labels.get(crate::eval::FILL_ORIGIN_LABEL).is_some() {
+        return strip_fill_origin(labels);
+    }
+    match rule {
+        NameRule::Stamp(n) if labels.get("__name__").is_none() => labels.with("__name__", n),
+        NameRule::Stamp(_) | NameRule::KeepExisting => labels.clone(),
+        NameRule::Drop => strip_metric_name(labels),
+    }
+}
+
+/// The labels without the drop-name marker and without a metric name.
+fn strip_drop_name(labels: &LabelSet) -> LabelSet {
+    let mut out = LabelSet::default();
+    for (k, v) in labels.iter() {
+        if k == crate::eval::DROP_NAME_LABEL
+            || k == crate::eval::FILL_ORIGIN_LABEL
+            || k == "__name__"
+        {
+            continue;
+        }
+        out = out.merge(
+            &LabelSet::try_from_iter(vec![(k.to_string(), v.to_string())]).unwrap_or_default(),
+        );
+    }
+    out
+}
+
+/// The labels without the fill-origin marker (and without a metric name).
+fn strip_fill_origin(labels: &LabelSet) -> LabelSet {
+    let mut out = LabelSet::default();
+    for (k, v) in labels.iter() {
+        if k == crate::eval::FILL_ORIGIN_LABEL
+            || k == crate::eval::DROP_NAME_LABEL
+            || k == "__name__"
+        {
+            continue;
+        }
+        out = out.merge(
+            &LabelSet::try_from_iter(vec![(k.to_string(), v.to_string())]).unwrap_or_default(),
+        );
+    }
+    out
 }
 
 /// The value of a `service.name` equality selector, when the query has one.
@@ -427,12 +655,29 @@ pub(super) fn collect_metric_refs(
                 out.push((name.clone(), s.matchers.clone()));
             }
         }
-        Expr::Paren(e) | Expr::Range(crate::ast::RangeExpr { expr: e, .. }) => {
+        Expr::Paren(e) | Expr::Unary(_, e) | Expr::Range(crate::ast::RangeExpr { expr: e, .. }) => {
             collect_metric_refs(e, out)
         }
         Expr::Call(c) => {
             for a in &c.args {
                 collect_metric_refs(a, out);
+            }
+            // info() reads its info series, which the query text does not name. Load the
+            // metric it selects: the __name__ matcher of arg 1, or target_info by default.
+            if c.name == "info" {
+                let matchers = match c.args.get(1) {
+                    Some(Expr::Selector(sel)) => sel.matchers.clone(),
+                    _ => Vec::new(),
+                };
+                let name = match c.args.get(1) {
+                    Some(Expr::Selector(sel)) => sel
+                        .matchers
+                        .iter()
+                        .find(|m| m.name == "__name__" && m.op == crate::matcher::MatchOp::Equal)
+                        .map(|m| m.value.clone()),
+                    _ => None,
+                };
+                out.push((name.unwrap_or_else(|| "target_info".to_string()), matchers));
             }
         }
         Expr::Aggregation(a) => {
@@ -449,12 +694,90 @@ pub(super) fn collect_metric_refs(
     }
 }
 
+/// How far the tree's `offset` modifiers reach back (positive) and forward
+/// (negative offsets) from the evaluation time. Over-wide is safe; it only
+/// pads the scan window.
+pub(super) fn offset_reach(expr: &crate::ast::Expr) -> (i64, i64) {
+    use crate::ast::Expr;
+    let widen = |a: (i64, i64), b: (i64, i64)| (a.0.max(b.0), a.1.max(b.1));
+    let step = |o: i64| (o.max(0), o.saturating_neg().max(0));
+    match expr {
+        // Planner padding: runs after `resolve_durations`, so a `Pending` here under-pads only.
+        Expr::Selector(s) => step(s.offset_ns.as_ref().map_or(0, |d| d.ns_or(0))),
+        Expr::Range(r) => {
+            let (b, f) = offset_reach(&r.expr);
+            let (ob, of) = step(r.offset_ns.ns_or(0));
+            (b.saturating_add(ob), f.saturating_add(of))
+        }
+        Expr::Paren(e) | Expr::Unary(_, e) => offset_reach(e),
+        Expr::Call(c) => c.args.iter().map(offset_reach).fold((0, 0), widen),
+        Expr::Aggregation(a) => {
+            let p = a.param.as_ref().map_or((0, 0), |p| offset_reach(p));
+            widen(p, offset_reach(&a.expr))
+        }
+        Expr::Binary(b) => widen(offset_reach(&b.lhs), offset_reach(&b.rhs)),
+        Expr::Number(_) | Expr::Str(_) => (0, 0),
+    }
+}
+
+/// Earliest and latest `@` time in the tree, if any. The scan must cover them
+/// even when they lie outside the query's own time range.
+pub(super) fn at_bounds(expr: &crate::ast::Expr) -> Option<(i64, i64)> {
+    use crate::ast::Expr;
+    let merge = |a: Option<(i64, i64)>, b: Option<(i64, i64)>| match (a, b) {
+        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+        (a, b) => a.or(b),
+    };
+    // `@ start()` and `@ end()` sit inside the query window, which the scan already covers.
+    let own = |t: Option<crate::ast::AtTime>| match t {
+        Some(crate::ast::AtTime::Fixed(t)) => Some((t, t)),
+        _ => None,
+    };
+    match expr {
+        Expr::Selector(s) => own(s.at_ns),
+        Expr::Range(r) => merge(own(r.at_ns), at_bounds(&r.expr)),
+        Expr::Paren(e) | Expr::Unary(_, e) => at_bounds(e),
+        Expr::Call(c) => c.args.iter().fold(None, |acc, a| merge(acc, at_bounds(a))),
+        Expr::Aggregation(a) => merge(a.param.as_deref().and_then(at_bounds), at_bounds(&a.expr)),
+        Expr::Binary(b) => merge(at_bounds(&b.lhs), at_bounds(&b.rhs)),
+        Expr::Number(_) | Expr::Str(_) => None,
+    }
+}
+
+/// Whether any range in the tree has one of the given modifiers. `anchored` reads one
+/// lookback before the window, `smoothed` one lookback before and after it.
+pub(super) fn range_modifier_in(
+    expr: &crate::ast::Expr,
+    want: &[crate::ast::RangeModifier],
+) -> bool {
+    use crate::ast::Expr;
+    match expr {
+        Expr::Range(r) => {
+            r.modifier.as_ref().is_some_and(|m| want.contains(m))
+                || range_modifier_in(&r.expr, want)
+        }
+        Expr::Paren(e) | Expr::Unary(_, e) => range_modifier_in(e, want),
+        Expr::Call(c) => c.args.iter().any(|a| range_modifier_in(a, want)),
+        Expr::Aggregation(a) => {
+            a.param
+                .as_deref()
+                .is_some_and(|p| range_modifier_in(p, want))
+                || range_modifier_in(&a.expr, want)
+        }
+        Expr::Binary(b) => range_modifier_in(&b.lhs, want) || range_modifier_in(&b.rhs, want),
+        // A bare selector's own `anchored` / `smoothed` modifier widens its scan like a range's.
+        Expr::Selector(s) => s.modifier.is_some_and(|m| want.contains(&m)),
+        Expr::Number(_) | Expr::Str(_) => false,
+    }
+}
+
 /// Largest [range] duration in the tree (scan lookback padding).
 pub(super) fn max_range_ns(expr: &crate::ast::Expr) -> i64 {
     use crate::ast::Expr;
     match expr {
-        Expr::Range(r) => r.range_ns.max(max_range_ns(&r.expr)),
-        Expr::Paren(e) => max_range_ns(e),
+        // Planner padding: runs after `resolve_durations` (see `offset_reach`).
+        Expr::Range(r) => r.range_ns.ns_or(0).max(max_range_ns(&r.expr)),
+        Expr::Paren(e) | Expr::Unary(_, e) => max_range_ns(e),
         Expr::Call(c) => c.args.iter().map(max_range_ns).max().unwrap_or(0),
         Expr::Aggregation(a) => {
             let from_param = a.param.as_ref().map(|p| max_range_ns(p)).unwrap_or(0);
@@ -496,7 +819,7 @@ fn collect_usage(
                 u.raw_only |= inside_subquery;
             }
         }
-        Expr::Paren(e) => collect_usage(e, inside_subquery, out),
+        Expr::Paren(e) | Expr::Unary(_, e) => collect_usage(e, inside_subquery, out),
         Expr::Call(c) => {
             for a in &c.args {
                 match a {
@@ -505,13 +828,13 @@ fn collect_usage(
                         if let Expr::Selector(s) = &*r.expr {
                             if let Some(name) = &s.metric_name {
                                 let u = out.entry(name.clone()).or_default();
-                                if crate::eval::ROLLUP_FNS.contains(&c.name.as_str())
-                                    && !inside_subquery
-                                {
+                                if crate::lang::is_rollup(&c.name) && !inside_subquery {
+                                    // Planner input: runs after `resolve_durations`.
+                                    let range = r.range_ns.ns_or(0);
                                     u.min_range_ns = if u.min_range_ns == 0 {
-                                        r.range_ns
+                                        range
                                     } else {
-                                        u.min_range_ns.min(r.range_ns)
+                                        u.min_range_ns.min(range)
                                     };
                                 } else {
                                     u.raw_only = true;

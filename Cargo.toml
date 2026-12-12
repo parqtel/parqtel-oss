@@ -8,6 +8,7 @@ members = [
     "crates/parqtel-server",
     "crates/parqtel-mcp-core",
     "crates/parqtel-mcp-parqtel",
+    "xtask",
 ]
 resolver = "2"
 
@@ -46,6 +47,7 @@ tower = "0.4"
 comfy-table = "7.1"
 tower-http = { version = "0.5", features = ["cors", "trace", "limit", "timeout", "decompression-gzip"] }
 ahash = "0.8"
+twox-hash = { version = "2.1", default-features = false, features = ["xxhash64"] }
 tempfile = "3"
 uuid = { version = "1.17", features = ["v4", "fast-rng"] }
 bytes = "1"

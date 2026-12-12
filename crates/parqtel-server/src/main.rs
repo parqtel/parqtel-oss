@@ -47,6 +47,15 @@ async fn main() -> anyhow::Result<()> {
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
 
+    // `translate` is pure text work: it needs no config, logging, or storage, so it runs before
+    // any of them and its stdout holds only the PromQL.
+    if let Some(Commands::Translate { from, to, expr }) = &cli.command {
+        return commands::run_translate(from, to, expr);
+    }
+    if let Some(Commands::Lint { lang, expr }) = &cli.command {
+        return commands::run_lint(lang, expr);
+    }
+
     // 1. Load Configuration
     let mut figment = Figment::from(Serialized::defaults(Config::default()));
     if let Some(config_path) = &cli.config {
@@ -70,6 +79,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(data_dir) = cli.data_dir {
         figment = figment.merge(Serialized::default("storage.data_dir", data_dir.clone()));
         figment = figment.merge(Serialized::default("logs.data_dir", data_dir.join("logs")));
+    }
+    if let Some(language) = cli.query_language {
+        figment = figment.merge(Serialized::default("query.language", language));
     }
     if let Some(level) = cli.log_level {
         figment = figment.merge(Serialized::default("telemetry.log_level", level));
@@ -198,6 +210,9 @@ async fn main() -> anyhow::Result<()> {
             end,
             output,
         } => commands::run_export(config, index, metric, start, end, output).await?,
+        // Handled before config and logging load; see the early return above.
+        Commands::Translate { .. } => unreachable!("translate returns before the server starts"),
+        Commands::Lint { .. } => unreachable!("lint returns before the server starts"),
     }
 
     Ok(())

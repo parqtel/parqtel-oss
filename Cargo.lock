@@ -2369,6 +2369,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "twox-hash",
 ]
 
 [[package]]
@@ -2385,6 +2386,7 @@ dependencies = [
  "clap",
  "figment",
  "flate2",
+ "form_urlencoded",
  "futures",
  "hex",
  "http",
@@ -4576,6 +4578,14 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "xtask"
+version = "0.5.1"
+dependencies = [
+ "serde",
+ "serde_yaml_ng",
+]
 
 [[package]]
 name = "yansi"

@@ -38,7 +38,7 @@ impl LabelMatcher {
     pub fn new(name: String, op: MatchOp, value: String) -> Result<Self> {
         let regex = match op {
             MatchOp::RegexMatch | MatchOp::RegexNotMatch => {
-                let re = Regex::new(&value)
+                let re = Regex::new(&format!("^(?s:{value})$"))
                     .map_err(|e| Error::Validation(format!("Invalid regex '{}': {}", value, e)))?;
                 Some(re)
             }
@@ -152,7 +152,13 @@ pub fn parse_selector(selector: &str) -> Result<(Option<String>, Vec<LabelMatche
                 )));
             };
 
-            let name = part[..split_idx].trim().to_string();
+            // A quoted label name (`{"a.b"="c"}`) is stored unquoted; the printer requotes it only
+            // when it is not a plain identifier (pinned labelNameRequiresQuoting).
+            let raw_name = part[..split_idx].trim();
+            let name = match raw_name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+                Some(inner) => inner.to_string(),
+                None => raw_name.to_string(),
+            };
             let value = part[split_idx
                 + (if op == MatchOp::RegexMatch
                     || op == MatchOp::RegexNotMatch
@@ -195,6 +201,14 @@ pub type ParsedQuery = (
 /// Parses a PromQL-style query including all supported aggregation functions.
 pub fn parse_query(query: &str) -> Result<ParsedQuery> {
     let query = query.trim();
+    // The shape matchers below read a malformed call such as `clamp(x, 1)` as a
+    // bare selector. An arity error or an expression that ends mid-way (`sum(`) is
+    // final here: other AST parse failures may still be legacy-only syntax.
+    if let Err(e) = crate::parser::parse_expr(query) {
+        if crate::parser::is_arity_error(&e) || crate::parser::is_incomplete_error(&e) {
+            return Err(e);
+        }
+    }
     // Range-selector duration ([5m]) — only meaningful for the counter
     // family today; other ops ignore it (None) until the AST engine lands.
     let mut range_ns: Option<i64> = None;
@@ -495,11 +509,27 @@ pub fn parse_query(query: &str) -> Result<ParsedQuery> {
 /// ops, subqueries). Simple single-function queries keep the legacy plan
 /// path — zero behaviour change for existing dashboards.
 pub fn needs_ast(query: &str) -> bool {
-    match crate::parser::parse_expr(query) {
-        Ok(expr) => ast_is_complex(&expr),
+    needs_ast_in(query, crate::lang::QueryLanguage::ParQl)
+}
+
+/// [`needs_ast`] for a query parsed in `lang` (PromQL accepts negative offsets).
+pub fn needs_ast_in(query: &str, lang: crate::lang::QueryLanguage) -> bool {
+    match crate::parser::parse_expr_in(query, lang) {
+        Ok(expr) => needs_ast_expr(&expr, lang),
         // Parse failures fall back to the legacy parser for its
         // historically-precise error messages.
         Err(_) => false,
+    }
+}
+
+/// Whether an already-parsed expression must take the AST path (see [`needs_ast_in`]). Callers
+/// that parse with a query window use this, since a context-free re-parse rejects `step()`.
+pub fn needs_ast_expr(expr: &crate::ast::Expr, lang: crate::lang::QueryLanguage) -> bool {
+    match expr {
+        // PromQL bare selectors need lookback semantics, which only the AST
+        // path applies; the legacy plan averages samples inside each step.
+        crate::ast::Expr::Selector(_) if lang == crate::lang::QueryLanguage::PromQl => true,
+        expr => ast_is_complex(expr),
     }
 }
 
@@ -507,8 +537,14 @@ fn ast_is_complex(expr: &crate::ast::Expr) -> bool {
     use crate::ast::Expr;
     match expr {
         Expr::Binary(_) => true,
+        // The legacy plan has no negation or unary plus, so any unary operator takes the AST path.
+        Expr::Unary(..) => true,
         Expr::Paren(e) => ast_is_complex(e),
         Expr::Call(c) => {
+            // Range functions need per-evaluation windows, including instant queries.
+            if matches!(c.name.as_str(), "rate" | "increase" | "delta" | "irate") {
+                return true;
+            }
             // The legacy engine supports a fixed function set; anything
             // else (e.g. avg_over_time) must take the AST path even when
             // the argument shape looks legacy-compatible.
@@ -518,8 +554,13 @@ fn ast_is_complex(expr: &crate::ast::Expr) -> bool {
             // For legacy-known functions, a Selector or Range-of-Selector
             // arg is the legacy shape; nested expressions need the AST.
             c.args.iter().any(|a| match a {
-                Expr::Selector(_) => false,
-                Expr::Range(r) => !matches!(&*r.expr, Expr::Selector(_)),
+                Expr::Selector(s) => s.offset_ns.is_some() || s.at_ns.is_some(),
+                Expr::Range(r) => {
+                    // A window-dependent offset is not literal zero: it takes the AST path.
+                    !matches!(r.offset_ns, crate::ast::Dur::Resolved { ns: 0, .. })
+                        || r.at_ns.is_some()
+                        || !matches!(&*r.expr, Expr::Selector(_))
+                }
                 _ => true,
             })
         }
@@ -533,8 +574,17 @@ fn ast_is_complex(expr: &crate::ast::Expr) -> bool {
             // aggregation semantics for both grouping positions.
             true
         }
-        Expr::Range(r) => ast_is_complex(&r.expr),
-        Expr::Selector(_) | Expr::Number(_) | Expr::Str(_) => false,
+        // A window-dependent offset is not literal zero: it takes the AST path.
+        Expr::Range(r) => {
+            !matches!(r.offset_ns, crate::ast::Dur::Resolved { ns: 0, .. })
+                || r.at_ns.is_some()
+                || ast_is_complex(&r.expr)
+        }
+        // The legacy plan has no time shift or pinned time.
+        Expr::Selector(s) => s.offset_ns.is_some() || s.at_ns.is_some(),
+        // A scalar literal takes the AST path so a top-level one renders as resultType scalar.
+        Expr::Number(_) => true,
+        Expr::Str(_) => false,
     }
 }
 
@@ -664,8 +714,22 @@ mod needs_ast_tests {
     }
 
     #[test]
-    fn simple_rate_is_legacy() {
-        assert!(!needs_ast("rate(http_requests_total[5m])"));
+    fn simple_rate_is_ast() {
+        assert!(needs_ast("rate(http_requests_total[5m])"));
+    }
+
+    #[test]
+    fn offset_selector_is_ast() {
+        assert!(needs_ast("cpu offset 5m"));
+        assert!(needs_ast("rate(cpu[5m] offset 1h)"));
+        assert!(!needs_ast("cpu"));
+    }
+
+    #[test]
+    fn promql_bare_selector_is_ast_but_parql_is_not() {
+        use crate::lang::QueryLanguage;
+        assert!(needs_ast_in("stale_gap_gauge", QueryLanguage::PromQl));
+        assert!(!needs_ast_in("stale_gap_gauge", QueryLanguage::ParQl));
     }
 
     #[test]

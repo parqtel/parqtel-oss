@@ -1,0 +1,107 @@
+{
+  "_meta": {
+    "note": "Counts are not hand-typed: the build script recomputes catalog_cases and verdict counts from semantics-catalog.md. Only status and evidence are read from this file. Evaluator: crates/parqtel-query/src/eval/calls.rs (dispatch) with HistSample math in crates/parqtel-query/src/ast.rs:244-337 and classic-bucket math in eval/functions.rs:78-102. The catalog has exactly one histogram_* case (AN4); no case exercises the native-histogram functions, so no function here can be OK. Open item O2 in the catalog: SeriesData is Vec<(i64, f64)> (ast.rs:211), so Prometheus native histograms (NH1-NH13) cannot be loaded. Parqtel keeps OTLP explicit-bucket histograms in a separate HistData/HistSample channel (ast.rs:232-242, built at executor/series.rs:129-139): count, sum, ascending boundaries, counts. There is no exponential schema, zero bucket, negative buckets or custom-values form. Arity is not checked at parse time for function calls (parser.rs:864-874 covers aggregation operators only). A probe run of histogram_fraction(1, lat) via Evaluator::eval returned an error and did not panic, so the earlier source-read panic claim is not observed. Every divergence marked [SOURCE-READ] below was derived by reading the Prometheus v3.16.0 and parqtel source, not by executing a query."
+  },
+  "fn.histogram_avg": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:192-218 sum/count arm; :201-210 avg is NaN when count==0",
+      "crates/parqtel-query/src/eval/calls.rs:193-198 argument must be Expr::Selector or Validation error",
+      "crates/parqtel-query/src/eval/calls.rs:11-45 hist_selector_windows (instant lookback over HistData)",
+      "crates/parqtel-query/src/eval/tests.rs:632-634 unit test asserts 150/50=3.0",
+      "/tmp/prom promql/functions.go:2433-2437 h.Sum / h.Count; :2402-2416 simpleHistogramFunc"
+    ],
+    "catalog_cases": [],
+    "note": "Same selector-only restriction as histogram_count: histogram_avg(rate(h[5m])) or histogram_avg(sum(h)) is a Validation error in parqtel; Prometheus accepts any instant-vector expression. [SOURCE-READ] Count 0 with nonzero sum gives NaN here, Prometheus gives +/-Inf (Sum/0). Value for the happy path is correct per the unit test. No catalog case. See _meta for the native-histogram limit (O2)."
+  },
+  "fn.histogram_count": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:192-218 h.count as f64",
+      "crates/parqtel-query/src/eval/calls.rs:193-198 argument must be Expr::Selector or Validation error",
+      "crates/parqtel-query/src/eval/calls.rs:11-45 hist_selector_windows",
+      "crates/parqtel-query/src/ast.rs:232-242 HistSample (u64 count, explicit buckets only)",
+      "crates/parqtel-query/src/eval/tests.rs:623-626 unit test asserts 50",
+      "docs/guides/query-functions.md:182 documents plain-selector restriction",
+      "/tmp/prom promql/functions.go:2419-2423"
+    ],
+    "catalog_cases": [],
+    "note": "Value semantics match for explicit-bucket histograms. Divergence: only a bare selector is accepted (docs/guides/query-functions.md:182), so histogram_count(rate(h[5m])) and histogram_count(sum(h)) fail; Prometheus takes any instant-vector expression. [SOURCE-READ] Count is a u64 (no fractional counts as produced by rate() on native histograms). No catalog case exercises it; status is PARTIAL on the argument restriction, not on a failing case. See _meta for the native-histogram limit (O2)."
+  },
+  "fn.histogram_fraction": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:240-255 histogram_fraction; :242-243 scalar args via eval_scalar; :244-249 third arg must be Expr::Selector",
+      "crates/parqtel-query/src/ast.rs:272-306 HistSample::fraction (below(upper)-below(lower))/count, first bucket lower bound fixed at 0, +Inf bucket never counted",
+      "crates/parqtel-query/src/eval/tests.rs:643-645 unit test asserts fraction(1,5)=0.6",
+      "/tmp/prom promql/quantile.go:405-523 HistogramFraction; :523-531 upperRank defaults to count when upper is not inside a bucket",
+      "/tmp/prom promql/functions.go:2487-2533"
+    ],
+    "catalog_cases": [],
+    "note": "Finite-bound ranges inside the explicit buckets match the unit test. [SOURCE-READ] divergences: (1) selector-only third argument; (2) histogram_fraction(x, +Inf, h) is 1 in Prometheus (upperRank falls back to count, which includes the +Inf bucket) but parqtel's below(+Inf) sums only finite-bucket counts, so the result is below 1 whenever the +Inf bucket is populated; (3) first-bucket lower bound is hard-coded 0, so negative bounds are not interpolated like Prometheus (custom-bucket first bucket is -Inf, set to 0 only when upper > 0, quantile.go:447-450); (4) no annotations for NaN observations. No catalog case. See _meta for O2."
+  },
+  "fn.histogram_quantile": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:256-290 dual mode: native HistData if the selector's metric name is in hist_data, else classic le path at :289",
+      "crates/parqtel-query/src/eval/calls.rs:403-430 eval_histogram_quantile groups by labels minus le, drops __name__ (:422-425)",
+      "crates/parqtel-query/src/eval/calls.rs:409-413 unparsable or missing le becomes +Inf (Prometheus drops the sample with a warning, engine.go:1891-1898)",
+      "crates/parqtel-query/src/eval/functions.rs:78-102 quantile_from_buckets: prev_bound starts at NEG_INFINITY (:89), requires >=2 buckets and total>0, no monotonic/coalesce fix",
+      "crates/parqtel-query/src/ast.rs:248-270 HistSample::quantile: returns NaN for q outside [0,1] and the series is dropped (calls.rs:268-277)",
+      "crates/parqtel-query/src/eval/tests.rs:553-592 classic and :637-640 native unit tests",
+      "crates/parqtel-query/src/conformance.rs:345-352 hist_q90 conformance case",
+      "/tmp/prom promql/quantile.go:105-168 BucketQuantile (bucketStart defaults 0; q<0 -> -Inf, q>1 -> +Inf; ensureMonotonic; coalesce), :230-330 HistogramQuantile",
+      "/tmp/prom promql/functions.go:2535-2580"
+    ],
+    "catalog_cases": [
+      "AN4"
+    ],
+    "note": "AN4 agrees (series without an le label: both engines return an empty vector; the Prometheus warning text is not produced, catalog O-notes on annotations). Higher-fidelity cases are absent. [SOURCE-READ] divergences: (1) classic path: a quantile that lands in the first bucket computes -Inf + (bound - -Inf)*frac, which is NaN, where Prometheus uses a lower bound of 0 (e.g. rank in (0,0.1] of le=0.1 gives 0.05); (2) q<0 and q>1 should give -Inf and +Inf, parqtel does not special-case q (classic: NaN or the last bound, native: series dropped); (3) bad le label is treated as +Inf instead of dropped; (4) no forced-monotonic or duplicate-le coalescing, no annotations; (5) zero-total series are dropped instead of NaN; (6) native path accepts only a bare selector and a hard-coded 0 lower bound; (7) docs say 0<phi<1 on the legacy path (docs/guides/query-functions.md:326). Native explicit-bucket results use linear interpolation like Prometheus custom buckets. See _meta for O2."
+  },
+  "fn.histogram_quantiles": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:291-293 unknown function fallback for ordinary calls",
+      "crates/parqtel-query/src/eval/range_fn.rs:192-195 unsupported range function fallback when a range argument is present (dispatch is shape-based, range_fn.rs:12-18, calls.rs:53-57)",
+      "compat/research/prom-semantics.md:49 experimental, needs EnableExperimentalFunctions",
+      "/tmp/prom promql/functions.go:2601-2640 funcHistogramQuantiles"
+    ],
+    "catalog_cases": [],
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
+  },
+  "fn.histogram_stddev": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:219-239 histogram_stddev = variance().sqrt(); :220-225 selector-only argument",
+      "crates/parqtel-query/src/ast.rs:307-337 HistSample::variance: mean taken from bucket midpoints, lower bound of bucket 0 is 0, +Inf bucket skipped (bound.is_finite())",
+      "crates/parqtel-query/src/eval/tests.rs:654-659 unit test checks the same midpoint formula, not Prometheus",
+      "/tmp/prom promql/functions.go:2439-2475 histogramVariance (mean = Sum/Count, custom buckets use (Upper+Lower)/2, first bucket lower is -Inf), :2477-2480"
+    ],
+    "catalog_cases": [],
+    "note": "[SOURCE-READ] Prometheus uses mean = Sum/Count and divides the weighted squared deviation by Count; parqtel centres on the bucket-midpoint mean and divides by the finite-bucket weight. For the unit-test histogram (counts 10/30/10 at midpoints 0.5/3/7.5, sum 150, count 50) parqtel gives variance 5.14 where the Prometheus formula gives 5.3 on the same midpoints. Prometheus also includes the +Inf bucket (infinite value, so an infinite variance when populated) where parqtel skips it. Selector-only argument. The unit test pins parqtel's own formula, so it does not confirm Prometheus agreement. No catalog case. See _meta for O2."
+  },
+  "fn.histogram_stdvar": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:219-239 histogram_stdvar = variance(); :220-225 selector-only argument",
+      "crates/parqtel-query/src/ast.rs:307-337 HistSample::variance (see histogram_stddev)",
+      "crates/parqtel-query/src/eval/tests.rs:648-653 unit test checks the same midpoint formula, not Prometheus",
+      "/tmp/prom promql/functions.go:2439-2475, :2482-2485"
+    ],
+    "catalog_cases": [],
+    "note": "Same implementation and the same divergences as histogram_stddev: mean from bucket midpoints instead of Sum/Count, +Inf bucket skipped, division by finite weight instead of Count (5.14 vs 5.3 on the unit-test histogram, [SOURCE-READ]). No catalog case. See _meta for O2."
+  },
+  "fn.histogram_sum": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:192-218 h.sum",
+      "crates/parqtel-query/src/eval/calls.rs:193-198 argument must be Expr::Selector or Validation error",
+      "crates/parqtel-query/src/eval/calls.rs:11-45 hist_selector_windows",
+      "crates/parqtel-query/src/eval/tests.rs:628-630 unit test asserts 150",
+      "docs/guides/query-functions.md:182 documents plain-selector restriction",
+      "/tmp/prom promql/functions.go:2426-2430"
+    ],
+    "catalog_cases": [],
+    "note": "Value semantics match. Divergence is the selector-only argument: histogram_sum(rate(h[5m])) and histogram_sum(sum(h)) fail in parqtel, while Prometheus takes any instant-vector expression. No catalog case. See _meta for the native-histogram limit (O2)."
+  }
+}

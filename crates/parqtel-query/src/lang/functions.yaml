@@ -1,0 +1,128 @@
+# Canonical function registry for the metrics query language (ADR-0001).
+#
+# Generated into `src/lang/generated.rs` by `cargo run -p xtask -- gen-functions`.
+# Run `cargo run -p xtask -- gen-functions --check` to detect drift.
+#
+# Fields:
+#   name          function name as written in a query
+#   args          Prometheus argument types: Vector, Scalar, Matrix, String
+#   variadic      extra trailing args allowed after `args` (0 = fixed arity,
+#                 -1 = unbounded). Mirrors Prometheus `Function.Variadic`.
+#   min_args      optional lower bound below the Prometheus minimum; the
+#                 ParQL default-argument forms (e.g. `holt_winters(x[5m])`) need it.
+#   experimental  true when Prometheus gates the function behind
+#                 --enable-feature=promql-experimental-functions
+#   prometheus    true when Prometheus v3.16.0 defines the function
+#   modes         which language modes accept it: promql, parql
+#   owner         evaluator module that implements it
+#   rollup        true when the rollup tier can answer the function exactly
+#
+#   ui            `false` keeps the function out of the query builder; otherwise
+#                 `{order, group, label, args?, range_fn?, no_metric?, harg?}`
+#                 describes its builder entry (args are [label, kind, default]).
+#                 Every function must say which, so a new one is never forgotten.
+#
+# Generated from this file by `cargo run -p xtask -- gen-functions`: the parser
+# table, the query-builder catalog in ui.html, the function reference in
+# docs/guides/query-functions.md and the PromQLFunction enum in
+# docs/api/openapi.yaml. `--check` fails when any of them is stale.
+#
+# Prometheus-only functions parqtel does not implement yet carry
+# `implemented: false` and evaluate to "unsupported" errors at run time.
+
+functions:
+  - { name: abs, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 24, "group": "instant transforms", "label": "abs(m)"} }
+  - { name: absent, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 22, "group": "_over_time family", "label": "absent(m) — 1 if empty"} }
+  - { name: absent_over_time, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, ui: {"order": 23, "group": "_over_time family", "label": "absent_over_time(m[r])", "args": [["r", "r", "5m"]], "range_fn": true} }
+  - { name: acos, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 41, "group": "trig", "label": "acos(m)"} }
+  - { name: acosh, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 48, "group": "trig", "label": "acosh(m)"} }
+  - { name: asin, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 40, "group": "trig", "label": "asin(m)"} }
+  - { name: asinh, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 47, "group": "trig", "label": "asinh(m)"} }
+  - { name: atan, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 42, "group": "trig", "label": "atan(m)"} }
+  - { name: atanh, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 49, "group": "trig", "label": "atanh(m)"} }
+  - { name: atan2, args: [Vector, Scalar], prometheus: false, modes: [parql], owner: calls, ui: {"order": 43, "group": "trig", "label": "atan2(m, x)", "args": [["x", "s", "2"]]} }
+  - { name: avg_over_time, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, rollup: true, ui: {"order": 5, "group": "_over_time family", "label": "avg_over_time(m[r])", "args": [["r", "r", "5m"]], "range_fn": true} }
+  - { name: ceil, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 25, "group": "instant transforms", "label": "ceil(m)"} }
+  - { name: changes, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, ui: {"order": 16, "group": "_over_time family", "label": "changes(m[r]) — value changes", "args": [["r", "r", "5m"]], "range_fn": true} }
+  - { name: clamp, args: [Vector, Scalar, Scalar], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 34, "group": "instant transforms", "label": "clamp(m, min, max)", "args": [["min", "s", "0"], ["max", "s", "100"]]} }
+  - { name: clamp_max, args: [Vector, Scalar], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 36, "group": "instant transforms", "label": "clamp_max(m, max)", "args": [["max", "s", "100"]]} }
+  - { name: clamp_min, args: [Vector, Scalar], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 35, "group": "instant transforms", "label": "clamp_min(m, min)", "args": [["min", "s", "0"]]} }
+  - { name: cos, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 38, "group": "trig", "label": "cos(m)"} }
+  - { name: cosh, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 45, "group": "trig", "label": "cosh(m)"} }
+  - { name: count_over_time, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, rollup: true, ui: {"order": 9, "group": "_over_time family", "label": "count_over_time(m[r])", "args": [["r", "r", "5m"]], "range_fn": true} }
+  - { name: day_of_month, args: [Vector], variadic: 1, prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 64, "group": "time / scalar", "label": "day_of_month()", "no_metric": true} }
+  - { name: day_of_month_iso, args: [Vector], variadic: 1, prometheus: false, modes: [parql], owner: calls, ui: false }
+  - { name: day_of_week, args: [Vector], variadic: 1, prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 63, "group": "time / scalar", "label": "day_of_week()", "no_metric": true} }
+  - { name: day_of_year, args: [Vector], variadic: 1, prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 65, "group": "time / scalar", "label": "day_of_year()", "no_metric": true} }
+  - { name: days_in_month, args: [Vector], variadic: 1, prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 66, "group": "time / scalar", "label": "days_in_month()", "no_metric": true} }
+  - { name: deg, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 50, "group": "trig", "label": "deg(m) — radians→degrees"} }
+  - { name: delta, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, rollup: true, ui: {"order": 3, "group": "rate family — need a range window", "label": "delta(m[r]) — difference over r", "args": [["r", "r", "1h"]], "range_fn": true} }
+  - { name: deriv, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, ui: {"order": 18, "group": "_over_time family", "label": "deriv(m[r]) — per-second slope", "args": [["r", "r", "5m"]], "range_fn": true} }
+  - { name: double_exponential_smoothing, args: [Matrix, Scalar, Scalar], min_args: 1, prometheus: true, experimental: true, modes: [promql, parql], owner: range_fn, ui: {"order": 21, "group": "_over_time family", "label": "double_exponential_smoothing(m[r], sf, tf)", "args": [["r", "r", "10m"], ["sf", "s", "0.1"], ["tf", "s", "0.3"]], "range_fn": true} }
+  - { name: holt_winters, args: [Matrix, Scalar, Scalar], min_args: 1, prometheus: false, modes: [parql], owner: range_fn, ui: {"order": 20, "group": "_over_time family", "label": "holt_winters(m[r], sf, tf)", "args": [["r", "r", "10m"], ["sf", "s", "0.1"], ["tf", "s", "0.3"]], "range_fn": true} }
+  - { name: exp, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 28, "group": "instant transforms", "label": "exp(m)"} }
+  - { name: first_over_time, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, ui: false }
+  - { name: floor, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 26, "group": "instant transforms", "label": "floor(m)"} }
+  - { name: histogram_avg, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 75, "group": "histogram family (native OTLP histograms)", "label": "histogram_avg(m) — mean"} }
+  - { name: histogram_count, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 73, "group": "histogram family (native OTLP histograms)", "label": "histogram_count(m) — observations"} }
+  - { name: histogram_fraction, args: [Scalar, Scalar, Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 78, "group": "histogram family (native OTLP histograms)", "label": "histogram_fraction(lo, hi, m)", "args": [["lo", "s", "0"], ["hi", "s", "1"]], "harg": 2} }
+  - { name: histogram_quantile, args: [Scalar, Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 72, "group": "histogram family (native OTLP histograms)", "label": "histogram_quantile(φ, m) — p-quantile", "args": [["φ", "q", "0.9"]], "harg": 1} }
+  - { name: histogram_stddev, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 76, "group": "histogram family (native OTLP histograms)", "label": "histogram_stddev(m)"} }
+  - { name: histogram_stdvar, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 77, "group": "histogram family (native OTLP histograms)", "label": "histogram_stdvar(m)"} }
+  - { name: histogram_sum, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 74, "group": "histogram family (native OTLP histograms)", "label": "histogram_sum(m) — total"} }
+  - { name: hour, args: [Vector], variadic: 1, prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 62, "group": "time / scalar", "label": "hour() — of day", "no_metric": true} }
+  - { name: idelta, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, ui: {"order": 4, "group": "rate family — need a range window", "label": "idelta(m[r]) — last-pair diff", "args": [["r", "r", "5m"]], "range_fn": true} }
+  - { name: increase, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, rollup: true, ui: {"order": 2, "group": "rate family — need a range window", "label": "increase(m[r]) — growth over r", "args": [["r", "r", "1h"]], "range_fn": true} }
+  - { name: info, args: [Vector, Vector], variadic: 1, prometheus: true, experimental: true, modes: [promql, parql], owner: calls, ui: false }
+  - { name: integral, args: [Matrix, Scalar], variadic: 1, prometheus: true, experimental: true, modes: [promql, parql], owner: range_fn, ui: false }
+  - { name: irate, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, ui: {"order": 1, "group": "rate family — need a range window", "label": "irate(m[r]) — instant rate", "args": [["r", "r", "5m"]], "range_fn": true} }
+  - { name: label_del, args: [Vector], variadic: -1, min_args: 1, prometheus: false, modes: [parql], owner: calls, ui: {"order": 54, "group": "label manipulation", "label": "label_del(m, label)", "args": [["label", "str", "host"]]} }
+  - { name: label_join, args: [Vector, String, String, String], variadic: -1, prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 53, "group": "label manipulation", "label": "label_join(m, dst, sep, srcs…)", "args": [["dst", "str", "combo"], ["sep", "str", "-"], ["srcs (,)", "str", "service,method"]]} }
+  - { name: label_replace, args: [Vector, String, String, String, String], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 52, "group": "label manipulation", "label": "label_replace(m, dst, repl, src, regex)", "args": [["dst", "str", "svc"], ["repl", "str", "$1"], ["src", "str", "service"], ["regex", "str", "(.*)"]]} }
+  - { name: last_over_time, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, rollup: true, ui: {"order": 10, "group": "_over_time family", "label": "last_over_time(m[r])", "args": [["r", "r", "5m"]], "range_fn": true} }
+  - { name: ln, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 29, "group": "instant transforms", "label": "ln(m) — natural log"} }
+  - { name: log10, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 31, "group": "instant transforms", "label": "log10(m)"} }
+  - { name: log2, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 30, "group": "instant transforms", "label": "log2(m)"} }
+  - { name: mad_over_time, args: [Matrix], prometheus: true, experimental: true, modes: [promql, parql], owner: range_fn, ui: {"order": 15, "group": "_over_time family", "label": "mad_over_time(m[r]) — median abs dev", "args": [["r", "r", "5m"]], "range_fn": true} }
+  - { name: max_over_time, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, rollup: true, ui: {"order": 7, "group": "_over_time family", "label": "max_over_time(m[r])", "args": [["r", "r", "5m"]], "range_fn": true} }
+  - { name: min_over_time, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, rollup: true, ui: {"order": 6, "group": "_over_time family", "label": "min_over_time(m[r])", "args": [["r", "r", "5m"]], "range_fn": true} }
+  - { name: minute, args: [Vector], variadic: 1, prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 61, "group": "time / scalar", "label": "minute() — of hour", "no_metric": true} }
+  - { name: month, args: [Vector], variadic: 1, prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 67, "group": "time / scalar", "label": "month()", "no_metric": true} }
+  - { name: pi, args: [], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 60, "group": "time / scalar", "label": "pi()", "no_metric": true} }
+  - { name: predict_linear, args: [Matrix, Scalar], prometheus: true, modes: [promql, parql], owner: range_fn, ui: {"order": 19, "group": "_over_time family", "label": "predict_linear(m[r], t) — forecast", "args": [["r", "r", "10m"], ["t (s)", "s", "300"]], "range_fn": true} }
+  - { name: present_over_time, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, rollup: true, ui: {"order": 11, "group": "_over_time family", "label": "present_over_time(m[r])", "args": [["r", "r", "5m"]], "range_fn": true} }
+  - { name: quantile_over_time, args: [Scalar, Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, ui: {"order": 14, "group": "_over_time family", "label": "quantile_over_time(φ, m[r])", "args": [["φ", "q", "0.9"], ["r", "r", "5m"]], "range_fn": true} }
+  - { name: rad, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 51, "group": "trig", "label": "rad(m) — degrees→radians"} }
+  - { name: rate, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, rollup: true, ui: {"order": 0, "group": "rate family — need a range window", "label": "rate(m[r]) — per-second rate", "args": [["r", "r", "5m"]], "range_fn": true} }
+  - { name: resets, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, ui: {"order": 17, "group": "_over_time family", "label": "resets(m[r]) — counter resets", "args": [["r", "r", "5m"]], "range_fn": true} }
+  - { name: round, args: [Vector, Scalar], variadic: 1, prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 33, "group": "instant transforms", "label": "round(m, nearest)", "args": [["nearest", "s", "1"]]} }
+  - { name: scalar, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 70, "group": "time / scalar", "label": "scalar(m) — single value"} }
+  - { name: sgn, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 32, "group": "instant transforms", "label": "sgn(m) — sign"} }
+  - { name: sin, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 37, "group": "trig", "label": "sin(m) — radians"} }
+  - { name: sinh, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 44, "group": "trig", "label": "sinh(m)"} }
+  - { name: sort, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 55, "group": "sorting", "label": "sort(m) — ascending"} }
+  - { name: sort_desc, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 56, "group": "sorting", "label": "sort_desc(m) — descending"} }
+  - { name: sort_by_label, args: [Vector, String], variadic: -1, min_args: 2, prometheus: true, experimental: true, modes: [promql, parql], owner: calls, ui: {"order": 57, "group": "sorting", "label": "sort_by_label(m, label)", "args": [["label", "str", "service"]]} }
+  - { name: sort_by_label_desc, args: [Vector, String], variadic: -1, min_args: 2, prometheus: true, experimental: true, modes: [promql, parql], owner: calls, ui: {"order": 58, "group": "sorting", "label": "sort_by_label_desc(m, label)", "args": [["label", "str", "service"]]} }
+  - { name: sqrt, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 27, "group": "instant transforms", "label": "sqrt(m)"} }
+  - { name: stddev_over_time, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, ui: {"order": 12, "group": "_over_time family", "label": "stddev_over_time(m[r])", "args": [["r", "r", "5m"]], "range_fn": true} }
+  - { name: stdvar_over_time, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, ui: {"order": 13, "group": "_over_time family", "label": "stdvar_over_time(m[r])", "args": [["r", "r", "5m"]], "range_fn": true} }
+  - { name: sum_over_time, args: [Matrix], prometheus: true, modes: [promql, parql], owner: range_fn, rollup: true, ui: {"order": 8, "group": "_over_time family", "label": "sum_over_time(m[r])", "args": [["r", "r", "5m"]], "range_fn": true} }
+  - { name: tan, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 39, "group": "trig", "label": "tan(m)"} }
+  - { name: tanh, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 46, "group": "trig", "label": "tanh(m)"} }
+  - { name: time, args: [], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 59, "group": "time / scalar", "label": "time() — eval timestamp", "no_metric": true} }
+  - { name: timestamp, args: [Vector], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 71, "group": "time / scalar", "label": "timestamp(m) — sample ts"} }
+  - { name: vector, args: [Scalar], prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 69, "group": "time / scalar", "label": "vector(x) — constant vector", "args": [["x", "s", "1"]], "no_metric": true} }
+  - { name: year, args: [Vector], variadic: 1, prometheus: true, modes: [promql, parql], owner: calls, ui: {"order": 68, "group": "time / scalar", "label": "year()", "no_metric": true} }
+  - { name: end, args: [], prometheus: true, experimental: true, modes: [promql, parql], owner: calls, ui: false }
+  - { name: histogram_quantiles, args: [Vector, String, Scalar, Scalar], variadic: 9, prometheus: true, experimental: true, modes: [promql, parql], owner: calls, ui: false }
+  - { name: max_of, args: [Scalar, Scalar], prometheus: true, experimental: true, modes: [promql, parql], owner: calls, ui: false }
+  - { name: min_of, args: [Scalar, Scalar], prometheus: true, experimental: true, modes: [promql, parql], owner: calls, ui: false }
+  - { name: range, args: [], prometheus: true, experimental: true, modes: [promql, parql], owner: calls, ui: false }
+  - { name: start, args: [], prometheus: true, experimental: true, modes: [promql, parql], owner: calls, ui: false }
+  - { name: start_timestamp, args: [Vector], prometheus: true, experimental: true, modes: [promql, parql], owner: calls, ui: false }
+  - { name: step, args: [], prometheus: true, experimental: true, modes: [promql, parql], owner: calls, ui: false }
+  - { name: ts_of_first_over_time, args: [Matrix], prometheus: true, experimental: true, modes: [promql, parql], owner: range_fn, ui: false }
+  - { name: ts_of_last_over_time, args: [Matrix], prometheus: true, experimental: true, modes: [promql, parql], owner: range_fn, ui: false }
+  - { name: ts_of_max_over_time, args: [Matrix], prometheus: true, experimental: true, modes: [promql, parql], owner: range_fn, ui: false }
+  - { name: ts_of_min_over_time, args: [Matrix], prometheus: true, experimental: true, modes: [promql, parql], owner: range_fn, ui: false }

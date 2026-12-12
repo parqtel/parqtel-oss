@@ -1,11 +1,12 @@
 //! Metric queries: PromQL ASTs and the legacy query plan.
 
 use super::series::{
-    apply_post_processing, build_limited_series_data, collect_metric_refs,
-    evaluate_steps_to_series, max_range_ns, metric_usage, series_filter, series_selector,
-    union_series_filter, v_to_f64,
+    apply_post_processing, at_bounds, build_limited_series_data, collect_metric_refs,
+    evaluate_steps_to_series, max_range_ns, metric_usage, offset_reach, range_modifier_in,
+    series_filter, series_selector, union_series_filter, v_to_f64,
 };
 use super::QueryExecutor;
+use crate::ast::RangeModifier;
 use crate::matcher::{selector_key, SelectorMembers};
 use crate::models::{QueryResult, Sample, TimeSeries};
 use crate::plan::{bounded_step, QueryPlan};
@@ -24,22 +25,58 @@ impl QueryExecutor {
         end_ns: i64,
         step_ns: Option<i64>,
     ) -> Result<QueryResult> {
+        self.execute_ast_requested(expr, start_ns, end_ns, step_ns, step_ns)
+            .await
+    }
+
+    /// Like [`Self::execute_ast`], with the step the caller requested. `step()` reports
+    /// `requested_step`, while evaluation uses the (capped, widened) `step_ns`.
+    pub async fn execute_ast_requested(
+        &self,
+        expr: &crate::ast::Expr,
+        start_ns: i64,
+        end_ns: i64,
+        step_ns: Option<i64>,
+        requested_step: Option<i64>,
+    ) -> Result<QueryResult> {
         let start_time = Instant::now();
+        // Window-dependent durations (`step()`, `range()`) resolve against the requested window
+        // before planning, so the planner and evaluator only see resolved values.
+        let resolved = expr.resolve_durations(crate::ast::duration_window(
+            start_ns,
+            end_ns,
+            requested_step,
+        ))?;
+        let expr = &resolved;
         // Whatever the caller asked for, a range never evaluates more than
         // `max_samples_per_series` timestamps.
         let step_ns = match step_ns {
-            Some(step) if end_ns > start_ns => Some(bounded_step(
-                start_ns,
-                end_ns,
-                step,
-                self.max_samples_per_series,
-            )?),
+            // An inclusive range evaluates `end` as well, so `max_samples_per_series`
+            // evaluations need `max_samples_per_series - 1` intervals.
+            Some(step) if end_ns > start_ns => {
+                let capped = bounded_step(
+                    start_ns,
+                    end_ns,
+                    step,
+                    self.max_samples_per_series.saturating_sub(1).max(1),
+                )?;
+                // A step longer than the range evaluates `start` only: keep it past the
+                // inclusive end. Otherwise the capped step is used unchanged.
+                let span = end_ns - start_ns;
+                Some(if step > span { span + 1 } else { capped })
+            }
             other => other,
         };
 
         // Collect referenced metric names + their selectors' matchers.
         let mut refs: Vec<(String, Vec<crate::matcher::LabelMatcher>)> = Vec::new();
         collect_metric_refs(expr, &mut refs);
+        // A nameless selector reads every stored metric its matchers accept, so each such
+        // metric is loaded (the eval side iterates the same names).
+        if has_nameless_selector(expr) {
+            let catalog = self.list_metrics().await;
+            collect_nameless_refs(expr, &catalog, &mut refs);
+        }
         // A selector written twice reads the same series once. Loading it per
         // leaf would append its series to the metric's slot again, and every
         // selector over that metric would then see each series twice.
@@ -91,7 +128,31 @@ impl QueryExecutor {
             // Extend the scan range so range selectors reaching before `start`
             // still see samples (window lookback).
             let max_range = max_range_ns(expr);
-            let scan_start = start_ns.saturating_sub(max_range.max(60_000_000_000));
+            // An offset moves the data an evaluation reads, so the scan follows it:
+            // back for positive offsets, past `end_ns` for negative ones.
+            let (reach_back, reach_fwd) = offset_reach(expr);
+            let mut pad = max_range
+                .saturating_add(self.lookback_ns)
+                .max(60_000_000_000);
+            if reach_back > 0 {
+                pad = pad.max(self.lookback_ns).saturating_add(reach_back);
+            }
+            // `anchored` / `smoothed` read the sample one lookback before the window.
+            if range_modifier_in(expr, &[RangeModifier::Anchored, RangeModifier::Smoothed]) {
+                pad = pad.saturating_add(self.lookback_ns);
+            }
+            let (at_lo, at_hi) = at_bounds(expr).unwrap_or((start_ns, end_ns));
+            let scan_start = start_ns.min(at_lo).saturating_sub(pad);
+            // `smoothed` interpolates the right edge from one lookback forward.
+            let fwd_lookback = if range_modifier_in(expr, &[RangeModifier::Smoothed]) {
+                self.lookback_ns
+            } else {
+                0
+            };
+            let scan_end = end_ns
+                .max(at_hi)
+                .saturating_add(reach_fwd)
+                .saturating_add(fwd_lookback);
             for (name, selector_matchers) in &groups {
                 // One read serves every selector of this metric. Buffered and remote
                 // rows are narrowed by what any of them accepts; each selector's own
@@ -112,7 +173,7 @@ impl QueryExecutor {
                         usages.get(name).copied().unwrap_or_default(),
                         filter.clone(),
                         scan_start,
-                        end_ns,
+                        scan_end,
                         self.max_raw_samples.saturating_sub(raw_read),
                     )
                     .await?;
@@ -135,15 +196,15 @@ impl QueryExecutor {
                 let scan = loop {
                     let blocks = {
                         let idx = self.index.read().await;
-                        idx.query(scan_start, end_ns, Some(name))
+                        idx.query(scan_start, scan_end, Some(name))
                     };
                     let (mut buffered, mut buffered_rows) = self
                         .buffer
-                        .scan_metrics_filtered(name, scan_start, end_ns, filter.as_ref())
+                        .scan_metrics_filtered(name, scan_start, scan_end, filter.as_ref())
                         .await;
                     // Reader tier: the writers still hold the unflushed seconds.
                     let remote = self
-                        .remote_points_for(name, scan_start, end_ns, filter.as_ref())
+                        .remote_points_for(name, scan_start, scan_end, filter.as_ref())
                         .await;
                     let added = Self::merge_remote_points(&mut buffered, remote);
                     buffered_rows += added as u64;
@@ -151,7 +212,7 @@ impl QueryExecutor {
                         blocks,
                         name.clone(),
                         scan_start,
-                        end_ns,
+                        scan_end,
                         selectors.clone(),
                         self.max_series,
                         start_ns,
@@ -349,7 +410,12 @@ impl QueryExecutor {
                 &rolled,
                 &members,
                 lookback_ns,
-                (start_ns, end_ns, step),
+                // An instant request (no requested step) is a single point: start == end, so
+                // range() is 0 and step() is 0, as in Prometheus.
+                match requested_step {
+                    Some(requested) => (start_ns, end_ns, step, requested),
+                    None => (start_ns, start_ns, step, 0),
+                },
             )
         })
         .await
@@ -459,11 +525,42 @@ impl QueryExecutor {
         // Downsample and format results.
         let mut results = Vec::new();
         for (_, (mut labels, mut points)) in series_map {
+            // Float functions skip native histogram samples (Prometheus filterFloats); only
+            // histogram_quantile reads them here.
+            if plan.aggregation != Some(crate::plan::AggregationOp::HistogramQuantile) {
+                points.retain(|(_, v)| {
+                    !matches!(
+                        v,
+                        MetricValue::Histogram(_) | MetricValue::NativeHistogram(_)
+                    )
+                });
+                if points.is_empty() {
+                    continue;
+                }
+            }
             points.sort_by_key(|(timestamp, _)| *timestamp);
-            labels = labels.merge(&LabelSet::try_from_iter(vec![(
-                "__name__",
-                plan.metric_name.clone(),
-            )])?);
+            // Selectors and label-preserving functions keep the name; value transforms do not.
+            if !matches!(
+                plan.aggregation,
+                Some(
+                    crate::plan::AggregationOp::Rate
+                        | crate::plan::AggregationOp::Irate
+                        | crate::plan::AggregationOp::Increase
+                        | crate::plan::AggregationOp::Delta
+                        | crate::plan::AggregationOp::HistogramQuantile
+                        | crate::plan::AggregationOp::Abs
+                        | crate::plan::AggregationOp::Ceil
+                        | crate::plan::AggregationOp::Floor
+                        | crate::plan::AggregationOp::Round
+                        | crate::plan::AggregationOp::ClampMin
+                        | crate::plan::AggregationOp::ClampMax
+                )
+            ) {
+                labels = labels.merge(&LabelSet::try_from_iter(vec![(
+                    "__name__",
+                    plan.metric_name.clone(),
+                )])?);
+            }
 
             let samples = if let Some(step) = plan.step_ns {
                 if let Some(op) = plan.aggregation {
@@ -488,11 +585,26 @@ impl QueryExecutor {
                         .collect()
                 }
             } else {
+                // Instant plans carry no step, so point-wise transforms apply per sample.
+                use crate::plan::AggregationOp::{Abs, Ceil, ClampMax, ClampMin, Floor, Round};
+                let op = plan
+                    .aggregation
+                    .filter(|op| matches!(op, Abs | Ceil | Floor | Round | ClampMin | ClampMax));
                 points
                     .into_iter()
                     .map(|(t, v)| Sample {
                         timestamp_ns: t,
-                        value: v_to_f64(&v),
+                        value: match op {
+                            Some(op) => crate::aggregation::aggregate(
+                                op,
+                                &[(t, v)],
+                                None,
+                                plan.scalar_param,
+                                plan.clamp,
+                            )
+                            .unwrap_or(f64::NAN),
+                            None => v_to_f64(&v),
+                        },
                     })
                     .collect()
             };
@@ -519,5 +631,64 @@ impl QueryExecutor {
             truncated_blocks,
             warnings: Vec::new(),
         })
+    }
+}
+
+/// Pushes a ref for every catalog metric a nameless selector's matchers accept.
+fn collect_nameless_refs(
+    expr: &crate::ast::Expr,
+    catalog: &std::collections::HashSet<String>,
+    out: &mut Vec<(String, Vec<crate::matcher::LabelMatcher>)>,
+) {
+    use crate::ast::Expr;
+    match expr {
+        Expr::Selector(s) if s.metric_name.is_none() => {
+            for name in catalog {
+                // The metric name is chosen by its __name__ matchers alone; series-level
+                // matchers apply per series at evaluation.
+                if s.matchers
+                    .iter()
+                    .filter(|m| m.name == "__name__")
+                    .all(|m| m.matches(Some(name)))
+                {
+                    out.push((name.clone(), s.matchers.clone()));
+                }
+            }
+        }
+        Expr::Paren(e) | Expr::Unary(_, e) | Expr::Range(crate::ast::RangeExpr { expr: e, .. }) => {
+            collect_nameless_refs(e, catalog, out)
+        }
+        Expr::Call(c) => c
+            .args
+            .iter()
+            .for_each(|a| collect_nameless_refs(a, catalog, out)),
+        Expr::Aggregation(a) => {
+            if let Some(p) = &a.param {
+                collect_nameless_refs(p, catalog, out);
+            }
+            collect_nameless_refs(&a.expr, catalog, out);
+        }
+        Expr::Binary(b) => {
+            collect_nameless_refs(&b.lhs, catalog, out);
+            collect_nameless_refs(&b.rhs, catalog, out);
+        }
+        _ => {}
+    }
+}
+
+/// Whether the tree has a selector with no metric name.
+fn has_nameless_selector(expr: &crate::ast::Expr) -> bool {
+    use crate::ast::Expr;
+    match expr {
+        Expr::Selector(s) => s.metric_name.is_none(),
+        Expr::Paren(e) | Expr::Unary(_, e) | Expr::Range(crate::ast::RangeExpr { expr: e, .. }) => {
+            has_nameless_selector(e)
+        }
+        Expr::Call(c) => c.args.iter().any(has_nameless_selector),
+        Expr::Aggregation(a) => {
+            a.param.as_deref().is_some_and(has_nameless_selector) || has_nameless_selector(&a.expr)
+        }
+        Expr::Binary(b) => has_nameless_selector(&b.lhs) || has_nameless_selector(&b.rhs),
+        Expr::Number(_) | Expr::Str(_) => false,
     }
 }

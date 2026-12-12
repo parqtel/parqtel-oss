@@ -352,7 +352,8 @@ impl QueryExecutor {
                     parqtel_core::MetricValue::Double(v) => *v,
                     parqtel_core::MetricValue::Int(v) => *v as f64,
                     parqtel_core::MetricValue::Histogram(_)
-                    | parqtel_core::MetricValue::Summary(_) => f64::NAN,
+                    | parqtel_core::MetricValue::Summary(_)
+                    | parqtel_core::MetricValue::NativeHistogram(_) => f64::NAN,
                 };
                 fields.insert("value".to_string(), json!(value));
                 for (k, v) in p.labels.iter() {

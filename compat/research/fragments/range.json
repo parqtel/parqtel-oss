@@ -1,0 +1,339 @@
+{
+  "_meta": {
+    "note": "Counts are not hand-typed: compat/scripts/build_parity_matrix.py recomputes catalog_cases and verdict counts from semantics-catalog.md at build time (same CALL regex as the generator). Only status and evidence are read from this file. Evaluator file is crates/parqtel-query/src/eval/range_fn.rs unless stated. The rollup path (eval_rolled_range_fn and apply_bucket_fn, range_fn.rs:300-331 and 339-411) has the same no-extrapolation behavior for rate and increase."
+  },
+  "fn.absent_over_time": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:433-454 empty-window arm emits 1 with equality matchers",
+      "crates/parqtel-query/src/eval/range_fn.rs:413 eval_range_fn dispatch"
+    ],
+    "catalog_cases": [
+      "EV6"
+    ],
+    "note": "EV6 agrees. Equality labels only, as Prometheus does."
+  },
+  "fn.avg_over_time": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:98 sum/len arm",
+      "crates/parqtel-query/src/eval/range_fn.rs:198-199 NaN result dropped to None"
+    ],
+    "catalog_cases": [
+      "NI10",
+      "NH4"
+    ],
+    "note": "NI10 disagrees: Prometheus gives NaN@10, parqtel drops the series because the NaN result is filtered at :198."
+  },
+  "fn.changes": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:119-127 counts w[0]!=w[1]",
+      "compat/research/semantics-catalog.md CR4 (NaN->NaN rule at line ~863)"
+    ],
+    "catalog_cases": [
+      "CR4",
+      "NM8",
+      "NH7"
+    ],
+    "note": "CR4 disagrees (3 vs 2). Comparison at :122 counts NaN->NaN as a change; Prometheus does not. NM8 agrees."
+  },
+  "fn.count_over_time": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:105 vals.len()",
+      "crates/parqtel-query/src/eval/range_fn.rs:458 window samples from eval_range_windows"
+    ],
+    "catalog_cases": [
+      "WB1",
+      "WB2"
+    ],
+    "note": "WB1 disagrees (7 vs 6 at 60s); WB2 agrees at 59s. Points at window-bound selection in eval_range_windows, not the count arm. [INFERENCE] cause is window bounds; not traced."
+  },
+  "fn.delta": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:54-59 last minus first, no extrapolation",
+      "crates/parqtel-query/src/eval/range_fn.rs:198-199 NaN dropped"
+    ],
+    "catalog_cases": [
+      "TH1",
+      "TH2",
+      "TH3",
+      "TH4",
+      "AN5",
+      "LG4"
+    ],
+    "note": "No catalog case agrees. Prometheus extrapolates delta to window edges (TH1: 40 vs parqtel 30). No extrapolation is the cause. LG4 is the legacy plan path."
+  },
+  "fn.deriv": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:137-148 endpoint slope (last-first)/dt, not a regression",
+      "crates/parqtel-query/src/eval/range_fn.rs:144-146 dt<=0 returns None"
+    ],
+    "catalog_cases": [
+      "DV1",
+      "DV2",
+      "DV3",
+      "DV4",
+      "DV5",
+      "DV6",
+      "NH3"
+    ],
+    "note": "DV1, DV3, DV4 agree; DV2, DV5, DV6 disagree. Endpoint slope is wrong when interior samples are not collinear (DV2: 0.1 vs 0.08). DV6 returns inf where Prometheus gives NaN, because the inf value is not caught by the is_nan check at :198."
+  },
+  "fn.double_exponential_smoothing": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:168-191 Holt smoothing, also serves holt_winters",
+      "crates/parqtel-query/src/eval/range_fn.rs:174-181 smoothing factors read only from literal Number args, else defaults 0.1/0.3",
+      "compat/research/prom-inventory.json experimental=true"
+    ],
+    "catalog_cases": [
+      "FN2"
+    ],
+    "note": "FN2 disagrees. Prometheus v3.16.0 rejects the name without the experimental flag (parse error); parqtel computes a value. Non-literal factors silently fall back to the defaults."
+  },
+  "fn.first_over_time": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'",
+      "crates/parqtel-query/src/eval/range_fn.rs:413 dispatch reaches it first (calls.rs:54)"
+    ],
+    "catalog_cases": [
+      "NM5"
+    ],
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
+  },
+  "fn.idelta": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:185 idelta is last minus previous, negative after a reset (instantValue isRate=false)",
+      "crates/parqtel-query/src/eval/tests.rs deriv_and_over_time_functions_return_nan_samples_like_prometheus pins IR3 (-6)"
+    ],
+    "catalog_cases": [
+      "IR1",
+      "IR2",
+      "IR3",
+      "IR4",
+      "IR5"
+    ],
+    "note": "IR1-IR5 agree with Prometheus v3.16.0 after c8d77fa removed the counter-reset correction."
+  },
+  "fn.increase": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:48-53 windowed_rate_val * span",
+      "crates/parqtel-query/src/eval/range_fn.rs:209-211 window_ns passed as 0.0, so no extrapolation"
+    ],
+    "catalog_cases": [
+      "RX2",
+      "RX3",
+      "RX4",
+      "RX5",
+      "RX6",
+      "CR1",
+      "AN3",
+      "LG3",
+      "LG5",
+      "LG6"
+    ],
+    "note": "RX2 and AN3 agree. RX3 disagrees (30 vs 31.0): no extrapolation to window edges. Several others also disagree; LG cases are the legacy path."
+  },
+  "fn.irate": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:32-47 last two samples, reset substitutes lv",
+      "compat/research/semantics-catalog.md LG2/LG7"
+    ],
+    "catalog_cases": [
+      "IR1",
+      "IR2",
+      "NH2",
+      "LG2",
+      "LG7"
+    ],
+    "note": "IR1 and IR2 agree on the AST evaluator. LG2 and LG7 disagree, but they run through aggregation::downsample_plan (legacy path), not this arm. Status is PARTIAL because a catalog case disagrees."
+  },
+  "fn.last_over_time": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:106 last sample value",
+      "crates/parqtel-query/src/eval/range_fn.rs:310 rollup arm"
+    ],
+    "catalog_cases": [
+      "NM4"
+    ],
+    "note": "NM4 disagrees only on labels: values match, but __name__ is stripped (executor/series.rs:381). Not a value bug in this arm."
+  },
+  "fn.mad_over_time": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:89-97 median of |x - median|",
+      "crates/parqtel-query/src/eval/tests.rs:524-534 unit assertion 1.5"
+    ],
+    "catalog_cases": [
+      "VF_mad_over_time"
+    ],
+    "note": "Evaluator harness case VF_mad_over_time: Prometheus rejects mad_over_time because it is experimental and experimental functions are off ('function \"mad_over_time\" is not enabled'). parqtel evaluates it and returns values, so the experimental gate is missing. Evaluator-level only; no HTTP differential evidence."
+  },
+  "fn.max_over_time": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:100-103 fold(NEG_INFINITY, max)",
+      "crates/parqtel-query/src/eval/range_fn.rs:198 is_nan check does not catch -inf"
+    ],
+    "catalog_cases": [
+      "NI8",
+      "NI9",
+      "NM7",
+      "NH6"
+    ],
+    "note": "NI8 and NM7 agree. NI9 disagrees: an all-NaN window yields -inf where Prometheus yields NaN, because f64::max ignores NaN and the fold starts at -inf."
+  },
+  "fn.min_over_time": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:99 fold(INFINITY, f64::min)"
+    ],
+    "catalog_cases": [
+      "VF_min_over_time"
+    ],
+    "note": "Evaluator harness case VF_min_over_time: an all-NaN window gives +inf where Prometheus gives NaN, and -Inf is returned as -inf. Same fold-initial-value defect as fn.max_over_time (NI9): range_fn.rs:99 folds from INFINITY with f64::min, which ignores NaN. Evaluator-level only; no HTTP differential evidence."
+  },
+  "fn.predict_linear": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:149-167 regression extrapolated to eval time",
+      "crates/parqtel-query/src/eval/range_fn.rs:156-159 horizon read only from a literal Number, else 0"
+    ],
+    "catalog_cases": [
+      "PL1",
+      "PL2",
+      "PL3",
+      "PL4",
+      "PL5",
+      "NH9"
+    ],
+    "note": "PL1, PL2, PL3, PL5 agree. PL4 disagrees (30 vs 90) because 30+30 is not a literal and the horizon becomes 0."
+  },
+  "fn.present_over_time": {
+    "status": "VERIFY",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:107 returns 1.0",
+      "crates/parqtel-query/src/eval/range_fn.rs:311 rollup arm",
+      "crates/parqtel-query/src/eval/tests.rs:264 unit assertion"
+    ],
+    "catalog_cases": [],
+    "note": "Trivially implemented and unit-tested, but no catalog case. Cannot settle OK without one."
+  },
+  "fn.quantile_over_time": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:76-88 sort + quantile_of",
+      "crates/parqtel-query/src/eval/range_fn.rs:78-81 phi read only from a literal Number, else None",
+      "crates/parqtel-query/src/eval/range_fn.rs:82-84 phi outside [0,1] returns None"
+    ],
+    "catalog_cases": [],
+    "note": "Known divergence: a non-literal phi (for example scalar(...)) yields an empty result, and phi outside [0,1] yields empty where Prometheus returns -Inf or +Inf. Unit test for phi 0.5 and 1 passes (tests.rs:527-528). No catalog case."
+  },
+  "fn.rate": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:31 rate => windowed_rate_val",
+      "crates/parqtel-query/src/eval/range_fn.rs:209-211 windowed_rate_val passes window_ns 0.0",
+      "crates/parqtel-query/src/eval/range_fn.rs:229-248 rate_over_samples extrapolation branch at :242 never runs",
+      "crates/parqtel-query/src/eval/range_fn.rs:312-317 rollup rate has the same gap"
+    ],
+    "catalog_cases": [
+      "RX1",
+      "RX7",
+      "RX8",
+      "NM6",
+      "NH1",
+      "NH13",
+      "AN1",
+      "AN2",
+      "LG1"
+    ],
+    "note": "RX1, RX7, RX8, NM6 agree. RX1 agrees, but the evaluator does not extrapolate: the expected value needs extrapolation and happens to match here. AN1, AN2, LG1 disagree. Missing edge extrapolation is the cause, and the 110% threshold rule is not implemented."
+  },
+  "fn.resets": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:128-136 counts w[1]<w[0]",
+      "crates/parqtel-query/src/eval/range_fn.rs:131 strict decrease, NaN compares false"
+    ],
+    "catalog_cases": [
+      "CR2",
+      "CR3",
+      "NH8"
+    ],
+    "note": "CR2 and CR3 agree. NH8 is untested."
+  },
+  "fn.stddev_over_time": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:108-113 population stddev"
+    ],
+    "catalog_cases": [
+      "VF_stddev_over_time"
+    ],
+    "note": "Evaluator harness case VF_stddev_over_time: Prometheus keeps a NaN-valued series; parqtel omits it. Evaluator-level only; no HTTP differential evidence."
+  },
+  "fn.stdvar_over_time": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:114-118 population variance"
+    ],
+    "catalog_cases": [
+      "VF_stdvar_over_time"
+    ],
+    "note": "Evaluator harness case VF_stdvar_over_time: Prometheus keeps a NaN-valued series; parqtel omits it. Evaluator-level only; no HTTP differential evidence."
+  },
+  "fn.sum_over_time": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:104 iterator sum"
+    ],
+    "catalog_cases": [
+      "SA4",
+      "SA5",
+      "NH5"
+    ],
+    "note": "SA5 agrees. SA4 disagrees (72 vs 60) on a subquery over vector(time()). Sum arm is correct on the samples it gets. [INFERENCE] the gap is in subquery step evaluation, not this arm; not traced."
+  },
+  "fn.ts_of_first_over_time": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'"
+    ],
+    "catalog_cases": [],
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
+  },
+  "fn.ts_of_last_over_time": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'"
+    ],
+    "catalog_cases": [],
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
+  },
+  "fn.ts_of_max_over_time": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'"
+    ],
+    "catalog_cases": [],
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
+  },
+  "fn.ts_of_min_over_time": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/range_fn.rs:192-195 no arm, falls to 'unsupported range function'"
+    ],
+    "catalog_cases": [],
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
+  }
+}

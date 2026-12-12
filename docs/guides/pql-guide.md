@@ -17,9 +17,29 @@ response shapes (Grafana works out of the box).
 
 ## 1. ParQL — Metrics (PromQL-compatible)
 
-Parqtel implements the PromQL grammar your dashboards already speak:
-selectors, the counter family with true `[range]` windows, the
-`_over_time` family, binary ops with vector matching, and aggregations.
+Parqtel supports many PromQL selectors, functions, aggregations and binary
+operations, but its numeric and error semantics are not yet fully identical to
+Prometheus. See the [parity matrix](../compat/promql-parity.md) for current gaps.
+
+### Select a metrics query language
+
+`/api/v1/query` and `/api/v1/query_range` default to `parql` for existing
+dashboards unless `[query] language = "promql"` (or
+`PARQTEL__QUERY__LANGUAGE=promql` / `parqtel --query-language promql serve`)
+sets a different server default. Use `lang=promql` or `lang=parql` in the query
+string, send `X-Parqtel-Query-Language: promql` (or `parql`), or use
+`/promql/api/v1/query` and `/parql/api/v1/query` (also available for
+`query_range`). Request param and header override the route; when neither is
+supplied, the route overrides the server default. Unknown values or disagreeing
+param/header values return HTTP 400 with `errorType: bad_data`.
+`query.allow_language_override = false` ignores request and route selectors
+and always uses the server default. Responses include
+`X-Parqtel-Query-Language` with the effective mode.
+
+`promql` rejects known ParQL-only syntax before query execution; it is not yet
+Prometheus-exact. In particular, `@` modifiers, argument-type errors and
+error positions still differ. Rules and non-metrics endpoints do not use this
+HTTP selector.
 
 ### 1.1 Selectors
 
@@ -44,8 +64,8 @@ delta(memory_usage[10m])                 # raw difference (gauges)
 ```
 
 Ranges combine `ms`, `s`, `m`, `h`, `d` and `w` units: `5m`, `1h30m`, `2d`,
-`250ms`. A bare number of seconds (`[300]`) is accepted only for a plain
-`rate`/`irate`/`increase`/`delta` over one selector.
+`250ms`. A bare number of seconds such as `[300]` and duration
+expressions such as `[2*1h]` work in range selectors in both modes.
 Counter resets inside a window are handled **per-segment** (multi-reset
 safe). `rate` divides the increase between the first and last sample by the
 time between them; it does not extrapolate to the window edges.
@@ -141,8 +161,7 @@ Date helpers over the evaluation timestamp (UTC):
 `minute() hour() day_of_week() day_of_month() day_of_year() days_in_month() month() year()`
 
 The full list of 91 functions is in [Query Functions](query-functions.md) and
-in the console's query builder. Not implemented: the `offset` modifier (parsed,
-never applied) and the `@` modifier (rejected).
+in the console's query builder.
 
 ---
 
@@ -390,14 +409,9 @@ lookback_delta_ns = 300000000000     # instant lookback (5m, Prometheus default)
 |---|---|---|
 | Instant lookback | 5m (configurable) | 5m |
 | Bare-word log queries | Body search (ClickStack parity) | n/a |
-| `timestamp()` | Returns the evaluation time, not the sample time | Sample time |
-| `@` modifier | Rejected with clear error | Yes |
-| `offset` modifier | Parsed but not applied | Yes |
-| Scalar operands | Number literals only | Any scalar expression |
-| `topk`/`quantile` with `by` | `by` ignored | Per group |
 
 See [Query Functions](query-functions.md) for the supported surface and its
-*Not Yet Supported* section, and [Troubleshooting](../operations/troubleshooting.md) for
+*Known Gaps* section, and [Troubleshooting](../operations/troubleshooting.md) for
 interpreting an empty result.
 
 **Range queries and the final step.** A range query evaluates steps from `start`

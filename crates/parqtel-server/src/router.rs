@@ -21,8 +21,12 @@ use tower_http::{
 /// is deliberately excluded: a slow ingest is backpressure, not a query error.
 pub(crate) fn is_query_path(path: &str) -> bool {
     path.starts_with("/api/v1/query")
+        || path.starts_with("/promql/api/v1/query")
+        || path.starts_with("/parql/api/v1/query")
         || path.starts_with("/api/v1/label")
         || path == "/api/v1/labels"
+        || path == "/api/v1/series"
+        || path == "/api/v1/metadata"
         || path == "/api/v1/logs"
         || path.starts_with("/api/v1/logs/tail")
         || path == "/v1/logs/count"
@@ -170,6 +174,22 @@ pub fn build_router(state: AppState) -> Router {
             // Prometheus API v1
             .route("/api/v1/query", get(handlers::query::query_instant))
             .route("/api/v1/query_range", get(handlers::query::query_range))
+            .route(
+                "/promql/api/v1/query",
+                get(handlers::query::query_instant_promql),
+            )
+            .route(
+                "/parql/api/v1/query",
+                get(handlers::query::query_instant_parql),
+            )
+            .route(
+                "/promql/api/v1/query_range",
+                get(handlers::query::query_range_promql),
+            )
+            .route(
+                "/parql/api/v1/query_range",
+                get(handlers::query::query_range_parql),
+            )
             .route("/api/v1/logs", get(handlers::query::query_logs))
             .route("/api/v1/logs/stream", get(handlers::query::stream_logs))
             .route("/api/v1/logs/tail", get(handlers::tail::tail_logs))
@@ -182,6 +202,34 @@ pub fn build_router(state: AppState) -> Router {
                 get(handlers::query::list_label_values),
             )
             .route("/api/v1/labels", get(handlers::query::list_label_names))
+            .route(
+                "/api/v1/status/buildinfo",
+                get(handlers::query::status_buildinfo),
+            )
+            .route("/api/v1/features", get(handlers::query::features))
+            .route(
+                "/api/v1/format_query",
+                get(handlers::query::format_query).post(handlers::query::format_query),
+            )
+            .route(
+                "/api/v1/parse_query",
+                get(handlers::query::parse_query).post(handlers::query::parse_query),
+            )
+            // Scrape- and alert-model endpoints Parqtel does not have: explicit 500 `unavailable` with the reason.
+            .route("/api/v1/targets", get(handlers::query::targets))
+            .route(
+                "/api/v1/targets/metadata",
+                get(handlers::query::targets_metadata),
+            )
+            .route("/api/v1/scrape_pools", get(handlers::query::scrape_pools))
+            .route("/api/v1/alertmanagers", get(handlers::query::alertmanagers))
+            .route("/api/v1/status/walreplay", get(handlers::query::walreplay))
+            .route("/api/v1/status/tsdb", get(handlers::query::tsdb))
+            .route(
+                "/api/v1/series",
+                get(handlers::query::series).post(handlers::query::series),
+            )
+            .route("/api/v1/metadata", get(handlers::query::metric_metadata))
             // Log API
             .route("/v1/logs/count", get(handlers::query::query_logs_count))
             .route("/v1/logs/fields", get(handlers::query::list_log_fields))
@@ -335,6 +383,11 @@ pub fn build_router(state: AppState) -> Router {
         // bound the *decompressed* size: a small gzip bomb is refused with 413
         // rather than inflated into memory. Other encodings get 415.
         .layer(tower_http::decompression::RequestDecompressionLayer::new().gzip(true))
+        // Prometheus remote-write sends `Content-Encoding: snappy`, which the gzip layer above
+        // refuses with 415. Strip that header on the write route only, so the handler reads the
+        // body as snappy (its default when the header is absent). Every other route keeps the
+        // strict 415 for encodings it does not implement.
+        .layer(axum::middleware::from_fn(strip_snappy_on_remote_write))
         // Bounded ingest concurrency: when every permit is held, reject the
         // request instead of letting the per-request work queue grow.
         .layer(axum::middleware::from_fn_with_state(
@@ -355,6 +408,27 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Removes `Content-Encoding: snappy` from `/api/v1/write` requests so the gzip-only decompression
+/// layer passes them to the remote-write handler, which decodes snappy itself.
+async fn strip_snappy_on_remote_write(
+    mut request: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if request.uri().path() == "/api/v1/write" {
+        let is_snappy = request
+            .headers()
+            .get(axum::http::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("snappy"));
+        if is_snappy {
+            request
+                .headers_mut()
+                .remove(axum::http::header::CONTENT_ENCODING);
+        }
+    }
+    next.run(request).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +439,7 @@ mod tests {
             "/api/v1/query",
             "/api/v1/query_range",
             "/api/v1/labels",
+            "/api/v1/metadata",
             "/api/v1/label/service.name/values",
             "/api/v1/logs",
             "/v1/logs/count",

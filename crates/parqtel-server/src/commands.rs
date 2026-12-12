@@ -133,7 +133,38 @@ pub(crate) fn v_to_f64(v: &parqtel_core::MetricValue) -> f64 {
         parqtel_core::MetricValue::Int(i) => *i as f64,
         parqtel_core::MetricValue::Histogram(h) => h.sum,
         parqtel_core::MetricValue::Summary(s) => s.sum,
+        parqtel_core::MetricValue::NativeHistogram(h) => h.sum,
     }
+}
+
+/// `translate --from parql --to promql`: PromQL on stdout; refusals and experimental notes on
+/// stderr. A refusal is an error, so nothing reaches stdout and the exit code is non-zero.
+pub(crate) fn run_translate(from: &str, to: &str, expr: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        from == "parql" && to == "promql",
+        "translate supports only --from parql --to promql"
+    );
+    let t = parqtel_query::translate::translate_parql_to_promql(expr)
+        .map_err(|refused| anyhow::anyhow!("{refused}"))?;
+    for name in &t.experimental {
+        eprintln!("note: {name} is experimental in PromQL; the output needs --enable-feature=promql-experimental-functions");
+    }
+    println!("{}", t.promql);
+    Ok(())
+}
+
+/// `lint --lang promql <expr>`: findings on stdout, one per line. Any finding or a syntax error is
+/// an error, so the exit code is non-zero; an expression PromQL accepts prints nothing and exits zero.
+pub(crate) fn run_lint(lang: &str, expr: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(lang == "promql", "lint supports only --lang promql");
+    let findings = parqtel_query::lint::lint_promql(expr).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if findings.is_empty() {
+        return Ok(());
+    }
+    for f in &findings {
+        println!("{}", f.0);
+    }
+    anyhow::bail!("{} finding(s) for PromQL", findings.len())
 }
 
 #[cfg(test)]

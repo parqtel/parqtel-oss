@@ -1,10 +1,12 @@
 //! Prometheus response envelope and shared query-parameter parsing.
 
 use axum::{
-    http::{HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
+use parqtel_core::config::{QueryConfig, QueryLanguageSetting};
+use parqtel_query::lang::QueryLanguage;
 use serde::Serialize;
 use serde_json::json;
 
@@ -39,7 +41,11 @@ pub(super) fn effective_step(
     requested_ns: i64,
     max_points: usize,
 ) -> parqtel_core::Result<(i64, Option<String>)> {
-    let step = parqtel_query::bounded_step(start_ns, end_ns, requested_ns, max_points)?;
+    let mut step = parqtel_query::bounded_step(start_ns, end_ns, requested_ns, max_points)?;
+    // A step longer than the range evaluates `start` only: keep it past the inclusive end.
+    if requested_ns > end_ns - start_ns {
+        step = (end_ns - start_ns) + 1;
+    }
     let warning = (step != requested_ns).then(|| {
         format!(
             "step widened from {}s to {}s to stay within {max_points} points per series",
@@ -71,6 +77,14 @@ pub struct PrometheusData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_series_count: Option<usize>,
     pub volume_summary: Vec<u64>,
+}
+
+/// Envelope for resultType=scalar: `result` is one `[timestamp, "value"]` pair.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrometheusScalarData {
+    pub result_type: &'static str,
+    pub result: (f64, String),
 }
 
 #[derive(Serialize)]
@@ -147,6 +161,90 @@ fn parse_duration(s: &str) -> Result<i64, ()> {
         _ => return Err(()),
     };
     Ok((val * multiplier as f64) as i64)
+}
+
+/// Request and response header naming the query language (`promql` or `parql`).
+const QUERY_LANGUAGE_HEADER: &str = "x-parqtel-query-language";
+
+fn language_name(lang: QueryLanguage) -> &'static str {
+    match lang {
+        QueryLanguage::PromQl => "promql",
+        QueryLanguage::ParQl => "parql",
+    }
+}
+
+/// Server default language from `[query] language`.
+pub(super) fn default_query_language(query: &QueryConfig) -> QueryLanguage {
+    match query.language {
+        QueryLanguageSetting::Parql => QueryLanguage::ParQl,
+        QueryLanguageSetting::Promql => QueryLanguage::PromQl,
+    }
+}
+
+/// Effective language. With overrides disabled, the server default applies and request
+/// params, headers and route pins are ignored. With overrides enabled, the `lang` param
+/// or header picks the language, falling back to the route pin, then the server default.
+/// A param and header that name different languages are rejected.
+pub(super) fn resolve_query_language(
+    query: &QueryConfig,
+    pinned: Option<QueryLanguage>,
+    param: Option<&str>,
+    headers: &HeaderMap,
+) -> parqtel_core::Result<QueryLanguage> {
+    if !query.allow_language_override {
+        return Ok(default_query_language(query));
+    }
+    let parse = |raw: &str| match raw {
+        "promql" => Ok(QueryLanguage::PromQl),
+        "parql" => Ok(QueryLanguage::ParQl),
+        other => Err(parqtel_core::Error::Validation(format!(
+            "unknown query language {other:?}; use promql or parql"
+        ))),
+    };
+    let header = headers
+        .get(QUERY_LANGUAGE_HEADER)
+        .map(|v| {
+            v.to_str()
+                .map_err(|_| {
+                    parqtel_core::Error::Validation("query language header must be ASCII".into())
+                })
+                .and_then(parse)
+        })
+        .transpose()?;
+    let param = param.map(parse).transpose()?;
+    if let (Some(p), Some(h)) = (param, header) {
+        if p != h {
+            return Err(parqtel_core::Error::Validation(format!(
+                "conflicting query languages {} and {}; send one",
+                language_name(p),
+                language_name(h)
+            )));
+        }
+    }
+    Ok(param
+        .or(header)
+        .or(pinned)
+        .unwrap_or_else(|| default_query_language(query)))
+}
+
+/// Language reported on an error response, when the request's own selection failed.
+pub(super) fn fallback_query_language(
+    query: &QueryConfig,
+    pinned: Option<QueryLanguage>,
+) -> QueryLanguage {
+    match (query.allow_language_override, pinned) {
+        (true, Some(lang)) => lang,
+        _ => default_query_language(query),
+    }
+}
+
+/// Reports the effective language on a response, success or error.
+pub(super) fn with_query_language(mut response: Response, lang: QueryLanguage) -> Response {
+    response.headers_mut().insert(
+        QUERY_LANGUAGE_HEADER,
+        HeaderValue::from_static(language_name(lang)),
+    );
+    response
 }
 
 #[cfg(test)]

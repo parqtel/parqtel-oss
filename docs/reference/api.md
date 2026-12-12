@@ -51,10 +51,24 @@ HTTP request bodies may be gzip-compressed; the gRPC server accepts gzip too.
 | GET | `/api/v1/labels` | List all label names |
 | GET | `/api/v1/label/__name__/values` | List metric names |
 | GET | `/api/v1/label/:name/values` | List values for a label |
+| GET | `/api/v1/metadata` | Metric name to `type`, `help` and `unit` (`metric`, `limit`, `limit_per_metric`) |
 
 Instant queries use a 5-minute lookback (`query.lookback_delta_ns`, default
 `300000000000`). Range steps are evaluated from `start` while `ts < end`, so the
 final partial step is not evaluated — the same as Prometheus.
+
+`/api/v1/metadata` returns `type` from the kind stored with each metric:
+`Gauge` is `gauge`, `Sum` is `counter`, `Histogram` is `histogram`, `Summary` is
+`summary`, and anything else (for example a name only in the in-memory buffer)
+is `unknown`. Two limits apply:
+
+- Remote write stores every series as `Gauge`, so Prometheus-ingested counters
+  report `gauge`.
+- `Sum` is reported as `counter` without checking whether it is monotonic, so a
+  non-monotonic OTLP sum also reports `counter`.
+
+`help` and `unit` are always empty: ingest decodes them but does not store them.
+Treat `type` as the stored kind, not as the source system's authoritative type.
 
 A range query returns at most `query.max_samples_per_series` points per series.
 A finer `step` is widened to fit, and the response says so in `warnings`

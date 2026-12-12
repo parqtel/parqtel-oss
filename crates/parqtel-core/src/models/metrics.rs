@@ -35,6 +35,71 @@ where
     )
 }
 
+/// Lossless JSON encoding for floats that may be non-finite: finite values are numbers, NaN and
+/// ±Inf are the strings `"NaN"`, `"+Inf"`, `"-Inf"` (serde_json would write `null`, losing which).
+/// `null` still reads as NaN.
+mod lossless_f64 {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    pub(super) enum Wire {
+        Num(f64),
+        Text(String),
+        Null,
+    }
+
+    pub(super) fn to_wire(v: f64) -> Wire {
+        if v.is_finite() {
+            Wire::Num(v)
+        } else if v.is_nan() {
+            Wire::Text("NaN".into())
+        } else if v > 0.0 {
+            Wire::Text("+Inf".into())
+        } else {
+            Wire::Text("-Inf".into())
+        }
+    }
+
+    pub(super) fn from_wire<E: serde::de::Error>(w: Wire) -> Result<f64, E> {
+        match w {
+            Wire::Num(v) => Ok(v),
+            Wire::Null => Ok(f64::NAN),
+            Wire::Text(t) => match t.as_str() {
+                "NaN" => Ok(f64::NAN),
+                "+Inf" | "Inf" => Ok(f64::INFINITY),
+                "-Inf" => Ok(f64::NEG_INFINITY),
+                other => Err(E::custom(format!("invalid float {other:?}"))),
+            },
+        }
+    }
+
+    pub fn serialize<S: Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
+        to_wire(*v).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        from_wire(Wire::deserialize(d)?)
+    }
+
+    /// `(bucket index, count)` lists with the same count encoding.
+    pub mod buckets {
+        use super::{from_wire, to_wire, Wire};
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        pub fn serialize<S: Serializer>(v: &[(i32, f64)], s: S) -> Result<S::Ok, S::Error> {
+            s.collect_seq(v.iter().map(|(i, c)| (*i, to_wire(*c))))
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(i32, f64)>, D::Error> {
+            Vec::<(i32, Wire)>::deserialize(d)?
+                .into_iter()
+                .map(|(i, w)| Ok((i, from_wire(w)?)))
+                .collect()
+        }
+    }
+}
+
 /// Represents the kind of a metric as defined by OpenTelemetry.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Default)]
 pub enum MetricKind {
@@ -68,6 +133,36 @@ pub struct HistogramValue {
     pub counts: Vec<u64>,
 }
 
+/// Prometheus native histogram with exponential buckets (schema -4..=8).
+///
+/// Bucket `i` of the positive side covers `(base^(i-1), base^i]`, the negative side
+/// `[-base^i, -base^(i-1))`, with `base = 2^(2^-schema)` (Prometheus convention; an OTLP
+/// exponential bucket index is one less). Counts are floats: rates and sums of histograms are
+/// fractional, and Prometheus float histograms carry them as such.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NativeHistogramValue {
+    /// Number of observations.
+    #[serde(with = "lossless_f64")]
+    pub count: f64,
+    /// Sum of observations.
+    #[serde(with = "lossless_f64")]
+    pub sum: f64,
+    /// Resolution: each power of two is split into `2^schema` buckets.
+    pub schema: i32,
+    /// Observations with absolute value at most this fall in the zero bucket.
+    #[serde(with = "lossless_f64")]
+    pub zero_threshold: f64,
+    /// Count of the zero bucket.
+    #[serde(with = "lossless_f64")]
+    pub zero_count: f64,
+    /// `(bucket index, count)` of the populated positive buckets, index ascending.
+    #[serde(with = "lossless_f64::buckets")]
+    pub positive: Vec<(i32, f64)>,
+    /// `(bucket index, count)` of the populated negative buckets, index ascending.
+    #[serde(with = "lossless_f64::buckets")]
+    pub negative: Vec<(i32, f64)>,
+}
+
 /// Summary quantile data.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SummaryValue {
@@ -97,6 +192,8 @@ pub enum MetricValue {
     Histogram(Box<HistogramValue>),
     /// Summary quantile data.
     Summary(Box<SummaryValue>),
+    /// Exponential native histogram.
+    NativeHistogram(Box<NativeHistogramValue>),
 }
 
 impl MetricValue {
@@ -246,6 +343,38 @@ mod tests {
         };
         assert!(decoded.sum.is_nan());
         assert!(decoded.boundaries[0].is_nan());
+    }
+
+    #[test]
+    fn native_histogram_round_trips_non_finite_values_and_negative_indices() {
+        // Stored in the value_complex JSON column and the WAL. Upstream fixtures carry sum:Inf,
+        // z_bucket:Inf and NaN bucket counts; each must come back as itself, not as NaN or an error.
+        let v = NativeHistogramValue {
+            count: f64::INFINITY,
+            sum: f64::NEG_INFINITY,
+            schema: -1,
+            zero_threshold: 0.001,
+            zero_count: f64::INFINITY,
+            positive: vec![(-2, 1.5), (3, f64::NAN)],
+            negative: vec![(0, f64::NEG_INFINITY)],
+        };
+        let json = serde_json::to_string(&MetricValue::NativeHistogram(Box::new(v))).unwrap();
+        let MetricValue::NativeHistogram(back) = serde_json::from_str(&json).unwrap() else {
+            panic!("expected native histogram");
+        };
+        assert_eq!(
+            (
+                back.count,
+                back.sum,
+                back.schema,
+                back.zero_threshold,
+                back.zero_count
+            ),
+            (f64::INFINITY, f64::NEG_INFINITY, -1, 0.001, f64::INFINITY)
+        );
+        assert_eq!(back.positive[0], (-2, 1.5));
+        assert!(back.positive[1].0 == 3 && back.positive[1].1.is_nan());
+        assert_eq!(back.negative, vec![(0, f64::NEG_INFINITY)]);
     }
 }
 

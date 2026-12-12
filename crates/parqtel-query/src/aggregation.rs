@@ -119,10 +119,12 @@ pub fn aggregate(
 
         AggregationOp::HistogramQuantile => {
             let q = quantile?;
-            if let (_, MetricValue::Histogram(h)) = &points[points.len() - 1] {
-                Some(estimate_quantile(&h.boundaries, &h.counts, q))
-            } else {
-                None
+            match &points[points.len() - 1].1 {
+                MetricValue::Histogram(h) => Some(estimate_quantile(&h.boundaries, &h.counts, q)),
+                MetricValue::NativeHistogram(h) => {
+                    Some(crate::native_hist::ExpBuckets::from_value(h).quantile(q, h.count, h.sum))
+                }
+                MetricValue::Double(_) | MetricValue::Int(_) | MetricValue::Summary(_) => None,
             }
         }
 
@@ -132,12 +134,9 @@ pub fn aggregate(
         AggregationOp::Floor => Some(v_to_float(&points[points.len() - 1].1).floor()),
         AggregationOp::Round => {
             let v = v_to_float(&points[points.len() - 1].1);
-            if let Some(to_nearest) = scalar_param {
-                if to_nearest != 0.0 {
-                    return Some((v / to_nearest).round() * to_nearest);
-                }
-            }
-            Some(v.round())
+            // funcRound (functions.go:1365): ties round up, through the inverse multiply.
+            let inv = 1.0 / scalar_param.unwrap_or(1.0);
+            Some((v * inv + 0.5).floor() / inv)
         }
         AggregationOp::ClampMin => {
             let v = v_to_float(&points[points.len() - 1].1);
@@ -167,6 +166,7 @@ fn v_to_float(v: &MetricValue) -> f64 {
         MetricValue::Int(i) => *i as f64,
         MetricValue::Histogram(h) => h.sum,
         MetricValue::Summary(s) => s.sum,
+        MetricValue::NativeHistogram(h) => h.sum,
     }
 }
 
@@ -342,15 +342,13 @@ fn downsample_impl(
         }
         // ── Windowed path: per-step lookback of `range_ns` (Prometheus) ──
         Some(range) => {
-            let range_f = range as f64;
             while current < end_ns {
                 let window_start = current.saturating_sub(range);
-                // Binary search: first point >= window_start
-                let lo = points.partition_point(|p| p.0 < window_start);
-                // First point >= current + step (exclusive end)
-                let hi = points.partition_point(|p| p.0 < current + step_ns);
+                // PromQL range selectors are (start, end].
+                let lo = points.partition_point(|p| p.0 <= window_start);
+                let hi = points.partition_point(|p| p.0 <= current);
                 let val = if matches!(op, AggregationOp::Irate) {
-                    // irate: last two samples inside [window_start, current+step)
+                    // irate: last two samples inside (window_start, current]
                     if hi - lo >= 2 {
                         let prev = &points[hi - 2];
                         let last = &points[hi - 1];
@@ -363,13 +361,33 @@ fn downsample_impl(
                     let last = &points[hi - 1];
                     let window = &points[lo..hi];
                     match op {
-                        AggregationOp::Rate => windowed_rate(window, range_f),
-                        AggregationOp::Increase => {
-                            windowed_rate(window, range_f).map(|r| r * range_f / 1e9)
-                        }
-                        AggregationOp::Delta => {
-                            let dv = v_to_float(&last.1) - v_to_float(&first.1);
-                            Some(dv)
+                        AggregationOp::Rate | AggregationOp::Increase | AggregationOp::Delta => {
+                            if window.len() < 2 {
+                                None
+                            } else {
+                                let first_value = v_to_float(&first.1);
+                                let last_value = v_to_float(&last.1);
+                                let mut change = last_value - first_value;
+                                if op != AggregationOp::Delta {
+                                    for pair in window.windows(2) {
+                                        let prev = v_to_float(&pair[0].1);
+                                        if v_to_float(&pair[1].1) < prev {
+                                            change += prev;
+                                        }
+                                    }
+                                }
+                                extrapolated_change(
+                                    first.0,
+                                    first_value,
+                                    last.0,
+                                    window.len(),
+                                    change,
+                                    window_start,
+                                    current,
+                                    op != AggregationOp::Delta,
+                                    op == AggregationOp::Rate,
+                                )
+                            }
                         }
                         // Non-counter ops with a range: PromQL REJECTS this
                         // shape (e.g. `avg(x[5m])` needs avg_over_time).
@@ -395,36 +413,70 @@ fn downsample_impl(
     samples
 }
 
-/// Per-second rate across a window with counter-reset correction and
-/// Prometheus-style extrapolation to the window edges.
-/// Per-segment counter rate: a window may contain MULTIPLE resets;
-/// sum each monotonic segment's increase, divide by the observed span,
-/// extrapolate toward the window edges (Prometheus behaviour).
-fn windowed_rate(window: &[(i64, MetricValue)], range_ns: f64) -> Option<f64> {
-    if window.len() < 2 {
+/// Prometheus v3.16.0 extrapolatedRate for float samples (start exclusive, end inclusive).
+/// The caller supplies the reset-corrected change for counters.
+#[allow(clippy::too_many_arguments)] // mirrors Prometheus extrapolatedRate
+pub(crate) fn extrapolated_change(
+    first_ts: i64,
+    first_value: f64,
+    last_ts: i64,
+    count: usize,
+    change: f64,
+    start: i64,
+    end: i64,
+    counter: bool,
+    rate: bool,
+) -> Option<f64> {
+    if count < 2 || last_ts <= first_ts || end <= start {
         return None;
     }
-    let first = window.first()?;
-    let last = window.last()?;
-    let span = (last.0 - first.0) as f64 / 1_000_000_000.0;
-    if span <= 0.0 {
-        return None;
+    let span = (last_ts - first_ts) as f64 / 1e9;
+    let average = span / (count - 1) as f64;
+    let threshold = average * 1.1;
+    let mut to_start = (first_ts - start) as f64 / 1e9;
+    let mut to_end = (end - last_ts) as f64 / 1e9;
+    if to_start >= threshold {
+        to_start = average / 2.0;
     }
-    let mut increase = 0.0f64;
-    for pair in window.windows(2) {
-        let v0 = v_to_float(&pair[0].1);
-        let v1 = v_to_float(&pair[1].1);
-        increase += if v1 >= v0 { v1 - v0 } else { v1 };
+    if counter && change > 0.0 && first_value >= 0.0 {
+        to_start = to_start.min(span * first_value / change);
     }
-    let rate = increase / span;
-    let window_s = range_ns / 1_000_000_000.0;
-    let extrapolated = if window_s > span {
-        let slack = ((window_s - span) / 2.0).min(span * 0.1);
-        rate * (span + 2.0 * slack) / span
-    } else {
-        rate
-    };
-    Some(extrapolated)
+    if to_end >= threshold {
+        to_end = average / 2.0;
+    }
+    let mut factor = (span + to_start + to_end) / span;
+    if rate {
+        factor /= (end - start) as f64 / 1e9;
+    }
+    Some(change * factor)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod extrapolation_tests {
+    use super::extrapolated_change;
+    const S: i64 = 1_000_000_000;
+
+    #[test]
+    fn threshold_zero_point_and_single_sample() {
+        // Exactly 110% of average spacing is capped to half a spacing.
+        assert_eq!(
+            extrapolated_change(0, 100.0, 30 * S, 4, 30.0, -11 * S, 30 * S, false, false),
+            Some(35.0)
+        );
+        assert_eq!(
+            extrapolated_change(0, 100.0, 30 * S, 4, 30.0, -10 * S, 30 * S, false, false),
+            Some(40.0)
+        );
+        // A counter starting at one cannot extrapolate below zero.
+        assert!(
+            matches!(extrapolated_change(0, 1.0, 30*S, 4, 30.0, -5*S, 30*S, true, false), Some(v) if (v - 31.0).abs() < 1e-12)
+        );
+        assert_eq!(
+            extrapolated_change(0, 5.0, 0, 1, 0.0, -60 * S, 0, true, true),
+            None
+        );
+    }
 }
 
 /// Instant rate between two adjacent samples (irate) with reset correction.
@@ -550,11 +602,10 @@ mod windowed_tests {
             "1m window must see burst, got {}",
             r_1m[0].value
         );
-        // The 1h window averages burst + flat tail over the hour:
-        // ~1200 events / 3600s ≈ 0.33/sec.
+        // At 59m only the first minute of the two-minute burst has arrived.
         assert!(
-            (r_1h[0].value - 1200.0 / 3600.0).abs() < 0.1,
-            "1h window averages burst, got {}",
+            (r_1h[0].value - 600.0 / 3600.0).abs() < 0.05,
+            "1h window averages the observed burst, got {}",
             r_1h[0].value
         );
     }
@@ -586,10 +637,8 @@ mod windowed_tests {
 
     #[test]
     fn multiple_resets_in_window_sum_segments() {
-        // TWO resets inside one window. Counter: 0→50 (reset) →0→30
-        // (reset) →0→20. True increase in [0,60s] = 50+30+20 = 100 → rate
-        // = 100/60 per sec. The old single-reset approximation would use
-        // only the last segment (20) — under-counting 5x.
+        // The sample at the left edge is excluded. Two resets in (0,60s]
+        // retain the completed segment's count rather than just the last rise.
         let data = [
             (0, 0.0),
             (10 * S, 50.0),
@@ -616,12 +665,9 @@ mod windowed_tests {
         );
         assert!(!r.is_empty(), "must produce a sample");
         let rate = r[0].value;
-        // segment increases: 50 + 30 + 20 + 10 = 110 over span 60s → ~1.833/s
-        // (plus extrapolation slack toward the 1m window edges).
-        assert!(
-            (rate - 110.0 / 60.0).abs() < 0.25,
-            "per-segment sum = 110/60 ≈ 1.833, got {rate}"
-        );
+        // Samples 10..60: reset-corrected change 60; 5s start-edge
+        // extrapolation over a 60s range gives 1.2/s.
+        assert!((rate - 1.2).abs() < 1e-12, "reset rate: {rate}");
     }
 
     #[test]

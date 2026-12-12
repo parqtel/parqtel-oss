@@ -18,7 +18,7 @@ pub use audit::AuditConfig;
 pub use auth::{AuthConfig, AuthScope, AuthTokenConfig, OidcConfig};
 pub use ingest::{BufferOverflowPolicy, IngestConfig, TailSamplingConfig};
 pub use object_storage::ObjectStoreConfig;
-pub use query::{QueryConfig, UIConfig};
+pub use query::{QueryConfig, QueryLanguageSetting, UIConfig};
 pub use rollup::RollupConfig;
 pub use routing::{
     parse_duration, parse_matcher_str, resolve_secret, resolve_secret_with, AlertRouteConfig,

@@ -1,0 +1,485 @@
+{
+  "agg.sum": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:916",
+      "crates/parqtel-query/src/eval/aggregation.rs:147"
+    ],
+    "catalog_cases": [
+      "NI5",
+      "NM17",
+      "EV9"
+    ],
+    "note": "Plain sum and sum by/without grouping are correct in the catalog. The empty-input case (EV9) agrees."
+  },
+  "agg.avg": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:917",
+      "crates/parqtel-query/src/eval/aggregation.rs:148"
+    ],
+    "catalog_cases": [],
+    "note": "Mean over group values. No catalog case covers avg on plain floats; NH12 covers histogram input only, and it is untested."
+  },
+  "agg.count": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:920",
+      "crates/parqtel-query/src/eval/aggregation.rs:166"
+    ],
+    "catalog_cases": [
+      "EV10",
+      "NM17"
+    ],
+    "note": "Returns the group size. Empty input agrees with Prometheus (EV10)."
+  },
+  "agg.min": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:918",
+      "crates/parqtel-query/src/eval/aggregation.rs:149-158"
+    ],
+    "catalog_cases": [
+      "NI4",
+      "NI7"
+    ],
+    "note": "min() returns None when the folded minimum is not finite (aggregation.rs:156), so a group whose minimum is +Inf is dropped. Prometheus returns +Inf (NI7). NI4 agrees."
+  },
+  "agg.max": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:919",
+      "crates/parqtel-query/src/eval/aggregation.rs:159-165"
+    ],
+    "catalog_cases": [
+      "NI3",
+      "NI6"
+    ],
+    "note": "Folds with f64::max from -Inf (aggregation.rs:163). f64::max ignores NaN, so an all-NaN group yields -Inf where Prometheus yields NaN (NI6). NI3 agrees."
+  },
+  "agg.group": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:927",
+      "crates/parqtel-query/src/eval/aggregation.rs:167"
+    ],
+    "catalog_cases": [],
+    "note": "Always 1.0 per non-empty group. No catalog case."
+  },
+  "agg.stddev": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:921",
+      "crates/parqtel-query/src/eval/aggregation.rs:168-181"
+    ],
+    "catalog_cases": [],
+    "note": "Groups with fewer than 2 values return None (aggregation.rs:169-170), so a single-series group is dropped. Prometheus computes variance over one value and returns 0 (engine.go:4606 divides by groupCount). [INFERENCE] from source; no catalog case."
+  },
+  "agg.stdvar": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:922",
+      "crates/parqtel-query/src/eval/aggregation.rs:168-181"
+    ],
+    "catalog_cases": [],
+    "note": "Same single-value drop as stddev (aggregation.rs:169-170). Prometheus returns 0 for one value (engine.go:4603). [INFERENCE] from source."
+  },
+  "agg.topk": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/aggregation.rs:196-213",
+      "crates/parqtel-query/src/parser.rs:898-912"
+    ],
+    "catalog_cases": [
+      "NM19"
+    ],
+    "note": "Sorts and truncates the whole input, ignoring by/without (aggregation.rs:203-211). Prometheus takes k per group. The `as usize` cast on the parameter does no validation. NM19 disagrees on __name__ stripping, not on the top-k selection."
+  },
+  "agg.bottomk": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/aggregation.rs:196-213"
+    ],
+    "catalog_cases": [],
+    "note": "Same global sort and truncate as topk, ignoring grouping. Ascending sort at aggregation.rs:208-209."
+  },
+  "agg.count_values": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/aggregation.rs:228-254",
+      "crates/parqtel-query/src/eval/aggregation.rs:182"
+    ],
+    "catalog_cases": [
+      "NM20"
+    ],
+    "note": "Counts by value across all series and ignores by/without, so the output has no grouping labels. NM20 agrees only for the ungrouped form."
+  },
+  "agg.quantile": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/aggregation.rs:214-227"
+    ],
+    "catalog_cases": [],
+    "note": "Computes one global quantile over all values and returns it with empty labels (aggregation.rs:221-226). by/without is ignored, so per-group quantiles are missing."
+  },
+  "agg.limitk": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/aggregation.rs LimitK / LimitRatio arms in eval_ranked_aggregation",
+      "crates/parqtel-query/src/eval/tests.rs limitk_and_limit_ratio_select_series_per_group",
+      "upstream limit.test: all 27 executed statements pass (10 more are skipped by the runner)",
+      "tests/compat/src/main.rs exp_limit_ratio_* and exp_limitk: the kept series match Prometheus v3.16.0 (differential)",
+      "crates/parqtel-query/src/eval/tests.rs limit_ratio_offset_matches_prometheus_label_hash: offsets equal Prometheus Labels.Hash()"
+    ],
+    "note": "limit_ratio keeps the series Prometheus keeps: xxh64 of the default (stringlabels) Labels.Hash bytes over u64::MAX. A slicelabels or dedupelabels Prometheus build would hash other bytes. A bare m and m over a native-histogram metric still carries only the float series (KNOWN_DEVIATIONS.md)."
+  },
+  "agg.limit_ratio": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/aggregation.rs LimitK / LimitRatio arms in eval_ranked_aggregation",
+      "crates/parqtel-query/src/eval/tests.rs limitk_and_limit_ratio_select_series_per_group",
+      "upstream limit.test: all 27 executed statements pass (10 more are skipped by the runner)",
+      "tests/compat/src/main.rs exp_limit_ratio_* and exp_limitk: the kept series match Prometheus v3.16.0 (differential)",
+      "crates/parqtel-query/src/eval/tests.rs limit_ratio_offset_matches_prometheus_label_hash: offsets equal Prometheus Labels.Hash()"
+    ],
+    "note": "limit_ratio keeps the series Prometheus keeps: xxh64 of the default (stringlabels) Labels.Hash bytes over u64::MAX. A slicelabels or dedupelabels Prometheus build would hash other bytes. A bare m and m over a native-histogram metric still carries only the float series (KNOWN_DEVIATIONS.md)."
+  },
+  "op.land": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/binary.rs:158-168",
+      "crates/parqtel-query/src/parser.rs:312"
+    ],
+    "catalog_cases": [
+      "VM10",
+      "VM9"
+    ],
+    "note": "Membership is a full label-set lookup (rhs.get, ast.rs:180). on()/ignoring() are ignored, so `a and on(k) b` drops series that Prometheus keeps (VM9). VM10 agrees for the plain form."
+  },
+  "op.lor": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/binary.rs:169-177",
+      "crates/parqtel-query/src/parser.rs:313"
+    ],
+    "catalog_cases": [
+      "VM11"
+    ],
+    "note": "Adds rhs series whose full label set is absent from lhs. on(k) is ignored, so the output keeps extra series (VM11)."
+  },
+  "op.lunless": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/binary.rs:178-186",
+      "crates/parqtel-query/src/parser.rs:314"
+    ],
+    "catalog_cases": [
+      "VM12",
+      "EV13"
+    ],
+    "note": "Full label-set match only. ignoring(z) is not applied, so series that Prometheus removes are kept (VM12)."
+  },
+  "op.atan2": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/calls.rs:71",
+      "crates/parqtel-query/src/parser.rs:382-398"
+    ],
+    "catalog_cases": [],
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
+  },
+  "op.add": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:382-398",
+      "crates/parqtel-query/src/eval/binary.rs:74"
+    ],
+    "catalog_cases": [
+      "NM13",
+      "VM13",
+      "VM7"
+    ],
+    "note": "Precedence 4, left-associative. Vector-scalar and one-to-one vector cases agree in the catalog."
+  },
+  "op.sub": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:382-398",
+      "crates/parqtel-query/src/eval/binary.rs:75"
+    ],
+    "catalog_cases": [
+      "NM16"
+    ],
+    "note": "Binary subtraction has no direct catalog case. NM16 covers unary minus only."
+  },
+  "op.mul": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/binary.rs:76"
+    ],
+    "catalog_cases": [
+      "VM1",
+      "VM3",
+      "VM5",
+      "VM6"
+    ],
+    "note": "The operator is correct. The listed cases disagree on matching cardinality and label projection (see on, group_left), not on multiplication."
+  },
+  "op.div": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/eval/binary.rs:77"
+    ],
+    "catalog_cases": [
+      "NI1",
+      "NI2"
+    ],
+    "note": "Division by zero gives +Inf and NaN, both agreeing with Prometheus."
+  },
+  "op.mod": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:397",
+      "crates/parqtel-query/src/eval/binary.rs:78"
+    ],
+    "catalog_cases": [],
+    "note": "Rust f64 % matches fmod semantics at the same precedence as * and /. No catalog case."
+  },
+  "op.pow": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:398",
+      "crates/parqtel-query/src/parser.rs:444",
+      "crates/parqtel-query/src/eval/binary.rs:79"
+    ],
+    "catalog_cases": [],
+    "note": "Precedence 6 is correct, but the right-hand side is parsed at prec+1 (parser.rs:444), which makes ^ left-associative. 2^3^2 gives 64; Prometheus is right-associative (generated_parser.y:210, %right POW) and gives 512. No catalog case."
+  },
+  "op.eqlc": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/binary.rs:19-27",
+      "crates/parqtel-query/src/eval/binary.rs:80"
+    ],
+    "catalog_cases": [
+      "NI11",
+      "NI13",
+      "VM8"
+    ],
+    "note": "filter_cmp drops any kept value equal to 0 (binary.rs:22), so `z == 0` returns nothing where Prometheus returns 0 (NI11). Name stripping also differs (executor/series.rs:381, NI14 family)."
+  },
+  "op.neq": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/binary.rs:19-27",
+      "crates/parqtel-query/src/eval/binary.rs:81"
+    ],
+    "catalog_cases": [
+      "NI14"
+    ],
+    "note": "Keeps __name__ differently from Prometheus (NI14, executor/series.rs:381)."
+  },
+  "op.lss": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/binary.rs:19-27",
+      "crates/parqtel-query/src/eval/binary.rs:83"
+    ],
+    "catalog_cases": [
+      "NI15"
+    ],
+    "note": "Name stripping differs (NI15). Comparisons with 0 are dropped (binary.rs:22)."
+  },
+  "op.gtr": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/binary.rs:19-27",
+      "crates/parqtel-query/src/eval/binary.rs:82"
+    ],
+    "catalog_cases": [
+      "NI12",
+      "NI16"
+    ],
+    "note": "NI12 disagrees (zero-value filter, binary.rs:22). NI16 (bool form) agrees."
+  },
+  "op.lte": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/binary.rs:19-27",
+      "crates/parqtel-query/src/eval/binary.rs:85"
+    ],
+    "catalog_cases": [],
+    "note": "Same zero-value filter as ==. No catalog case."
+  },
+  "op.gte": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/eval/binary.rs:19-27",
+      "crates/parqtel-query/src/eval/binary.rs:84"
+    ],
+    "catalog_cases": [],
+    "note": "Same zero-value filter as ==. No catalog case."
+  },
+  "kw.offset": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:690-710 (offset after a selector or [range])",
+      "crates/parqtel-query/src/eval/selectors.rs:85 (selector shifts by offset)",
+      "crates/parqtel-query/src/eval/calls.rs:60 (range offset folded into the context offset)",
+      "crates/parqtel-query/src/eval/range_fn.rs:219,536 (range windows use the context offset)",
+      "crates/parqtel-query/src/eval/tests.rs range_inner_offset_shifts_window (max_over_time(requests[30s] offset 20s) = 7; fails when the inner offset is dropped at calls.rs:60)"
+    ],
+    "catalog_cases": [
+      "NM2"
+    ],
+    "note": "offset 0 is correct (NM2). A nonzero offset on an instant selector and on a range both shift the window. Remaining gaps are the offset-operand forms covered by the upstream duration_expression statements, tracked separately."
+  },
+  "mod.at": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs (parse_at_time, AtTime::Fixed/Start/End)",
+      "crates/parqtel-query/src/eval/mod.rs (resolve_at)",
+      "tests/compat upstream at_modifier.test: 16 PASS, 17 FAIL in the strict run of 58a1c2b"
+    ],
+    "catalog_cases": [
+      "NM3"
+    ],
+    "note": "@ <t>, @ start() and @ end() parse and evaluate. Still failing: scalar(arg) inside a range function pinned to @ (at_modifier:224-239, 283) and timestamp(metric @ t) over a fixed time (at_modifier:307-335)."
+  },
+  "kw.smoothed": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:1013 (parses `smoothed`, RangeModifier::Smoothed)",
+      "crates/parqtel-query/src/eval/selectors.rs:89-91,140 (bare selector interpolates between samples)",
+      "crates/parqtel-query/src/executor/series.rs:669 (a bare selector's own smoothed/anchored widens the scan)",
+      "crates/parqtel-query/src/executor/tests/metrics.rs bare_smoothed_selector_reads_the_next_sample_from_storage (2.5 at 15s; fails without the scan fix)",
+      "tests/compat upstream extended_vectors.test strict run of 1767581: PASS at 407, 410, 416 (the scan fix's gains) and at 59,62,65,68,145,225,247,358,366,404,427,455"
+    ],
+    "catalog_cases": [],
+    "note": "Only open upstream item: extended_vectors.test:446 (metric @ 100 smoothed errors). Native-histogram smoothed statements (484+) are skipped by the loader. No differential query uses smoothed, so not OK. Experimental, not in the catalog (O5)."
+  },
+  "kw.anchored": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:1012 (parses `anchored`, RangeModifier::Anchored)",
+      "crates/parqtel-query/src/eval/selectors.rs:139 (reads one lookback before the window)",
+      "crates/parqtel-query/src/eval/range_fn.rs:217,533 (range functions honour anchored)",
+      "tests/compat upstream extended_vectors.test:388,390 PASS (resets/changes with anchored) in the strict run of ad506d2"
+    ],
+    "catalog_cases": [],
+    "note": "Implemented; two upstream anchored statements pass. Not OK: no differential query uses anchored, so the matrix has no differential PASS for it. Experimental, not in the catalog (O5)."
+  },
+  "kw.by": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:669-687",
+      "crates/parqtel-query/src/parser.rs:898-912",
+      "crates/parqtel-query/src/eval/aggregation.rs:16-36"
+    ],
+    "catalog_cases": [
+      "NM18"
+    ],
+    "note": "Parsed before and after the paren. Works for sum/avg/min/max/count/group/stddev/stdvar. Ignored by topk, bottomk, quantile and count_values (see those rows)."
+  },
+  "kw.without": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:669-687",
+      "crates/parqtel-query/src/parser.rs:898-912",
+      "crates/parqtel-query/src/eval/aggregation.rs:16-36",
+      "crates/parqtel-query/src/eval/aggregation.rs:56-64"
+    ],
+    "catalog_cases": [
+      "DS3"
+    ],
+    "note": "Same caveat as by. Grouping projection drops __name__ (aggregation.rs:59). DS3 disagrees because of duplicate-series handling in the following binary op, not in the aggregation."
+  },
+  "kw.on": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:422-432",
+      "crates/parqtel-query/src/eval/binary.rs:190-231",
+      "crates/parqtel-query/src/eval/binary.rs:238-249"
+    ],
+    "catalog_cases": [
+      "VM7",
+      "VM8",
+      "VM1",
+      "VM2"
+    ],
+    "note": "Matching and label projection for one-to-one work (VM7, VM8). Many-to-one without group_left is not rejected: `a * on(k) b` emits both matches (VM1), and rhs duplicates are silently dropped (VM2). Set operators ignore on() (see and/or/unless)."
+  },
+  "kw.ignoring": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:422-432",
+      "crates/parqtel-query/src/eval/binary.rs:211-214",
+      "crates/parqtel-query/src/eval/binary.rs:66"
+    ],
+    "catalog_cases": [
+      "VM12"
+    ],
+    "note": "Arithmetic matching ignores the listed labels. Set operators ignore ignoring() (VM12). Same missing cardinality validation as on."
+  },
+  "kw.group_left": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:456-466",
+      "crates/parqtel-query/src/eval/binary.rs:250-271"
+    ],
+    "catalog_cases": [
+      "VM3",
+      "VM5",
+      "VM6"
+    ],
+    "note": "Emits one series per rhs match with no uniqueness check, so the duplicate-rhs error is missing (VM3). The result labels run through result_labels with the on() projection (binary.rs:257), so LHS labels not in on() are dropped. VM5 and VM6 lose z. Prometheus keeps all LHS labels."
+  },
+  "kw.group_right": {
+    "status": "PARTIAL",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:456-466",
+      "crates/parqtel-query/src/eval/binary.rs:272-283"
+    ],
+    "catalog_cases": [
+      "VM4"
+    ],
+    "note": "No duplicate-lhs error (VM4). OneToMany never inserts the extra labels from the group modifier, so the group_right(extra) form is not implemented."
+  },
+  "kw.bool": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:418-421",
+      "crates/parqtel-query/src/eval/binary.rs:92-104",
+      "crates/parqtel-query/src/eval/binary.rs:19-21"
+    ],
+    "catalog_cases": [
+      "NM15",
+      "NI16"
+    ],
+    "note": "Only accepted after a comparison operator. Returns 0 or 1 without filtering (filter_cmp returns Some when return_bool). Both bool cases agree."
+  },
+  "kw.fill": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:412-447"
+    ],
+    "catalog_cases": [],
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
+  },
+  "kw.fill_left": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:412-447"
+    ],
+    "catalog_cases": [],
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
+  },
+  "kw.fill_right": {
+    "status": "OK",
+    "evidence": [
+      "crates/parqtel-query/src/parser.rs:412-447"
+    ],
+    "catalog_cases": [],
+    "note": "Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result. Status is capped to VERIFY by the generator unless a differential or upstream PASS covers the row."
+  }
+}
