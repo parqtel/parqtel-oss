@@ -2147,6 +2147,90 @@ paths:
                       tags:
                         type: string
 
+  /api/v1/targets:
+    get:
+      tags: [Query]
+      summary: Scrape targets (not supported)
+      operationId: targets
+      description: Parqtel receives pushed OTLP and remote-write data and does not scrape targets.
+      responses:
+        "500":
+          description: "Always returns errorType unavailable with the reason in error."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/targets/metadata:
+    get:
+      tags: [Query]
+      summary: Target metadata (not supported)
+      operationId: targetsMetadata
+      description: Parqtel does not scrape targets.
+      responses:
+        "500":
+          description: "Always returns errorType unavailable with the reason in error."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/scrape_pools:
+    get:
+      tags: [Query]
+      summary: Scrape pools (not supported)
+      operationId: scrapePools
+      description: Parqtel does not scrape targets.
+      responses:
+        "500":
+          description: "Always returns errorType unavailable with the reason in error."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/alertmanagers:
+    get:
+      tags: [Query]
+      summary: Alertmanagers (not supported)
+      operationId: alertmanagers
+      description: Parqtel routes alerts through its own alert engine, not Alertmanager.
+      responses:
+        "500":
+          description: "Always returns errorType unavailable with the reason in error."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/status/walreplay:
+    get:
+      tags: [Query]
+      summary: WAL replay status (not supported)
+      operationId: walreplay
+      description: Parqtel's WAL is internal and is not reported in this form.
+      responses:
+        "500":
+          description: "Always returns errorType unavailable with the reason in error."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/status/tsdb:
+    get:
+      tags: [Query]
+      summary: TSDB status (not supported)
+      operationId: statusTsdb
+      description: Parqtel stores Parquet blocks, not a Prometheus TSDB.
+      responses:
+        "500":
+          description: "Always returns errorType unavailable with the reason in error."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/labels:
     get:
       tags: [Query]

@@ -25,20 +25,7 @@ OPENAPI = os.path.join(DOCS, "api", "openapi.yaml")
 ROUTER = os.path.join(ROOT, "crates", "parqtel-server", "src", "router.rs")
 
 # Routes that are intentionally absent from the OpenAPI spec.
-# Routes that exist only to answer 500 "unavailable" with a reason: Parqtel does not scrape
-# targets, has no Alertmanager, no TSDB head and no WAL report in Prometheus's form.
-API_IGNORE = {
-    "/",
-    "/debug/pprof/profile",
-    "/debug/pprof/summary",
-    "/debug/pprof/memory",
-    "/api/v1/targets",
-    "/api/v1/targets/metadata",
-    "/api/v1/scrape_pools",
-    "/api/v1/alertmanagers",
-    "/api/v1/status/walreplay",
-    "/api/v1/status/tsdb",
-}
+API_IGNORE = {"/", "/debug/pprof/profile", "/debug/pprof/summary", "/debug/pprof/memory"}
 
 # Paths quoted in prose that are not repository files.
 IGNORED_PATHS = {"/openapi.yaml", "/ui", "/api/v1/*", "foo/tests.rs"}
