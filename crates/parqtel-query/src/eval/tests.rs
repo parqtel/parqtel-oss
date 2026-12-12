@@ -639,8 +639,9 @@ fn fn_range_changes_resets_deriv() {
     assert_eq!(v.series[0].1, 1.0, "1 counter reset");
     let e = crate::parser::parse_expr("deriv(cnt[1m])").unwrap();
     let v = ev.eval(&e, ctx).unwrap();
-    // (2-1)/40s = 0.025/s overall slope
-    assert!((v.series[0].1 - 0.025).abs() < 1e-9, "deriv");
+    // Least-squares slope over (0,1) (10,2) (20,3) (30,1) (40,2): 0.01/s. Prometheus regresses over
+    // every sample; it does not take the first-to-last slope (0.025).
+    assert!((v.series[0].1 - 0.01).abs() < 1e-9, "deriv");
 }
 
 /// Go quantile(): φ below 0 is -Inf, above 1 is +Inf, and a NaN φ is NaN. The series is kept.

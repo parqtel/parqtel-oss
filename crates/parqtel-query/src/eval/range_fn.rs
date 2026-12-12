@@ -188,15 +188,8 @@ fn apply_range_fn(
             if vals.len() < 2 {
                 return Ok(None);
             }
-            let (pt, pv) = vals[vals.len() - 2];
-            let (lt, lv) = vals[vals.len() - 1];
-            let _ = pt;
-            let _ = lt;
-            if lv >= pv {
-                lv - pv
-            } else {
-                lv
-            }
+            // instantValue(isRate=false): a plain difference, negative after a reset (no correction).
+            vals[vals.len() - 1].1 - vals[vals.len() - 2].1
         }
         "quantile_over_time" => {
             // φ is the FIRST arg, range second: quantile_over_time(φ, x[5m]).
@@ -228,11 +221,10 @@ fn apply_range_fn(
             quantile_of(0.5, &devs)
         }
         "avg_over_time" => avg_over_time_go(vals.iter().map(|(_, v)| *v)),
-        "min_over_time" => vals.iter().map(|(_, v)| *v).fold(f64::INFINITY, f64::min),
-        "max_over_time" => vals
-            .iter()
-            .map(|(_, v)| *v)
-            .fold(f64::NEG_INFINITY, f64::max),
+        // compareOverTime: seeded with the first sample, replaced when strictly better or when the
+        // current best is NaN, so a NaN-only window stays NaN.
+        "min_over_time" => compare_over_time(vals, |cur, best| cur < best),
+        "max_over_time" => compare_over_time(vals, |cur, best| cur > best),
         "sum_over_time" => sum_over_time_go(vals.iter().map(|(_, v)| *v)),
         "count_over_time" => vals.len() as f64,
         "first_over_time" => vals.first().map(|x| x.1).unwrap_or(0.0),
@@ -270,13 +262,7 @@ fn apply_range_fn(
             if vals.len() < 2 {
                 return Ok(None);
             }
-            let (t0, v0) = vals.first().copied().unwrap_or((0, 0.0));
-            let (t1, v1) = vals.last().copied().unwrap_or((0, 0.0));
-            let dt = (t1 - t0) as f64 / 1e9;
-            if dt <= 0.0 {
-                return Ok(None);
-            }
-            (v1 - v0) / dt
+            linear_regression_go(vals).0
         }
         "predict_linear" => {
             // Linear regression over the window, extrapolated to
@@ -318,9 +304,25 @@ fn apply_range_fn(
             )))
         }
     };
-    // funcIntegral returns the NaN from an Inf/-Inf window as a sample (aggrOverTime appends it), so
-    // integral keeps it. Other functions keep the existing drop, which matches their Go return paths.
-    if result.is_nan() && name != "integral" {
+    // Functions built on aggrOverTime, plus deriv and integral, return a NaN as a sample (an Inf window,
+    // a NaN sample, a constant infinite series). The rest keep the drop, which matches their Go return
+    // paths (rate and friends return no sample when the window is too short).
+    let keeps_nan = matches!(
+        name,
+        "integral"
+            | "deriv"
+            | "avg_over_time"
+            | "min_over_time"
+            | "max_over_time"
+            | "sum_over_time"
+            | "stddev_over_time"
+            | "stdvar_over_time"
+            | "quantile_over_time"
+            | "last_over_time"
+            | "first_over_time"
+            | "mad_over_time"
+    );
+    if result.is_nan() && !keeps_nan {
         Ok(None)
     } else {
         Ok(Some(result))
