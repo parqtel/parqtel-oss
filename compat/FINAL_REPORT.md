@@ -52,48 +52,28 @@ match on both commits.
 |---|---|---|---|---|---|---|---|
 | selector | 200 | 3 | 7 | 2.3x | 3 | 8 | 2.7x |
 | selector_named | 40 | 4 | 5 | 1.2x | 4 | 5 | 1.2x |
-| rate | 200 | 27 | 66 | 2.4x | 33 | 79 | 2.4x |
-| increase | 200 | 27 | 66 | 2.4x | 32 | 80 | 2.5x |
-| sum_rate | 5 | 37 | 83 | 2.2x | 44 | 98 | 2.2x |
-| topk | 10 | 32 | 71 | 2.2x | 39 | 87 | 2.2x |
-| binary_on | 200 | 110 | 256 | 2.3x | 130 | 288 | 2.2x |
-| avg_over_time | 200 | 26 | 59 | 2.3x | 30 | 71 | 2.4x |
-Every query is over budget. This is an evaluator micro-benchmark, not an end-to-end server number.
+| rate | 200 | 27 | 49 | 1.8x | 30 | 52 | 1.8x |
+| increase | 200 | 28 | 48 | 1.7x | 31 | 52 | 1.7x |
+| sum_rate | 5 | 37 | 65 | 1.8x | 40 | 72 | 1.8x |
+| topk | 10 | 32 | 54 | 1.7x | 34 | 58 | 1.7x |
+| binary_on | 200 | 110 | 180 | 1.6x | 128 | 202 | 1.6x |
+| avg_over_time | 200 | 26 | 41 | 1.6x | 28 | 43 | 1.5x |
+Every query is still over budget. This is an evaluator micro-benchmark, not an end-to-end server number.
 
 Fixed so far: `ad9f22b` stamps `__name__` once per query instead of copying every series' labels at every
 step (bare selector 12x to 5x). `1888dfd` does the same for the drop-name marker, keyed by label content
 so memory stays flat as steps grow (range queries from about 3.9x to about 2.9x).
 
 The `named_cache` is now keyed by metric name then stored-set address, with one lock per metric, so a hit
-allocates nothing (bare selector 5.0x to 2.2x). Remaining: the per-window `Sample` to tuple copy in the
-range path (one buffer is now reused per step), and `binary_on` (2.3x; each operand's match keys are now built once, but they are still
-sorted `Vec<(String, String)>` per series per step). No profiler is installed on this host.
-
-## Fixed in this pass
-`mad_over_time` (a NaN sample makes the window NaN), `ts_of_first/last_over_time` (drop the metric name), `histogram_quantile` (a series with a missing or malformed `le` is skipped), `idelta` (no reset correction), `deriv` (least squares), `min/max_over_time` and the aggrOverTime family (NaN kept),
-`label_join` (empty result deletes the label), ParQL now accepts `@ start()/end()` and duration expressions in
-`[...]`, bare-number ranges in ParQL.
-
-## Open
-1. Server path: OTLP histograms have no `_bucket/_sum/_count` series (decision pending: resolve at selector time
-   plus a warning, materialize at ingest, or warn only).
-2. Default ParQL mode serves plain-selector range queries through the legacy plan, which averages each step window (SAL*). `rate`-family queries do not use it; their range-tail cases (LG1-LG7) agree with Prometheus on the AST path.
-3. `limitk` and `limit_ratio` are implemented. 4 `limit.test` statements still differ because `and` drops native-histogram series.
-4. Rollup NaN in min/max.
-5. Matrix generator: upstream SKIPs are not recorded, so a row can reach OK while part of its behaviour is skipped.
-   `compat/fixtures/out/` is gitignored, so `--check` in CI needs those inputs regenerated or snapshotted.
-
-Where the gap is (scratch builds, `rate`, p50): baseline 27 us, now 66 us. Bypassing both the drop-name marker and
-the `__name__` stamp gives 54 us, so they account for about 12 us of the 39 us gap. The other 27 us is in the range
-path itself. Part of it is correct work the baseline skipped: the baseline `rate` was `rate_over_samples(vals, 0.0)`
-with no window extrapolation, while the current one does Prometheus's full extrapolation per series per step
-(argument scan, anchored/smoothed handling, edge trimming, the 110% rule). So the S5 ratio mixes the cost of the
-name-handling design with the cost of computing the right answer.
+allocates nothing (bare selector 5.0x to 2.3x). A sampled profile then found two larger costs: the range-window
+`Vec` grew by doubling because `filter()` has no lower size hint (fixed by reserving the window; rate 2.4x to
+1.8x), and the vector-binary match-key maps were `BTreeMap`s of `Vec<(String, String)>` keys, so every lookup
+compared strings (now `HashMap`/`HashSet`, with the duplicate-group error and the fill-only output kept in key
+order; `binary_on` 2.3x to 1.6x). No range query is above 1.8x. A full-precision floor remains: Prometheus-correct
+extrapolation costs about 11 us per `rate` step that the baseline never did.
 
 Semantics versus plumbing (scratch build, `rate`, p50): swapping in baseline-style math (no extrapolation) in the
-current evaluator gives 55 us against 66 us, so Prometheus-correct extrapolation costs about 11 us. The other
-28 us above the 27 us baseline is plumbing: about 12 us labels and about 16 us elsewhere in the range path. The
-budget is therefore not blocked by semantics; most of the gap is evaluator overhead.
+current evaluator gives 55 us against 66 us, so Prometheus-correct extrapolation costs about 11 us. Measured before the window and match-key fixes; most of the gap was evaluator overhead.
 
 Decision pending (S5): accept the breach as recorded in `KNOWN_DEVIATIONS.md`, or pay for a `drop_name` flag on
 `InstantVector` (worth at most the ~12 us above) plus hoisting the extrapolation setup out of the series loop.

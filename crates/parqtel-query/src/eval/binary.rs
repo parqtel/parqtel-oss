@@ -3,7 +3,7 @@
 use super::Evaluator;
 use crate::ast::*;
 use parqtel_core::{Error, LabelSet, Result};
-use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet};
 
 /// Whether `e` has PromQL type scalar: a literal, a scalar-returning call, or
 /// arithmetic over scalars. Such an operand broadcasts over the other side.
@@ -319,12 +319,17 @@ impl<'a> Evaluator<'a> {
         } else {
             &rhs_keys_vec
         };
-        let mut one_index: BTreeMap<&MatchKey, Vec<&crate::ast::SharedLabels>> = BTreeMap::new();
+        let mut one_index: HashMap<&MatchKey, Vec<&crate::ast::SharedLabels>> = HashMap::new();
         for ((labels, _), key) in one_side.iter().zip(one_keys) {
             one_index.entry(key).or_default().push(labels);
         }
-        for (key, group) in &one_index {
-            if group.len() > 1 {
+        // Report the smallest offending key so the error does not depend on hash order.
+        if let Some((key, group)) = one_index
+            .iter()
+            .filter(|(_, g)| g.len() > 1)
+            .min_by_key(|(k, _)| **k)
+        {
+            {
                 let fmt = |ls: &LabelSet| {
                     format!(
                         "{{{}}}",
@@ -347,15 +352,14 @@ impl<'a> Evaluator<'a> {
                 )));
             }
         }
-        let mut rhs_index: BTreeMap<&MatchKey, Matches> = BTreeMap::new();
+        let mut rhs_index: HashMap<&MatchKey, Matches> = HashMap::new();
         for ((labels, v), key) in rhs.series.into_iter().zip(&rhs_keys_vec) {
             rhs_index.entry(key).or_default().push((labels, v));
         }
 
         let mut out = Vec::new();
         // Go engine.go:3940-3943: a second left series in a one-to-one group is "multiple matches", before the filter.
-        let mut matched_left: std::collections::BTreeSet<&MatchKey> =
-            std::collections::BTreeSet::new();
+        let mut matched_left: HashSet<&MatchKey> = HashSet::new();
         for ((llabels, lv), key) in lhs.series.into_iter().zip(&lhs_keys_vec) {
             if matches!(card, MatchCardinality::OneToOne)
                 && rhs_index.contains_key(key)
@@ -451,8 +455,11 @@ impl<'a> Evaluator<'a> {
             | MatchCardinality::OneToMany(_),
         ) = (b.fill.lhs, card)
         {
-            let lhs_key_set: std::collections::BTreeSet<&MatchKey> = lhs_keys_vec.iter().collect();
-            for (key, matches) in &rhs_index {
+            let lhs_key_set: HashSet<&MatchKey> = lhs_keys_vec.iter().collect();
+            // Sorted so the fill-only series come out in key order, as the ordered map gave.
+            let mut unmatched: Vec<_> = rhs_index.iter().collect();
+            unmatched.sort_by_key(|(k, _)| **k);
+            for (key, matches) in unmatched {
                 if lhs_key_set.contains(key) {
                     continue;
                 }
