@@ -491,7 +491,16 @@ pub(crate) fn name_rule(expr: &crate::ast::Expr) -> NameRule<'_> {
         {
             c.args.first().map_or(NameRule::Drop, name_rule)
         }
-        Expr::Aggregation(a) if matches!(a.op, AggregationOp::TopK | AggregationOp::BottomK) => {
+        // The four selecting aggregations return input series unchanged, so they keep the inner name.
+        Expr::Aggregation(a)
+            if matches!(
+                a.op,
+                AggregationOp::TopK
+                    | AggregationOp::BottomK
+                    | AggregationOp::LimitK
+                    | AggregationOp::LimitRatio
+            ) =>
+        {
             name_rule(&a.expr)
         }
         // `sum by (__name__)` keeps the grouped name, so the output takes the inner expression's rule.

@@ -1803,6 +1803,26 @@ async fn test_execute_ast_unary_plus_keeps_name_and_minus_drops_it() {
     }
 }
 
+/// `limitk` and `limit_ratio` return input series unchanged, so like `topk` they keep `__name__`
+/// (engine.go aggregationK / aggregationLimitRatio never touch the name); `sum` drops it.
+#[tokio::test]
+async fn test_execute_ast_limit_aggregations_keep_the_metric_name() {
+    let (exec, _dir) = setup_with_data().await;
+    for (q, keeps) in [
+        ("limitk(10, cpu)", true),
+        ("limit_ratio(1, cpu)", true),
+        ("topk(10, cpu)", true),
+        ("sum by (host) (cpu)", false),
+    ] {
+        let expr = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
+        let r = exec.execute_ast(&expr, 0, 4000, Some(1000)).await.unwrap();
+        assert!(!r.series.is_empty(), "{q}: empty");
+        for ts in &r.series {
+            assert_eq!(ts.labels.get("__name__").is_some(), keeps, "{q}");
+        }
+    }
+}
+
 /// A window-dependent duration resolves through the executor. On an instant query `range()` is
 /// 0, so `max_of(range(), 5s)` is 5s, and the query runs with that window.
 #[tokio::test]

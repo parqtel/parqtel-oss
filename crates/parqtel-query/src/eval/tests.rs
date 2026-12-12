@@ -3641,3 +3641,46 @@ fn set_operators_count_native_histogram_series() {
     // The float vector of a set operator carries only the float series (the histogram travels apart).
     assert_eq!(count("sum(m and m)"), Some(1.0));
 }
+
+/// `limit_ratio` keeps the series Prometheus keeps: the offset is `xxh64` of the default (`stringlabels`)
+/// `Labels.Hash` bytes over `u64::MAX`. The expected values come from Prometheus v3.16.0's own
+/// `labels.FromStrings(..).Hash()` built with its default tags; the last set has a 300-byte value, which
+/// exercises the `0xFF` + 3-byte length prefix.
+#[test]
+fn limit_ratio_offset_matches_prometheus_label_hash() {
+    let set = |kv: &[(&str, &str)]| {
+        LabelSet::try_from_iter(kv.iter().map(|(k, v)| (k.to_string(), v.to_string()))).unwrap()
+    };
+    let long = "x".repeat(300);
+    let cases: [(LabelSet, f64); 4] = [
+        (
+            set(&[
+                ("__name__", "http_requests"),
+                ("instance", "0"),
+                ("job", "api-server"),
+            ]),
+            0.26503953837711564,
+        ),
+        (
+            set(&[
+                ("__name__", "http_requests"),
+                ("group", "canary"),
+                ("instance", "histogram_1"),
+            ]),
+            0.897171193763726,
+        ),
+        (set(&[("a", "b")]), 0.88219858130364204),
+        (
+            set(&[("__name__", "m"), ("long", &long)]),
+            0.74057344288375548,
+        ),
+    ];
+    for (labels, want) in cases {
+        let got = super::aggregation::ratio_offset(&labels);
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "{labels:?}: got {got:.17}, want {want:.17}"
+        );
+    }
+}

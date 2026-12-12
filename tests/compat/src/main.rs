@@ -56,6 +56,10 @@ fn experimental_corpus() -> Vec<Q> {
         // Which k series survive depends on storage order, so compare how many do.
         q("exp_limitk", "count(limitk(2, node_temperature_celsius))"),
         q("exp_limit_ratio_all", "count(limit_ratio(1, node_temperature_celsius) and node_temperature_celsius)"),
+        // Which series a ratio keeps is decided by xxh64 of the labels, so the series themselves must match.
+        q("exp_limit_ratio_half", "limit_ratio(0.5, node_temperature_celsius)"),
+        q("exp_limit_ratio_neg_half", "limit_ratio(-0.5, node_temperature_celsius)"),
+        q("exp_limit_ratio_third", "limit_ratio(0.3, node_temperature_celsius)"),
     ]
 }
 

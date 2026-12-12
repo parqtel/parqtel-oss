@@ -74,6 +74,31 @@ pub(super) fn grouping_fingerprint(labels: &LabelSet, grouping: &Grouping) -> u6
     h.finish()
 }
 
+/// Prometheus's `stringlabels` size prefix: one byte below 255, else `0xFF` and three little-endian bytes.
+fn push_label_len(b: &mut Vec<u8>, len: usize) {
+    if len < 255 {
+        b.push(len as u8);
+    } else {
+        b.extend_from_slice(&[0xff, len as u8, (len >> 8) as u8, (len >> 16) as u8]);
+    }
+}
+
+/// HashRatioSampler.SampleOffset (engine.go): `xxh64` of the label set, divided by `u64::MAX`. The hashed bytes are
+/// those of Prometheus's default (`stringlabels`) `Labels.Hash`: each label in name order as
+/// `[len][name][len][value]`, so a given ratio keeps the same series as the oracle.
+pub(super) fn ratio_offset(labels: &LabelSet) -> f64 {
+    let mut pairs: Vec<(&str, &str)> = labels.iter().collect();
+    pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let mut b: Vec<u8> = Vec::new();
+    for (name, value) in pairs {
+        push_label_len(&mut b, name.len());
+        b.extend_from_slice(name.as_bytes());
+        push_label_len(&mut b, value.len());
+        b.extend_from_slice(value.as_bytes());
+    }
+    twox_hash::XxHash64::oneshot(0, &b) as f64 / u64::MAX as f64
+}
+
 impl<'a> Evaluator<'a> {
     /// Builds (and caches) the label set for one aggregation group.
     ///
@@ -179,9 +204,7 @@ impl<'a> Evaluator<'a> {
                 let r = r.clamp(-1.0, 1.0);
                 for (_, members) in groups {
                     for (labels, v) in members {
-                        // HashRatioSampler: a stable per-label-set offset in [0, 1]. Prometheus hashes the
-                        // encoded labels with xxhash; the choice is internal, only stability and spread matter.
-                        let offset = labels.fingerprint() as f64 / u64::MAX as f64;
+                        let offset = ratio_offset(&labels);
                         let keep = if r >= 0.0 {
                             offset < r
                         } else {
@@ -226,6 +249,14 @@ impl<'a> Evaluator<'a> {
                 let seen: std::collections::HashSet<u64> =
                     v.series.iter().map(|(l, _)| l.fingerprint()).collect();
                 for (labels, _) in self.hist_selector_windows(sel, ctx)? {
+                    // A float series carries its metric name; a histogram's stored labels do not, so stamp it
+                    // (the name is part of what `limit_ratio` hashes).
+                    let labels = match (&sel.metric_name, labels.get("__name__")) {
+                        (Some(name), None) => {
+                            crate::ast::shared_labels(labels.with("__name__", name))
+                        }
+                        _ => labels,
+                    };
                     if !seen.contains(&labels.fingerprint()) {
                         v.series.push((labels, 1.0));
                     }

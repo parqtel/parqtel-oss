@@ -40,11 +40,15 @@ fails the run.
 - Real gap against S4 as written; the "implemented or named in a deviation" half of S4 is covered
   (`compat_guards`, and the report's S4 line).
 
-## `limit_ratio` selection
+## `limit_ratio` selection (matches the oracle)
 
-- `limit_ratio` picks series by a stable per-label-set offset. Prometheus uses xxhash of the encoded
-  labels, so the exact subset kept for a ratio differs while its size, determinism and the
-  `r` / `-(1-r)` complement property hold.
+- `limit_ratio` keeps a series when `xxh64` of its labels, over `u64::MAX`, falls in the ratio, using the bytes of
+  Prometheus's default (`stringlabels`) `Labels.Hash`: each label in name order as `[len][name][len][value]`.
+  `limit_ratio_offset_matches_prometheus_label_hash` pins four label sets, one with a 300-byte value that uses the
+  `0xFF` length form, to offsets taken from Prometheus v3.16.0's own `labels.FromStrings(..).Hash()`. The
+  differential cases `exp_limit_ratio_half`, `_neg_half` and `_third` compare the kept series themselves.
+- Hash choice: the oracle is built with `netgo` and `builtinassets` only (`.promu.yml`), so it runs the
+  `stringlabels` encoding. A `slicelabels` or `dedupelabels` build hashes other bytes and would keep other series.
 
 ## Harness: upstream time base (`T0` shift)
 
