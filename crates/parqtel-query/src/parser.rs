@@ -1156,9 +1156,7 @@ impl<'a> Parser<'a> {
         let ns = match self.tok.clone() {
             // A query-context atom in PromQL: `offset step()`, `offset range()`.
             // Only the atom binds to offset: `x offset step()*0` is `(x offset step()) * 0`.
-            Some(Tok::Ident(s))
-                if self.is_query_ctx_fn(&s) =>
-            {
+            Some(Tok::Ident(s)) if self.is_query_ctx_fn(&s) => {
                 let tree = self.dur_atom()?;
                 return Ok(Some(self.offset_slot(sign, tree)?));
             }
