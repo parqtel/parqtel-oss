@@ -2958,3 +2958,41 @@ fn histogram_quantiles_rejects_results_that_share_a_labelset() {
     assert!(err.is_err(), "histogram_quantiles should reject colliding labelsets, got {err:?}");
 }
 
+
+#[test]
+fn resets_keeps_float_series_beside_native_series_of_the_same_metric() {
+    // One metric with a native histogram series and a separate float series: resets() must count
+    // both, not return the native series alone.
+    const S: i64 = 1_000_000_000;
+    let labels = |series: &str| {
+        crate::ast::shared_labels(
+            LabelSet::try_from_iter(vec![("series".to_string(), series.to_string())]).unwrap(),
+        )
+    };
+    let hist_at = |ts: i64, count: f64| crate::ast::HistSample {
+        timestamp_ns: ts,
+        count,
+        sum: count,
+        boundaries: vec![1.0],
+        counts: vec![count, 0.0],
+    };
+    let mut hist = crate::ast::HistData::new();
+    hist.insert(
+        "m".into(),
+        vec![(labels("native"), vec![hist_at(10 * S, 5.0), hist_at(20 * S, 1.0), hist_at(30 * S, 2.0)])],
+    );
+    let mut data = SeriesData::new();
+    data.insert("m".into(), vec![(labels("float"), vec![(10 * S, 5.0), (20 * S, 1.0), (30 * S, 0.5)])]);
+    let ev = Evaluator::new(&data).with_hist_data(&hist);
+    let ctx = EvalContext { ts_ns: 30 * S, range_ns: 0, offset_ns: 0, subquery_step_ns: None };
+    let expr = crate::parser::parse_expr_in("resets(m[1m])", crate::lang::QueryLanguage::PromQl).unwrap();
+    let mut got: Vec<(String, f64)> = ev
+        .eval(&expr, ctx)
+        .unwrap()
+        .series
+        .iter()
+        .map(|(l, v)| (l.get("series").unwrap_or_default().to_string(), *v))
+        .collect();
+    got.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(got, vec![("float".to_string(), 2.0), ("native".to_string(), 1.0)]);
+}
