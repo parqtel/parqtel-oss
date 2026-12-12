@@ -114,6 +114,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-rust
+        with:
+          # xtask gen-functions --check formats the generated source with rustfmt.
+          components: rustfmt
       - name: Run tests
         run: cargo test --workspace --locked
       - name: Run doc tests
