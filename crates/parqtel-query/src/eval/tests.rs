@@ -1549,6 +1549,7 @@ fn binary_group_fill_drops_non_matching_one_side_labels() {
         .map(|(l, _)| {
             let mut kv: Vec<(String, String)> = l
                 .iter()
+                .filter(|(k, _)| !k.starts_with('\0'))
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
             kv.sort();

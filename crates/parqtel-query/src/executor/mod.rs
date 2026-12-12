@@ -13,7 +13,7 @@ mod logs;
 mod metrics;
 mod pipeline;
 mod rollup_plan;
-mod series;
+pub(crate) mod series;
 mod traces;
 
 /// The 5-minute and 1-hour rollup tier indexes.

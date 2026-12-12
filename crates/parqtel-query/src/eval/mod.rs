@@ -17,7 +17,7 @@ use parqtel_core::{Error, LabelSet, Result};
 
 mod aggregation;
 mod binary;
-pub(crate) use binary::FILL_ORIGIN_LABEL;
+pub(crate) use binary::{DROP_NAME_LABEL, FILL_ORIGIN_LABEL};
 mod calls;
 mod functions;
 mod range_fn;
@@ -200,6 +200,18 @@ impl<'a> Evaluator<'a> {
 
     /// Evaluate an expression at one timestamp.
     pub fn eval(&self, expr: &Expr, ctx: EvalContext) -> Result<InstantVector> {
+        let mut out = self.eval_node(expr, ctx)?;
+        // A node whose static rule drops the metric name marks its series, so `or` and
+        // `sum by (__name__)` can decide the name per series.
+        if matches!(crate::executor::series::name_rule(expr), crate::executor::series::NameRule::Drop) {
+            for (labels, _) in &mut out.series {
+                *labels = crate::ast::shared_labels(labels.with(DROP_NAME_LABEL, "1"));
+            }
+        }
+        Ok(out)
+    }
+
+    fn eval_node(&self, expr: &Expr, ctx: EvalContext) -> Result<InstantVector> {
         match expr {
             Expr::Number(n) => Ok(InstantVector {
                 // Scalars are handled specially in binary ops; as a plain

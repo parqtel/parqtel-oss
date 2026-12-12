@@ -386,6 +386,21 @@ impl<'a> Evaluator<'a> {
     }
 
     fn eval_label_replace(&self, call: &CallExpr, ctx: EvalContext) -> Result<InstantVector> {
+        // Prometheus clears DropName when the destination is __name__ (functions.go evalLabelReplace).
+        let mut out = self.eval_label_replace_inner(call, ctx)?;
+        if self.label_dst_is_name(call) {
+            for (labels, _) in &mut out.series {
+                *labels = crate::ast::shared_labels(labels.filtered(|k, _| k != crate::eval::DROP_NAME_LABEL));
+            }
+        }
+        Ok(out)
+    }
+
+    fn label_dst_is_name(&self, call: &CallExpr) -> bool {
+        matches!(call.args.get(1), Some(Expr::Str(d)) if d == "__name__")
+    }
+
+    fn eval_label_replace_inner(&self, call: &CallExpr, ctx: EvalContext) -> Result<InstantVector> {
         // label_replace(v, dst, replacement, src, regex)
         let v = self.eval(&call.args[0], ctx)?;
         let dst = self.eval_string(&call.args[1], ctx)?;
@@ -654,6 +669,17 @@ impl<'a> Evaluator<'a> {
     }
 
     fn eval_label_join(&self, call: &CallExpr, ctx: EvalContext) -> Result<InstantVector> {
+        // Prometheus clears DropName when the destination is __name__ (functions.go evalLabelJoin).
+        let mut out = self.eval_label_join_inner(call, ctx)?;
+        if matches!(call.args.get(1), Some(Expr::Str(d)) if d == "__name__") {
+            for (labels, _) in &mut out.series {
+                *labels = crate::ast::shared_labels(labels.filtered(|k, _| k != crate::eval::DROP_NAME_LABEL));
+            }
+        }
+        Ok(out)
+    }
+
+    fn eval_label_join_inner(&self, call: &CallExpr, ctx: EvalContext) -> Result<InstantVector> {
         // label_join(v, dst, sep, src1, src2, ...)
         let v = self.eval(&call.args[0], ctx)?;
         let dst = self.eval_string(&call.args[1], ctx)?;

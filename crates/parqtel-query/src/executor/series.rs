@@ -431,7 +431,7 @@ pub(super) fn evaluate_steps_to_series(
 
 /// What the result of an expression does to the metric name of each series.
 #[derive(Clone, Copy)]
-enum NameRule<'a> {
+pub(crate) enum NameRule<'a> {
     /// Drop `__name__` (arithmetic, most functions and aggregations).
     Drop,
     /// Set `__name__` to this metric name, unless the series already names one.
@@ -445,7 +445,7 @@ enum NameRule<'a> {
 /// nameless selector keeps the name the evaluator stamped on it. Prometheus keeps names through
 /// selectors, `label_replace`, `label_join`, `sort*`, `topk`/`bottomk`, filtering comparisons
 /// and `first_over_time`/`last_over_time`; every other function, aggregation or operator drops it.
-fn name_rule(expr: &crate::ast::Expr) -> NameRule<'_> {
+pub(crate) fn name_rule(expr: &crate::ast::Expr) -> NameRule<'_> {
     use crate::ast::{AggregationOp, Expr};
     match expr {
         Expr::Selector(s) => match s.metric_name.as_deref() {
@@ -557,6 +557,9 @@ fn is_sort(expr: &crate::ast::Expr) -> bool {
 /// Result labels under `rule`: a stamped name unless the series already names one, the
 /// evaluator's own name kept as-is, or the name dropped. A fill-only series is always nameless.
 fn output_labels(labels: &LabelSet, rule: NameRule<'_>) -> LabelSet {
+    if labels.get(crate::eval::DROP_NAME_LABEL).is_some() {
+        return strip_drop_name(labels);
+    }
     // A fill-only series of a filtering comparison has no metric name: keep it nameless.
     if labels.get(crate::eval::FILL_ORIGIN_LABEL).is_some() {
         return strip_fill_origin(labels);
@@ -568,11 +571,23 @@ fn output_labels(labels: &LabelSet, rule: NameRule<'_>) -> LabelSet {
     }
 }
 
+/// The labels without the drop-name marker and without a metric name.
+fn strip_drop_name(labels: &LabelSet) -> LabelSet {
+    let mut out = LabelSet::default();
+    for (k, v) in labels.iter() {
+        if k == crate::eval::DROP_NAME_LABEL || k == crate::eval::FILL_ORIGIN_LABEL || k == "__name__" {
+            continue;
+        }
+        out = out.merge(&LabelSet::try_from_iter(vec![(k.to_string(), v.to_string())]).unwrap_or_default());
+    }
+    out
+}
+
 /// The labels without the fill-origin marker (and without a metric name).
 fn strip_fill_origin(labels: &LabelSet) -> LabelSet {
     let mut out = LabelSet::default();
     for (k, v) in labels.iter() {
-        if k == crate::eval::FILL_ORIGIN_LABEL || k == "__name__" {
+        if k == crate::eval::FILL_ORIGIN_LABEL || k == crate::eval::DROP_NAME_LABEL || k == "__name__" {
             continue;
         }
         out = out.merge(

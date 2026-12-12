@@ -24,6 +24,8 @@ fn scalar_of(v: &InstantVector) -> f64 {
 /// Reserved label marking a fill-only series from a filtering comparison. Its name starts with a
 /// NUL byte, so no user label can equal it. The executor strips it before any output.
 pub(crate) const FILL_ORIGIN_LABEL: &str = "\u{0}fill_origin";
+/// Reserved label marking a series whose metric name a Drop node removed; the executor strips it at output.
+pub(crate) const DROP_NAME_LABEL: &str = "\u{0}drop_name";
 
 fn filter_cmp(b: &BinaryExpr, v: f64) -> Option<f64> {
     if b.return_bool {
@@ -85,7 +87,7 @@ fn match_key(vm: &VectorMatch, labels: &LabelSet) -> Vec<(String, String)> {
 }
 
 fn is_metadata_label(name: &str) -> bool {
-    matches!(name, "__name__" | "__type__" | "__unit__")
+    matches!(name, "__name__" | "__type__" | "__unit__" | DROP_NAME_LABEL)
 }
 
 /// Membership of each operand's match keys, built once per operand, so a set operator probes a hash set

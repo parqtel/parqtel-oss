@@ -61,6 +61,7 @@ pub(super) fn grouping_fingerprint(labels: &LabelSet, grouping: &Grouping) -> u6
                     || k == "__type__"
                     || k == "__unit__"
                     || k == crate::eval::FILL_ORIGIN_LABEL
+                    || k == crate::eval::DROP_NAME_LABEL
                     || list.iter().any(|l| l == k)
                 {
                     continue;
@@ -100,6 +101,7 @@ impl<'a> Evaluator<'a> {
                             && *k != "__type__"
                             && *k != "__unit__"
                             && *k != crate::eval::FILL_ORIGIN_LABEL
+                            && *k != crate::eval::DROP_NAME_LABEL
                             && !list.iter().any(|l| l == k)
                     })
                     .map(|(k, v)| (k.to_string(), v.to_string())),
