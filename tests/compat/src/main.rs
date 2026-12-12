@@ -60,6 +60,11 @@ fn experimental_corpus() -> Vec<Q> {
         q("exp_limit_ratio_half", "limit_ratio(0.5, node_temperature_celsius)"),
         q("exp_limit_ratio_neg_half", "limit_ratio(-0.5, node_temperature_celsius)"),
         q("exp_limit_ratio_third", "limit_ratio(0.3, node_temperature_celsius)"),
+        // A name-dropping input is hashed without `__name__` in Prometheus, and without Parqtel's drop marker.
+        q("exp_limit_ratio_rate", "limit_ratio(0.5, rate(node_temperature_celsius[5m]))"),
+        q("exp_limit_ratio_neg_rate", "limit_ratio(-0.5, rate(node_temperature_celsius[5m]))"),
+        q("exp_limit_ratio_sum_by", "limit_ratio(0.5, sum by (host) (node_temperature_celsius))"),
+        q("exp_limit_ratio_ops", "limit_ratio(0.5, node_temperature_celsius and node_temperature_celsius)"),
     ]
 }
 

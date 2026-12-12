@@ -87,7 +87,13 @@ fn push_label_len(b: &mut Vec<u8>, len: usize) {
 /// those of Prometheus's default (`stringlabels`) `Labels.Hash`: each label in name order as
 /// `[len][name][len][value]`, so a given ratio keeps the same series as the oracle.
 pub(super) fn ratio_offset(labels: &LabelSet) -> f64 {
-    let mut pairs: Vec<(&str, &str)> = labels.iter().collect();
+    // Parqtel keeps `__name__` on a series whose name a function or operator drops, and marks it; Prometheus has
+    // already removed it by then, so the marker and the name are not part of the hashed set.
+    let name_dropped = labels.get(crate::eval::DROP_NAME_LABEL).is_some();
+    let mut pairs: Vec<(&str, &str)> = labels
+        .iter()
+        .filter(|(k, _)| *k != crate::eval::DROP_NAME_LABEL && !(name_dropped && *k == "__name__"))
+        .collect();
     pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
     let mut b: Vec<u8> = Vec::new();
     for (name, value) in pairs {
@@ -248,14 +254,13 @@ impl<'a> Evaluator<'a> {
                 let mut v = v;
                 let seen: std::collections::HashSet<u64> =
                     v.series.iter().map(|(l, _)| l.fingerprint()).collect();
-                for (labels, _) in self.hist_selector_windows(sel, ctx)? {
+                for (name, labels, _) in self.hist_selector_windows_named(sel, ctx)? {
                     // A float series carries its metric name; a histogram's stored labels do not, so stamp it
                     // (the name is part of what `limit_ratio` hashes).
-                    let labels = match (&sel.metric_name, labels.get("__name__")) {
-                        (Some(name), None) => {
-                            crate::ast::shared_labels(labels.with("__name__", name))
-                        }
-                        _ => labels,
+                    let labels = if labels.get("__name__").is_none() {
+                        crate::ast::shared_labels(labels.with("__name__", &name))
+                    } else {
+                        labels
                     };
                     if !seen.contains(&labels.fingerprint()) {
                         v.series.push((labels, 1.0));

@@ -58,6 +58,20 @@ impl<'a> Evaluator<'a> {
         sel: &SelectorExpr,
         ctx: EvalContext,
     ) -> Result<Vec<(crate::ast::SharedLabels, crate::ast::HistSample)>> {
+        Ok(self
+            .hist_selector_windows_named(sel, ctx)?
+            .into_iter()
+            .map(|(_, l, h)| (l, h))
+            .collect())
+    }
+
+    /// As [`Self::hist_selector_windows`], with the metric each series was read from. A histogram's stored labels
+    /// carry no `__name__`, so a caller that needs the full label set (a hash, say) stamps it from this name.
+    pub(super) fn hist_selector_windows_named(
+        &self,
+        sel: &SelectorExpr,
+        ctx: EvalContext,
+    ) -> Result<Vec<(String, crate::ast::SharedLabels, crate::ast::HistSample)>> {
         let ctx = ctx.at(self.resolve_at(sel.at_ns, ctx.ts_ns));
         let mut out = Vec::new();
         let Some(hist) = self.hist_data else {
@@ -99,7 +113,7 @@ impl<'a> Evaluator<'a> {
                         .filter(|n| n.timestamp_ns <= shifted + self.lookback_ns)
                     {
                         if let Some(h) = s.interpolate(next, shifted, true) {
-                            found.push((std::sync::Arc::clone(labels), h));
+                            found.push((name.clone(), std::sync::Arc::clone(labels), h));
                             continue;
                         }
                     }
@@ -107,7 +121,7 @@ impl<'a> Evaluator<'a> {
                 // `labels` is shared across every step; cloning the Arc is a
                 // refcount bump where cloning the LabelSet was one allocation per
                 // label per step.
-                found.push((std::sync::Arc::clone(labels), s.clone()));
+                found.push((name.clone(), std::sync::Arc::clone(labels), s.clone()));
             }
             out.extend(found);
         }

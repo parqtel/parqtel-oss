@@ -3684,3 +3684,59 @@ fn limit_ratio_offset_matches_prometheus_label_hash() {
         );
     }
 }
+
+/// `limit_ratio` hashes the metric name, so a native-histogram series added to its input carries it too, whether
+/// the selector names the metric, uses a regex `__name__`, or sits under a set operator.
+#[test]
+fn limit_ratio_input_histograms_carry_their_metric_name() {
+    const S: i64 = 1_000_000_000;
+    let labels = |s: &str| {
+        crate::ast::shared_labels(
+            parqtel_core::LabelSet::try_from_iter([("series".to_string(), s.to_string())]).unwrap(),
+        )
+    };
+    let hist = crate::ast::HistSample {
+        timestamp_ns: 10 * S,
+        count: 1.0,
+        sum: 1.0,
+        boundaries: vec![1.0],
+        counts: vec![1.0, 0.0],
+        exp: None,
+    };
+    let mut hist_data = crate::ast::HistData::new();
+    hist_data.insert("http_m".into(), vec![(labels("h"), vec![hist])]);
+    let mut data = SeriesData::new();
+    data.insert("http_m".into(), vec![(labels("f"), vec![(10 * S, 1.0)])]);
+    let ev = Evaluator::new(&data).with_hist_data(&hist_data);
+    let ctx = EvalContext {
+        ts_ns: 10 * S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    // Every series limit_ratio(1, ..) returns, by its `series` label, with its `__name__`.
+    let names = |q: &str| {
+        let e = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
+        let mut v: Vec<(String, Option<String>)> = ev
+            .eval(&e, ctx)
+            .unwrap()
+            .series
+            .iter()
+            .map(|(l, _)| {
+                (
+                    l.get("series").unwrap_or_default().to_string(),
+                    l.get("__name__").map(str::to_string),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let want = vec![
+        ("f".to_string(), Some("http_m".to_string())),
+        ("h".to_string(), Some("http_m".to_string())),
+    ];
+    assert_eq!(names("limit_ratio(1, http_m)"), want);
+    assert_eq!(names(r#"limit_ratio(1, {__name__=~"http_.*"})"#), want);
+    assert_eq!(names("limit_ratio(1, http_m and http_m)"), want);
+}

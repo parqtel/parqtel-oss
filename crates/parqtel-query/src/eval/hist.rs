@@ -418,7 +418,21 @@ impl<'a> Evaluator<'a> {
                 if self.hist_names(sel).is_empty() {
                     return Ok(None);
                 }
-                Ok(Some(self.hist_selector_windows(sel, ctx)?))
+                // Prometheus carries `__name__` on a selected series; a histogram's stored labels do not, so stamp
+                // the metric each was read from (a hash or a name-keyed match sees the same labels as for floats).
+                Ok(Some(
+                    self.hist_selector_windows_named(sel, ctx)?
+                        .into_iter()
+                        .map(|(name, labels, h)| {
+                            let labels = if labels.get("__name__").is_none() {
+                                shared_labels(labels.with("__name__", &name))
+                            } else {
+                                labels
+                            };
+                            (labels, h)
+                        })
+                        .collect(),
+                ))
             }
             Expr::Call(c) if matches!(c.name.as_str(), "rate" | "increase" | "delta") => {
                 let Some(Expr::Range(r)) = c.args.first() else {

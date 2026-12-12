@@ -46,7 +46,9 @@ fails the run.
   Prometheus's default (`stringlabels`) `Labels.Hash`: each label in name order as `[len][name][len][value]`.
   `limit_ratio_offset_matches_prometheus_label_hash` pins four label sets, one with a 300-byte value that uses the
   `0xFF` length form, to offsets taken from Prometheus v3.16.0's own `labels.FromStrings(..).Hash()`. The
-  differential cases `exp_limit_ratio_half`, `_neg_half` and `_third` compare the kept series themselves.
+  differential cases `exp_limit_ratio_half`, `_neg_half`, `_third`, `_rate`, `_neg_rate`, `_sum_by` and `_ops`
+  compare the kept series themselves, including inputs whose metric name a function or aggregation drops (the hash
+  leaves out `__name__` and Parqtel's internal drop marker there, as Prometheus has already removed the name).
 - Hash choice: the oracle is built with `netgo` and `builtinassets` only (`.promu.yml`), so it runs the
   `stringlabels` encoding. A `slicelabels` or `dedupelabels` build hashes other bytes and would keep other series.
 
