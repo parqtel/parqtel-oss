@@ -47,6 +47,12 @@ async fn main() -> anyhow::Result<()> {
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
 
+    // `translate` is pure text work: it needs no config, logging, or storage, so it runs before
+    // any of them and its stdout holds only the PromQL.
+    if let Some(Commands::Translate { from, to, expr }) = &cli.command {
+        return commands::run_translate(from, to, expr);
+    }
+
     // 1. Load Configuration
     let mut figment = Figment::from(Serialized::defaults(Config::default()));
     if let Some(config_path) = &cli.config {
@@ -201,6 +207,8 @@ async fn main() -> anyhow::Result<()> {
             end,
             output,
         } => commands::run_export(config, index, metric, start, end, output).await?,
+        // Handled before config and logging load; see the early return above.
+        Commands::Translate { .. } => unreachable!("translate returns before the server starts"),
     }
 
     Ok(())

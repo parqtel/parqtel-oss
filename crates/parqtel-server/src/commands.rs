@@ -136,6 +136,22 @@ pub(crate) fn v_to_f64(v: &parqtel_core::MetricValue) -> f64 {
     }
 }
 
+/// `translate --from parql --to promql`: PromQL on stdout; refusals and experimental notes on
+/// stderr. A refusal is an error, so nothing reaches stdout and the exit code is non-zero.
+pub(crate) fn run_translate(from: &str, to: &str, expr: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        from == "parql" && to == "promql",
+        "translate supports only --from parql --to promql"
+    );
+    let t = parqtel_query::translate::translate_parql_to_promql(expr)
+        .map_err(|refused| anyhow::anyhow!("{refused}"))?;
+    for name in &t.experimental {
+        eprintln!("note: {name} is experimental in PromQL; the output needs --enable-feature=promql-experimental-functions");
+    }
+    println!("{}", t.promql);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

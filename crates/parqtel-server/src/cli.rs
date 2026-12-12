@@ -61,6 +61,18 @@ pub(crate) enum Commands {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Rewrite a ParQL expression to PromQL where a lossless form exists. Refuses (non-zero
+    /// exit, no output) constructs that have none.
+    Translate {
+        /// Source language; only `parql` is supported
+        #[arg(long, default_value = "parql")]
+        from: String,
+        /// Target language; only `promql` is supported
+        #[arg(long, default_value = "promql")]
+        to: String,
+        /// ParQL expression to translate
+        expr: String,
+    },
 }
 
 #[cfg(test)]

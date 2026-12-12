@@ -13,6 +13,7 @@ pub mod pipeline_exec;
 pub mod plan;
 pub mod printer;
 pub mod remote;
+pub mod translate;
 
 pub use executor::QueryExecutor;
 pub use matcher::{
