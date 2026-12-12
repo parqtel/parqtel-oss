@@ -3693,7 +3693,9 @@ async fn test_metadata_reports_stored_kind_per_metric() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body: serde_json::Value = serde_json::from_slice(
-        &axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(body["status"], "success");
@@ -3705,7 +3707,10 @@ async fn test_metadata_reports_stored_kind_per_metric() {
     let buffered = state
         .inner
         .ingestion_service
-        .ingest_metrics(vec![metric("meta_buffered", parqtel_core::MetricKind::Gauge)])
+        .ingest_metrics(vec![metric(
+            "meta_buffered",
+            parqtel_core::MetricKind::Gauge,
+        )])
         .await
         .unwrap();
     assert_eq!(buffered, 1);
@@ -3714,13 +3719,22 @@ async fn test_metadata_reports_stored_kind_per_metric() {
         let uri = uri.to_string();
         async move {
             let r = app
-                .oneshot(Request::builder().method("GET").uri(uri).body(Body::empty()).unwrap())
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
                 .unwrap();
             let status = r.status();
-            let v: serde_json::Value =
-                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap())
-                    .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(r.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
             (status, v)
         }
     };
@@ -3740,7 +3754,10 @@ async fn test_metadata_reports_stored_kind_per_metric() {
     let (_, per) = get("/api/v1/metadata?limit_per_metric=0").await;
     assert_eq!(per["data"]["meta_gauge"][0]["type"], "gauge", "{per}");
     let (_, one_per) = get("/api/v1/metadata?limit_per_metric=1").await;
-    assert_eq!(one_per["data"]["meta_gauge"][0]["type"], "gauge", "{one_per}");
+    assert_eq!(
+        one_per["data"]["meta_gauge"][0]["type"], "gauge",
+        "{one_per}"
+    );
 
     // A non-numeric limit is bad_data, as api.go returns.
     let (status, bad) = get("/api/v1/metadata?limit=abc").await;

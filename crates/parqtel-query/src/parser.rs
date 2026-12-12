@@ -960,7 +960,9 @@ impl<'a> Parser<'a> {
                     if !ms.is_finite() || ms.abs() >= (i64::MAX / 1_000_000) as f64 {
                         return Err(Error::Validation("@ timestamp out of range".into()));
                     }
-                    (ms as i64).checked_mul(1_000_000).ok_or_else(|| Error::Validation("@ timestamp out of range".into()))?
+                    (ms as i64)
+                        .checked_mul(1_000_000)
+                        .ok_or_else(|| Error::Validation("@ timestamp out of range".into()))?
                 } else {
                     (secs * 1e9).round() as i64
                 };
@@ -1597,13 +1599,17 @@ impl<'a> Parser<'a> {
                 }
                 Some(Tok::Number(_))
                     if matches!(
-                        String::from_utf8_lossy(&self.lexer.src[self.tok_start..self.lexer.pos]).to_ascii_lowercase().as_str(),
+                        String::from_utf8_lossy(&self.lexer.src[self.tok_start..self.lexer.pos])
+                            .to_ascii_lowercase()
+                            .as_str(),
                         "nan" | "inf"
                     ) =>
                 {
                     // `nan` and `inf` lex as numbers in expressions, but inside braces they are label
                     // names: keep the source spelling, not f64 formatting (NaN, inf).
-                    let word = String::from_utf8_lossy(&self.lexer.src[self.tok_start..self.lexer.pos]).into_owned();
+                    let word =
+                        String::from_utf8_lossy(&self.lexer.src[self.tok_start..self.lexer.pos])
+                            .into_owned();
                     self.check_label_name(&word)?;
                     out.push_str(&word);
                     self.advance()?

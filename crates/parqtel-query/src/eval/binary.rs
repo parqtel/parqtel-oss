@@ -63,7 +63,11 @@ fn drops_metadata_labels(b: &BinaryExpr) -> bool {
             | BinaryOp::Mod
             | BinaryOp::Atan2
             | BinaryOp::Pow
-    ) || (b.return_bool && matches!(b.op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Gt | BinaryOp::Lt | BinaryOp::Ge | BinaryOp::Le))
+    ) || (b.return_bool
+        && matches!(
+            b.op,
+            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Gt | BinaryOp::Lt | BinaryOp::Ge | BinaryOp::Le
+        ))
 }
 
 /// The label-set identity two operands are matched on, under a matching clause (engine.go signature
@@ -77,7 +81,9 @@ fn match_key(vm: &VectorMatch, labels: &LabelSet) -> Vec<(String, String)> {
             match vm {
                 VectorMatch::On(list) => list.iter().any(|l| l == lk),
                 VectorMatch::All => !is_metadata_label(lk),
-                VectorMatch::Ignoring(list) => !is_metadata_label(lk) && !list.iter().any(|l| l == lk),
+                VectorMatch::Ignoring(list) => {
+                    !is_metadata_label(lk) && !list.iter().any(|l| l == lk)
+                }
             }
         })
         .map(|(lk, lv)| (lk.to_string(), lv.to_string()))
@@ -92,14 +98,22 @@ fn is_metadata_label(name: &str) -> bool {
 
 /// Membership of each operand's match keys, built once per operand, so a set operator probes a hash set
 /// instead of projecting labels for every pair.
-fn key_set(vm: &VectorMatch, set: &InstantVector) -> std::collections::HashSet<Vec<(String, String)>> {
+fn key_set(
+    vm: &VectorMatch,
+    set: &InstantVector,
+) -> std::collections::HashSet<Vec<(String, String)>> {
     set.series.iter().map(|(ls, _)| match_key(vm, ls)).collect()
 }
 
 /// The vector side of a scalar-vector operator keeps its labels, except the reserved metadata labels
 /// when the operator changes the metric schema (see `drops_metadata_labels`).
-fn scalar_side_labels(b: &BinaryExpr, labels: crate::ast::SharedLabels) -> crate::ast::SharedLabels {
-    if !drops_metadata_labels(b) || !(labels.get("__type__").is_some() || labels.get("__unit__").is_some()) {
+fn scalar_side_labels(
+    b: &BinaryExpr,
+    labels: crate::ast::SharedLabels,
+) -> crate::ast::SharedLabels {
+    if !drops_metadata_labels(b)
+        || !(labels.get("__type__").is_some() || labels.get("__unit__").is_some())
+    {
         return labels;
     }
     crate::ast::shared_labels(labels.filtered(|k, _| k != "__type__" && k != "__unit__"))
@@ -284,14 +298,29 @@ impl<'a> Evaluator<'a> {
         };
         let mut one_index: BTreeMap<MatchKey, Vec<crate::ast::SharedLabels>> = BTreeMap::new();
         for (labels, _) in one_side {
-            one_index.entry(match_key(labels)).or_default().push(labels.clone());
+            one_index
+                .entry(match_key(labels))
+                .or_default()
+                .push(labels.clone());
         }
         for (key, group) in &one_index {
             if group.len() > 1 {
-                let fmt = |ls: &LabelSet| format!("{{{}}}", ls.iter().map(|(k, v)| format!("{k}=\"{v}\"")).collect::<Vec<_>>().join(", "));
+                let fmt = |ls: &LabelSet| {
+                    format!(
+                        "{{{}}}",
+                        ls.iter()
+                            .map(|(k, v)| format!("{k}=\"{v}\""))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
                 let mut dupl: Vec<String> = group.iter().map(|l| fmt(l)).collect();
                 dupl.sort();
-                let group_labels = key.iter().map(|(k, v)| format!("{k}=\"{v}\"")).collect::<Vec<_>>().join(", ");
+                let group_labels = key
+                    .iter()
+                    .map(|(k, v)| format!("{k}=\"{v}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 return Err(Error::Validation(format!(
                     "found duplicate series for the match group {{{group_labels}}} on the {one_name} hand-side of the operation: [{}, {}];many-to-many matching not allowed: matching labels must be unique on one side",
                     dupl[0], dupl[1]
@@ -309,10 +338,14 @@ impl<'a> Evaluator<'a> {
         let mut out = Vec::new();
         let mut lhs_keys: std::collections::BTreeSet<MatchKey> = std::collections::BTreeSet::new();
         // Go engine.go:3940-3943: a second left series in a one-to-one group is "multiple matches", before the filter.
-        let mut matched_left: std::collections::BTreeSet<MatchKey> = std::collections::BTreeSet::new();
+        let mut matched_left: std::collections::BTreeSet<MatchKey> =
+            std::collections::BTreeSet::new();
         for (llabels, lv) in lhs.series {
             let key = match_key(&llabels);
-            if matches!(card, MatchCardinality::OneToOne) && rhs_index.contains_key(&key) && !matched_left.insert(key.clone()) {
+            if matches!(card, MatchCardinality::OneToOne)
+                && rhs_index.contains_key(&key)
+                && !matched_left.insert(key.clone())
+            {
                 return Err(Error::Validation(
                     "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)".into(),
                 ));

@@ -13,15 +13,24 @@ impl<'a> Evaluator<'a> {
     /// Native histogram names a selector selects: its literal name, or, when the name is a regex
     /// on `__name__`, every name in `hist` that satisfies those matchers.
     pub(super) fn hist_names(&self, sel: &SelectorExpr) -> Vec<String> {
-        let Some(hist) = self.hist_data else { return Vec::new() };
+        let Some(hist) = self.hist_data else {
+            return Vec::new();
+        };
         // The executor creates a (possibly empty) entry for every loaded metric, so a key alone
         // does not mean the metric has native histogram samples.
         let has_samples = |n: &str| hist.get(n).is_some_and(|series| !series.is_empty());
         if let Some(name) = &sel.metric_name {
-            return if has_samples(name) { vec![name.clone()] } else { Vec::new() };
+            return if has_samples(name) {
+                vec![name.clone()]
+            } else {
+                Vec::new()
+            };
         }
-        let name_matchers: Vec<&crate::matcher::LabelMatcher> =
-            sel.matchers.iter().filter(|m| m.name == "__name__").collect();
+        let name_matchers: Vec<&crate::matcher::LabelMatcher> = sel
+            .matchers
+            .iter()
+            .filter(|m| m.name == "__name__")
+            .collect();
         if name_matchers.is_empty() {
             return Vec::new();
         }
@@ -55,37 +64,39 @@ impl<'a> Evaluator<'a> {
             return Ok(out);
         };
         for name in self.hist_names(sel) {
-        let Some(series) = hist.get(&name) else { continue };
-        let lookback = ctx.range_ns.max(self.lookback_ns);
-        let mut found = Vec::new();
-        let shifted = ctx.ts_ns
-            - ctx.offset_ns
-            - sel
-                .offset_ns
-                .as_ref()
-                .map(Dur::ns)
-                .transpose()?
-                .unwrap_or(0);
-        let kept = self.kept_series(sel, &name);
-        for (labels, samples) in series {
-            if !Self::selects(sel, kept, labels, &name) {
+            let Some(series) = hist.get(&name) else {
                 continue;
+            };
+            let lookback = ctx.range_ns.max(self.lookback_ns);
+            let mut found = Vec::new();
+            let shifted = ctx.ts_ns
+                - ctx.offset_ns
+                - sel
+                    .offset_ns
+                    .as_ref()
+                    .map(Dur::ns)
+                    .transpose()?
+                    .unwrap_or(0);
+            let kept = self.kept_series(sel, &name);
+            for (labels, samples) in series {
+                if !Self::selects(sel, kept, labels, &name) {
+                    continue;
+                }
+                let idx = samples.partition_point(|s| s.timestamp_ns <= shifted);
+                if idx == 0 {
+                    continue;
+                }
+                let s = &samples[idx - 1];
+                // Left-open lookback: a sample exactly one lookback old is stale (engine.go).
+                if s.timestamp_ns <= shifted - lookback {
+                    continue;
+                }
+                // `labels` is shared across every step; cloning the Arc is a
+                // refcount bump where cloning the LabelSet was one allocation per
+                // label per step.
+                found.push((std::sync::Arc::clone(labels), s.clone()));
             }
-            let idx = samples.partition_point(|s| s.timestamp_ns <= shifted);
-            if idx == 0 {
-                continue;
-            }
-            let s = &samples[idx - 1];
-            // Left-open lookback: a sample exactly one lookback old is stale (engine.go).
-            if s.timestamp_ns <= shifted - lookback {
-                continue;
-            }
-            // `labels` is shared across every step; cloning the Arc is a
-            // refcount bump where cloning the LabelSet was one allocation per
-            // label per step.
-            found.push((std::sync::Arc::clone(labels), s.clone()));
-        }
-        out.extend(found);
+            out.extend(found);
         }
         Ok(out)
     }
@@ -320,7 +331,11 @@ impl<'a> Evaluator<'a> {
                     if ord == std::cmp::Ordering::Equal {
                         ord = a.iter().cmp(b.iter());
                     }
-                    if desc { ord.reverse() } else { ord }
+                    if desc {
+                        ord.reverse()
+                    } else {
+                        ord
+                    }
                 });
                 Ok(v)
             }
@@ -410,7 +425,9 @@ impl<'a> Evaluator<'a> {
         let mut out = self.eval_label_replace_inner(call, ctx)?;
         if self.label_dst_is_name(call) {
             for (labels, _) in &mut out.series {
-                *labels = crate::ast::shared_labels(labels.filtered(|k, _| k != crate::eval::DROP_NAME_LABEL));
+                *labels = crate::ast::shared_labels(
+                    labels.filtered(|k, _| k != crate::eval::DROP_NAME_LABEL),
+                );
             }
         }
         Ok(out)
@@ -475,18 +492,30 @@ impl<'a> Evaluator<'a> {
             None => ctx.ts_ns,
         };
         // Second argument: __name__ matchers select info metrics; the rest filter data labels.
-        let (name_matchers, data_matchers): (Vec<crate::matcher::LabelMatcher>, Vec<crate::matcher::LabelMatcher>) =
-            match call.args.get(1) {
-                Some(Expr::Selector(sel)) => sel.matchers.iter().cloned().partition(|m| m.name == "__name__"),
-                _ => (Vec::new(), Vec::new()),
-            };
+        let (name_matchers, data_matchers): (
+            Vec<crate::matcher::LabelMatcher>,
+            Vec<crate::matcher::LabelMatcher>,
+        ) = match call.args.get(1) {
+            Some(Expr::Selector(sel)) => sel
+                .matchers
+                .iter()
+                .cloned()
+                .partition(|m| m.name == "__name__"),
+            _ => (Vec::new(), Vec::new()),
+        };
         // effectiveInfoNameMatchers (info.go): no __name__ matcher means target_info; only negative
         // matchers get a synthetic .+_info prepended, so an ordinary metric cannot become an info series.
         let has_positive = name_matchers.iter().any(|m| {
-            matches!(m.op, crate::matcher::MatchOp::Equal | crate::matcher::MatchOp::RegexMatch)
+            matches!(
+                m.op,
+                crate::matcher::MatchOp::Equal | crate::matcher::MatchOp::RegexMatch
+            )
         });
         let name_matchers = if name_matchers.is_empty() {
-            vec![crate::matcher::LabelMatcher::equal("__name__", "target_info")]
+            vec![crate::matcher::LabelMatcher::equal(
+                "__name__",
+                "target_info",
+            )]
         } else if has_positive {
             name_matchers
         } else {
@@ -502,7 +531,11 @@ impl<'a> Evaluator<'a> {
         let mut info_by_key: BTreeMap<IdentKey, (LabelSet, i64)> = BTreeMap::new();
         for (info_name, info_series) in self.data.iter() {
             let name_ok = name_matchers.iter().all(|m| {
-                crate::matcher::evaluate_matchers(std::slice::from_ref(m), &LabelSet::default(), info_name)
+                crate::matcher::evaluate_matchers(
+                    std::slice::from_ref(m),
+                    &LabelSet::default(),
+                    info_name,
+                )
             });
             if !name_ok {
                 continue;
@@ -520,10 +553,9 @@ impl<'a> Evaluator<'a> {
                     continue;
                 }
                 // A series failing the data matchers is not an info series (fetchInfoSeries).
-                if !data_matchers
-                    .iter()
-                    .all(|m| crate::matcher::evaluate_matchers(std::slice::from_ref(m), labels, info_name))
-                {
+                if !data_matchers.iter().all(|m| {
+                    crate::matcher::evaluate_matchers(std::slice::from_ref(m), labels, info_name)
+                }) {
                     continue;
                 }
                 // A series with neither instance nor job is never an info match.
@@ -550,7 +582,11 @@ impl<'a> Evaluator<'a> {
             };
             let base_is_info = base_name.is_some_and(|n| {
                 name_matchers.iter().all(|m| {
-                    crate::matcher::evaluate_matchers(std::slice::from_ref(m), &LabelSet::default(), n)
+                    crate::matcher::evaluate_matchers(
+                        std::slice::from_ref(m),
+                        &LabelSet::default(),
+                        n,
+                    )
                 })
             });
             if base_is_info || (labels.get("instance").is_none() && labels.get("job").is_none()) {
@@ -587,7 +623,8 @@ impl<'a> Evaluator<'a> {
                     if !named.iter().all(|m| {
                         crate::matcher::evaluate_matchers(
                             std::slice::from_ref(*m),
-                            &LabelSet::try_from_iter(vec![(k.to_string(), v.to_string())]).unwrap_or_default(),
+                            &LabelSet::try_from_iter(vec![(k.to_string(), v.to_string())])
+                                .unwrap_or_default(),
                             "",
                         )
                     }) {
@@ -621,7 +658,13 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Records one selector's reference; enclosing subqueries add their offsets until an `@` anchors it.
-    fn info_note(&self, mut at: Option<i64>, mut off: i64, path: &[(Option<i64>, i64)], walk: &mut InfoWalk) {
+    fn info_note(
+        &self,
+        mut at: Option<i64>,
+        mut off: i64,
+        path: &[(Option<i64>, i64)],
+        walk: &mut InfoWalk,
+    ) {
         for &(sq_at, sq_off) in path.iter().rev() {
             if at.is_some() {
                 break;
@@ -643,7 +686,13 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Returns whether `expr` produced a vector with a selector under it.
-    fn info_inspect(&self, expr: &Expr, path: &mut Vec<(Option<i64>, i64)>, ts: i64, walk: &mut InfoWalk) -> bool {
+    fn info_inspect(
+        &self,
+        expr: &Expr,
+        path: &mut Vec<(Option<i64>, i64)>,
+        ts: i64,
+        walk: &mut InfoWalk,
+    ) -> bool {
         if !info_value_is_vector(expr) {
             return false;
         }
@@ -666,9 +715,16 @@ impl<'a> Evaluator<'a> {
                 vec![&*r.expr]
             }
             // The second argument is selector syntax, not an evaluated vector.
-            Expr::Call(c) if c.name == "info" => return self.info_inspect(&c.args[0], path, ts, walk),
+            Expr::Call(c) if c.name == "info" => {
+                return self.info_inspect(&c.args[0], path, ts, walk)
+            }
             Expr::Call(c) => c.args.iter().collect(),
-            Expr::Aggregation(a) => a.param.iter().map(|p| &**p).chain(std::iter::once(&*a.expr)).collect(),
+            Expr::Aggregation(a) => a
+                .param
+                .iter()
+                .map(|p| &**p)
+                .chain(std::iter::once(&*a.expr))
+                .collect(),
             Expr::Binary(b) => vec![&*b.lhs, &*b.rhs],
             Expr::Paren(e) | Expr::Unary(_, e) => vec![&**e],
             Expr::Number(_) | Expr::Str(_) => return false,
@@ -693,7 +749,9 @@ impl<'a> Evaluator<'a> {
         let mut out = self.eval_label_join_inner(call, ctx)?;
         if matches!(call.args.get(1), Some(Expr::Str(d)) if d == "__name__") {
             for (labels, _) in &mut out.series {
-                *labels = crate::ast::shared_labels(labels.filtered(|k, _| k != crate::eval::DROP_NAME_LABEL));
+                *labels = crate::ast::shared_labels(
+                    labels.filtered(|k, _| k != crate::eval::DROP_NAME_LABEL),
+                );
             }
         }
         Ok(out)
@@ -1023,7 +1081,20 @@ mod natural_cmp_tests {
     /// zero-padded digits, so `sort_by` never sees a contract violation.
     #[test]
     fn natural_order_is_antisymmetric_and_total() {
-        let values = ["", "0", "00", "02", "2", "10", "010", "a", "a2", "a10", "1a", "99999999999999999999999"];
+        let values = [
+            "",
+            "0",
+            "00",
+            "02",
+            "2",
+            "10",
+            "010",
+            "a",
+            "a2",
+            "a10",
+            "1a",
+            "99999999999999999999999",
+        ];
         for a in values {
             for b in values {
                 let ab = natural_cmp(a, b);
@@ -1035,6 +1106,9 @@ mod natural_cmp_tests {
         assert_eq!(natural_cmp("2", ""), Ordering::Greater);
         assert_eq!(natural_cmp("02", "2"), Ordering::Less);
         assert_eq!(natural_cmp("2", "10"), Ordering::Less);
-        assert_eq!(natural_cmp("99999999999999999999999", "100000000000000000000000"), Ordering::Less);
+        assert_eq!(
+            natural_cmp("99999999999999999999999", "100000000000000000000000"),
+            Ordering::Less
+        );
     }
 }

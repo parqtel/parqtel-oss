@@ -1891,5 +1891,9 @@ async fn metric_kind_survives_a_vanished_first_block() {
     exec.index.write().await.blocks.insert(0, ghost);
 
     let kinds = exec.list_metric_kinds().await.unwrap();
-    assert_eq!(kinds.get("cpu").map(String::as_str), Some("Gauge"), "{kinds:?}");
+    assert_eq!(
+        kinds.get("cpu").map(String::as_str),
+        Some("Gauge"),
+        "{kinds:?}"
+    );
 }

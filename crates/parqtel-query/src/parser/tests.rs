@@ -1252,7 +1252,10 @@ fn nan_and_inf_literals_parse_as_numbers() {
     // `10 atan2 NaN` is scalar-typed. Here NaN must be a Number, not a metric selector.
     for q in ["NaN", "Inf", "-Inf", "+Inf"] {
         let e = parse_expr(q).unwrap();
-        assert!(crate::parser::is_scalar(&e), "{q} is not a scalar literal: {e:?}");
+        assert!(
+            crate::parser::is_scalar(&e),
+            "{q} is not a scalar literal: {e:?}"
+        );
     }
 }
 
@@ -1263,7 +1266,9 @@ fn nan_and_inf_label_names_keep_their_spelling() {
     for name in ["nan", "Inf", "NAN"] {
         let q = format!("foo{{{name}=\"x\"}}");
         let e = parse_expr(&q).unwrap();
-        let crate::ast::Expr::Selector(s) = e else { panic!("{q} is not a selector") };
+        let crate::ast::Expr::Selector(s) = e else {
+            panic!("{q} is not a selector")
+        };
         assert_eq!(s.matchers.len(), 1, "{q}");
         assert_eq!(s.matchers[0].name, name, "{q} lost the label spelling");
     }
@@ -1279,7 +1284,9 @@ fn plain_number_inside_braces_is_not_a_label_name() {
 fn nan_and_inf_brace_label_names_match_source_spelling() {
     // foo{nan="x"} and foo{Inf="x"} must keep the matcher name as written.
     for (q, want) in [("foo{nan=\"x\"}", "nan"), ("foo{Inf=\"x\"}", "Inf")] {
-        let crate::ast::Expr::Selector(s) = parse_expr(q).unwrap() else { panic!("{q}") };
+        let crate::ast::Expr::Selector(s) = parse_expr(q).unwrap() else {
+            panic!("{q}")
+        };
         assert_eq!(s.matchers[0].name, want, "{q}");
     }
 }
@@ -1292,11 +1299,19 @@ fn at_rounds_to_milliseconds_only_in_promql() {
     use crate::ast::{AtTime, Expr};
     let pick = |lang| {
         let e = crate::parser::parse_expr_in("metric_ms @ 1.2344", lang).unwrap();
-        let Expr::Selector(s) = e else { panic!("not a selector") };
+        let Expr::Selector(s) = e else {
+            panic!("not a selector")
+        };
         s.at_ns
     };
-    assert_eq!(pick(QueryLanguage::PromQl), Some(AtTime::Fixed(1_234_000_000)));
-    assert_eq!(pick(QueryLanguage::ParQl), Some(AtTime::Fixed(1_234_400_000)));
+    assert_eq!(
+        pick(QueryLanguage::PromQl),
+        Some(AtTime::Fixed(1_234_000_000))
+    );
+    assert_eq!(
+        pick(QueryLanguage::ParQl),
+        Some(AtTime::Fixed(1_234_400_000))
+    );
 }
 
 /// Duration literals resolve exactly. A unit literal is integer milliseconds (model.ParseDuration), and a

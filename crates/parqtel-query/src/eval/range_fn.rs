@@ -609,7 +609,10 @@ impl<'a> Evaluator<'a> {
                 continue;
             };
             if let Some(v) = apply_bucket_fn(name, &merged, window_start, window_end) {
-                out.push((crate::ast::shared_labels(labels.with("__name__", metric)), v));
+                out.push((
+                    crate::ast::shared_labels(labels.with("__name__", metric)),
+                    v,
+                ));
             }
         }
         Ok(InstantVector { series: out })

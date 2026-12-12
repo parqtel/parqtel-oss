@@ -248,7 +248,11 @@ impl<'a> Evaluator<'a> {
                 }
                 Grouping::Without(ls) => Grouping::Without(ls.clone()),
             };
-            &AggregationExpr { op: AggregationOp::Sum, grouping, ..agg.clone() }
+            &AggregationExpr {
+                op: AggregationOp::Sum,
+                grouping,
+                ..agg.clone()
+            }
         } else {
             agg
         };
@@ -305,14 +309,18 @@ impl<'a> Evaluator<'a> {
                         None
                     } else {
                         // Keeps -Inf: Prometheus returns the infinite minimum rather than dropping it.
-                        vals.iter().copied().reduce(|acc, f| if acc > f || acc.is_nan() { f } else { acc })
+                        vals.iter()
+                            .copied()
+                            .reduce(|acc, f| if acc > f || acc.is_nan() { f } else { acc })
                     }
                 }
                 AggregationOp::Max => {
                     if vals.is_empty() {
                         None
                     } else {
-                        vals.iter().copied().reduce(|acc, f| if acc < f || acc.is_nan() { f } else { acc })
+                        vals.iter()
+                            .copied()
+                            .reduce(|acc, f| if acc < f || acc.is_nan() { f } else { acc })
                     }
                 }
                 AggregationOp::Count => Some(vals.len() as f64),
@@ -321,7 +329,11 @@ impl<'a> Evaluator<'a> {
                     let n = vals.len() as f64;
                     let mean = vals.iter().sum::<f64>() / n;
                     let var = vals.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
-                    Some(if agg.op == AggregationOp::Stddev { var.sqrt() } else { var })
+                    Some(if agg.op == AggregationOp::Stddev {
+                        var.sqrt()
+                    } else {
+                        var
+                    })
                 }
                 AggregationOp::CountValues => None, // param-label based; rare, not yet supported
                 AggregationOp::TopK | AggregationOp::BottomK | AggregationOp::Quantile => None, // dispatched above

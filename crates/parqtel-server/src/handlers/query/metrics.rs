@@ -731,8 +731,15 @@ mod tests {
         };
         // Every Go ReturnType: ValueTypeScalar function (functions.go).
         for q in [
-            "time()", "pi()", "scalar(up)", "step()", "range()", "start()", "end()",
-            "max_of(1, 2)", "min_of(1, 2)",
+            "time()",
+            "pi()",
+            "scalar(up)",
+            "step()",
+            "range()",
+            "start()",
+            "end()",
+            "max_of(1, 2)",
+            "min_of(1, 2)",
         ] {
             assert!(is(q), "{q}");
         }

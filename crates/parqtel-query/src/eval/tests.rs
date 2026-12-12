@@ -647,8 +647,14 @@ fn fn_range_changes_resets_deriv() {
 #[test]
 fn quantile_over_time_out_of_range_phi_matches_go() {
     let t = 95_000_000_000;
-    assert_eq!(scalar("quantile_over_time(-1, requests[1m])", t), f64::NEG_INFINITY);
-    assert_eq!(scalar("quantile_over_time(2, requests[1m])", t), f64::INFINITY);
+    assert_eq!(
+        scalar("quantile_over_time(-1, requests[1m])", t),
+        f64::NEG_INFINITY
+    );
+    assert_eq!(
+        scalar("quantile_over_time(2, requests[1m])", t),
+        f64::INFINITY
+    );
     assert!(scalar("quantile_over_time((0 / 0), requests[1m])", t).is_nan());
 }
 
@@ -2425,14 +2431,21 @@ fn eval_info_at(data: &SeriesData, q: &str, ts: i64) -> Vec<(String, String)> {
     let mut labels: Vec<(String, String)> = v
         .series
         .first()
-        .map(|(l, _)| l.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
+        .map(|(l, _)| {
+            l.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        })
         .unwrap_or_default();
     labels.sort();
     labels
 }
 
 fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let mut out: Vec<(String, String)> = v
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
     out.sort();
     out
 }
@@ -2441,16 +2454,38 @@ fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
 fn info_regex_name_merges_every_matching_info_metric() {
     // info.test:75: __name__=~".+_info" enriches from build_info AND target_info.
     let data = info_data(vec![
-        ("metric", vec![("instance", "a"), ("job", "1"), ("label", "value")], 0.0),
-        ("build_info", vec![("instance", "a"), ("job", "1"), ("build_data", "build")], 1.0),
-        ("target_info", vec![("instance", "a"), ("job", "1"), ("data", "info"), ("another_data", "another info")], 1.0),
+        (
+            "metric",
+            vec![("instance", "a"), ("job", "1"), ("label", "value")],
+            0.0,
+        ),
+        (
+            "build_info",
+            vec![("instance", "a"), ("job", "1"), ("build_data", "build")],
+            1.0,
+        ),
+        (
+            "target_info",
+            vec![
+                ("instance", "a"),
+                ("job", "1"),
+                ("data", "info"),
+                ("another_data", "another info"),
+            ],
+            1.0,
+        ),
     ]);
     let got = eval_info_at(&data, r#"info(metric, {__name__=~".+_info"})"#, 0);
     assert_eq!(
         got,
         pairs(&[
-            ("__name__", "metric"), ("another_data", "another info"), ("build_data", "build"),
-            ("data", "info"), ("instance", "a"), ("job", "1"), ("label", "value"),
+            ("__name__", "metric"),
+            ("another_data", "another info"),
+            ("build_data", "build"),
+            ("data", "info"),
+            ("instance", "a"),
+            ("job", "1"),
+            ("label", "value"),
         ])
     );
 }
@@ -2459,48 +2494,111 @@ fn info_regex_name_merges_every_matching_info_metric() {
 fn info_metrics_are_not_enriched_as_base_series() {
     // info.test:79: a base series whose name matches the info matchers is returned unchanged.
     let data = info_data(vec![
-        ("build_info", vec![("instance", "a"), ("job", "1"), ("build_data", "build")], 1.0),
-        ("target_info", vec![("instance", "a"), ("job", "1"), ("another_data", "another info")], 1.0),
+        (
+            "build_info",
+            vec![("instance", "a"), ("job", "1"), ("build_data", "build")],
+            1.0,
+        ),
+        (
+            "target_info",
+            vec![
+                ("instance", "a"),
+                ("job", "1"),
+                ("another_data", "another info"),
+            ],
+            1.0,
+        ),
     ]);
-    let got = eval_info_at(&data, r#"info(build_info, {__name__=~".+_info", another_data=~".+"})"#, 0);
-    assert_eq!(got, pairs(&[("__name__", "build_info"), ("build_data", "build"), ("instance", "a"), ("job", "1")]));
+    let got = eval_info_at(
+        &data,
+        r#"info(build_info, {__name__=~".+_info", another_data=~".+"})"#,
+        0,
+    );
+    assert_eq!(
+        got,
+        pairs(&[
+            ("__name__", "build_info"),
+            ("build_data", "build"),
+            ("instance", "a"),
+            ("job", "1")
+        ])
+    );
 }
 
 #[test]
 fn info_keeps_the_base_metric_name() {
     // info.test:116: the base series keeps its own __name__ while it gains info data labels.
     let data = info_data(vec![
-        ("websvc_stuff_info", vec![("instance", "a"), ("job", "1"), ("build_data", "build")], 2.0),
-        ("target_info", vec![("instance", "a"), ("job", "1"), ("data", "info")], 1.0),
+        (
+            "websvc_stuff_info",
+            vec![("instance", "a"), ("job", "1"), ("build_data", "build")],
+            2.0,
+        ),
+        (
+            "target_info",
+            vec![("instance", "a"), ("job", "1"), ("data", "info")],
+            1.0,
+        ),
     ]);
-    let got = eval_info_at(&data, r#"info({__name__=~"websvc_.+"}, {__name__=~".+_info"})"#, 0);
-    assert!(got.contains(&("__name__".to_string(), "websvc_stuff_info".to_string())), "{got:?}");
+    let got = eval_info_at(
+        &data,
+        r#"info({__name__=~"websvc_.+"}, {__name__=~".+_info"})"#,
+        0,
+    );
+    assert!(
+        got.contains(&("__name__".to_string(), "websvc_stuff_info".to_string())),
+        "{got:?}"
+    );
 }
 
 #[test]
 fn info_at_modifier_pins_the_info_lookup_time() {
     // info.test:244: info(metric @ 0) enriches as of t=0 at every evaluation time.
-    let mut data = info_data(vec![
-        ("metric", vec![("instance", "a"), ("job", "1")], 1.0),
-    ]);
+    let mut data = info_data(vec![("metric", vec![("instance", "a"), ("job", "1")], 1.0)]);
     // The info series changes version after t=0; a lookup at t=600s must still see the t=0 value.
     data.insert(
         "target_info".into(),
-        vec![(info_labels(&[("__name__", "target_info"), ("instance", "a"), ("job", "1"), ("version", "v1")]), vec![(0, 1.0)])],
+        vec![(
+            info_labels(&[
+                ("__name__", "target_info"),
+                ("instance", "a"),
+                ("job", "1"),
+                ("version", "v1"),
+            ]),
+            vec![(0, 1.0)],
+        )],
     );
     let got = eval_info_at(&data, "info(metric @ 0)", 600_000_000_000);
-    assert!(got.contains(&("version".to_string(), "v1".to_string())), "{got:?}");
+    assert!(
+        got.contains(&("version".to_string(), "v1".to_string())),
+        "{got:?}"
+    );
 }
 
 #[test]
 fn info_regex_base_keeps_stamped_name() {
     // info.test:116: a regex-selected base must carry its own __name__ out of info().
     let data = info_data(vec![
-        ("websvc_stuff_info", vec![("instance", "a"), ("job", "1"), ("build_data", "build")], 2.0),
-        ("target_info", vec![("instance", "a"), ("job", "1"), ("data", "info")], 1.0),
+        (
+            "websvc_stuff_info",
+            vec![("instance", "a"), ("job", "1"), ("build_data", "build")],
+            2.0,
+        ),
+        (
+            "target_info",
+            vec![("instance", "a"), ("job", "1"), ("data", "info")],
+            1.0,
+        ),
     ]);
-    let got = eval_info_at(&data, r#"info({__name__=~"websvc_.+"}, {__name__=~".+_info", __name__!~"websvc_.+"})"#, 0);
-    assert!(got.contains(&("__name__".to_string(), "websvc_stuff_info".to_string())), "{got:?}");
+    let got = eval_info_at(
+        &data,
+        r#"info({__name__=~"websvc_.+"}, {__name__=~".+_info", __name__!~"websvc_.+"})"#,
+        0,
+    );
+    assert!(
+        got.contains(&("__name__".to_string(), "websvc_stuff_info".to_string())),
+        "{got:?}"
+    );
 }
 
 /// aggregators.test: summing 2, 8, 1e100 and -1e100 gives 10. A plain running sum loses the 2 and
@@ -2621,18 +2719,36 @@ fn clamp_min_and_max_keep_nan_samples() {
         .unwrap();
         (crate::ast::shared_labels(ls), vec![(0, v)])
     };
-    data.insert("test_clamp".into(), vec![mk("nan", f64::NAN), mk("high", 100.0)]);
-    let ctx = EvalContext { ts_ns: S, range_ns: 0, offset_ns: 0, subquery_step_ns: None };
+    data.insert(
+        "test_clamp".into(),
+        vec![mk("nan", f64::NAN), mk("high", 100.0)],
+    );
+    let ctx = EvalContext {
+        ts_ns: S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
     let by_src = |v: &InstantVector, src: &str| {
-        v.series.iter().find(|(l, _)| l.get("src") == Some(src)).map(|(_, x)| *x).unwrap()
+        v.series
+            .iter()
+            .find(|(l, _)| l.get("src") == Some(src))
+            .map(|(_, x)| *x)
+            .unwrap()
     };
     let max = Evaluator::new(&data)
-        .eval(&crate::parser::parse_expr("clamp_max(test_clamp, 75)").unwrap(), ctx)
+        .eval(
+            &crate::parser::parse_expr("clamp_max(test_clamp, 75)").unwrap(),
+            ctx,
+        )
         .unwrap();
     assert!(by_src(&max, "nan").is_nan());
     assert_eq!(by_src(&max, "high"), 75.0);
     let min = Evaluator::new(&data)
-        .eval(&crate::parser::parse_expr("clamp_min(test_clamp, -25)").unwrap(), ctx)
+        .eval(
+            &crate::parser::parse_expr("clamp_min(test_clamp, -25)").unwrap(),
+            ctx,
+        )
         .unwrap();
     assert!(by_src(&min, "nan").is_nan());
     assert_eq!(by_src(&min, "high"), 100.0);
@@ -2660,12 +2776,23 @@ fn count_values_destination_overwrite_regroups() {
         vec![mk("a", "0", 6.0), mk("b", "0", 6.0), mk("c", "0", 7.0)],
     );
     let e = crate::parser::parse_expr(r#"count_values without (instance) ("job", data)"#).unwrap();
-    let ctx = EvalContext { ts_ns: S, range_ns: 0, offset_ns: 0, subquery_step_ns: None };
+    let ctx = EvalContext {
+        ts_ns: S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
     let v = Evaluator::new(&data).eval(&e, ctx).unwrap();
     let mut got: Vec<(String, String, f64)> = v
         .series
         .iter()
-        .map(|(l, x)| (l.get("job").unwrap().to_string(), l.get("group").unwrap().to_string(), *x))
+        .map(|(l, x)| {
+            (
+                l.get("job").unwrap().to_string(),
+                l.get("group").unwrap().to_string(),
+                *x,
+            )
+        })
         .collect();
     got.sort_by(|a, b| a.0.cmp(&b.0));
     // Go: job is overwritten by the value (6, 6, 7), grouped by (job, group): 6 -> 2, 7 -> 1.
@@ -2711,14 +2838,25 @@ fn reserved_metadata_labels_survive_selectors_and_drop_in_operators() {
         "http_requests_total".into(),
         vec![(crate::ast::shared_labels(ls), vec![(0, 300.0)])],
     );
-    let ctx = EvalContext { ts_ns: S, range_ns: 0, offset_ns: 0, subquery_step_ns: None };
+    let ctx = EvalContext {
+        ts_ns: S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
     let raw = Evaluator::new(&data)
-        .eval(&crate::parser::parse_expr("http_requests_total").unwrap(), ctx)
+        .eval(
+            &crate::parser::parse_expr("http_requests_total").unwrap(),
+            ctx,
+        )
         .unwrap();
     assert_eq!(raw.series[0].0.get("__type__"), Some("counter"));
     assert_eq!(raw.series[0].0.get("__unit__"), Some("request"));
     let op = Evaluator::new(&data)
-        .eval(&crate::parser::parse_expr("http_requests_total + 1").unwrap(), ctx)
+        .eval(
+            &crate::parser::parse_expr("http_requests_total + 1").unwrap(),
+            ctx,
+        )
         .unwrap();
     assert_eq!(op.series[0].0.get("__type__"), None);
     assert_eq!(op.series[0].0.get("__unit__"), None);
@@ -2744,7 +2882,12 @@ fn set_and_matches_across_metadata_labels() {
         (crate::ast::shared_labels(ls), vec![(0, 300.0)])
     };
     data.insert("http_requests_total".into(), vec![mk("0"), mk("1")]);
-    let ctx = EvalContext { ts_ns: S, range_ns: 0, offset_ns: 0, subquery_step_ns: None };
+    let ctx = EvalContext {
+        ts_ns: S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
     let e = crate::parser::parse_expr(
         r#"(http_requests_total{group="canary"} + 1) and http_requests_total{instance="0"}"#,
     )
@@ -2769,11 +2912,27 @@ fn sort_by_label_orders_by_the_named_label() {
         .unwrap();
         (crate::ast::shared_labels(ls), vec![(0, 1.0)])
     };
-    data.insert("http_requests".into(), vec![mk("1", "production"), mk("0", "canary"), mk("0", "production")]);
+    data.insert(
+        "http_requests".into(),
+        vec![
+            mk("1", "production"),
+            mk("0", "canary"),
+            mk("0", "production"),
+        ],
+    );
     let e = crate::parser::parse_expr(r#"sort_by_label(http_requests, "instance")"#).unwrap();
-    let ctx = EvalContext { ts_ns: S, range_ns: 0, offset_ns: 0, subquery_step_ns: None };
+    let ctx = EvalContext {
+        ts_ns: S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
     let v = Evaluator::new(&data).eval(&e, ctx).unwrap();
-    let insts: Vec<&str> = v.series.iter().map(|(l, _)| l.get("instance").unwrap()).collect();
+    let insts: Vec<&str> = v
+        .series
+        .iter()
+        .map(|(l, _)| l.get("instance").unwrap())
+        .collect();
     assert_eq!(insts, vec!["0", "0", "1"]);
 }
 
@@ -2792,17 +2951,39 @@ fn sort_by_label_uses_natural_order() {
         .unwrap();
         (crate::ast::shared_labels(ls), vec![(0, 1.0)])
     };
-    data.insert("cpu_time_total".into(), vec![mk("10"), mk("2"), mk("1"), mk("0")]);
-    let ctx = EvalContext { ts_ns: S, range_ns: 0, offset_ns: 0, subquery_step_ns: None };
+    data.insert(
+        "cpu_time_total".into(),
+        vec![mk("10"), mk("2"), mk("1"), mk("0")],
+    );
+    let ctx = EvalContext {
+        ts_ns: S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
     let asc = Evaluator::new(&data)
-        .eval(&crate::parser::parse_expr(r#"sort_by_label(cpu_time_total, "cpu")"#).unwrap(), ctx)
+        .eval(
+            &crate::parser::parse_expr(r#"sort_by_label(cpu_time_total, "cpu")"#).unwrap(),
+            ctx,
+        )
         .unwrap();
-    let cpus: Vec<&str> = asc.series.iter().map(|(l, _)| l.get("cpu").unwrap()).collect();
+    let cpus: Vec<&str> = asc
+        .series
+        .iter()
+        .map(|(l, _)| l.get("cpu").unwrap())
+        .collect();
     assert_eq!(cpus, vec!["0", "1", "2", "10"]);
     let desc = Evaluator::new(&data)
-        .eval(&crate::parser::parse_expr(r#"sort_by_label_desc(cpu_time_total, "cpu")"#).unwrap(), ctx)
+        .eval(
+            &crate::parser::parse_expr(r#"sort_by_label_desc(cpu_time_total, "cpu")"#).unwrap(),
+            ctx,
+        )
         .unwrap();
-    let cpus: Vec<&str> = desc.series.iter().map(|(l, _)| l.get("cpu").unwrap()).collect();
+    let cpus: Vec<&str> = desc
+        .series
+        .iter()
+        .map(|(l, _)| l.get("cpu").unwrap())
+        .collect();
     assert_eq!(cpus, vec!["10", "2", "1", "0"]);
 }
 
@@ -2830,14 +3011,30 @@ fn sort_by_label_compares_every_named_label_in_turn() {
             mk("api-server", "0", "canary"),
         ],
     );
-    let ctx = EvalContext { ts_ns: S, range_ns: 0, offset_ns: 0, subquery_step_ns: None };
+    let ctx = EvalContext {
+        ts_ns: S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
     let v = Evaluator::new(&data)
-        .eval(&crate::parser::parse_expr(r#"sort_by_label(http_requests, "job", "instance", "group")"#).unwrap(), ctx)
+        .eval(
+            &crate::parser::parse_expr(
+                r#"sort_by_label(http_requests, "job", "instance", "group")"#,
+            )
+            .unwrap(),
+            ctx,
+        )
         .unwrap();
     let got: Vec<(String, String)> = v
         .series
         .iter()
-        .map(|(l, _)| (l.get("instance").unwrap().to_string(), l.get("group").unwrap().to_string()))
+        .map(|(l, _)| {
+            (
+                l.get("instance").unwrap().to_string(),
+                l.get("group").unwrap().to_string(),
+            )
+        })
         .collect();
     assert_eq!(
         got,
@@ -2850,14 +3047,6 @@ fn sort_by_label_compares_every_named_label_in_turn() {
     );
 }
 
-
-
-
-
-
-
-
-
 /// operators.test group_left include: the many side has its own `role`, the one side lacks it. Go's
 /// resultMetric deletes the include label, so the result has no `role`.
 #[test]
@@ -2867,14 +3056,29 @@ fn group_left_include_label_absent_on_one_side_is_removed() {
     let mk = |name: &str, labels: &[(&str, &str)], v: f64| {
         let mut all = vec![("__name__".to_string(), name.to_string())];
         all.extend(labels.iter().map(|(k, x)| (k.to_string(), x.to_string())));
-        (crate::ast::shared_labels(LabelSet::try_from_iter(all).unwrap()), vec![(0, v)])
+        (
+            crate::ast::shared_labels(LabelSet::try_from_iter(all).unwrap()),
+            vec![(0, v)],
+        )
     };
     data.insert(
         "node_var".into(),
-        vec![mk("node_var", &[("instance", "abc"), ("job", "node"), ("role", "worker")], 2.0)],
+        vec![mk(
+            "node_var",
+            &[("instance", "abc"), ("job", "node"), ("role", "worker")],
+            2.0,
+        )],
     );
-    data.insert("node_role".into(), vec![mk("node_role", &[("instance", "abc")], 3.0)]);
-    let ctx = EvalContext { ts_ns: S, range_ns: 0, offset_ns: 0, subquery_step_ns: None };
+    data.insert(
+        "node_role".into(),
+        vec![mk("node_role", &[("instance", "abc")], 3.0)],
+    );
+    let ctx = EvalContext {
+        ts_ns: S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
     let e = crate::parser::parse_expr_in(
         "node_var * on (instance) group_left (role) node_role",
         crate::lang::QueryLanguage::PromQl,
@@ -2882,10 +3086,14 @@ fn group_left_include_label_absent_on_one_side_is_removed() {
     .unwrap();
     let v = Evaluator::new(&data).eval(&e, ctx).unwrap();
     assert_eq!(v.series.len(), 1);
-    assert_eq!(v.series[0].0.get("role"), None, "{:?}", v.series[0].0.get("role"));
+    assert_eq!(
+        v.series[0].0.get("role"),
+        None,
+        "{:?}",
+        v.series[0].0.get("role")
+    );
     assert_eq!(v.series[0].0.get("instance"), Some("abc"));
 }
-
 
 /// functions.test:1256-1271: an odd-millisecond range keeps its full length. `1.001s` must not truncate
 /// to 1000ms, or the window drops one 1ms sample.
@@ -2894,11 +3102,27 @@ fn sum_over_time_odd_millisecond_range_keeps_full_length() {
     const T0S: i64 = 1_767_225_600;
     let mut data = SeriesData::new();
     let ls = LabelSet::try_from_iter(vec![("__name__".to_string(), "metric".to_string())]).unwrap();
-    let pts: Vec<(i64, f64)> = (0..=4000i64).map(|i| (T0S * 1_000_000_000 + i * 1_000_000, 1.0)).collect();
+    let pts: Vec<(i64, f64)> = (0..=4000i64)
+        .map(|i| (T0S * 1_000_000_000 + i * 1_000_000, 1.0))
+        .collect();
     data.insert("metric".into(), vec![(crate::ast::shared_labels(ls), pts)]);
-    let ctx = EvalContext { ts_ns: (T0S + 4) * 1_000_000_000, range_ns: 0, offset_ns: 0, subquery_step_ns: None };
-    for (w, want) in [("1000ms", 1000.0), ("1001ms", 1001.0), ("1002ms", 1002.0), ("1003ms", 1003.0)] {
-        let expr = crate::parser::parse_expr_in(&format!("sum_over_time(metric[{w}])"), crate::lang::QueryLanguage::PromQl).unwrap();
+    let ctx = EvalContext {
+        ts_ns: (T0S + 4) * 1_000_000_000,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    for (w, want) in [
+        ("1000ms", 1000.0),
+        ("1001ms", 1001.0),
+        ("1002ms", 1002.0),
+        ("1003ms", 1003.0),
+    ] {
+        let expr = crate::parser::parse_expr_in(
+            &format!("sum_over_time(metric[{w}])"),
+            crate::lang::QueryLanguage::PromQl,
+        )
+        .unwrap();
         let v = Evaluator::new(&data).eval(&expr, ctx).unwrap();
         assert_eq!(v.series[0].1, want, "{w}");
     }
@@ -2911,14 +3135,24 @@ fn sum_and_avg_over_time_use_compensated_arithmetic() {
     let t = 60_000_000_000;
     let mk = |vals: &[f64]| {
         let mut data = SeriesData::new();
-        let ls = LabelSet::try_from_iter(vec![("__name__".to_string(), "metric".to_string())]).unwrap();
-        let pts: Vec<(i64, f64)> = vals.iter().enumerate().map(|(i, v)| (i as i64 * 10_000_000_000 + 10_000_000_000, *v)).collect();
+        let ls =
+            LabelSet::try_from_iter(vec![("__name__".to_string(), "metric".to_string())]).unwrap();
+        let pts: Vec<(i64, f64)> = vals
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i as i64 * 10_000_000_000 + 10_000_000_000, *v))
+            .collect();
         data.insert("metric".into(), vec![(crate::ast::shared_labels(ls), pts)]);
         data
     };
     let run = |data: &SeriesData, q: &str| {
         let expr = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
-        let ctx = EvalContext { ts_ns: t, range_ns: 0, offset_ns: 0, subquery_step_ns: None };
+        let ctx = EvalContext {
+            ts_ns: t,
+            range_ns: 0,
+            offset_ns: 0,
+            subquery_step_ns: None,
+        };
         Evaluator::new(data).eval(&expr, ctx).unwrap().series[0].1
     };
     let data = mk(&[1.0, 1e100, 1.0, -1e100]);
@@ -2953,11 +3187,18 @@ fn histogram_quantiles_rejects_results_that_share_a_labelset() {
         ],
     );
     let expr = crate::parser::parse_expr("histogram_quantiles(x_bucket, \"start\", 0.5)").unwrap();
-    let ctx = EvalContext { ts_ns: 0, range_ns: 0, offset_ns: 0, subquery_step_ns: None };
+    let ctx = EvalContext {
+        ts_ns: 0,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
     let err = Evaluator::new(&data).eval(&expr, ctx);
-    assert!(err.is_err(), "histogram_quantiles should reject colliding labelsets, got {err:?}");
+    assert!(
+        err.is_err(),
+        "histogram_quantiles should reject colliding labelsets, got {err:?}"
+    );
 }
-
 
 #[test]
 fn resets_walks_float_and_histogram_samples_of_one_metric_in_time_order() {
@@ -2981,7 +3222,14 @@ fn resets_walks_float_and_histogram_samples_of_one_metric_in_time_order() {
         "m".into(),
         vec![
             // Native only: 5 -> 1 is one reset.
-            (labels("native"), vec![hist_at(10 * S, 5.0), hist_at(20 * S, 1.0), hist_at(30 * S, 2.0)]),
+            (
+                labels("native"),
+                vec![
+                    hist_at(10 * S, 5.0),
+                    hist_at(20 * S, 1.0),
+                    hist_at(30 * S, 2.0),
+                ],
+            ),
             // One labelset with both kinds: float 1, histogram, float 2 is two switches.
             (labels("mixed"), vec![hist_at(20 * S, 3.0)]),
         ],
@@ -2991,13 +3239,22 @@ fn resets_walks_float_and_histogram_samples_of_one_metric_in_time_order() {
         "m".into(),
         vec![
             // Float only, beside native series of the same metric: 5 -> 1 and 1 -> 0.5.
-            (labels("float"), vec![(10 * S, 5.0), (20 * S, 1.0), (30 * S, 0.5)]),
+            (
+                labels("float"),
+                vec![(10 * S, 5.0), (20 * S, 1.0), (30 * S, 0.5)],
+            ),
             (labels("mixed"), vec![(10 * S, 1.0), (30 * S, 2.0)]),
         ],
     );
     let ev = Evaluator::new(&data).with_hist_data(&hist);
-    let ctx = EvalContext { ts_ns: 30 * S, range_ns: 0, offset_ns: 0, subquery_step_ns: None };
-    let expr = crate::parser::parse_expr_in("resets(m[1m])", crate::lang::QueryLanguage::PromQl).unwrap();
+    let ctx = EvalContext {
+        ts_ns: 30 * S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let expr =
+        crate::parser::parse_expr_in("resets(m[1m])", crate::lang::QueryLanguage::PromQl).unwrap();
     let mut got: Vec<(String, f64)> = ev
         .eval(&expr, ctx)
         .unwrap()
@@ -3008,7 +3265,11 @@ fn resets_walks_float_and_histogram_samples_of_one_metric_in_time_order() {
     got.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(
         got,
-        vec![("float".to_string(), 2.0), ("mixed".to_string(), 2.0), ("native".to_string(), 1.0)]
+        vec![
+            ("float".to_string(), 2.0),
+            ("mixed".to_string(), 2.0),
+            ("native".to_string(), 1.0)
+        ]
     );
 }
 
@@ -3021,8 +3282,18 @@ fn anchored_increase_and_rate_take_the_left_edge_from_the_sample_at_or_before_th
     const S: i64 = 1_000_000_000;
     let at = |data: &SeriesData, q: &str, ts: i64| -> Option<f64> {
         let expr = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
-        let ctx = EvalContext { ts_ns: ts, range_ns: 0, offset_ns: 0, subquery_step_ns: None };
-        Evaluator::new(data).eval(&expr, ctx).unwrap().series.first().map(|(_, v)| *v)
+        let ctx = EvalContext {
+            ts_ns: ts,
+            range_ns: 0,
+            offset_ns: 0,
+            subquery_step_ns: None,
+        };
+        Evaluator::new(data)
+            .eval(&expr, ctx)
+            .unwrap()
+            .series
+            .first()
+            .map(|(_, v)| *v)
     };
     let series = |points: Vec<(i64, f64)>| {
         let mut d = SeriesData::new();

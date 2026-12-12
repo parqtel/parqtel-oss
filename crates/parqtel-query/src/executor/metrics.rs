@@ -131,7 +131,9 @@ impl QueryExecutor {
             // An offset moves the data an evaluation reads, so the scan follows it:
             // back for positive offsets, past `end_ns` for negative ones.
             let (reach_back, reach_fwd) = offset_reach(expr);
-            let mut pad = max_range.saturating_add(self.lookback_ns).max(60_000_000_000);
+            let mut pad = max_range
+                .saturating_add(self.lookback_ns)
+                .max(60_000_000_000);
             if reach_back > 0 {
                 pad = pad.max(self.lookback_ns).saturating_add(reach_back);
             }

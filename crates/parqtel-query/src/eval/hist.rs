@@ -36,7 +36,12 @@ impl HistSample {
             count: self.count + other.count,
             sum: self.sum + other.sum,
             boundaries: self.boundaries.clone(),
-            counts: self.counts.iter().zip(&other.counts).map(|(a, b)| a + b).collect(),
+            counts: self
+                .counts
+                .iter()
+                .zip(&other.counts)
+                .map(|(a, b)| a + b)
+                .collect(),
         })
     }
 
@@ -50,7 +55,12 @@ impl HistSample {
             count: self.count - other.count,
             sum: self.sum - other.sum,
             boundaries: self.boundaries.clone(),
-            counts: self.counts.iter().zip(&other.counts).map(|(a, b)| a - b).collect(),
+            counts: self
+                .counts
+                .iter()
+                .zip(&other.counts)
+                .map(|(a, b)| a - b)
+                .collect(),
         })
     }
 
@@ -66,9 +76,17 @@ impl HistSample {
 
     /// Linear interpolation from `self` (at t1) to `next` (at t2) at `t`; a reset restarts from zero.
     fn interpolate(&self, next: &HistSample, t: i64, counter: bool) -> Option<HistSample> {
-        let base = if counter && next.is_reset_after(self) { self.mul(0.0) } else { self.clone() };
+        let base = if counter && next.is_reset_after(self) {
+            self.mul(0.0)
+        } else {
+            self.clone()
+        };
         let span = (next.timestamp_ns - self.timestamp_ns) as f64;
-        let frac = if span > 0.0 { (t - self.timestamp_ns) as f64 / span } else { 0.0 };
+        let frac = if span > 0.0 {
+            (t - self.timestamp_ns) as f64 / span
+        } else {
+            0.0
+        };
         let mut out = base.add(&next.sub(&base)?.mul(frac))?;
         out.timestamp_ns = t;
         Some(out)
@@ -98,7 +116,13 @@ fn counter_change(points: &[HistSample], counter: bool) -> Option<HistSample> {
 }
 
 /// Upstream `extrapolatedRate` for histograms over the window `(start, end]`.
-fn extrapolated_hist(points: &[HistSample], start: i64, end: i64, counter: bool, rate: bool) -> Option<HistSample> {
+fn extrapolated_hist(
+    points: &[HistSample],
+    start: i64,
+    end: i64,
+    counter: bool,
+    rate: bool,
+) -> Option<HistSample> {
     if points.len() < 2 {
         return None;
     }
@@ -119,7 +143,11 @@ fn extrapolated_hist(points: &[HistSample], start: i64, end: i64, counter: bool,
     if to_end >= threshold {
         to_end = average / 2.0;
     }
-    let mut factor = if sampled != 0.0 { (sampled + to_start + to_end) / sampled } else { 1.0 };
+    let mut factor = if sampled != 0.0 {
+        (sampled + to_start + to_end) / sampled
+    } else {
+        1.0
+    };
     if rate {
         factor /= (end - start) as f64 / 1e9;
     }
@@ -127,14 +155,22 @@ fn extrapolated_hist(points: &[HistSample], start: i64, end: i64, counter: bool,
 }
 
 /// `smoothed`: interpolate both window edges, then sum the in-window changes (no extrapolation).
-fn smoothed_hist(points: &[HistSample], start: i64, end: i64, counter: bool, rate: bool) -> Option<HistSample> {
+fn smoothed_hist(
+    points: &[HistSample],
+    start: i64,
+    end: i64,
+    counter: bool,
+    rate: bool,
+) -> Option<HistSample> {
     let after_start = points.iter().position(|p| p.timestamp_ns > start)?;
     let last_in = points.iter().rposition(|p| p.timestamp_ns <= end)?;
     if last_in < after_start {
         return None;
     }
     let left = match after_start.checked_sub(1) {
-        Some(b) if points[b].timestamp_ns != start => points[b].interpolate(&points[after_start], start, counter)?,
+        Some(b) if points[b].timestamp_ns != start => {
+            points[b].interpolate(&points[after_start], start, counter)?
+        }
         Some(b) => points[b].clone(),
         None => {
             let mut p = points[after_start].clone();
@@ -143,7 +179,9 @@ fn smoothed_hist(points: &[HistSample], start: i64, end: i64, counter: bool, rat
         }
     };
     let right = match points.get(last_in + 1) {
-        Some(next) if points[last_in].timestamp_ns != end => points[last_in].interpolate(next, end, counter)?,
+        Some(next) if points[last_in].timestamp_ns != end => {
+            points[last_in].interpolate(next, end, counter)?
+        }
         _ => {
             let mut p = points[last_in].clone();
             p.timestamp_ns = end;
@@ -151,10 +189,19 @@ fn smoothed_hist(points: &[HistSample], start: i64, end: i64, counter: bool, rat
         }
     };
     let mut seq = vec![left];
-    seq.extend(points[after_start..=last_in].iter().filter(|p| p.timestamp_ns < end).cloned());
+    seq.extend(
+        points[after_start..=last_in]
+            .iter()
+            .filter(|p| p.timestamp_ns < end)
+            .cloned(),
+    );
     seq.push(right);
     let change = counter_change(&seq, counter)?;
-    Some(if rate { change.mul(1e9 / (end - start) as f64) } else { change })
+    Some(if rate {
+        change.mul(1e9 / (end - start) as f64)
+    } else {
+        change
+    })
 }
 
 impl<'a> Evaluator<'a> {
@@ -174,8 +221,12 @@ impl<'a> Evaluator<'a> {
                 Ok(Some(self.hist_selector_windows(sel, ctx)?))
             }
             Expr::Call(c) if matches!(c.name.as_str(), "rate" | "increase" | "delta") => {
-                let Some(Expr::Range(r)) = c.args.first() else { return Ok(None) };
-                let Some(windows) = self.hist_range_windows(r, ctx)? else { return Ok(None) };
+                let Some(Expr::Range(r)) = c.args.first() else {
+                    return Ok(None);
+                };
+                let Some(windows) = self.hist_range_windows(r, ctx)? else {
+                    return Ok(None);
+                };
                 let ctx = ctx.at(self.resolve_at(r.at_ns, ctx.ts_ns));
                 let end = ctx.ts_ns - ctx.offset_ns - r.offset_ns.ns()?;
                 let start = end - r.range_ns.ns()?;
@@ -189,8 +240,10 @@ impl<'a> Evaluator<'a> {
                             let h = if smoothed {
                                 smoothed_hist(&points, start, end, counter, rate)
                             } else {
-                                let inside: Vec<HistSample> =
-                                    points.into_iter().filter(|p| p.timestamp_ns > start && p.timestamp_ns <= end).collect();
+                                let inside: Vec<HistSample> = points
+                                    .into_iter()
+                                    .filter(|p| p.timestamp_ns > start && p.timestamp_ns <= end)
+                                    .collect();
                                 extrapolated_hist(&inside, start, end, counter, rate)
                             }?;
                             // Prometheus drops the metric name from rate/increase/delta results.
@@ -200,21 +253,35 @@ impl<'a> Evaluator<'a> {
                 ))
             }
             Expr::Aggregation(a) if matches!(a.op, AggregationOp::Sum | AggregationOp::Avg) => {
-                let Some(inner) = self.eval_hist_expr(&a.expr, ctx)? else { return Ok(None) };
+                let Some(inner) = self.eval_hist_expr(&a.expr, ctx)? else {
+                    return Ok(None);
+                };
                 let mut groups: HistGroups = BTreeMap::new();
                 for (labels, h) in inner {
                     let key_labels = group_labels(&labels, &a.grouping);
-                    let key: Vec<(String, String)> =
-                        key_labels.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-                    groups.entry(key).or_insert_with(|| (key_labels, Vec::new())).1.push(h);
+                    let key: Vec<(String, String)> = key_labels
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect();
+                    groups
+                        .entry(key)
+                        .or_insert_with(|| (key_labels, Vec::new()))
+                        .1
+                        .push(h);
                 }
                 let mut out = Vec::new();
                 for (_, (labels, members)) in groups {
                     let mut iter = members.iter();
                     let Some(first) = iter.next() else { continue };
                     // Histograms with different custom bounds cannot be summed; upstream drops them.
-                    let Some(total) = iter.try_fold(first.clone(), |acc, h| acc.add(h)) else { continue };
-                    let total = if a.op == AggregationOp::Avg { total.mul(1.0 / members.len() as f64) } else { total };
+                    let Some(total) = iter.try_fold(first.clone(), |acc, h| acc.add(h)) else {
+                        continue;
+                    };
+                    let total = if a.op == AggregationOp::Avg {
+                        total.mul(1.0 / members.len() as f64)
+                    } else {
+                        total
+                    };
                     out.push((shared_labels(labels), total));
                 }
                 Ok(Some(out))
@@ -230,11 +297,15 @@ impl<'a> Evaluator<'a> {
         r: &RangeExpr,
         ctx: EvalContext,
     ) -> Result<Option<HistWindows>> {
-        let Expr::Selector(sel) = &*r.expr else { return Ok(None) };
+        let Expr::Selector(sel) = &*r.expr else {
+            return Ok(None);
+        };
         if r.step_ns.is_some() || self.hist_names(sel).is_empty() {
             return Ok(None);
         }
-        let Some(hist) = self.hist_data else { return Ok(None) };
+        let Some(hist) = self.hist_data else {
+            return Ok(None);
+        };
         let ctx = ctx.at(self.resolve_at(r.at_ns, ctx.ts_ns));
         let end = ctx.ts_ns - ctx.offset_ns - r.offset_ns.ns()?;
         // `anchored` reads back one lookback; `smoothed` reads one lookback either side so both edges
@@ -248,7 +319,9 @@ impl<'a> Evaluator<'a> {
         let end = end + fwd;
         let mut out = Vec::new();
         for name in self.hist_names(sel) {
-            let Some(series) = hist.get(&name) else { continue };
+            let Some(series) = hist.get(&name) else {
+                continue;
+            };
             let kept = self.kept_series(sel, &name);
             for (labels, samples) in series {
                 if !Self::selects(sel, kept, labels, &name) {
@@ -269,8 +342,14 @@ impl<'a> Evaluator<'a> {
     /// hold float and histogram samples, so per series both are walked in timestamp order: a float
     /// that falls, a histogram reset, or a switch between float and histogram each count once.
     /// `None` when the range has no native histograms; the float path then answers alone.
-    pub(super) fn hist_resets(&self, r: &RangeExpr, ctx: EvalContext) -> Result<Option<InstantVector>> {
-        let Some(hists) = self.hist_range_windows(r, ctx)? else { return Ok(None) };
+    pub(super) fn hist_resets(
+        &self,
+        r: &RangeExpr,
+        ctx: EvalContext,
+    ) -> Result<Option<InstantVector>> {
+        let Some(hists) = self.hist_range_windows(r, ctx)? else {
+            return Ok(None);
+        };
         let floats = self.eval_range_windows(r, ctx)?;
         let pinned = ctx.at(self.resolve_at(r.at_ns, ctx.ts_ns));
         let range_start = pinned.ts_ns - pinned.offset_ns - r.range_ns.ns()?;
@@ -279,11 +358,15 @@ impl<'a> Evaluator<'a> {
         // Float and histogram samples of one series, merged by timestamp.
         let mut merged: BTreeMap<u64, (SharedLabels, MixedPoints)> = BTreeMap::new();
         for (labels, samples) in floats {
-            let e = merged.entry(key(&labels)).or_insert_with(|| (labels.clone(), Vec::new()));
+            let e = merged
+                .entry(key(&labels))
+                .or_insert_with(|| (labels.clone(), Vec::new()));
             e.1.extend(samples.iter().map(|s| (s.timestamp_ns, None, s.value)));
         }
         for (labels, samples) in hists {
-            let e = merged.entry(key(&labels)).or_insert_with(|| (labels.clone(), Vec::new()));
+            let e = merged
+                .entry(key(&labels))
+                .or_insert_with(|| (labels.clone(), Vec::new()));
             e.1.extend(samples.into_iter().map(|h| (h.timestamp_ns, Some(h), 0.0)));
         }
         let mut series = Vec::new();
@@ -318,9 +401,12 @@ fn group_labels(labels: &LabelSet, grouping: &Grouping) -> LabelSet {
     match grouping {
         Grouping::None => LabelSet::default(),
         Grouping::By(list) => LabelSet::try_from_iter(
-            list.iter().filter_map(|l| labels.get(l).map(|v| (l.clone(), v.to_string()))),
+            list.iter()
+                .filter_map(|l| labels.get(l).map(|v| (l.clone(), v.to_string()))),
         )
         .unwrap_or_default(),
-        Grouping::Without(list) => labels.filtered(|k, _| k != "__name__" && !list.iter().any(|l| l == k)),
+        Grouping::Without(list) => {
+            labels.filtered(|k, _| k != "__name__" && !list.iter().any(|l| l == k))
+        }
     }
 }

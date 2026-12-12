@@ -204,7 +204,10 @@ impl<'a> Evaluator<'a> {
         let mut out = self.eval_node(expr, ctx)?;
         // A node whose static rule drops the metric name marks its series, so `or` and
         // `sum by (__name__)` can decide the name per series.
-        if matches!(crate::executor::series::name_rule(expr), crate::executor::series::NameRule::Drop) {
+        if matches!(
+            crate::executor::series::name_rule(expr),
+            crate::executor::series::NameRule::Drop
+        ) {
             for (labels, _) in &mut out.series {
                 *labels = crate::ast::shared_labels(labels.with(DROP_NAME_LABEL, "1"));
             }

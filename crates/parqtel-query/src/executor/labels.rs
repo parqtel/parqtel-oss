@@ -176,7 +176,10 @@ impl QueryExecutor {
 /// is marked covered by its names from the index alone, so skipped blocks cost no Parquet reads.
 fn split_by_new_names(
     blocks: Vec<parqtel_core::BlockMetadata>,
-) -> (Vec<parqtel_core::BlockMetadata>, Vec<parqtel_core::BlockMetadata>) {
+) -> (
+    Vec<parqtel_core::BlockMetadata>,
+    Vec<parqtel_core::BlockMetadata>,
+) {
     let mut covered: HashSet<String> = HashSet::new();
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
@@ -223,7 +226,10 @@ mod tests {
             block("c.parquet", &["disk"]),
         ]);
         let paths = |v: &[BlockMetadata]| v.iter().map(|b| b.path.clone()).collect::<Vec<_>>();
-        assert_eq!(paths(&kept), vec![PathBuf::from("a.parquet"), PathBuf::from("c.parquet")]);
+        assert_eq!(
+            paths(&kept),
+            vec![PathBuf::from("a.parquet"), PathBuf::from("c.parquet")]
+        );
         assert_eq!(paths(&dropped), vec![PathBuf::from("b.parquet")]);
     }
 }

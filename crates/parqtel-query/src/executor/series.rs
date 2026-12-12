@@ -573,10 +573,15 @@ fn output_labels(labels: &LabelSet, rule: NameRule<'_>) -> LabelSet {
 fn strip_drop_name(labels: &LabelSet) -> LabelSet {
     let mut out = LabelSet::default();
     for (k, v) in labels.iter() {
-        if k == crate::eval::DROP_NAME_LABEL || k == crate::eval::FILL_ORIGIN_LABEL || k == "__name__" {
+        if k == crate::eval::DROP_NAME_LABEL
+            || k == crate::eval::FILL_ORIGIN_LABEL
+            || k == "__name__"
+        {
             continue;
         }
-        out = out.merge(&LabelSet::try_from_iter(vec![(k.to_string(), v.to_string())]).unwrap_or_default());
+        out = out.merge(
+            &LabelSet::try_from_iter(vec![(k.to_string(), v.to_string())]).unwrap_or_default(),
+        );
     }
     out
 }
@@ -585,7 +590,10 @@ fn strip_drop_name(labels: &LabelSet) -> LabelSet {
 fn strip_fill_origin(labels: &LabelSet) -> LabelSet {
     let mut out = LabelSet::default();
     for (k, v) in labels.iter() {
-        if k == crate::eval::FILL_ORIGIN_LABEL || k == crate::eval::DROP_NAME_LABEL || k == "__name__" {
+        if k == crate::eval::FILL_ORIGIN_LABEL
+            || k == crate::eval::DROP_NAME_LABEL
+            || k == "__name__"
+        {
             continue;
         }
         out = out.merge(
