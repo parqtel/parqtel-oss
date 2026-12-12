@@ -1,6 +1,9 @@
 # ADR-0006: Legacy semantics switch and deprecation timeline
 
-Status: proposed, for G2 review.
+Status: proposed, for G2 review. Not implemented: the user chose not to build `query.legacy_semantics` in this program
+and to leave the decision to the maintainers. The numeric changes shipped without it and are listed as breaking in
+`CHANGELOG.md` (Unreleased). Ground Rule 6's kill-switch is therefore unmet; this is a recorded deviation, not a
+decision against it.
 
 ## Context
 

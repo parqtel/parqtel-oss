@@ -131,6 +131,14 @@ Measured by `compat/harness` against Prometheus v3.16.0; each is a row left at V
   the harness do not carry. The oracle and Parqtel both return an empty result, so no case shows the
   function works. The row stays VERIFY until a case loads start timestamps.
 
+## No `query.legacy_semantics` kill-switch (ground rule 6)
+
+- The brief's ground rule 6 asks for a global `query.legacy_semantics = true` that restores the pre-program numbers
+  for one release. It was not built: ADR-0006 stays "proposed", and the user chose to leave it to the maintainers.
+- Consequence: the changes in `CHANGELOG.md` (Unreleased, "Breaking") ship with no setting to undo them. Dashboards and
+  alerts that depend on the v0.5.1 `rate`, `increase`, `delta`, `timestamp()` or `limit_ratio` values must pin the
+  previous release.
+
 ## S5 performance budget breached (accepted by the user)
 
 - Evaluator queries run 1.0x to 1.7x slower than the pre-program release `9d3d076` on the same micro-benchmark

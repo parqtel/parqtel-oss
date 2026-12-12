@@ -11,6 +11,45 @@ build cannot reach a registry or the release page.
 
 ## [Unreleased]
 
+### Breaking: query results now follow Prometheus v3.16.0
+
+Numbers returned by metric queries change in the places below. Dashboards, recording rules and alerts that read
+these values will see different results after upgrading, and alert thresholds tuned on the old values may need
+retuning. There is no `query.legacy_semantics` switch: it was proposed (ADR-0006) and not built, so there is no
+setting that restores the old numbers. Pin the previous release if you depend on them.
+
+One measured run on a gauge series `10, 20, 30, 5, 15, 25, 35, 45` at 10 s spacing (one reset), ingested live and
+queried over `[1m]` a few seconds after the last sample, so the exact figures move with the query time. The point is
+the direction and size of the change:
+
+| Query | v0.5.1 | now |
+|---|---|---|
+| `rate(m[1m])` | `45` | `0.83` |
+| `increase(m[1m])` | `45` | `50` |
+| `delta(m[1m])` | `45` | `54` |
+| `timestamp(m)` | the evaluation time | the newest sample's time, about 4 s earlier |
+
+- `rate`, `increase` and `delta` extrapolate to the window edges like Prometheus, and `rate` is per second. The v0.5.1
+  `rate` returned the raw increase, not a per-second value.
+- `timestamp()` returns the time of the series' newest sample, not the evaluation time.
+- `idelta` and `deriv` follow Prometheus (last two samples; least-squares slope), and `label_join` with an empty
+  result deletes the label. Their old and new values were not measured here; see commits `c8d77fa` and `32d71ea`.
+- NaN samples are kept in `min_over_time`, `max_over_time` and the rest of the `_over_time` family, and a NaN sample
+  makes `mad_over_time` NaN, as in Prometheus. These were not measured here; see `e7f5a42` and `5a4dacd`.
+- `histogram_quantile` skips a series whose `le` label is missing or malformed instead of failing.
+- `limit_ratio` keeps the series Prometheus keeps: it hashes labels with xxh64 like Prometheus's default build, so a
+  given ratio selects a different subset than before. `limitk` and `limit_ratio` now keep `__name__`.
+- Set operators and `count`/`group` over them count native-histogram series.
+- OTLP explicit-bucket histograms are also stored as `<name>_bucket{le}`, `<name>_sum` and `<name>_count`, so
+  `rate(x_bucket[5m])` and regex `__name__` selectors on those names return data. This adds about one stored series
+  per bucket per histogram point; turn it off with `ingest.classic_histogram_series = false`. Histograms ingested
+  before the upgrade are not backfilled.
+- Evaluator speed: range queries run 1.2x to 1.6x the v0.5.1 time on the in-process benchmark, with the extrapolation
+  above as the largest part. See `compat/FINAL_REPORT.md`, section S5.
+
+The parity status, measured gaps and accepted deviations are in `compat/FINAL_REPORT.md` and
+`compat/KNOWN_DEVIATIONS.md`.
+
 <!-- changelog:auto-start -->
 _No unreleased changes._
 <!-- changelog:auto-end -->
