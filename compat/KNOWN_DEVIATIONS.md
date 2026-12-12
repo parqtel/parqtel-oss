@@ -6,6 +6,16 @@ Prometheus v3.16.0 corpus is listed here with its rationale. The strict upstream
 is a `KNOWN` entry in `tests/compat/src/upstream/mod.rs`, and an entry that starts passing
 fails the run.
 
+## Set operators and native histograms (partly fixed)
+
+- Fixed: a set operator's membership set includes the native-histogram series of each operand, so
+  `count(limitk(..) and http_requests)` counts them (the four `limit.test` cases pass).
+- Still wrong: the result of `and`, `or` and `unless` is a float vector, so a native-histogram series on the
+  left is not returned. Pinned in `set_operators_count_native_histogram_series`: `count(m and m)` over one float and one histogram series gives 1 where Prometheus gives 2, and `count(m or m)`
+  gives 1 where Prometheus gives 2. Only the `limitk` path carries the histogram series through.
+- `limitk` and `limit_ratio` over a selector add each native-histogram series as a presence-only `1.0` entry, so
+  `sum(limitk(10, m))` adds 1 for every histogram series. `count` and `group` are unaffected.
+
 ## `limit_ratio` selection
 
 - `limit_ratio` picks series by a stable per-label-set offset. Prometheus uses xxhash of the encoded
