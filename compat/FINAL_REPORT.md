@@ -90,5 +90,10 @@ with no window extrapolation, while the current one does Prometheus's full extra
 (argument scan, anchored/smoothed handling, edge trimming, the 110% rule). So the S5 ratio mixes the cost of the
 name-handling design with the cost of computing the right answer.
 
+Semantics versus plumbing (scratch build, `rate`, p50): swapping in baseline-style math (no extrapolation) in the
+current evaluator gives 55 us against 66 us, so Prometheus-correct extrapolation costs about 11 us. The other
+28 us above the 27 us baseline is plumbing: about 12 us labels and about 16 us elsewhere in the range path. The
+budget is therefore not blocked by semantics; most of the gap is evaluator overhead.
+
 Decision pending (S5): accept the breach as recorded in `KNOWN_DEVIATIONS.md`, or pay for a `drop_name` flag on
 `InstantVector` (worth at most the ~12 us above) plus hoisting the extrapolation setup out of the series loop.
