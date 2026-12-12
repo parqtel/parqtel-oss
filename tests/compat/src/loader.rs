@@ -114,7 +114,7 @@ impl Server {
         let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let config = dir.0.join("config.toml");
         let query = format!("[query]\nexperimental_functions = {experimental}\n");
-        std::fs::File::create(&config)?.write_all(format!("[server]\ngrpc_bind_address = \"\"\n[storage]\nretention_days = 3650\n[auth]\nenabled = false\n{query}").as_bytes())?;
+        std::fs::File::create(&config)?.write_all(format!("[server]\ngrpc_bind_address = \"\"\n[storage]\nretention_days = 3650\n[auth]\nenabled = false\n[ingest]\nclassic_histogram_series = false\n{query}").as_bytes())?;
         let child = Command::new(binary).arg("--config").arg(&config)
             .arg("--data-dir").arg(dir.0.join("data"))
             .arg("--bind").arg(format!("127.0.0.1:{port}"))

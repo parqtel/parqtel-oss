@@ -76,8 +76,9 @@ Measured by `compat/harness` against Prometheus v3.16.0; each is a row left at V
   classic `X_bucket{le}` (cumulative, `+Inf` last), `X_sum` and `X_count` series, as Prometheus's OTLP
   receiver exposes them, so `histogram_quantile(q, sum by (le) (rate(X_bucket[5m])))` and
   `{__name__=~".*_bucket"}` return data. The cost is about one extra stored series per bucket per histogram
-  data point. Data ingested before this change has no classic series and is not backfilled. Exponential
-  (native) histograms are unchanged.
+  data point (`ingest.classic_histogram_series`, default on). Data ingested before this change has no classic
+  series and is not backfilled. Exponential (native) histograms are unchanged. The upstream promqltest harness
+  turns the setting off, because promqltest loads custom-bucket histograms without classic series.
 
 ## `start_timestamp` is unmeasured
 

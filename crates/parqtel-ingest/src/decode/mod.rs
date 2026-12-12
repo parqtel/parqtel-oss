@@ -8,6 +8,8 @@ use crate::otel::collector::metrics::v1::ExportMetricsServiceRequest;
 use crate::otel::collector::trace::v1::ExportTraceServiceRequest;
 use parqtel_core::{LogRecord, Metric, Result, Span};
 
+pub(crate) use metrics::with_classic_series;
+
 /// Decodes OTLP metric, log, and trace payloads into internal types.
 pub struct OtlpDecoder;
 
@@ -197,8 +199,7 @@ mod tests {
             }]
         });
         let metrics = OtlpDecoder::decode_metrics_json(json).unwrap();
-        // The histogram plus its classic _bucket, _sum and _count series.
-        assert_eq!(metrics.len(), 4);
+        assert_eq!(metrics.len(), 1);
         assert_eq!(metrics[0].name, "latency_ms");
         assert_eq!(metrics[0].kind, parqtel_core::MetricKind::Histogram);
         assert_eq!(metrics[0].data_points.len(), 1);
@@ -256,7 +257,12 @@ mod tests {
                 }]}]
             }]
         });
-        let metrics = OtlpDecoder::decode_metrics_json(json).unwrap();
+        let metrics = with_classic_series(OtlpDecoder::decode_metrics_json(json).unwrap());
+        assert_eq!(
+            metrics.len(),
+            4,
+            "the histogram plus _bucket, _sum and _count"
+        );
         let by_name = |n: &str| metrics.iter().find(|m| m.name == n).unwrap();
         // Buckets are cumulative, le is Prometheus text, and the +Inf bucket equals the count.
         let buckets: Vec<(String, f64)> = by_name("latency_ms_bucket")

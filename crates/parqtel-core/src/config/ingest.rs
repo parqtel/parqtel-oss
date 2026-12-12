@@ -125,6 +125,11 @@ pub struct IngestConfig {
     /// ingesting; new ones past the cap are dropped and counted. `0` disables.
     #[serde(default = "default_series_limit_per_metric")]
     pub series_limit_per_metric: usize,
+    /// Also store each OTLP explicit-bucket histogram as the classic `<name>_bucket{le}`,
+    /// `<name>_sum` and `<name>_count` series, as Prometheus's OTLP receiver exposes them.
+    /// Turn it off to store the histogram under its own name only.
+    #[serde(default = "default_classic_histogram_series")]
+    pub classic_histogram_series: bool,
 }
 
 /// Overload behaviour for the in-memory query buffer.
@@ -164,6 +169,10 @@ fn default_json_body_field() -> String {
 
 fn default_json_severity_field() -> String {
     "level".to_string()
+}
+
+fn default_classic_histogram_series() -> bool {
+    true
 }
 
 fn default_series_limit_per_metric() -> usize {
@@ -385,6 +394,7 @@ impl Default for IngestConfig {
             json_body_field: default_json_body_field(),
             json_severity_field: default_json_severity_field(),
             series_limit_per_metric: default_series_limit_per_metric(),
+            classic_histogram_series: default_classic_histogram_series(),
         }
     }
 }

@@ -29,7 +29,7 @@ pub(crate) fn decode_metrics(request: ExportMetricsServiceRequest) -> Result<Vec
             }
         }
     }
-    Ok(with_classic_series(metrics))
+    Ok(metrics)
 }
 
 pub(crate) fn decode_metrics_json(json: serde_json::Value) -> Result<Vec<Metric>> {
@@ -103,7 +103,7 @@ pub(crate) fn decode_metrics_json(json: serde_json::Value) -> Result<Vec<Metric>
             }
         }
     }
-    Ok(with_classic_series(metrics))
+    Ok(metrics)
 }
 
 /// Prometheus's `le` label text: `+Inf` for infinity, otherwise the shortest float form.
@@ -118,7 +118,7 @@ fn le_label(bound: f64) -> String {
 /// Appends the classic `<name>_bucket{le}` (cumulative), `<name>_sum` and `<name>_count` series for every
 /// explicit-bucket histogram, so PromQL selectors on those names (`rate(x_bucket[5m])`, regex `.*_bucket`)
 /// find data as they do against Prometheus. The histogram itself stays stored under its own name.
-fn with_classic_series(mut metrics: Vec<Metric>) -> Vec<Metric> {
+pub(crate) fn with_classic_series(mut metrics: Vec<Metric>) -> Vec<Metric> {
     let mut extra = Vec::new();
     for m in &metrics {
         let mut buckets = Vec::new();

@@ -84,6 +84,7 @@ json_timestamp_field = "timestamp"
 json_body_field = "message"
 json_severity_field = "level"
 series_limit_per_metric = 1000000  # 0 disables
+classic_histogram_series = true    # also store explicit-bucket histograms as _bucket{le}, _sum, _count
 
 [ingest.tail_sampling]
 keep_errors = true
@@ -397,6 +398,7 @@ default 2). `parqtel compact` runs the same passes offline.
 | `json_body_field` | String | `"message"` | Generic JSON body field; absent uses the whole object. |
 | `json_severity_field` | String | `"level"` | Generic JSON severity field. |
 | `series_limit_per_metric` | Integer | `1000000` | New-series cap per metric; existing series continue. `0` disables. |
+| `classic_histogram_series` | Boolean | `true` | Also store each OTLP explicit-bucket histogram as `<name>_bucket{le}` (cumulative), `<name>_sum` and `<name>_count`, as Prometheus's OTLP receiver exposes them. Costs about one extra series per bucket. Applies to data ingested after the change. |
 
 Buffer and rejection counters:
 
