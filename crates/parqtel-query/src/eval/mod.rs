@@ -47,6 +47,10 @@ pub struct Evaluator<'a> {
     /// allocations it avoids.
     pub(super) group_cache:
         std::sync::Mutex<std::collections::HashMap<u64, crate::ast::SharedLabels>>,
+    /// The `__name__`-stamped label set of each stored series, keyed by the stored `Arc`'s address and
+    /// the metric name, so a series is stamped once per query rather than once per evaluation step.
+    pub(super) named_cache:
+        std::sync::Mutex<std::collections::HashMap<(usize, String), crate::ast::SharedLabels>>,
     /// Query `(start, end, step)` in ns for `start()` / `end()` / `range()` / `step()`.
     /// `None` on the instant path, where start = end = the evaluation time.
     pub(super) window: Option<(i64, i64, i64)>,
@@ -60,6 +64,7 @@ impl<'a> Evaluator<'a> {
             rolled: None,
             members: None,
             group_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            named_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             lookback_ns: 5 * 60 * 1_000_000_000,
             window: None,
         }
@@ -73,6 +78,7 @@ impl<'a> Evaluator<'a> {
             rolled: None,
             members: None,
             group_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            named_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             lookback_ns: lookback_ns.max(1),
             window: None,
         }

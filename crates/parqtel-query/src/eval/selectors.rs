@@ -55,6 +55,17 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// The stored series' labels with `__name__` set to `name`, built once per query per series.
+    fn named_labels(&self, labels: &crate::ast::SharedLabels, name: &str) -> crate::ast::SharedLabels {
+        let key = (std::sync::Arc::as_ptr(labels) as usize, name.to_owned());
+        let mut cache = self.named_cache.lock().unwrap_or_else(|e| e.into_inner());
+        std::sync::Arc::clone(
+            cache
+                .entry(key)
+                .or_insert_with(|| crate::ast::shared_labels(labels.with("__name__", name))),
+        )
+    }
+
     pub(super) fn eval_selector(
         &self,
         sel: &SelectorExpr,
@@ -131,7 +142,7 @@ impl<'a> Evaluator<'a> {
                 if let Some((t, v)) = best {
                     // Every selector's series carry the metric name they read (stored labels do not),
                     // so an aggregation can group on __name__ (sum by (__name__)).
-                    let labels = crate::ast::shared_labels(labels.with("__name__", name));
+                    let labels = self.named_labels(labels, name);
                     out.push((labels, v));
                     times.push(t);
                 }
@@ -188,7 +199,7 @@ impl<'a> Evaluator<'a> {
                             })
                             .collect();
                         if !samples.is_empty() {
-                            let labels = crate::ast::shared_labels(labels.with("__name__", name));
+                            let labels = self.named_labels(labels, name);
                             out.push((labels, samples));
                         }
                     }
