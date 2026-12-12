@@ -50,7 +50,7 @@ match on both commits.
 
 | Query | Series | Base p50 us | Now p50 us | p50 ratio | Base p99 us | Now p99 us | p99 ratio |
 |---|---|---|---|---|---|---|---|
-| selector | 200 | 3 | 7 | 2.3x | 3 | 8 | 2.7x |
+| selector | 200 | 3 | 6 | 2.0x | 3 | 7 | 2.3x |
 | selector_named | 40 | 4 | 5 | 1.2x | 4 | 5 | 1.2x |
 | rate | 200 | 27 | 49 | 1.8x | 30 | 52 | 1.8x |
 | increase | 200 | 28 | 48 | 1.7x | 31 | 52 | 1.7x |
@@ -72,6 +72,16 @@ compared strings (now `HashMap`/`HashSet`, with the duplicate-group error and th
 order; `binary_on` 2.3x to 1.6x). No range query is above 1.8x. A full-precision floor remains: Prometheus-correct
 extrapolation costs about 11 us per `rate` step that the baseline never did.
 
+Floor and what remains (scratch build, `rate`, p50): swapping in baseline-style math (no extrapolation) gave 55 us
+against 66 us at that time, so Prometheus-correct extrapolation costs about 11 us per step, work the baseline never
+did. It cannot be removed without wrong answers, so 1.05x on `rate` needs the extrapolation itself to get faster.
+The bare `selector` row (2.0x after reserving the output vectors) is shared evaluator overhead that has not been
+traced.
+
+Decision pending (S5): accept the remaining 1.4x to 2.0x as a recorded breach, or keep optimizing the evaluator
+(extrapolation setup per window, bare selector). No design change is planned: the drop-name marker is about 12 us
+of `rate` and a `drop_name` flag on `InstantVector` cannot close the gap alone.
+
 ## Fixed in this pass
 `mad_over_time` (a NaN sample makes the window NaN), `ts_of_first/last_over_time` (drop the metric name), `histogram_quantile` (a series with a missing or malformed `le` is skipped), `idelta` (no reset correction), `deriv` (least squares), `min/max_over_time` and the aggrOverTime family (NaN kept),
 `label_join` (empty result deletes the label), ParQL now accepts `@ start()/end()` and duration expressions in
@@ -85,9 +95,3 @@ extrapolation costs about 11 us per `rate` step that the baseline never did.
 4. Rollup NaN in min/max.
 5. Matrix generator: upstream SKIPs are not recorded, so a row can reach OK while part of its behaviour is skipped.
    `compat/fixtures/out/` is gitignored, so `--check` in CI needs those inputs regenerated or snapshotted.
-
-Semantics versus plumbing (scratch build, `rate`, p50): swapping in baseline-style math (no extrapolation) in the
-current evaluator gives 55 us against 66 us, so Prometheus-correct extrapolation costs about 11 us. Measured before the window and match-key fixes; most of the gap was evaluator overhead.
-
-Decision pending (S5): accept the breach as recorded in `KNOWN_DEVIATIONS.md`, or pay for a `drop_name` flag on
-`InstantVector` (worth at most the ~12 us above) plus hoisting the extrapolation setup out of the series loop.

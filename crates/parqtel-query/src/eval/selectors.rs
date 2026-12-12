@@ -112,6 +112,8 @@ impl<'a> Evaluator<'a> {
                 named.insert(name.to_owned(), Default::default());
             }
             let named = named.get_mut(name).expect("inserted above");
+            out.reserve(series.len());
+            times.reserve(series.len());
             for (i, (labels, points)) in series.iter().enumerate() {
                 if !Self::selects(sel, kept, labels, name) {
                     continue;
