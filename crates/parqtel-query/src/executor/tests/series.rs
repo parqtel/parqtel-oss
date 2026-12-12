@@ -59,7 +59,7 @@ fn test_build_series_data_separates_histograms() {
     assert_eq!(built.total_series, 2);
     assert_eq!(built.histograms.len(), 1);
     assert_eq!(built.numeric.len(), 1);
-    assert_eq!(built.histograms[0].1[0].count, 3);
+    assert_eq!(built.histograms[0].1[0].count, 3.0);
     // No window: nothing is bucketed.
     assert_eq!(built.volume.iter().sum::<u64>(), 0);
 }

@@ -728,10 +728,10 @@ fn fn_histogram_native_family() {
     // Native OTLP explicit-bucket histograms.
     let mk_hist = |ts: i64| crate::ast::HistSample {
         timestamp_ns: ts,
-        count: 50,
+        count: 50.0,
         sum: 150.0,
         boundaries: vec![1.0, 5.0, 10.0],
-        counts: vec![10, 30, 10], // +10 in +Inf bucket
+        counts: vec![10.0, 30.0, 10.0], // +10 in +Inf bucket
     };
     let mut hist = crate::ast::HistData::new();
     let ls = LabelSet::try_from_iter(vec![("service".to_string(), "a".to_string())]).unwrap();
@@ -1572,10 +1572,10 @@ fn instant_lookback_is_left_open_for_float_and_histogram() {
     let ls = LabelSet::try_from_iter(vec![("service".to_string(), "a".to_string())]).unwrap();
     let hist_at = |ts: i64| crate::ast::HistSample {
         timestamp_ns: ts,
-        count: 50,
+        count: 50.0,
         sum: 150.0,
         boundaries: vec![1.0, 5.0, 10.0],
-        counts: vec![10, 30, 10],
+        counts: vec![10.0, 30.0, 10.0],
     };
     let ctx = EvalContext {
         ts_ns: 10 * M,
@@ -2181,10 +2181,10 @@ fn format_openmetrics_float_matches_prometheus() {
 fn histogram_quantiles_reads_native_histograms_like_histogram_quantile() {
     let mk_hist = |ts: i64| crate::ast::HistSample {
         timestamp_ns: ts,
-        count: 50,
+        count: 50.0,
         sum: 150.0,
         boundaries: vec![1.0, 5.0, 10.0],
-        counts: vec![10, 30, 10],
+        counts: vec![10.0, 30.0, 10.0],
     };
     let mut hist = crate::ast::HistData::new();
     let ls = LabelSet::try_from_iter(vec![("service".to_string(), "a".to_string())]).unwrap();

@@ -131,10 +131,10 @@ fn build_series_data_with_summary(
                     let h = *h;
                     hist_pts.push(crate::ast::HistSample {
                         timestamp_ns: t,
-                        count: h.count,
+                        count: h.count as f64,
                         sum: h.sum,
                         boundaries: h.boundaries,
-                        counts: h.counts,
+                        counts: h.counts.into_iter().map(|c| c as f64).collect(),
                     })
                 }
                 other => num_pts.push((t, v_to_f64(&other))),

@@ -20,6 +20,7 @@ mod binary;
 pub(crate) use binary::{DROP_NAME_LABEL, FILL_ORIGIN_LABEL};
 mod calls;
 mod functions;
+mod hist;
 mod range_fn;
 mod selectors;
 

@@ -311,12 +311,12 @@ pub type RollupData = HashMap<String, Rolled>;
 #[derive(Debug, Clone)]
 pub struct HistSample {
     pub timestamp_ns: i64,
-    pub count: u64,
+    pub count: f64,
     pub sum: f64,
     /// Explicit upper bounds, ascending. `counts.len() == boundaries.len() + 1`
     /// — the final bucket is the +Inf catch-all.
     pub boundaries: Vec<f64>,
-    pub counts: Vec<u64>,
+    pub counts: Vec<f64>,
 }
 
 impl HistSample {
@@ -324,15 +324,21 @@ impl HistSample {
     /// histogram_quantile semantics: linear interpolation inside the
     /// bucket that first reaches the target rank).
     pub fn quantile(&self, q: f64) -> f64 {
-        let total = self.count as f64;
-        if total <= 0.0 || !(0.0..=1.0).contains(&q) {
+        let total = self.count;
+        if q.is_nan() || total <= 0.0 {
             return f64::NAN;
+        }
+        if q < 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        if q > 1.0 {
+            return f64::INFINITY;
         }
         let target = q * total;
         let mut prev_count = 0.0f64;
         let mut prev_bound = 0.0f64; // lower bound of the first bucket
         for (i, bound) in self.boundaries.iter().enumerate() {
-            let c = *self.counts.get(i).unwrap_or(&0) as f64;
+            let c = self.counts.get(i).copied().unwrap_or(0.0);
             if prev_count + c >= target {
                 if c <= 0.0 {
                     return *bound;
@@ -350,7 +356,7 @@ impl HistSample {
     /// Fraction of observations with value in [lower, upper) via bucket
     /// interpolation (histogram_fraction semantics).
     pub fn fraction(&self, lower: f64, upper: f64) -> f64 {
-        let total = self.count as f64;
+        let total = self.count;
         if total <= 0.0 {
             return f64::NAN;
         }
@@ -359,7 +365,7 @@ impl HistSample {
             let mut acc = 0.0;
             let mut prev_bound = 0.0f64;
             for (i, bound) in self.boundaries.iter().enumerate() {
-                let c = *self.counts.get(i).unwrap_or(&0) as f64;
+                let c = self.counts.get(i).copied().unwrap_or(0.0);
                 if v <= prev_bound {
                     break;
                 }
@@ -389,7 +395,7 @@ impl HistSample {
         let mut mean = 0.0;
         let mut prev_bound = 0.0f64;
         for (i, bound) in self.boundaries.iter().enumerate() {
-            let c = *self.counts.get(i).unwrap_or(&0) as f64;
+            let c = self.counts.get(i).copied().unwrap_or(0.0);
             if c > 0.0 && bound.is_finite() {
                 let mid = (prev_bound + bound) / 2.0;
                 weight_sum += c;
@@ -404,7 +410,7 @@ impl HistSample {
         let mut var = 0.0;
         prev_bound = 0.0;
         for (i, bound) in self.boundaries.iter().enumerate() {
-            let c = *self.counts.get(i).unwrap_or(&0) as f64;
+            let c = self.counts.get(i).copied().unwrap_or(0.0);
             if c > 0.0 && bound.is_finite() {
                 let mid = (prev_bound + bound) / 2.0;
                 var += c * (mid - mu).powi(2);

@@ -12,7 +12,7 @@ impl<'a> Evaluator<'a> {
     /// (same lookback rule as instant selectors).
     /// Native histogram names a selector selects: its literal name, or, when the name is a regex
     /// on `__name__`, every name in `hist` that satisfies those matchers.
-    fn hist_names(&self, sel: &SelectorExpr) -> Vec<String> {
+    pub(super) fn hist_names(&self, sel: &SelectorExpr) -> Vec<String> {
         let Some(hist) = self.hist_data else { return Vec::new() };
         // The executor creates a (possibly empty) entry for every loaded metric, so a key alone
         // does not mean the metric has native histogram samples.
@@ -29,6 +29,19 @@ impl<'a> Evaluator<'a> {
             .filter(|n| has_samples(n) && name_matchers.iter().all(|m| m.matches(Some(n.as_str()))))
             .cloned()
             .collect()
+    }
+
+    /// The histogram-valued argument of a `histogram_*` function; float-only input yields no
+    /// series (upstream ignores float samples there).
+    fn hist_arg(
+        &self,
+        arg: Option<&Expr>,
+        ctx: EvalContext,
+    ) -> Result<Vec<(crate::ast::SharedLabels, crate::ast::HistSample)>> {
+        match arg {
+            Some(e) => Ok(self.eval_hist_expr(e, ctx)?.unwrap_or_default()),
+            None => Ok(Vec::new()),
+        }
     }
 
     pub(super) fn hist_selector_windows(
@@ -89,6 +102,11 @@ impl<'a> Evaluator<'a> {
                 offset_ns: ctx.offset_ns + fn_range.offset_ns.ns()?,
                 ..ctx
             };
+            if fn_name == "resets" {
+                if let Some(v) = self.hist_resets(fn_range, step_ctx)? {
+                    return Ok(v);
+                }
+            }
             return self.eval_range_fn(&fn_name, fn_range, call, ctx, step_ctx);
         }
         match call.name.as_str() {
@@ -312,22 +330,16 @@ impl<'a> Evaluator<'a> {
             // explicit-bucket histograms map to Prometheus classic-bucket
             // semantics directly.
             "histogram_count" | "histogram_sum" | "histogram_avg" => {
-                let Some(Expr::Selector(sel)) = call.args.first() else {
-                    return Err(Error::Validation(format!(
-                        "{}() requires a histogram selector argument",
-                        call.name
-                    )));
-                };
-                let wins = self.hist_selector_windows(sel, ctx)?;
+                let wins = self.hist_arg(call.args.first(), ctx)?;
                 let out: Vec<(crate::ast::SharedLabels, f64)> = wins
                     .into_iter()
                     .map(|(labels, h)| {
                         let v = match call.name.as_str() {
-                            "histogram_count" => h.count as f64,
+                            "histogram_count" => h.count,
                             "histogram_sum" => h.sum,
                             _ => {
-                                if h.count > 0 {
-                                    h.sum / h.count as f64
+                                if h.count > 0.0 {
+                                    h.sum / h.count
                                 } else {
                                     f64::NAN
                                 }
@@ -339,13 +351,7 @@ impl<'a> Evaluator<'a> {
                 Ok(InstantVector { series: out })
             }
             "histogram_stddev" | "histogram_stdvar" => {
-                let Some(Expr::Selector(sel)) = call.args.first() else {
-                    return Err(Error::Validation(format!(
-                        "{}() requires a histogram selector argument",
-                        call.name
-                    )));
-                };
-                let wins = self.hist_selector_windows(sel, ctx)?;
+                let wins = self.hist_arg(call.args.first(), ctx)?;
                 let out: Vec<(crate::ast::SharedLabels, f64)> = wins
                     .into_iter()
                     .map(|(labels, h)| {
@@ -363,12 +369,7 @@ impl<'a> Evaluator<'a> {
                 // histogram_fraction(lower, upper, selector)
                 let lower = self.eval_scalar(&call.args[0], ctx)?;
                 let upper = self.eval_scalar(&call.args[1], ctx)?;
-                let Some(Expr::Selector(sel)) = call.args.get(2) else {
-                    return Err(Error::Validation(
-                        "histogram_fraction() requires a histogram selector".into(),
-                    ));
-                };
-                let wins = self.hist_selector_windows(sel, ctx)?;
+                let wins = self.hist_arg(call.args.get(2), ctx)?;
                 let out: Vec<(crate::ast::SharedLabels, f64)> = wins
                     .into_iter()
                     .map(|(labels, h)| (labels, h.fraction(lower, upper)))
@@ -779,33 +780,24 @@ impl<'a> Evaluator<'a> {
         ctx: EvalContext,
         extra: Option<(&str, f64)>,
     ) -> Result<InstantVector> {
-        if let Expr::Selector(sel) = vector {
-            // If the referenced name has native histogram samples, prefer them; otherwise fall
-            // through to the classic le-bucket path.
-            let has_native = !self.hist_names(sel).is_empty();
-            if has_native {
-                let wins = self.hist_selector_windows(sel, ctx)?;
-                let out: Vec<(crate::ast::SharedLabels, f64)> = wins
-                    .into_iter()
-                    .filter_map(|(labels, h)| {
-                        let v = h.quantile(q);
-                        if v.is_nan() {
-                            None
-                        } else {
-                            let labels = match extra {
-                                Some((name, phi)) => crate::ast::shared_labels(
-                                    labels.with(name, &format_openmetrics_float(phi)),
-                                ),
-                                None => labels,
-                            };
-                            Some((labels, v))
-                        }
-                    })
-                    .collect();
-                // The `extra` label can overwrite an input label, so two results may share a labelset.
-                reject_same_labelset(&out)?;
-                return Ok(InstantVector { series: out });
-            }
+        // Native histograms first (a selector, or rate/increase/sum over one); otherwise the
+        // classic le-bucket path. Upstream keeps a NaN quantile (empty histogram) as a sample.
+        if let Some(wins) = self.eval_hist_expr(vector, ctx)? {
+            let out: Vec<(crate::ast::SharedLabels, f64)> = wins
+                .into_iter()
+                .map(|(labels, h)| {
+                    let labels = match extra {
+                        Some((name, phi)) => crate::ast::shared_labels(
+                            labels.with(name, &format_openmetrics_float(phi)),
+                        ),
+                        None => labels,
+                    };
+                    (labels, h.quantile(q))
+                })
+                .collect();
+            // The `extra` label can overwrite an input label, so two results may share a labelset.
+            reject_same_labelset(&out)?;
+            return Ok(InstantVector { series: out });
         }
         let v = self.eval(vector, ctx)?;
         let out = classic_quantile(v, q, extra);
