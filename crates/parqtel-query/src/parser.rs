@@ -1137,17 +1137,17 @@ impl<'a> Parser<'a> {
         Ok(Some(m))
     }
 
-    /// `offset <duration>` if present. PromQL also takes a leading `-`; ParQL
-    /// keeps rejecting negative offsets.
+    /// `offset <duration>` if present. A leading `-` or `+`, a query-context atom, and a
+    /// parenthesised duration parse the same in both languages: ParQL is a superset of PromQL.
     fn parse_offset_opt(&mut self) -> Result<Option<Dur>> {
         if self.tok != Some(Tok::Ident("offset".into())) {
             return Ok(None);
         }
         self.advance()?;
-        let sign = if self.lang == QueryLanguage::PromQl && self.tok == Some(Tok::Sub) {
+        let sign = if self.tok == Some(Tok::Sub) {
             self.advance()?;
             -1
-        } else if self.lang == QueryLanguage::PromQl && self.tok == Some(Tok::Add) {
+        } else if self.tok == Some(Tok::Add) {
             self.advance()?;
             1
         } else {
@@ -1157,7 +1157,7 @@ impl<'a> Parser<'a> {
             // A query-context atom in PromQL: `offset step()`, `offset range()`.
             // Only the atom binds to offset: `x offset step()*0` is `(x offset step()) * 0`.
             Some(Tok::Ident(s))
-                if self.lang == QueryLanguage::PromQl && self.is_query_ctx_fn(&s) =>
+                if self.is_query_ctx_fn(&s) =>
             {
                 let tree = self.dur_atom()?;
                 return Ok(Some(self.offset_slot(sign, tree)?));
@@ -1176,7 +1176,7 @@ impl<'a> Parser<'a> {
             }
             // A parenthesised duration: `offset (20*(…) + 8000ms)`. Only the group binds;
             // a following `+8000` is a vector-level operator, not part of the offset.
-            Some(Tok::LParen) if self.lang == QueryLanguage::PromQl => {
+            Some(Tok::LParen) => {
                 let tree = self.dur_atom()?;
                 return Ok(Some(self.offset_slot(sign, tree)?));
             }

@@ -521,7 +521,7 @@ fn parql_default_verdicts_match_pre_registry_baseline() {
         ),
         ("rate(x[5m] offset 1h)", true),
         ("x offset 5m", true),
-        ("rate(x[5m] offset -1h)", false),
+        ("rate(x[5m] offset -1h)", true),
         ("x @ 1700000000", true),
         ("x @ start()", false),
         ("rate(x[5m] @ end())", false),
@@ -591,7 +591,7 @@ fn parql_default_verdicts_match_pre_registry_baseline() {
         ("rate(x[1h30m])", true),
         ("rate(x[250ms])", true),
         ("x offset 5m", true),
-        ("x offset -5m", false),
+        ("x offset -5m", true),
         ("rate(x[5m] offset 1h)", true),
         ("time() - x", true),
         ("-x", true),
@@ -674,8 +674,8 @@ fn offset_parses_onto_selector_and_range() {
         panic!("range expected");
     };
     assert_eq!(r.offset_ns.ns().unwrap(), -3_600_000_000_000);
-    // ParQL keeps rejecting negative offsets.
-    assert!(parse_expr("x offset -5m").is_err());
+    // ParQL is a superset of PromQL: it accepts negative offsets too.
+    assert!(parse_expr("x offset -5m").is_ok());
     // A missing duration is a parse error in both languages.
     for lang in [QueryLanguage::PromQl, QueryLanguage::ParQl] {
         let err = parse_expr_in("x offset", lang).unwrap_err().to_string();
@@ -744,6 +744,10 @@ fn parql_superset_of_promql_same_ast() {
         "time()",
         "node_temperature_celsius * 0 + pi()",
         "count_values(\"v\", x)",
+        "node_temperature_celsius offset -5m",
+        "node_temperature_celsius offset (5m)",
+        "foo offset -step()",
+        "foo offset range()",
     ];
     for q in corpus {
         let p = parse_expr_in(q, QueryLanguage::PromQl);
