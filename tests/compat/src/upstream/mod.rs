@@ -24,7 +24,6 @@ pub const SELECTED: &[(&str, usize)] = &[("selectors.test", 7), ("selectors.test
 /// Known deviations keyed `file:line`, each with its rationale. An entry that starts passing fails the run.
 const KNOWN: &[(&str, &str)] = &[
     ("trig_functions.test:38", "upstream expects sinh(10) = 11013.232920103324; the exact value is 11013.2328747033934 (40-digit decimal check), which the engine returns, so the expectation is about 4.5e-5 too large"),
-    ("operators.test:997", "range query returns no series for two finite samples at the evaluation boundaries"),
     ("at_modifier.test:199", "time() in an @-modified subquery reads the shifted clock: upstream's unshifted time sums to about 2.9e3 and the engine's T0-shifted time multiplies that offset across the count, so the absolute-time sum cannot match"),
     ("at_modifier.test:203", "time() in an @-modified subquery reads the shifted clock: upstream's unshifted time sums to about 2.9e3 and the engine's T0-shifted time multiplies that offset across the count, so the absolute-time sum cannot match"),
     ("at_modifier.test:207", "timestamp() of an @-modified selector inside an @-modified subquery returns the shifted sample time, which is off by T0 from upstream's absolute time"),
