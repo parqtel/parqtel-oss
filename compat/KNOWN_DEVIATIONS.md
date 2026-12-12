@@ -33,10 +33,10 @@ fails the run.
   headings for 95 registry functions, written by hand); the OpenAPI document (no function list at all); and the
   parity matrix, which `compat/scripts/build_parity_matrix.py` builds from a separate pinned Prometheus
   inventory and committed evidence, not from `functions.yaml`.
-- No CI step runs `xtask gen-functions --check` or `build_parity_matrix.py --check`; `ci.yml` runs
-  `cargo test --workspace`, and the generated table is only checked by tests that read it. The matrix check passes
-  when given both inputs: `--results compat/evidence/differential-promql-58a1c2b.json --upstream
-  compat/fixtures/out/upstream.json`.
+- CI runs `xtask gen-functions --check` (test job). It does not run `build_parity_matrix.py --check`: that check
+  passes only with `--results compat/evidence/differential-promql-58a1c2b.json --upstream
+  compat/fixtures/out/upstream.json`, and the upstream file is gitignored, so CI cannot reproduce the committed
+  matrix until that evidence is committed.
 - Real gap against S4 as written; the "implemented or named in a deviation" half of S4 is covered
   (`compat_guards`, and the report's S4 line).
 
