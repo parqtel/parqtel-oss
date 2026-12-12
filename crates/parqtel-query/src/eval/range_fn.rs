@@ -212,7 +212,11 @@ fn apply_range_fn(
             quantile_of(q, &sorted)
         }
         "mad_over_time" => {
-            // Median absolute deviation over the window.
+            // Median absolute deviation over the window. A NaN sample makes the median undefined, so the
+            // whole window is NaN (funcMadOverTime), not a value computed around it.
+            if vals.iter().any(|(_, v)| v.is_nan()) {
+                return Ok(Some(f64::NAN));
+            }
             let mut sorted: Vec<f64> = vals.iter().map(|(_, v)| *v).collect();
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let med = quantile_of(0.5, &sorted);

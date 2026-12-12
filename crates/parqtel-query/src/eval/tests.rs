@@ -3498,3 +3498,44 @@ fn histogram_quantile_skips_series_with_a_missing_or_malformed_le() {
     // rank 0.5 * 4 = 2 falls on the le=1 bucket bound; the le=zzz series (100) is ignored.
     assert_eq!(r[0].1, 1.0);
 }
+
+#[test]
+fn mad_over_time_is_nan_when_the_window_holds_a_nan() {
+    const S: i64 = 1_000_000_000;
+    let ls = |v: &str| {
+        crate::ast::shared_labels(
+            LabelSet::try_from_iter(vec![("k".to_string(), v.to_string())]).unwrap(),
+        )
+    };
+    let mut data = SeriesData::new();
+    let pts = |v: [f64; 5]| {
+        v.iter()
+            .enumerate()
+            .map(|(i, x)| (i as i64 * 10 * S, *x))
+            .collect::<Vec<_>>()
+    };
+    data.insert(
+        "clean".into(),
+        vec![(ls("a"), pts([1.0, 2.0, 3.0, 4.0, 100.0]))],
+    );
+    data.insert(
+        "dirty".into(),
+        vec![(ls("a"), pts([1.0, f64::NAN, 3.0, 4.0, 100.0]))],
+    );
+    let ev = Evaluator::new(&data);
+    let ctx = EvalContext {
+        ts_ns: 40 * S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let at = |q: &str| {
+        ev.eval(&crate::parser::parse_expr(q).unwrap(), ctx)
+            .unwrap()
+            .series
+            .first()
+            .map(|(_, v)| *v)
+    };
+    assert_eq!(at("mad_over_time(clean[60s])"), Some(1.0));
+    assert!(at("mad_over_time(dirty[60s])").unwrap().is_nan());
+}

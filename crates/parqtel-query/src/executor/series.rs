@@ -529,26 +529,16 @@ pub(crate) fn name_rule(expr: &crate::ast::Expr) -> NameRule<'_> {
         }
         // `or` keeps each operand's own names; the per-series drop markers decide them.
         Expr::Binary(b) if b.op == crate::ast::BinaryOp::Or => NameRule::KeepExisting,
-        // `first_over_time` / `last_over_time` keep the name of the range they read.
-        // ts_of_first/last keep the name (functions.go:1693, :1716); ts_of_max/min go through
-        // aggrOverTime and drop it, like max_over_time.
-        Expr::Call(c)
-            if matches!(
-                c.name.as_str(),
-                "first_over_time"
-                    | "last_over_time"
-                    | "ts_of_first_over_time"
-                    | "ts_of_last_over_time"
-            ) =>
-        {
-            c.args
-                .iter()
-                .find_map(|a| match a {
-                    Expr::Range(r) => Some(name_rule(&r.expr)),
-                    _ => None,
-                })
-                .unwrap_or(NameRule::Drop)
-        }
+        // `first_over_time` / `last_over_time` keep the name of the range they read. Every other range
+        // function, `ts_of_*_over_time` included, drops it (engine.go:2862 dropName).
+        Expr::Call(c) if matches!(c.name.as_str(), "first_over_time" | "last_over_time") => c
+            .args
+            .iter()
+            .find_map(|a| match a {
+                Expr::Range(r) => Some(name_rule(&r.expr)),
+                _ => None,
+            })
+            .unwrap_or(NameRule::Drop),
         _ => NameRule::Drop,
     }
 }
