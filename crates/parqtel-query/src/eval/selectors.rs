@@ -56,7 +56,11 @@ impl<'a> Evaluator<'a> {
     }
 
     /// The stored series' labels with `__name__` set to `name`, built once per query per series.
-    fn named_labels(&self, labels: &crate::ast::SharedLabels, name: &str) -> crate::ast::SharedLabels {
+    fn named_labels(
+        &self,
+        labels: &crate::ast::SharedLabels,
+        name: &str,
+    ) -> crate::ast::SharedLabels {
         let key = (std::sync::Arc::as_ptr(labels) as usize, name.to_owned());
         let mut cache = self.named_cache.lock().unwrap_or_else(|e| e.into_inner());
         std::sync::Arc::clone(

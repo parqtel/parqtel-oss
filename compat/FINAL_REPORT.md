@@ -30,6 +30,44 @@ Reproduce: `PARQTEL_COMPAT_LANG=promql parqtel-compat run --parqtel-bin target/d
 S1 is met on executed cases, including every P0 row, and not demonstrated on the 11 skipped ones. The corpus is also the Parqtel-authored
 set, not a sample of real dashboards, so 100% is a floor on those queries and no claim beyond them.
 
+## S5: performance (not met)
+
+Budget (spec 7.4): p50 instant-query regression <= 5%, p99 range-query regression <= 10%. Binary size and
+ingest were not measured.
+
+Baseline: `9d3d076` (v0.5.1, the release before this program). Same file, same release profile, built in a
+`git worktree` at each commit and run interleaved, 10 rounds, medians.
+
+```
+git worktree add /tmp/base 9d3d076 && cp crates/parqtel-query/examples/bench_eval_paths.rs /tmp/base/crates/parqtel-query/examples/
+(cd /tmp/base && CARGO_TARGET_DIR=<repo>/target/base cargo build --release -p parqtel-query --example bench_eval_paths)
+cargo build --release -p parqtel-query --example bench_eval_paths
+for i in $(seq 10); do target/base/release/examples/bench_eval_paths 200 100 500; target/release/examples/bench_eval_paths 200 100 500; done
+```
+
+Arguments are series, samples per series, iterations: 200 series x 100 samples, 500 iterations. Result sizes
+match on both commits.
+
+| Query | Series | Base p50 us | Now p50 us | p50 ratio | Base p99 us | Now p99 us | p99 ratio |
+|---|---|---|---|---|---|---|---|
+| selector | 200 | 3 | 15 | 5.0x | 3 | 18 | 6.0x |
+| selector_named | 40 | 4 | 6 | 1.5x | 4 | 6 | 1.5x |
+| rate | 200 | 27 | 78 | 2.9x | 30 | 86 | 2.8x |
+| increase | 200 | 27 | 78 | 2.9x | 32 | 88 | 2.7x |
+| sum_rate | 5 | 37 | 94 | 2.5x | 42 | 108 | 2.6x |
+| topk | 10 | 32 | 82 | 2.6x | 40 | 94 | 2.3x |
+| binary_on | 200 | 110 | 332 | 3.0x | 128 | 360 | 2.8x |
+| avg_over_time | 200 | 26 | 70 | 2.7x | 29 | 81 | 2.8x |
+
+Every query is over budget. This is an evaluator micro-benchmark, not an end-to-end server number.
+
+Fixed so far: `ad9f22b` stamps `__name__` once per query instead of copying every series' labels at every
+step (bare selector 12x to 5x). `1888dfd` does the same for the drop-name marker, keyed by label content
+so memory stays flat as steps grow (range queries from about 3.9x to about 2.9x).
+
+Remaining: a `String` allocation per `named_labels` lookup, a second per-window `Sample` to tuple copy in the
+range path, and `binary_on`, which has not been profiled. No profiler is installed on this host.
+
 ## Fixed in this pass
 `mad_over_time` (a NaN sample makes the window NaN), `ts_of_first/last_over_time` (drop the metric name), `histogram_quantile` (a series with a missing or malformed `le` is skipped), `idelta` (no reset correction), `deriv` (least squares), `min/max_over_time` and the aggrOverTime family (NaN kept),
 `label_join` (empty result deletes the label), ParQL now accepts `@ start()/end()` and duration expressions in
