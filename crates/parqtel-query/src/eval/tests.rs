@@ -2960,9 +2960,9 @@ fn histogram_quantiles_rejects_results_that_share_a_labelset() {
 
 
 #[test]
-fn resets_keeps_float_series_beside_native_series_of_the_same_metric() {
-    // One metric with a native histogram series and a separate float series: resets() must count
-    // both, not return the native series alone.
+fn resets_walks_float_and_histogram_samples_of_one_metric_in_time_order() {
+    // Upstream funcResets: per series, float and histogram samples are walked by timestamp; a falling
+    // float, a histogram reset, and every switch between float and histogram each count as a reset.
     const S: i64 = 1_000_000_000;
     let labels = |series: &str| {
         crate::ast::shared_labels(
@@ -2979,10 +2979,22 @@ fn resets_keeps_float_series_beside_native_series_of_the_same_metric() {
     let mut hist = crate::ast::HistData::new();
     hist.insert(
         "m".into(),
-        vec![(labels("native"), vec![hist_at(10 * S, 5.0), hist_at(20 * S, 1.0), hist_at(30 * S, 2.0)])],
+        vec![
+            // Native only: 5 -> 1 is one reset.
+            (labels("native"), vec![hist_at(10 * S, 5.0), hist_at(20 * S, 1.0), hist_at(30 * S, 2.0)]),
+            // One labelset with both kinds: float 1, histogram, float 2 is two switches.
+            (labels("mixed"), vec![hist_at(20 * S, 3.0)]),
+        ],
     );
     let mut data = SeriesData::new();
-    data.insert("m".into(), vec![(labels("float"), vec![(10 * S, 5.0), (20 * S, 1.0), (30 * S, 0.5)])]);
+    data.insert(
+        "m".into(),
+        vec![
+            // Float only, beside native series of the same metric: 5 -> 1 and 1 -> 0.5.
+            (labels("float"), vec![(10 * S, 5.0), (20 * S, 1.0), (30 * S, 0.5)]),
+            (labels("mixed"), vec![(10 * S, 1.0), (30 * S, 2.0)]),
+        ],
+    );
     let ev = Evaluator::new(&data).with_hist_data(&hist);
     let ctx = EvalContext { ts_ns: 30 * S, range_ns: 0, offset_ns: 0, subquery_step_ns: None };
     let expr = crate::parser::parse_expr_in("resets(m[1m])", crate::lang::QueryLanguage::PromQl).unwrap();
@@ -2994,5 +3006,8 @@ fn resets_keeps_float_series_beside_native_series_of_the_same_metric() {
         .map(|(l, v)| (l.get("series").unwrap_or_default().to_string(), *v))
         .collect();
     got.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(got, vec![("float".to_string(), 2.0), ("native".to_string(), 1.0)]);
+    assert_eq!(
+        got,
+        vec![("float".to_string(), 2.0), ("mixed".to_string(), 2.0), ("native".to_string(), 1.0)]
+    );
 }

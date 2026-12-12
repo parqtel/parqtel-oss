@@ -15,6 +15,8 @@ use std::collections::BTreeMap;
 type HistWindows = Vec<(SharedLabels, Vec<HistSample>)>;
 /// `sum`/`avg` groups: group key to the group's labels and member histograms.
 type HistGroups = BTreeMap<Vec<(String, String)>, (LabelSet, Vec<HistSample>)>;
+/// One series' samples for `resets`: timestamp, histogram (`None` for a float), float value.
+type MixedPoints = Vec<(i64, Option<HistSample>, f64)>;
 
 impl HistSample {
     /// Upstream `DetectReset` for custom buckets: a lower count, or any bucket that fell.
@@ -235,11 +237,12 @@ impl<'a> Evaluator<'a> {
         let Some(hist) = self.hist_data else { return Ok(None) };
         let ctx = ctx.at(self.resolve_at(r.at_ns, ctx.ts_ns));
         let end = ctx.ts_ns - ctx.offset_ns - r.offset_ns.ns()?;
-        // `smoothed` reads one lookback either side so both edges can be interpolated.
-        let (back, fwd) = if r.modifier == Some(RangeModifier::Smoothed) {
-            (self.lookback_ns, self.lookback_ns)
-        } else {
-            (0, 0)
+        // `anchored` reads back one lookback; `smoothed` reads one lookback either side so both edges
+        // can be interpolated (as `eval_range_windows`).
+        let (back, fwd) = match r.modifier {
+            Some(RangeModifier::Anchored) => (self.lookback_ns, 0),
+            Some(RangeModifier::Smoothed) => (self.lookback_ns, self.lookback_ns),
+            None => (0, 0),
         };
         let start = end - r.range_ns.ns()? - back;
         let end = end + fwd;
@@ -262,16 +265,49 @@ impl<'a> Evaluator<'a> {
         Ok(Some(out))
     }
 
-    /// `resets()` over a native histogram range: the number of counter resets in the window.
+    /// `resets()` when the range selects native histograms (upstream `funcResets`). A labelset can
+    /// hold float and histogram samples, so per series both are walked in timestamp order: a float
+    /// that falls, a histogram reset, or a switch between float and histogram each count once.
+    /// `None` when the range has no native histograms; the float path then answers alone.
     pub(super) fn hist_resets(&self, r: &RangeExpr, ctx: EvalContext) -> Result<Option<InstantVector>> {
-        let Some(windows) = self.hist_range_windows(r, ctx)? else { return Ok(None) };
-        let series = windows
-            .into_iter()
-            .map(|(labels, points)| {
-                let n = points.windows(2).filter(|w| w[1].is_reset_after(&w[0])).count() as f64;
-                (shared_labels(labels.filtered(|k, _| k != "__name__")), n)
-            })
-            .collect();
+        let Some(hists) = self.hist_range_windows(r, ctx)? else { return Ok(None) };
+        let floats = self.eval_range_windows(r, ctx)?;
+        let pinned = ctx.at(self.resolve_at(r.at_ns, ctx.ts_ns));
+        let range_start = pinned.ts_ns - pinned.offset_ns - r.range_ns.ns()?;
+        let anchored = r.modifier == Some(RangeModifier::Anchored);
+        let key = |l: &SharedLabels| l.filtered(|k, _| k != "__name__").fingerprint();
+        // Float and histogram samples of one series, merged by timestamp.
+        let mut merged: BTreeMap<u64, (SharedLabels, MixedPoints)> = BTreeMap::new();
+        for (labels, samples) in floats {
+            let e = merged.entry(key(&labels)).or_insert_with(|| (labels.clone(), Vec::new()));
+            e.1.extend(samples.iter().map(|s| (s.timestamp_ns, None, s.value)));
+        }
+        for (labels, samples) in hists {
+            let e = merged.entry(key(&labels)).or_insert_with(|| (labels.clone(), Vec::new()));
+            e.1.extend(samples.into_iter().map(|h| (h.timestamp_ns, Some(h), 0.0)));
+        }
+        let mut series = Vec::new();
+        for (_, (labels, mut points)) in merged {
+            points.sort_by_key(|p| p.0);
+            if anchored {
+                // pickFirstSampleIndices: start from the newest sample at or before the range start;
+                // with nothing strictly after it there is no result.
+                let boundary = points.partition_point(|p| p.0 <= range_start);
+                if boundary == points.len() {
+                    continue;
+                }
+                points.drain(..boundary.saturating_sub(1));
+            }
+            let n = points
+                .windows(2)
+                .filter(|w| match (&w[0].1, &w[1].1) {
+                    (None, None) => w[1].2 < w[0].2,
+                    (Some(prev), Some(curr)) => curr.is_reset_after(prev),
+                    _ => true,
+                })
+                .count() as f64;
+            series.push((shared_labels(labels.filtered(|k, _| k != "__name__")), n));
+        }
         Ok(Some(InstantVector { series }))
     }
 }

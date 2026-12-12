@@ -102,21 +102,12 @@ impl<'a> Evaluator<'a> {
                 offset_ns: ctx.offset_ns + fn_range.offset_ns.ns()?,
                 ..ctx
             };
-            let floats = self.eval_range_fn(&fn_name, fn_range, call, ctx, step_ctx)?;
-            // resets() also counts native histogram series; a metric can hold both kinds, so the two
-            // results are joined per series (a labelset is native or float, not both).
             if fn_name == "resets" {
-                if let Some(native) = self.hist_resets(fn_range, step_ctx)? {
-                    let mut out = floats;
-                    let have: std::collections::HashSet<u64> =
-                        out.series.iter().map(|(l, _)| l.fingerprint()).collect();
-                    out.series.extend(
-                        native.series.into_iter().filter(|(l, _)| !have.contains(&l.fingerprint())),
-                    );
-                    return Ok(out);
+                if let Some(v) = self.hist_resets(fn_range, ctx)? {
+                    return Ok(v);
                 }
             }
-            return Ok(floats);
+            return self.eval_range_fn(&fn_name, fn_range, call, ctx, step_ctx);
         }
         match call.name.as_str() {
             // Instant transforms applied per-series.
