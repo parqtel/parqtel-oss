@@ -555,7 +555,7 @@ fn parql_default_verdicts_match_pre_registry_baseline() {
         ("y atan2 x", true),
         ("rate(x[300])", false),
         ("1e3 + 0x1F", false),
-        ("up # trailing comment", false),
+        ("up # trailing comment", true),
         ("holt_winters(x[1h], 0.5, 0.5)", true),
         ("double_exponential_smoothing(x[1h], 0.5, 0.5)", true),
         ("mad_over_time(x[5m])", true),

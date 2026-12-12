@@ -386,7 +386,8 @@ fn selector_text(sel: &SelectorExpr) -> String {
     if parts.is_empty() {
         name
     } else {
-        // Pinned printer.go joins matchers with "," and no space.
+        // Pinned printer.go sorts the rendered matchers (sort.Strings), then joins with "," and no space.
+        parts.sort();
         format!("{name}{{{}}}", parts.join(","))
     }
 }
@@ -419,7 +420,7 @@ mod tests {
             canon(r#"http_requests{job="api"}"#),
             r#"http_requests{job="api"}"#
         );
-        assert_eq!(canon(r#"up{job="a",env!="b"}"#), r#"up{job="a",env!="b"}"#);
+        assert_eq!(canon(r#"up{job="a",env!="b"}"#), r#"up{env!="b",job="a"}"#);
         round_trips(r#"up{__name__=~"cpu|mem"}"#);
     }
 

@@ -93,6 +93,15 @@ impl<'a> Lexer<'a> {
         while let Some(c) = self.peek() {
             if c.is_ascii_whitespace() {
                 self.pos += 1;
+            } else if c == b'#' {
+                // A line comment runs to the end of the line and is discarded like whitespace
+                // (pinned lexLineComment).
+                while let Some(c) = self.peek() {
+                    self.pos += 1;
+                    if c == b'\n' {
+                        break;
+                    }
+                }
             } else {
                 break;
             }
