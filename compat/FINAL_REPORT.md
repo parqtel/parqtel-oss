@@ -50,14 +50,14 @@ match on both commits.
 
 | Query | Series | Base p50 us | Now p50 us | p50 ratio | Base p99 us | Now p99 us | p99 ratio |
 |---|---|---|---|---|---|---|---|
-| selector | 200 | 3 | 6 | 2.2x | 3 | 7 | 2.3x |
+| selector | 200 | 3 | 7 | 2.3x | 3 | 8 | 2.7x |
 | selector_named | 40 | 4 | 5 | 1.2x | 4 | 5 | 1.2x |
-| rate | 200 | 27 | 71 | 2.6x | 29 | 80 | 2.8x |
-| increase | 200 | 27 | 70 | 2.6x | 31 | 81 | 2.6x |
-| sum_rate | 5 | 37 | 87 | 2.4x | 42 | 98 | 2.3x |
-| topk | 10 | 32 | 75 | 2.3x | 39 | 84 | 2.2x |
-| binary_on | 200 | 110 | 257 | 2.3x | 128 | 284 | 2.2x |
-| avg_over_time | 200 | 26 | 64 | 2.4x | 28 | 73 | 2.6x |
+| rate | 200 | 27 | 66 | 2.4x | 33 | 79 | 2.4x |
+| increase | 200 | 27 | 66 | 2.4x | 32 | 80 | 2.5x |
+| sum_rate | 5 | 37 | 83 | 2.2x | 44 | 98 | 2.2x |
+| topk | 10 | 32 | 71 | 2.2x | 39 | 87 | 2.2x |
+| binary_on | 200 | 110 | 256 | 2.3x | 130 | 288 | 2.2x |
+| avg_over_time | 200 | 26 | 59 | 2.3x | 30 | 71 | 2.4x |
 Every query is over budget. This is an evaluator micro-benchmark, not an end-to-end server number.
 
 Fixed so far: `ad9f22b` stamps `__name__` once per query instead of copying every series' labels at every
@@ -65,8 +65,8 @@ step (bare selector 12x to 5x). `1888dfd` does the same for the drop-name marker
 so memory stays flat as steps grow (range queries from about 3.9x to about 2.9x).
 
 The `named_cache` is now keyed by metric name then stored-set address, with one lock per metric, so a hit
-allocates nothing (bare selector 5.0x to 2.2x). Remaining: a second per-window `Sample` to tuple copy in the
-range path, and `binary_on` (2.3x; each operand's match keys are now built once, but they are still
+allocates nothing (bare selector 5.0x to 2.2x). Remaining: the per-window `Sample` to tuple copy in the
+range path (one buffer is now reused per step), and `binary_on` (2.3x; each operand's match keys are now built once, but they are still
 sorted `Vec<(String, String)>` per series per step). No profiler is installed on this host.
 
 ## Fixed in this pass
@@ -82,3 +82,13 @@ sorted `Vec<(String, String)>` per series per step). No profiler is installed on
 4. Rollup NaN in min/max.
 5. Matrix generator: upstream SKIPs are not recorded, so a row can reach OK while part of its behaviour is skipped.
    `compat/fixtures/out/` is gitignored, so `--check` in CI needs those inputs regenerated or snapshotted.
+
+Where the gap is (scratch builds, `rate`, p50): baseline 27 us, now 66 us. Bypassing both the drop-name marker and
+the `__name__` stamp gives 54 us, so they account for about 12 us of the 39 us gap. The other 27 us is in the range
+path itself. Part of it is correct work the baseline skipped: the baseline `rate` was `rate_over_samples(vals, 0.0)`
+with no window extrapolation, while the current one does Prometheus's full extrapolation per series per step
+(argument scan, anchored/smoothed handling, edge trimming, the 110% rule). So the S5 ratio mixes the cost of the
+name-handling design with the cost of computing the right answer.
+
+Decision pending (S5): accept the breach as recorded in `KNOWN_DEVIATIONS.md`, or pay for a `drop_name` flag on
+`InstantVector` (worth at most the ~12 us above) plus hoisting the extrapolation setup out of the series loop.

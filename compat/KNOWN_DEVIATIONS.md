@@ -89,9 +89,9 @@ Measured by `compat/harness` against Prometheus v3.16.0; each is a row left at V
 - Evaluator queries run 1.5x to 5x slower than the pre-program release `9d3d076` on the same micro-benchmark
   (`crates/parqtel-query/examples/bench_eval_paths.rs`), against a budget of 5% p50 and 10% p99. The table
   and reproduction commands are in `compat/FINAL_REPORT.md`, section S5.
-- Cause: the metric-name and drop-name markers that give Prometheus-correct `__name__` handling
-  (`sum by (__name__)`, `or`) add label-set work to every selector and name-dropping node. Two caches recovered
-  part of it.
+- Cause: about 30% of the gap is the metric-name and drop-name markers that give Prometheus-correct `__name__`
+  handling (`sum by (__name__)`, `or`); the rest is the range path, which now computes Prometheus's full
+  `rate`/`increase` extrapolation where the baseline did not. Caches recovered part of the marker cost.
 - Trade-off: parity of name handling was chosen over latency. Not yet accepted as permanent; it is an open
   breach, not an exception.
 
