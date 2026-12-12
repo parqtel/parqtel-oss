@@ -14,6 +14,39 @@ impl QueryExecutor {
         }
         names
     }
+    /// Metric name → Prometheus kind (`Gauge`, `Sum`, ...), first kind seen per name across flushed
+    /// blocks. A name present only in the in-memory buffer has no stored kind and maps to `unknown`.
+    pub async fn list_metric_kinds(
+        &self,
+    ) -> parqtel_core::Result<std::collections::HashMap<String, String>> {
+        let blocks = self.index.read().await.blocks.clone();
+        let (kept, dropped) = split_by_new_names(blocks);
+        let mut kinds = Scanner::metric_kinds_all(kept).await?;
+        // A name whose first block was skipped or had no kind column is still listed by a dropped
+        // block, so read those blocks for the names the first pass did not resolve.
+        let missing: HashSet<String> = dropped
+            .iter()
+            .flat_map(|b| b.metric_names.iter())
+            .filter(|n| !kinds.contains_key(*n))
+            .cloned()
+            .collect();
+        let retry: Vec<_> = dropped
+            .into_iter()
+            .filter(|b| b.metric_names.iter().any(|n| missing.contains(n)))
+            .collect();
+        for (name, kind) in Scanner::metric_kinds_all(retry).await? {
+            kinds.entry(name).or_insert(kind);
+        }
+        // A name no block could resolve (all files gone, or no kind column) is still a stored metric.
+        let listed = self.index.read().await.all_metrics();
+        for name in listed {
+            kinds.entry(name).or_insert_with(|| "unknown".into());
+        }
+        for name in self.buffer.metric_names().await {
+            kinds.entry(name).or_insert_with(|| "unknown".into());
+        }
+        Ok(kinds)
+    }
 
     /// Returns all label names across both metrics and logs.
     pub async fn list_labels(&self, _metric: Option<&str>) -> HashSet<String> {
@@ -136,5 +169,61 @@ impl QueryExecutor {
             }
         }
         out
+    }
+}
+
+/// Splits blocks into those that add a metric name no earlier block listed, and the rest. A block
+/// is marked covered by its names from the index alone, so skipped blocks cost no Parquet reads.
+fn split_by_new_names(
+    blocks: Vec<parqtel_core::BlockMetadata>,
+) -> (Vec<parqtel_core::BlockMetadata>, Vec<parqtel_core::BlockMetadata>) {
+    let mut covered: HashSet<String> = HashSet::new();
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    for b in blocks {
+        if b.metric_names.iter().any(|n| !covered.contains(n)) {
+            covered.extend(b.metric_names.iter().cloned());
+            kept.push(b);
+        } else {
+            dropped.push(b);
+        }
+    }
+    (kept, dropped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_by_new_names;
+    use parqtel_core::BlockMetadata;
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    use std::path::PathBuf;
+
+    fn block(path: &str, names: &[&str]) -> BlockMetadata {
+        BlockMetadata {
+            path: PathBuf::from(path),
+            start_timestamp_ns: 0,
+            end_timestamp_ns: 0,
+            row_count: 0,
+            size_bytes: 0,
+            metric_names: names.iter().map(|n| n.to_string()).collect::<HashSet<_>>(),
+            label_names: HashSet::new(),
+            label_values: BTreeMap::new(),
+            signal_type: Default::default(),
+            wal_range: None,
+            services: None::<BTreeSet<String>>,
+        }
+    }
+
+    /// A block adding no new name goes to the dropped half; the first block to list each name is kept.
+    #[test]
+    fn block_adding_no_new_name_is_dropped() {
+        let (kept, dropped) = split_by_new_names(vec![
+            block("a.parquet", &["cpu", "mem"]),
+            block("b.parquet", &["cpu"]),
+            block("c.parquet", &["disk"]),
+        ]);
+        let paths = |v: &[BlockMetadata]| v.iter().map(|b| b.path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&kept), vec![PathBuf::from("a.parquet"), PathBuf::from("c.parquet")]);
+        assert_eq!(paths(&dropped), vec![PathBuf::from("b.parquet")]);
     }
 }

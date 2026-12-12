@@ -1871,3 +1871,25 @@ async fn test_execute_ast_negative_range_rejected_but_negative_offset_allowed() 
         .await
         .expect("a negative offset is allowed");
 }
+
+/// A block listing `cpu` at a missing path must not hide the real block that also lists it:
+/// the first block is skipped as vanished, so the second pass must still read `cpu` from the real one.
+#[tokio::test]
+async fn metric_kind_survives_a_vanished_first_block() {
+    let (exec, _dir) = setup_with_data().await;
+    let real = exec
+        .index
+        .read()
+        .await
+        .blocks
+        .iter()
+        .find(|b| b.metric_names.contains("cpu"))
+        .cloned()
+        .expect("setup writes a block holding cpu");
+    let mut ghost = real.clone();
+    ghost.path = PathBuf::from("/nonexistent/compacted-away.parquet");
+    exec.index.write().await.blocks.insert(0, ghost);
+
+    let kinds = exec.list_metric_kinds().await.unwrap();
+    assert_eq!(kinds.get("cpu").map(String::as_str), Some("Gauge"), "{kinds:?}");
+}

@@ -3607,3 +3607,143 @@ async fn format_query_splits_a_query_over_100_characters() {
         "{data}"
     );
 }
+
+/// `parse_query` answers the translated tree for a valid query and `bad_data` 400 for a parse error.
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread")]
+async fn parse_query_returns_the_parse_tree_and_bad_data_on_error() {
+    let app = setup_test_app().await;
+    let ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/parse_query?query=x%7Ba%3D%22b%22%7D")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let body = to_bytes(ok.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["status"], "success");
+    assert_eq!(v["data"]["type"], "vectorSelector");
+    assert_eq!(v["data"]["name"], "x");
+    // `a="b"` first, then the __name__ matcher from the name outside the braces (parse.go:466-476).
+    assert_eq!(v["data"]["matchers"][1]["name"], "__name__");
+
+    let bad = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/parse_query?query=sum(")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(bad.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["errorType"], "bad_data");
+}
+
+#[tokio::test]
+async fn test_metadata_reports_stored_kind_per_metric() {
+    let state = AppState::default_for_tests().await;
+    let now = 1_788_300_000_000_000_000i64;
+    let point = |t: i64| parqtel_core::DataPoint {
+        timestamp_ns: t,
+        value: parqtel_core::MetricValue::Double(1.0),
+        labels: parqtel_core::LabelSet::default(),
+    };
+    let metric = |name: &str, kind: parqtel_core::MetricKind| parqtel_core::Metric {
+        name: name.into(),
+        description: String::new(),
+        unit: String::new(),
+        kind,
+        resource_attributes: parqtel_core::LabelSet::default(),
+        data_points: vec![point(now)],
+    };
+    let ingested = state
+        .inner
+        .ingestion_service
+        .ingest_metrics(vec![
+            metric("meta_gauge", parqtel_core::MetricKind::Gauge),
+            metric("meta_counter", parqtel_core::MetricKind::Sum),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(ingested, 2);
+    // Flush so both names are in a block the index knows about, as the flush test does.
+    state.inner.ingestion_service.shutdown().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let app = build_router(state.clone());
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/metadata")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["status"], "success");
+    assert_eq!(body["data"]["meta_gauge"][0]["type"], "gauge", "{body}");
+    assert_eq!(body["data"]["meta_counter"][0]["type"], "counter", "{body}");
+    assert_eq!(body["data"]["meta_gauge"][0]["help"], "", "{body}");
+
+    // A name ingested after the flush sits only in the buffer, so it reports `unknown`.
+    let buffered = state
+        .inner
+        .ingestion_service
+        .ingest_metrics(vec![metric("meta_buffered", parqtel_core::MetricKind::Gauge)])
+        .await
+        .unwrap();
+    assert_eq!(buffered, 1);
+    let get = |uri: &str| {
+        let app = build_router(state.clone());
+        let uri = uri.to_string();
+        async move {
+            let r = app
+                .oneshot(Request::builder().method("GET").uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = r.status();
+            let v: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            (status, v)
+        }
+    };
+    let (_, all) = get("/api/v1/metadata").await;
+    assert_eq!(all["data"]["meta_buffered"][0]["type"], "unknown", "{all}");
+
+    // `metric` selects exactly one name.
+    let (_, one) = get("/api/v1/metadata?metric=meta_counter").await;
+    assert_eq!(one["data"].as_object().unwrap().len(), 1, "{one}");
+    assert_eq!(one["data"]["meta_counter"][0]["type"], "counter", "{one}");
+
+    // `limit` caps the number of names (api.go: limit >= 0).
+    let (_, capped) = get("/api/v1/metadata?limit=1").await;
+    assert_eq!(capped["data"].as_object().unwrap().len(), 1, "{capped}");
+
+    // `limit_per_metric` > 0 keeps the single entry per name; 0 means no cap (api.go).
+    let (_, per) = get("/api/v1/metadata?limit_per_metric=0").await;
+    assert_eq!(per["data"]["meta_gauge"][0]["type"], "gauge", "{per}");
+    let (_, one_per) = get("/api/v1/metadata?limit_per_metric=1").await;
+    assert_eq!(one_per["data"]["meta_gauge"][0]["type"], "gauge", "{one_per}");
+
+    // A non-numeric limit is bad_data, as api.go returns.
+    let (status, bad) = get("/api/v1/metadata?limit=abc").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    assert_eq!(bad["errorType"], "bad_data", "{bad}");
+}

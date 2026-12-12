@@ -13,6 +13,7 @@ use axum::{
 };
 use parqtel_query::format::{format_query_with_limit, MAX_CHARACTERS_PER_LINE};
 use parqtel_query::parser::parse_expr_experimental;
+use parqtel_query::translate_ast::translate_ast;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -70,6 +71,44 @@ pub async fn format_query(
                 Json(json!({
                     "status": "success",
                     "data": format_query_with_limit(&expr, MAX_CHARACTERS_PER_LINE),
+                })),
+            )
+                .into_response(),
+            lang,
+        ),
+        Err(e) => bad_data(format!("invalid parameter \"query\": {e}")),
+    }
+}
+
+/// GET and POST /api/v1/parse_query: the query's parse tree as typed JSON nodes, the shape
+/// Prometheus `web/api/v1/api.go` `parseQuery` returns from `translateAST`.
+pub async fn parse_query(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(url): Query<FormatQueryParams>,
+    form: Option<Form<FormatQueryParams>>,
+) -> Response {
+    let form = form.map(|Form(f)| f);
+    let query_config = &state.inner.config.query;
+    let lang_param = form
+        .as_ref()
+        .and_then(|f| f.lang.as_deref())
+        .or(url.lang.as_deref());
+    let lang = match resolve_query_language(query_config, None, lang_param, &headers) {
+        Ok(lang) => lang,
+        Err(e) => return bad_data(e.to_string()),
+    };
+    let Some(query) = form.and_then(|f| f.query).or(url.query) else {
+        return bad_data("invalid parameter \"query\": missing query parameter".into());
+    };
+    let experimental = query_config.experimental_functions;
+    match parse_expr_experimental(&query, lang, experimental) {
+        Ok(expr) => with_query_language(
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "success",
+                    "data": translate_ast(&expr),
                 })),
             )
                 .into_response(),

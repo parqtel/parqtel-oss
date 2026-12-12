@@ -16,6 +16,7 @@ pub mod plan;
 pub mod printer;
 pub mod remote;
 pub mod translate;
+pub mod translate_ast;
 
 pub use executor::QueryExecutor;
 pub use matcher::{

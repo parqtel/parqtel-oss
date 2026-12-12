@@ -43,6 +43,71 @@ pub(super) fn parse_match_params(
     let end_ns = time("end")?.unwrap_or(now_ns);
     Ok((matchers, start_ns, end_ns))
 }
+/// Prometheus metadata type for a stored metric kind (api.go `metricMetadata` reads the target's
+/// `ListMetadata`; Parqtel stores only the kind, so help and unit stay empty).
+fn prometheus_type(kind: &str) -> &'static str {
+    match kind {
+        "Gauge" => "gauge",
+        "Sum" => "counter",
+        "Histogram" | "ExponentialHistogram" => "histogram",
+        "Summary" => "summary",
+        _ => "unknown",
+    }
+}
+
+/// `GET|POST /api/v1/metadata`: metric name → `[{type, help, unit}]` (api.go `metricMetadata`).
+pub async fn metric_metadata(
+    State(state): State<AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+) -> Response {
+    let pairs: Vec<(String, String)> = form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let find = |key: &str| pairs.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    let bad = |msg: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"status": "error", "errorType": "bad_data", "error": msg})),
+        )
+            .into_response()
+    };
+    let limit = match find("limit") {
+        None => None,
+        Some(v) => match v.parse::<i64>() {
+            Ok(n) => Some(n),
+            Err(_) => return bad("limit must be a number".into()),
+        },
+    };
+    // Each name has one stored kind, so the per-name cap never removes an entry; only validate.
+    if let Some(v) = find("limit_per_metric") {
+        if v.parse::<i64>().is_err() {
+            return bad("limit_per_metric must be a number".into());
+        }
+    }
+    let metric = find("metric").unwrap_or_default();
+    let kinds = match state.inner.query_executor.list_metric_kinds().await {
+        Ok(kinds) => kinds,
+        Err(e) => return super::common::map_error(e),
+    };
+    let mut names: Vec<&String> = kinds
+        .keys()
+        .filter(|n| metric.is_empty() || *n == &metric)
+        .collect();
+    names.sort();
+    // api.go caps entries per name only when limit_per_metric > 0; each name has one stored kind.
+    let mut data = serde_json::Map::new();
+    for name in names {
+        if matches!(limit, Some(l) if l >= 0 && data.len() as i64 >= l) {
+            break;
+        }
+        let kind = kinds.get(name).map(String::as_str).unwrap_or("");
+        data.insert(
+            name.clone(),
+            json!([{"type": prometheus_type(kind), "help": "", "unit": ""}]),
+        );
+    }
+    Json(json!({"status": "success", "data": data})).into_response()
+}
 
 pub async fn list_metric_names(
     State(state): State<AppState>,

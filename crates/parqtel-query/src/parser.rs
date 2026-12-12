@@ -85,6 +85,12 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Byte offset where the next token starts, after whitespace and comments. Used to position
+    /// parse errors; it consumes only the skippable input.
+    fn token_start(&mut self) -> usize {
+        self.skip_ws();
+        self.pos
+    }
     fn peek(&self) -> Option<u8> {
         self.src.get(self.pos).copied()
     }
@@ -428,6 +434,8 @@ impl<'a> Lexer<'a> {
             "and" => Ok(Tok::And),
             "or" => Ok(Tok::Or),
             "unless" => Ok(Tok::Unless),
+            _ if text.eq_ignore_ascii_case("inf") => Ok(Tok::Number(f64::INFINITY)),
+            _ if text.eq_ignore_ascii_case("nan") => Ok(Tok::Number(f64::NAN)),
             _ => Ok(Tok::Ident(text)),
         }
     }
@@ -439,10 +447,19 @@ pub struct Parser<'a> {
     lexer: Lexer<'a>,
     tok: Option<Tok>,
     peeked: Option<Tok>,
+    /// Byte offsets where `tok` and `peeked` begin, for parse error positions.
+    tok_start: usize,
+    peeked_start: usize,
+    /// Byte offset Go reports for a semantic error (the node's `PositionRange` start). Set by the
+    /// check that fails; `None` falls back to `tok_start`.
+    err_pos: Option<usize>,
     lang: QueryLanguage,
     /// Query window `(start_ns, end_ns, step_ns)` for `step()` / `range()` in durations.
     /// `None` when the caller has no query window; those atoms then error.
     query_ctx: Option<(i64, i64, i64)>,
+    /// Set while parsing the second argument of `info()`: that selector may hold no non-empty
+    /// matcher (Go's `BypassEmptyMatcherCheck`, parse.go:877).
+    bypass_empty_matcher: bool,
     /// Whether experimental functions are enabled (PromQL gates them when off).
     experimental: bool,
 }
@@ -516,10 +533,29 @@ fn parse_expr_with(
         lexer: Lexer::new(query),
         tok: None,
         peeked: None,
+        tok_start: 0,
+        peeked_start: 0,
+        err_pos: None,
         lang,
         query_ctx,
+        bypass_empty_matcher: false,
         experimental,
     };
+    let result = parse_with_parser(&mut p);
+    match (result, lang) {
+        (Err(Error::Validation(msg)), QueryLanguage::PromQl) => {
+            // Go's ParseErr format: `line:col: parse error: message` (posrange.go:35-53).
+            Err(Error::Validation(format!(
+                "{}: parse error: {msg}",
+                start_pos_input(query, p.err_pos.unwrap_or(p.tok_start))
+            )))
+        }
+        (result, _) => result,
+    }
+}
+
+/// Parses the expression and checks the whole input was consumed.
+fn parse_with_parser(p: &mut Parser<'_>) -> Result<Expr> {
     p.advance()?;
     let e = p.parse_binary(0)?;
     // Ensure the whole input was consumed (Eof is the only allowed token).
@@ -532,10 +568,32 @@ fn parse_expr_with(
     Ok(e)
 }
 
+/// Go `PositionRange.StartPosInput` (posrange.go:35-53): the 1-based line and the column counted
+/// from the last line break before `pos`, as `line:col`.
+fn start_pos_input(query: &str, pos: usize) -> String {
+    if query.is_empty() {
+        return "unknown position".into();
+    }
+    if pos > query.len() {
+        return "invalid position".into();
+    }
+    let mut line = 1usize;
+    let mut last_break: isize = -1;
+    for (i, c) in query[..pos].char_indices() {
+        if c == '\n' {
+            last_break = i as isize;
+            line += 1;
+        }
+    }
+    let col = pos as isize - last_break;
+    format!("{line}:{col}")
+}
+
 impl<'a> Parser<'a> {
     /// The token after the current one, without consuming either.
     fn peek_next(&mut self) -> Result<Option<&Tok>> {
         if self.peeked.is_none() {
+            self.peeked_start = self.lexer.token_start();
             self.peeked = Some(self.lexer.next_token()?);
         }
         Ok(self.peeked.as_ref())
@@ -544,7 +602,9 @@ impl<'a> Parser<'a> {
     fn advance(&mut self) -> Result<()> {
         if self.peeked.is_some() {
             self.tok = self.peeked.take();
+            self.tok_start = self.peeked_start;
         } else if self.tok != Some(Tok::Eof) {
+            self.tok_start = self.lexer.token_start();
             self.tok = Some(self.lexer.next_token()?);
         }
         Ok(())
@@ -601,6 +661,7 @@ impl<'a> Parser<'a> {
 
     /// Precedence-climbing binary expression parser.
     fn parse_binary(&mut self, min_prec: u8) -> Result<Expr> {
+        let lhs_start = self.tok_start;
         let mut lhs = self.parse_unary()?;
         while let Some((prec, op)) = self.tok.as_ref().and_then(Self::op_precedence) {
             if prec < min_prec {
@@ -659,6 +720,23 @@ impl<'a> Parser<'a> {
             }
 
             let rhs = self.parse_binary(prec + 1)?;
+            // parse.go:828-835: matching labels and fill values need two vector operands.
+            if self.lang == QueryLanguage::PromQl && (is_scalar(&lhs) || is_scalar(&rhs)) {
+                if let Some((VectorMatch::On(ls) | VectorMatch::Ignoring(ls), _)) = &matching {
+                    if !ls.is_empty() {
+                        self.err_pos = Some(lhs_start);
+                        return Err(Error::Validation(
+                            "vector matching only allowed between instant vectors".into(),
+                        ));
+                    }
+                }
+                if fill.lhs.is_some() || fill.rhs.is_some() {
+                    self.err_pos = Some(lhs_start);
+                    return Err(Error::Validation(
+                        "filling in missing series only allowed between instant vectors".into(),
+                    ));
+                }
+            }
             lhs = Expr::Binary(BinaryExpr {
                 op,
                 lhs: Box::new(lhs),
@@ -747,12 +825,23 @@ impl<'a> Parser<'a> {
 
     /// primary followed by [range][offset] and/or @ (rejected).
     fn parse_postfix_chain(&mut self) -> Result<Expr> {
+        let chain_start = self.tok_start;
         let mut e = self.parse_primary()?;
         loop {
             match self.tok.clone() {
                 Some(Tok::LBracket) => {
                     self.advance()?;
                     let (range_ns, step) = self.parse_bracket()?;
+                    // Go's matrix_selector rule (generated_parser.y:666): a plain range needs a
+                    // selector. A subquery `[range:step]` accepts any expression (subquery_expr).
+                    if self.lang == QueryLanguage::PromQl
+                        && matches!(step, SubqueryStep::None)
+                        && !matches!(e, Expr::Selector(_))
+                    {
+                        return Err(Error::Validation(
+                            "ranges only allowed for vector selectors".into(),
+                        ));
+                    }
                     let offset_ns = self.parse_offset()?;
                     let modifier = self.parse_range_modifier()?;
                     let (step_ns, subquery_omitted) = match step {
@@ -773,15 +862,16 @@ impl<'a> Parser<'a> {
                 }
                 Some(Tok::Ident(k)) if k == "offset" => {
                     // `[range] anchored offset d`: the offset belongs to the range just parsed.
-                    // Only a bare operand (no range yet) gets a zero-range wrapper.
                     let offset_ns = self.parse_offset()?;
                     e = match e {
                         Expr::Range(mut r) if r.step_ns.is_none() => {
                             r.offset_ns = offset_ns;
                             Expr::Range(r)
                         }
-                        other => Expr::Range(RangeExpr {
-                            expr: Box::new(other),
+                        // Go: a bare selector gets the zero-range wrapper; any other operand is
+                        // rejected (parse.go:1045).
+                        Expr::Selector(_) => Expr::Range(RangeExpr {
+                            expr: Box::new(e),
                             range_ns: Dur::resolved(0),
                             step_ns: None,
                             subquery_omitted: false,
@@ -789,6 +879,20 @@ impl<'a> Parser<'a> {
                             at_ns: None,
                             modifier: None,
                         }),
+                        _ if self.lang == QueryLanguage::ParQl => Expr::Range(RangeExpr {
+                            expr: Box::new(e),
+                            range_ns: Dur::resolved(0),
+                            step_ns: None,
+                            subquery_omitted: false,
+                            offset_ns,
+                            at_ns: None,
+                            modifier: None,
+                        }),
+                        _ => {
+                            return Err(Error::Validation(
+                                "offset modifier must be preceded by an instant vector selector or range vector selector or a subquery".into(),
+                            ));
+                        }
                     };
                 }
                 Some(Tok::At) => {
@@ -796,12 +900,25 @@ impl<'a> Parser<'a> {
                     let at = self.parse_at_time()?;
                     // `@` and `offset` may come in either order.
                     let offset = self.parse_offset_opt()?;
+                    // `@ t anchored|smoothed`: a selector only (parse.go:1099-1141).
+                    let modifier = self.parse_range_modifier()?;
                     match &mut e {
                         Expr::Selector(s) if s.at_ns.is_none() => {
                             s.at_ns = Some(at);
                             s.offset_ns = offset.or(s.offset_ns.clone());
+                            s.modifier = modifier;
                         }
                         Expr::Range(r) if r.at_ns.is_none() => {
+                            if let Some(m) = modifier {
+                                self.err_pos = Some(chain_start);
+                                let which = match m {
+                                    RangeModifier::Anchored => "anchored",
+                                    RangeModifier::Smoothed => "smoothed",
+                                };
+                                return Err(Error::Validation(format!(
+                                    "{which} modifier is not supported for subqueries"
+                                )));
+                            }
                             r.at_ns = Some(at);
                             r.offset_ns = offset.unwrap_or(r.offset_ns.clone());
                         }
@@ -1252,7 +1369,7 @@ impl<'a> Parser<'a> {
             Some(Tok::LBrace) if self.lang == QueryLanguage::PromQl => {
                 let brace_src = self.capture_braces()?;
                 let (metric, matchers) = parse_selector(&brace_src)?;
-                if !matchers.iter().any(|m| !m.matches(None)) {
+                if !self.bypass_empty_matcher && !matchers.iter().any(|m| !m.matches(None)) {
                     return Err(Error::Validation(
                         "vector selector must contain at least one non-empty matcher".into(),
                     ));
@@ -1278,6 +1395,7 @@ impl<'a> Parser<'a> {
 
     /// An identifier begins: a function call, aggregation, or selector.
     fn parse_ident_start(&mut self) -> Result<Expr> {
+        let ident_start = self.tok_start;
         let name = self.ident()?;
         // Aggregations allow a by/without modifier BEFORE the paren:
         // `sum by (job) (...)` — check that shape first.
@@ -1306,7 +1424,7 @@ impl<'a> Parser<'a> {
                 if let Some(agg) = agg_op_from_name(&name) {
                     self.parse_aggregation(agg, name)
                 } else {
-                    self.parse_call(name)
+                    self.parse_call(name, ident_start)
                 }
             }
             // Selector with braces: `name{...}` or bare `name`
@@ -1452,8 +1570,17 @@ impl<'a> Parser<'a> {
                     out.push_str(&s);
                     self.advance()?
                 }
-                Some(Tok::Number(n)) => {
-                    out.push_str(&n.to_string());
+                Some(Tok::Number(_))
+                    if matches!(
+                        String::from_utf8_lossy(&self.lexer.src[self.tok_start..self.lexer.pos]).to_ascii_lowercase().as_str(),
+                        "nan" | "inf"
+                    ) =>
+                {
+                    // `nan` and `inf` lex as numbers in expressions, but inside braces they are label
+                    // names: keep the source spelling, not f64 formatting (NaN, inf).
+                    let word = String::from_utf8_lossy(&self.lexer.src[self.tok_start..self.lexer.pos]).into_owned();
+                    self.check_label_name(&word)?;
+                    out.push_str(&word);
                     self.advance()?
                 }
                 other => {
@@ -1466,7 +1593,7 @@ impl<'a> Parser<'a> {
         Ok(out)
     }
 
-    fn parse_call(&mut self, name: String) -> Result<Expr> {
+    fn parse_call(&mut self, name: String, call_start: usize) -> Result<Expr> {
         self.check_function_allowed(&name)?;
         let mut args = Vec::new();
         if self.tok == Some(Tok::RParen) {
@@ -1474,8 +1601,17 @@ impl<'a> Parser<'a> {
             check_arity(&name, 0)?;
             return Ok(Expr::Call(CallExpr { name, args }));
         }
+        let mut arg_starts = Vec::new();
         loop {
-            args.push(self.parse_binary(0)?);
+            // `info(v, …)`: the second argument is checked by check_info_selector, which runs
+            // before the nested selectors are validated (Go's checkAST order, parse.go:867-880).
+            // The flag is saved and restored so nested calls keep the value they inherit.
+            let saved = self.bypass_empty_matcher;
+            self.bypass_empty_matcher = saved || (name == "info" && args.len() == 1);
+            arg_starts.push(self.tok_start);
+            let arg = self.parse_binary(0);
+            self.bypass_empty_matcher = saved;
+            args.push(arg?);
             match self.tok.clone() {
                 Some(Tok::Comma) => self.advance()?,
                 Some(Tok::RParen) => {
@@ -1491,7 +1627,22 @@ impl<'a> Parser<'a> {
         }
         check_arity(&name, args.len())?;
         if self.lang == QueryLanguage::PromQl {
-            check_instant_args(&name, &args)?;
+            // Go checks info() before the per-argument types (parse.go:867 before :882).
+            if name == "info" && args.len() > 1 {
+                if let Err(e) = check_info_shape(&args[1]) {
+                    // Go: the type error at the call node (parse.go:870), the selector errors at
+                    // Args[1] (:874, :879).
+                    self.err_pos = Some(match e {
+                        InfoShape::Type(_) => call_start,
+                        InfoShape::MetricName | InfoShape::NotSelector => arg_starts[1],
+                    });
+                    return Err(info_shape_error(e));
+                }
+            }
+            if let Some((i, msg)) = check_arg_types(&name, &args) {
+                self.err_pos = Some(arg_starts[i]);
+                return Err(Error::Validation(msg));
+            }
         }
         Ok(Expr::Call(CallExpr { name, args }))
     }
@@ -1649,46 +1800,99 @@ fn unparen(mut e: &Expr) -> &Expr {
     e
 }
 
-/// PromQL only: a range vector or subquery where the registry wants an instant
-/// vector, as in `abs(x[5m])`. A zero range is the parser's `offset`-only shape.
-fn check_instant_args(name: &str, args: &[Expr]) -> Result<()> {
-    let Some(spec) = crate::lang::lookup(name) else {
-        return Ok(());
-    };
+/// PromQL only. Each call argument's type is checked against the registry's declared slot type,
+/// as Go's `checkAST` does (parse.go:880-895). The variadic tail repeats its last declared type.
+fn check_arg_types(name: &str, args: &[Expr]) -> Option<(usize, String)> {
+    let spec = crate::lang::lookup(name)?;
     for (i, a) in args.iter().enumerate() {
         let slot = if spec.variadic == 0 {
             i
         } else {
             i.min(spec.args.len() - 1)
         };
-        if spec.args.get(slot) == Some(&Arg::Vector)
-            // A parse-time range is always resolved (it comes from `parse_bracket`), so `ns_or` is exact.
-            && matches!(unparen(a), Expr::Range(r) if r.range_ns.ns_or(0) != 0)
-        {
-            return Err(Error::Validation(format!(
-                "expected type instant vector in call to function \"{name}\", got range vector"
-            )));
+        let want = spec.args.get(slot)?;
+        let got = value_type(a);
+        if got != *want {
+            let msg = format!(
+                "expected type {} in call to function \"{name}\", got {}",
+                documented_type(*want),
+                documented_type(got),
+            );
+            return Some((i, msg));
         }
     }
-    Ok(())
+    None
+}
+
+/// Go `DocumentedType` (value.go:36-45): instant vector, range vector, otherwise the type name.
+fn documented_type(t: Arg) -> &'static str {
+    match t {
+        Arg::Vector => "instant vector",
+        Arg::Matrix => "range vector",
+        Arg::Scalar => "scalar",
+        Arg::String => "string",
+    }
+}
+/// Which Go position an info() second-argument failure reports at: the type error at the call node
+/// (parse.go:870), the selector errors at the argument (parse.go:874, :879).
+#[derive(Debug, Clone, PartialEq)]
+enum InfoShape {
+    Type(Arg),
+    MetricName,
+    NotSelector,
+}
+
+/// PromQL `info()` second argument (parse.go:866-880): an instant vector that is a plain label
+/// selector, with no metric name.
+fn check_info_shape(arg: &Expr) -> std::result::Result<(), InfoShape> {
+    let got = value_type(arg);
+    if got != Arg::Vector {
+        return Err(InfoShape::Type(got));
+    }
+    match arg {
+        Expr::Selector(s) if s.metric_name.is_some() => Err(InfoShape::MetricName),
+        Expr::Selector(_) => Ok(()),
+        _ => Err(InfoShape::NotSelector),
+    }
+}
+
+/// The Go message for an info() shape failure, with the actual argument type named.
+fn info_shape_error(kind: InfoShape) -> Error {
+    Error::Validation(match kind {
+        InfoShape::Type(got) => format!(
+            "expected type instant vector in call to function \"info\", got {}",
+            documented_type(got)
+        ),
+        InfoShape::MetricName => {
+            "expected label selectors only, got vector selector instead".into()
+        }
+        InfoShape::NotSelector => "expected label selectors only".into(),
+    })
+}
+
+/// Go `ReturnType: ValueTypeScalar` (functions.go). Pinned to the full set by a test in
+/// translate_ast.rs that reads functions.go's entries.
+pub fn returns_scalar(name: &str) -> bool {
+    matches!(
+        name,
+        "end" | "max_of" | "min_of" | "pi" | "range" | "scalar" | "start" | "step" | "time"
+    )
+}
+
+/// Go `ValueType` of an expression (value.go:28-31). A range or subquery is a matrix, a string
+/// literal is a string, a scalar expression is a scalar, and every other expression is a vector.
+fn value_type(e: &Expr) -> Arg {
+    match unparen(e) {
+        Expr::Range(_) => Arg::Matrix,
+        Expr::Str(_) => Arg::String,
+        other if is_scalar(other) => Arg::Scalar,
+        _ => Arg::Vector,
+    }
 }
 
 /// PromQL only: `topk`, `bottomk` and `quantile` take a scalar first argument,
 /// `count_values` a string. `(param, expr)` order mistakes land here.
 fn check_agg_param(op: AggregationOp, name: &str, param: &Expr) -> Result<()> {
-    fn is_scalar(e: &Expr) -> bool {
-        match unparen(e) {
-            Expr::Number(_) => true,
-            Expr::Unary(_, inner) => is_scalar(inner),
-            Expr::Binary(b) => is_scalar(&b.lhs) && is_scalar(&b.rhs),
-            Expr::Call(c) => matches!(c.name.as_str(), "time" | "scalar" | "pi"),
-            Expr::Selector(_)
-            | Expr::Str(_)
-            | Expr::Range(_)
-            | Expr::Aggregation(_)
-            | Expr::Paren(_) => false,
-        }
-    }
     let (ok, want) = match op {
         AggregationOp::CountValues => (matches!(unparen(param), Expr::Str(_)), "string"),
         _ => (is_scalar(param), "scalar"),
@@ -1699,6 +1903,22 @@ fn check_agg_param(op: AggregationOp, name: &str, param: &Expr) -> Result<()> {
     Err(Error::Validation(format!(
         "unexpected type in aggregation {name:?}, expected {want} parameter"
     )))
+}
+
+/// Scalar-typed expression, following Go's `ValueTypeScalar`: literals, unary and binary arithmetic
+/// over scalars, and the scalar-returning functions in `returns_scalar`.
+pub fn is_scalar(e: &Expr) -> bool {
+    match unparen(e) {
+        Expr::Number(_) => true,
+        Expr::Unary(_, inner) => is_scalar(inner),
+        Expr::Binary(b) => is_scalar(&b.lhs) && is_scalar(&b.rhs),
+        Expr::Call(c) => returns_scalar(&c.name),
+        Expr::Selector(_)
+        | Expr::Str(_)
+        | Expr::Range(_)
+        | Expr::Aggregation(_)
+        | Expr::Paren(_) => false,
+    }
 }
 
 fn agg_op_from_name(name: &str) -> Option<AggregationOp> {

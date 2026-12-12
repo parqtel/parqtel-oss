@@ -26,6 +26,7 @@ pub(crate) fn is_query_path(path: &str) -> bool {
         || path.starts_with("/api/v1/label")
         || path == "/api/v1/labels"
         || path == "/api/v1/series"
+        || path == "/api/v1/metadata"
         || path == "/api/v1/logs"
         || path.starts_with("/api/v1/logs/tail")
         || path == "/v1/logs/count"
@@ -210,6 +211,10 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/v1/format_query",
                 get(handlers::query::format_query).post(handlers::query::format_query),
             )
+            .route(
+                "/api/v1/parse_query",
+                get(handlers::query::parse_query).post(handlers::query::parse_query),
+            )
             // Scrape- and alert-model endpoints Parqtel does not have: explicit 500 `unavailable` with the reason.
             .route("/api/v1/targets", get(handlers::query::targets))
             .route(
@@ -224,6 +229,7 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/v1/series",
                 get(handlers::query::series).post(handlers::query::series),
             )
+            .route("/api/v1/metadata", get(handlers::query::metric_metadata))
             // Log API
             .route("/v1/logs/count", get(handlers::query::query_logs_count))
             .route("/v1/logs/fields", get(handlers::query::list_log_fields))
@@ -433,6 +439,7 @@ mod tests {
             "/api/v1/query",
             "/api/v1/query_range",
             "/api/v1/labels",
+            "/api/v1/metadata",
             "/api/v1/label/service.name/values",
             "/api/v1/logs",
             "/v1/logs/count",
