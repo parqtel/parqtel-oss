@@ -312,10 +312,10 @@ impl<'a> Evaluator<'a> {
         // `by(b,a)` select the same pairs and must hash identically, and the
         // list has to be in a canonical order for that.
         let grouping = normalize_grouping(&agg.grouping);
-        let mut groups: std::collections::HashMap<u64, Vec<f64>> = std::collections::HashMap::new();
+        let mut groups: ahash::AHashMap<u64, Vec<f64>> = ahash::AHashMap::new();
         let mut group_order: Vec<u64> = Vec::new();
         // Groups with any member whose metric name a Drop node removed: their output keeps the marker.
-        let mut drop_name_groups: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut drop_name_groups: ahash::AHashSet<u64> = ahash::AHashSet::new();
         for (labels, val) in &v.series {
             let key = grouping_fingerprint(labels, &grouping);
             if labels.get(crate::eval::DROP_NAME_LABEL).is_some() {

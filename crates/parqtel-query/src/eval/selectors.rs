@@ -247,10 +247,10 @@ impl<'a> Evaluator<'a> {
                 // every lookup, and grouping by fingerprint keeps the first
                 // occurrence's `Arc` so the window carries shared labels.
                 let mut order: Vec<u64> = Vec::new();
-                let mut series_windows: std::collections::HashMap<
+                let mut series_windows: ahash::AHashMap<
                     u64,
                     (crate::ast::SharedLabels, Vec<crate::models::Sample>),
-                > = std::collections::HashMap::new();
+                > = ahash::AHashMap::new();
                 // Prometheus aligns subquery steps to multiples of the step, not to the window start.
                 let mut ts = (window_start.div_euclid(step) + 1) * step;
                 while ts <= window_end {

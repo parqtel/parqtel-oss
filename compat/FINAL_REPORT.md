@@ -52,12 +52,12 @@ match on both commits.
 |---|---|---|---|---|---|---|---|
 | selector | 200 | 3 | 4 | 1.3x | 3 | 4 | 1.3x |
 | selector_named | 40 | 4 | 4 | 1.0x | 4 | 4 | 1.0x |
-| rate | 200 | 27 | 44 | 1.6x | 30 | 50 | 1.7x |
-| increase | 200 | 27 | 44 | 1.6x | 32 | 49 | 1.6x |
-| sum_rate | 5 | 37 | 61 | 1.6x | 41 | 68 | 1.7x |
-| topk | 10 | 32 | 48 | 1.5x | 40 | 56 | 1.4x |
-| binary_on | 200 | 110 | 140 | 1.3x | 128 | 160 | 1.2x |
-| avg_over_time | 200 | 26 | 37 | 1.4x | 28 | 42 | 1.5x |
+| rate | 200 | 27 | 44 | 1.6x | 32 | 48 | 1.5x |
+| increase | 200 | 27 | 43 | 1.6x | 33 | 48 | 1.4x |
+| sum_rate | 5 | 37 | 57 | 1.5x | 41 | 65 | 1.6x |
+| topk | 10 | 32 | 48 | 1.5x | 34 | 58 | 1.7x |
+| binary_on | 200 | 110 | 139 | 1.3x | 127 | 159 | 1.3x |
+| avg_over_time | 200 | 26 | 37 | 1.4x | 28 | 39 | 1.4x |
 Every query is still over budget. This is an evaluator micro-benchmark, not an end-to-end server number.
 
 Fixed so far: `ad9f22b` stamps `__name__` once per query instead of copying every series' labels at every
@@ -70,7 +70,7 @@ the range-window `Vec` grew by doubling because `filter()` has no lower size hin
 to 1.8x); the vector-binary match-key maps were `BTreeMap`s of `Vec<(String, String)>`, so every lookup compared
 strings (now hash maps; `binary_on` 2.3x to 1.6x); the instant selector's output vectors had no reserve (bare
 selector 2.3x to 2.0x); and the std `SipHash` hasher dominated the same maps and the evaluator's label caches
-(now `ahash`; `binary_on` 1.6x to 1.3x, bare selector 2.0x to 1.3x). The range argument and its width are now
+(now `ahash`, including the aggregation group maps; `binary_on` 1.6x to 1.3x, bare selector 2.0x to 1.3x). The range argument and its width are now
 resolved once per step instead of once per series.
 
 Floor and what remains (scratch build, `rate`, p50): swapping in baseline-style math (no extrapolation) gave 55 us
