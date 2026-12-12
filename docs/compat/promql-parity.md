@@ -8,7 +8,7 @@ Status meaning: OK implemented and covered by a committed differential PASS; PAR
 divergence; MISSING not implemented or rejected; EXT ParQL-only; VERIFY evidence present but not settled by a
 committed differential PASS (or contradictory), so it is not claimed as OK.
 
-Differential evidence in this build: `compat/evidence/differential-promql-58a1c2b.json` (parqtel PASS matched against oracle); `compat/fixtures/out/upstream.json` (upstream promqltest cases, pinned tag).
+Differential evidence in this build: `compat/evidence/differential-promql-0fab581.json` (parqtel PASS matched against oracle); `compat/fixtures/out/upstream.json` (upstream promqltest cases, pinned tag).
 Catalog verdicts (`compat/research/semantics-catalog.md`) are evaluator-level results from the harness in
 `compat/harness/`. They are not HTTP differential evidence and do not count toward OK.
 
@@ -58,14 +58,14 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `agg.count` | aggregation | stable | OK | P1 | W2 | 3 | 1/0 | Returns the group size. Empty input agrees with Prometheus (EV10). |
 | `agg.count_values` | aggregation | stable | OK | P1 | W2 | 0 | 1/0 | Counts by value across all series and ignores by/without, so the output has no grouping labels. NM20 agrees only for the ungrouped form. |
 | `agg.group` | aggregation | stable | OK | P1 | W2 | 0 | 0/0 | Always 1.0 per non-empty group. No catalog case. |
-| `agg.limit_ratio` | aggregation | experimental | OK | P2 | W5 | 1 | 0/0 | limit_ratio keeps a stable per-label-set subset; Prometheus's xxhash subset differs but size, determinism and the r / -(1-r) complement p... |
-| `agg.limitk` | aggregation | experimental | OK | P2 | W5 | 1 | 0/0 | limit_ratio keeps a stable per-label-set subset; Prometheus's xxhash subset differs but size, determinism and the r / -(1-r) complement p... |
+| `agg.limit_ratio` | aggregation | experimental | OK | P2 | W5 | 8 | 0/0 | limit_ratio keeps the series Prometheus keeps: xxh64 of the default (stringlabels) Labels.Hash bytes over u64::MAX. A slicelabels or dedu... |
+| `agg.limitk` | aggregation | experimental | OK | P2 | W5 | 1 | 0/0 | limit_ratio keeps the series Prometheus keeps: xxh64 of the default (stringlabels) Labels.Hash bytes over u64::MAX. A slicelabels or dedu... |
 | `agg.max` | aggregation | stable | OK | P1 | W2 | 0 | 2/0 | Folds with f64::max from -Inf (aggregation.rs:163). f64::max ignores NaN, so an all-NaN group yields -Inf where Prometheus yields NaN (NI... |
 | `agg.min` | aggregation | stable | OK | P1 | W2 | 0 | 2/0 | min() returns None when the folded minimum is not finite (aggregation.rs:156), so a group whose minimum is +Inf is dropped. Prometheus re... |
 | `agg.quantile` | aggregation | stable | OK | P0 | W2 | 3 | 0/0 | Computes one global quantile over all values and returns it with empty labels (aggregation.rs:221-226). by/without is ignored, so per-gro... |
 | `agg.stddev` | aggregation | stable | OK | P1 | W2 | 0 | 0/0 | Groups with fewer than 2 values return None (aggregation.rs:169-170), so a single-series group is dropped. Prometheus computes variance o... |
 | `agg.stdvar` | aggregation | stable | OK | P1 | W2 | 0 | 0/0 | Same single-value drop as stddev (aggregation.rs:169-170). Prometheus returns 0 for one value (engine.go:4603). [INFERENCE] from source. |
-| `agg.sum` | aggregation | stable | OK | P1 | W2 | 9 | 6/0 | Plain sum and sum by/without grouping are correct in the catalog. The empty-input case (EV9) agrees. |
+| `agg.sum` | aggregation | stable | OK | P1 | W2 | 10 | 6/0 | Plain sum and sum by/without grouping are correct in the catalog. The empty-input case (EV9) agrees. |
 | `agg.topk` | aggregation | stable | OK | P0 | W2 | 3 | 1/0 | Sorts and truncates the whole input, ignoring by/without (aggregation.rs:203-211). Prometheus takes k per group. The `as usize` cast on t... |
 | `ext.day_of_month_iso` | extension | stable | EXT | P2 | W1 | 0 | 0/0 | parqtel-only function; no Prometheus equivalent. promql mode must reject it. |
 | `ext.function_form_atan2_v_x` | extension | stable | EXT | P2 | W1 | 0 | 0/0 |  |
@@ -137,7 +137,7 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `fn.quantile_over_time` | function | stable | OK | P0 | W3 | 1 | 0/0 | Known divergence: a non-literal phi (for example scalar(...)) yields an empty result, and phi outside [0,1] yields empty where Prometheus... |
 | `fn.rad` | function | stable | OK | P1 | W2 | 1 | 1/0 | Evaluator harness case VF_rad (compat/harness/cases/cases.py, run.py): Prometheus keeps a NaN or infinite sample; parqtel drops it in the... |
 | `fn.range` | function | experimental | OK | P2 | W5 | 0 | 0/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |
-| `fn.rate` | function | stable | OK | P0 | W3 | 18 | 7/0 | RX1, RX7, RX8, NM6 agree. RX1 agrees, but the evaluator does not extrapolate: the expected value needs extrapolation and happens to match... |
+| `fn.rate` | function | stable | OK | P0 | W3 | 20 | 7/0 | RX1, RX7, RX8, NM6 agree. RX1 agrees, but the evaluator does not extrapolate: the expected value needs extrapolation and happens to match... |
 | `fn.resets` | function | stable | OK | P1 | W3 | 1 | 2/0 | CR2 and CR3 agree. NH8 is untested. |
 | `fn.round` | function | stable | OK | P0 | W2 | 1 | 0/0 | Parqtel computes (x/to).round()*to, which rounds ties away from zero. Prometheus computes floor(x*(1/to)+0.5)/(1/to), which rounds ties u... |
 | `fn.scalar` | function | stable | OK | P0 | W2 | 2 | 3/0 | EV7 (absent series gives NaN) and EV8 agree. |
@@ -167,7 +167,7 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `fn.year` | function | stable | OK | P1 | W2 | 1 | 1/0 | Logic matches. No catalog case. day_of_month_iso in calls.rs:137 is not a Prometheus function. |
 | `kw.anchored` | modifier | stable | OK | P1 | W5 | 0 | 0/0 | Implemented; two upstream anchored statements pass. Not OK: no differential query uses anchored, so the matrix has no differential PASS f... |
 | `kw.bool` | modifier | stable | OK | P1 | W2 | 0 | 2/0 | Only accepted after a comparison operator. Returns 0 or 1 without filtering (filter_cmp returns Some when return_bool). Both bool cases a... |
-| `kw.by` | modifier | stable | OK | P1 | W2 | 12 | 1/0 | Parsed before and after the paren. Works for sum/avg/min/max/count/group/stddev/stdvar. Ignored by topk, bottomk, quantile and count_valu... |
+| `kw.by` | modifier | stable | OK | P1 | W2 | 13 | 1/0 | Parsed before and after the paren. Works for sum/avg/min/max/count/group/stddev/stdvar. Ignored by topk, bottomk, quantile and count_valu... |
 | `kw.fill` | modifier | experimental | OK | P1 | W2 | 0 | 0/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |
 | `kw.fill_left` | modifier | experimental | OK | P1 | W2 | 0 | 0/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |
 | `kw.fill_right` | modifier | experimental | OK | P1 | W2 | 0 | 0/0 | Implemented (registry entry and evaluator arm). Earlier note said missing; a live promql-mode query on the current build returns a result... |
@@ -185,7 +185,7 @@ Inventory (hard gate): every pinned function, aggregation, operator, keyword and
 | `op.eqlc` | binary_op | stable | OK | P1 | W2 | 0 | 4/0 | filter_cmp drops any kept value equal to 0 (binary.rs:22), so `z == 0` returns nothing where Prometheus returns 0 (NI11). Name stripping ... |
 | `op.gte` | binary_op | stable | OK | P1 | W2 | 0 | 0/0 | Same zero-value filter as ==. No catalog case. |
 | `op.gtr` | binary_op | stable | OK | P1 | W2 | 0 | 4/0 | NI12 disagrees (zero-value filter, binary.rs:22). NI16 (bool form) agrees. |
-| `op.land` | binary_op | stable | OK | P1 | W2 | 1 | 3/0 | Membership is a full label-set lookup (rhs.get, ast.rs:180). on()/ignoring() are ignored, so `a and on(k) b` drops series that Prometheus... |
+| `op.land` | binary_op | stable | OK | P1 | W2 | 2 | 3/0 | Membership is a full label-set lookup (rhs.get, ast.rs:180). on()/ignoring() are ignored, so `a and on(k) b` drops series that Prometheus... |
 | `op.lor` | binary_op | stable | OK | P1 | W2 | 0 | 3/0 | Adds rhs series whose full label set is absent from lhs. on(k) is ignored, so the output keeps extra series (VM11). |
 | `op.lss` | binary_op | stable | OK | P1 | W2 | 0 | 1/0 | Name stripping differs (NI15). Comparisons with 0 are dropped (binary.rs:22). |
 | `op.lte` | binary_op | stable | OK | P1 | W2 | 0 | 0/0 | Same zero-value filter as ==. No catalog case. |

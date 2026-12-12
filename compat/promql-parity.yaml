@@ -171,9 +171,18 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/aggregation.rs LimitK / LimitRatio arms in eval_ranked_aggregation
     - crates/parqtel-query/src/eval/tests.rs limitk_and_limit_ratio_select_series_per_group
-    - 'upstream limit.test: 23 of 27 statements pass; 4 differ only through `and` dropping native histograms'
+    - 'upstream limit.test: all 27 executed statements pass (10 more are skipped by the runner)'
+    - 'tests/compat/src/main.rs exp_limit_ratio_* and exp_limitk: the kept series match Prometheus v3.16.0 (differential)'
+    - 'crates/parqtel-query/src/eval/tests.rs limit_ratio_offset_matches_prometheus_label_hash: offsets equal Prometheus Labels.Hash()'
   tests:
   - exp_limit_ratio_all
+  - exp_limit_ratio_half
+  - exp_limit_ratio_neg_half
+  - exp_limit_ratio_neg_rate
+  - exp_limit_ratio_ops
+  - exp_limit_ratio_rate
+  - exp_limit_ratio_sum_by
+  - exp_limit_ratio_third
   upstream:
     pass: 15
     fail: 0
@@ -181,8 +190,9 @@ rows:
     agrees: []
     disagrees: []
     untested: []
-  delta: limit_ratio keeps a stable per-label-set subset; Prometheus's xxhash subset differs but size, determinism and the
-    r / -(1-r) complement property match.
+  delta: 'limit_ratio keeps the series Prometheus keeps: xxh64 of the default (stringlabels) Labels.Hash bytes over u64::MAX.
+    A slicelabels or dedupelabels Prometheus build would hash other bytes. A bare m and m over a native-histogram metric still
+    carries only the float series (KNOWN_DEVIATIONS.md).'
   priority: P2
   priority_source: policy
   workstream: W5
@@ -200,7 +210,9 @@ rows:
     evidence:
     - crates/parqtel-query/src/eval/aggregation.rs LimitK / LimitRatio arms in eval_ranked_aggregation
     - crates/parqtel-query/src/eval/tests.rs limitk_and_limit_ratio_select_series_per_group
-    - 'upstream limit.test: 23 of 27 statements pass; 4 differ only through `and` dropping native histograms'
+    - 'upstream limit.test: all 27 executed statements pass (10 more are skipped by the runner)'
+    - 'tests/compat/src/main.rs exp_limit_ratio_* and exp_limitk: the kept series match Prometheus v3.16.0 (differential)'
+    - 'crates/parqtel-query/src/eval/tests.rs limit_ratio_offset_matches_prometheus_label_hash: offsets equal Prometheus Labels.Hash()'
   tests:
   - exp_limitk
   upstream:
@@ -210,8 +222,9 @@ rows:
     agrees: []
     disagrees: []
     untested: []
-  delta: limit_ratio keeps a stable per-label-set subset; Prometheus's xxhash subset differs but size, determinism and the
-    r / -(1-r) complement property match.
+  delta: 'limit_ratio keeps the series Prometheus keeps: xxh64 of the default (stringlabels) Labels.Hash bytes over u64::MAX.
+    A slicelabels or dedupelabels Prometheus build would hash other bytes. A bare m and m over a native-histogram metric still
+    carries only the float series (KNOWN_DEVIATIONS.md).'
   priority: P2
   priority_source: policy
   workstream: W5
@@ -373,6 +386,7 @@ rows:
     - crates/parqtel-query/src/parser.rs:916
     - crates/parqtel-query/src/eval/aggregation.rs:147
   tests:
+  - exp_limit_ratio_sum_by
   - histogram_quantile_edge_phi_zero
   - histogram_quantile_gt1
   - histogram_quantile_p50_inst
@@ -2588,6 +2602,8 @@ rows:
   tests:
   - bare_seconds_range
   - exp_histogram_quantiles
+  - exp_limit_ratio_neg_rate
+  - exp_limit_ratio_rate
   - histogram_quantile_edge_phi_zero
   - histogram_quantile_gt1
   - histogram_quantile_happy_instance
@@ -3492,6 +3508,7 @@ rows:
   tests:
   - avg_by_rack
   - count_by_rack
+  - exp_limit_ratio_sum_by
   - histogram_quantile_edge_phi_zero
   - histogram_quantile_gt1
   - histogram_quantile_p50_inst
@@ -4050,6 +4067,7 @@ rows:
     - crates/parqtel-query/src/parser.rs:312
   tests:
   - exp_limit_ratio_all
+  - exp_limit_ratio_ops
   upstream:
     pass: 34
     fail: 0
