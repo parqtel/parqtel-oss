@@ -745,9 +745,11 @@ impl<'a> Evaluator<'a> {
             _ => Vec::new(),
         };
         let mut out = Vec::with_capacity(windows.len());
+        // One buffer for every window of this step, refilled per series, so the loop allocates once.
+        let mut vals: Vec<(i64, f64)> = Vec::new();
         for (labels, samples) in windows {
-            let mut vals: Vec<(i64, f64)> =
-                samples.iter().map(|s| (s.timestamp_ns, s.value)).collect();
+            vals.clear();
+            vals.extend(samples.iter().map(|s| (s.timestamp_ns, s.value)));
             // `changes` / `resets` anchored: keep the last sample at or before the plain
             // window start, then every sample after it (Prometheus pickFirstSampleIndices).
             if range_expr.modifier == Some(crate::ast::RangeModifier::Anchored)
