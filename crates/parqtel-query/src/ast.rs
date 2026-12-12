@@ -153,6 +153,10 @@ pub enum BinaryOp {
     And,
     Or,
     Unless,
+    /// `</`: trims a native histogram to observations below the scalar (TRIM_UPPER).
+    TrimUpper,
+    /// `>/`: trims a native histogram to observations above the scalar (TRIM_LOWER).
+    TrimLower,
 }
 
 impl BinaryOp {
@@ -317,6 +321,9 @@ pub struct HistSample {
     /// — the final bucket is the +Inf catch-all.
     pub boundaries: Vec<f64>,
     pub counts: Vec<f64>,
+    /// Exponential bucket layout. `None` for explicit (custom) buckets, which use `boundaries` and
+    /// `counts`; `Some` leaves those two empty.
+    pub exp: Option<Box<crate::native_hist::ExpBuckets>>,
 }
 
 impl HistSample {
@@ -324,6 +331,9 @@ impl HistSample {
     /// histogram_quantile semantics: linear interpolation inside the
     /// bucket that first reaches the target rank).
     pub fn quantile(&self, q: f64) -> f64 {
+        if let Some(e) = &self.exp {
+            return e.quantile(q, self.count, self.sum);
+        }
         let total = self.count;
         if q.is_nan() || total <= 0.0 {
             return f64::NAN;
@@ -356,41 +366,25 @@ impl HistSample {
     /// Fraction of observations with value in [lower, upper) via bucket
     /// interpolation (histogram_fraction semantics).
     pub fn fraction(&self, lower: f64, upper: f64) -> f64 {
-        let total = self.count;
-        if total <= 0.0 {
-            return f64::NAN;
+        if let Some(e) = &self.exp {
+            return e.fraction(lower, upper, self.count, self.sum);
         }
-        // Count observations strictly below a value via interpolation.
-        let below = |v: f64| -> f64 {
-            let mut acc = 0.0;
-            let mut prev_bound = 0.0f64;
-            for (i, bound) in self.boundaries.iter().enumerate() {
-                let c = self.counts.get(i).copied().unwrap_or(0.0);
-                if v <= prev_bound {
-                    break;
-                }
-                if v >= *bound {
-                    acc += c;
-                } else {
-                    // v falls inside this bucket — interpolate linearly.
-                    let frac = if *bound > prev_bound {
-                        (v - prev_bound) / (*bound - prev_bound)
-                    } else {
-                        0.0
-                    };
-                    acc += c * frac;
-                    break;
-                }
-                prev_bound = *bound;
-            }
-            acc.min(total)
-        };
-        (below(upper) - below(lower)).max(0.0) / total
+        crate::native_hist::custom_fraction(
+            &self.boundaries,
+            &self.counts,
+            lower,
+            upper,
+            self.count,
+            self.sum,
+        )
     }
 
     /// Population variance over bucket midpoints (finite buckets only),
     /// weighted by counts — histogram_stdvar semantics.
     pub fn variance(&self) -> f64 {
+        if let Some(e) = &self.exp {
+            return e.variance(self.count, self.sum);
+        }
         let mut weight_sum = 0.0;
         let mut mean = 0.0;
         let mut prev_bound = 0.0f64;

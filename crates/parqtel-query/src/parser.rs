@@ -46,9 +46,11 @@ pub enum Tok {
     Gt,
     Lt,
     Ge,
-    Le,       // = != > < >= <=  (label ops + binary)
-    EqStrict, // == (binary equality)
-    Assign,   // = inside matchers
+    Le, // = != > < >= <=  (label ops + binary)
+    TrimUpper,
+    TrimLower, // </ >/  (native histogram trim)
+    EqStrict,  // == (binary equality)
+    Assign,    // = inside matchers
     MatchRe,
     NotMatchRe, // =~ !~
     And,
@@ -211,6 +213,10 @@ impl<'a> Lexer<'a> {
                         self.pos += 1;
                         Ok(Tok::Ge)
                     }
+                    Some(b'/') => {
+                        self.pos += 1;
+                        Ok(Tok::TrimLower)
+                    }
                     _ => Ok(Tok::Gt),
                 }
             }
@@ -220,6 +226,10 @@ impl<'a> Lexer<'a> {
                     Some(b'=') => {
                         self.pos += 1;
                         Ok(Tok::Le)
+                    }
+                    Some(b'/') => {
+                        self.pos += 1;
+                        Ok(Tok::TrimUpper)
                     }
                     _ => Ok(Tok::Lt),
                 }
@@ -431,9 +441,9 @@ impl<'a> Lexer<'a> {
         }
         let text = String::from_utf8_lossy(&self.src[start..self.pos]).into_owned();
         match text.as_str() {
-            "and" => Ok(Tok::And),
-            "or" => Ok(Tok::Or),
-            "unless" => Ok(Tok::Unless),
+            _ if text.eq_ignore_ascii_case("and") => Ok(Tok::And),
+            _ if text.eq_ignore_ascii_case("or") => Ok(Tok::Or),
+            _ if text.eq_ignore_ascii_case("unless") => Ok(Tok::Unless),
             _ if text.eq_ignore_ascii_case("inf") => Ok(Tok::Number(f64::INFINITY)),
             _ if text.eq_ignore_ascii_case("nan") => Ok(Tok::Number(f64::NAN)),
             _ => Ok(Tok::Ident(text)),
@@ -644,7 +654,7 @@ impl<'a> Parser<'a> {
         let (prec, op) = match t {
             Tok::Or => (1u8, BinaryOp::Or),
             // `atan2` is an infix operator at MUL precedence (generated_parser.y:209).
-            Tok::Ident(k) if k == "atan2" => (5, BinaryOp::Atan2),
+            Tok::Ident(k) if k.eq_ignore_ascii_case("atan2") => (5, BinaryOp::Atan2),
             Tok::And => (2, BinaryOp::And),
             Tok::Unless => (2, BinaryOp::Unless),
             Tok::EqStrict => (3, BinaryOp::Eq),
@@ -653,6 +663,9 @@ impl<'a> Parser<'a> {
             Tok::Lt => (3, BinaryOp::Lt),
             Tok::Ge => (3, BinaryOp::Ge),
             Tok::Le => (3, BinaryOp::Le),
+            // generated_parser.y:207: same precedence as the comparisons.
+            Tok::TrimUpper => (3, BinaryOp::TrimUpper),
+            Tok::TrimLower => (3, BinaryOp::TrimLower),
             Tok::Add => (4, BinaryOp::Add),
             Tok::Sub => (4, BinaryOp::Sub),
             Tok::Mul => (5, BinaryOp::Mul),
@@ -680,7 +693,7 @@ impl<'a> Parser<'a> {
             let mut fill = crate::ast::FillValues::default();
             loop {
                 match self.tok.clone() {
-                    Some(Tok::Ident(k)) if k == "bool" && op.is_comparison() => {
+                    Some(Tok::Ident(k)) if k.eq_ignore_ascii_case("bool") && op.is_comparison() => {
                         self.advance()?;
                         return_bool = true;
                     }
@@ -702,10 +715,12 @@ impl<'a> Parser<'a> {
                             _ => fill.rhs = Some(v),
                         }
                     }
-                    Some(Tok::Ident(k)) if k == "on" || k == "ignoring" => {
+                    Some(Tok::Ident(k))
+                        if k.eq_ignore_ascii_case("on") || k.eq_ignore_ascii_case("ignoring") =>
+                    {
                         self.advance()?;
                         let labels = self.parse_label_list()?;
-                        let vm = if k == "on" {
+                        let vm = if k.eq_ignore_ascii_case("on") {
                             VectorMatch::On(labels)
                         } else {
                             VectorMatch::Ignoring(labels)
@@ -713,7 +728,10 @@ impl<'a> Parser<'a> {
                         let card = self.parse_cardinality()?;
                         matching = Some((vm, card));
                     }
-                    Some(Tok::Ident(k)) if k == "group_left" || k == "group_right" => {
+                    Some(Tok::Ident(k))
+                        if k.eq_ignore_ascii_case("group_left")
+                            || k.eq_ignore_ascii_case("group_right") =>
+                    {
                         // group_left without preceding on/ignoring: invalid in
                         // PromQL; give a clear error.
                         return Err(Error::Validation(
@@ -724,7 +742,8 @@ impl<'a> Parser<'a> {
                 }
             }
 
-            let rhs = self.parse_binary(prec + 1)?;
+            // `^` is right-associative (generated_parser.y `%right POW`).
+            let rhs = self.parse_binary(if op == BinaryOp::Pow { prec } else { prec + 1 })?;
             // parse.go:828-835: matching labels and fill values need two vector operands.
             if self.lang == QueryLanguage::PromQl && (is_scalar(&lhs) || is_scalar(&rhs)) {
                 if let Some((VectorMatch::On(ls) | VectorMatch::Ignoring(ls), _)) = &matching {
@@ -756,12 +775,12 @@ impl<'a> Parser<'a> {
 
     fn parse_cardinality(&mut self) -> Result<MatchCardinality> {
         match self.tok.clone() {
-            Some(Tok::Ident(k)) if k == "group_left" => {
+            Some(Tok::Ident(k)) if k.eq_ignore_ascii_case("group_left") => {
                 self.advance()?;
                 let labels = self.parse_label_list()?;
                 Ok(MatchCardinality::ManyToOne(labels))
             }
-            Some(Tok::Ident(k)) if k == "group_right" => {
+            Some(Tok::Ident(k)) if k.eq_ignore_ascii_case("group_right") => {
                 self.advance()?;
                 let labels = self.parse_label_list()?;
                 Ok(MatchCardinality::OneToMany(labels))
@@ -865,7 +884,7 @@ impl<'a> Parser<'a> {
                         modifier,
                     });
                 }
-                Some(Tok::Ident(k)) if k == "offset" => {
+                Some(Tok::Ident(k)) if k.eq_ignore_ascii_case("offset") => {
                     // `[range] anchored offset d`: the offset belongs to the range just parsed.
                     let offset_ns = self.parse_offset()?;
                     e = match e {
@@ -1279,8 +1298,8 @@ impl<'a> Parser<'a> {
     /// `anchored` / `smoothed` after a range, PromQL only. ParQL does not accept them.
     fn parse_range_modifier(&mut self) -> Result<Option<RangeModifier>> {
         let m = match self.tok.clone() {
-            Some(Tok::Ident(k)) if k == "anchored" => RangeModifier::Anchored,
-            Some(Tok::Ident(k)) if k == "smoothed" => RangeModifier::Smoothed,
+            Some(Tok::Ident(k)) if k.eq_ignore_ascii_case("anchored") => RangeModifier::Anchored,
+            Some(Tok::Ident(k)) if k.eq_ignore_ascii_case("smoothed") => RangeModifier::Smoothed,
             _ => return Ok(None),
         };
         if self.lang != QueryLanguage::PromQl {
@@ -1308,7 +1327,7 @@ impl<'a> Parser<'a> {
     /// `offset <duration>` if present. A leading `-` or `+`, a query-context atom, and a
     /// parenthesised duration parse the same in both languages: ParQL is a superset of PromQL.
     fn parse_offset_opt(&mut self) -> Result<Option<Dur>> {
-        if self.tok != Some(Tok::Ident("offset".into())) {
+        if !matches!(&self.tok, Some(Tok::Ident(k)) if k.eq_ignore_ascii_case("offset")) {
             return Ok(None);
         }
         self.advance()?;
@@ -1429,13 +1448,13 @@ impl<'a> Parser<'a> {
         if agg_op_from_name(&name).is_some() {
             if let Some(Tok::Ident(k)) = self.tok.clone() {
                 let k = k.to_ascii_lowercase();
-                if k == "by" || k == "without" {
+                if k.eq_ignore_ascii_case("by") || k.eq_ignore_ascii_case("without") {
                     self.advance()?;
                     let labels = self.parse_label_list()?;
                     self.expect(&Tok::LParen)?;
                     let agg = agg_op_from_name(&name)
                         .ok_or_else(|| Error::Validation("impossible".into()))?;
-                    let grouping = if k == "by" {
+                    let grouping = if k.eq_ignore_ascii_case("by") {
                         Grouping::By(labels)
                     } else {
                         Grouping::Without(labels)
@@ -1642,7 +1661,16 @@ impl<'a> Parser<'a> {
             arg_starts.push(self.tok_start);
             let arg = self.parse_binary(0);
             self.bypass_empty_matcher = saved;
-            args.push(arg?);
+            // A parenthesised range or subquery is still a matrix argument: `rate((x[5m]))`
+            // (Go keeps ParenExpr but its value type is the inner matrix, functions unwrap it).
+            let mut arg = arg?;
+            while let Expr::Paren(inner) = &arg {
+                if !matches!(unparen(inner), Expr::Range(_)) {
+                    break;
+                }
+                arg = (**inner).clone();
+            }
+            args.push(arg);
             match self.tok.clone() {
                 Some(Tok::Comma) => self.advance()?,
                 Some(Tok::RParen) => {
@@ -1760,10 +1788,10 @@ impl<'a> Parser<'a> {
     fn parse_trailing_grouping(&mut self, _name: &str) -> Result<Grouping> {
         if let Some(Tok::Ident(k)) = self.tok.clone() {
             let k = k.to_ascii_lowercase();
-            if k == "by" || k == "without" {
+            if k.eq_ignore_ascii_case("by") || k.eq_ignore_ascii_case("without") {
                 self.advance()?;
                 let labels = self.parse_label_list()?;
-                return if k == "by" {
+                return if k.eq_ignore_ascii_case("by") {
                     Ok(Grouping::By(labels))
                 } else {
                     Ok(Grouping::Without(labels))

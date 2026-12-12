@@ -33,6 +33,19 @@ fn ts_of_extreme(vals: &[(i64, f64)], replaces: impl Fn(f64, f64) -> bool) -> f6
 
 /// Neumaier-compensated add (`kahansum.Inc`, util/kahansum/kahansum.go:25-54). Returns (sum, c);
 /// the compensation is zeroed when the running sum overflows to Inf.
+/// Population variance with Welford's update and Kahan-compensated mean and sum of squares, as
+/// upstream varianceOverTime (functions.go:2046): equal samples give exactly 0.
+pub(super) fn welford_variance(vals: impl Iterator<Item = f64>) -> f64 {
+    let (mut count, mut mean, mut c_mean, mut aux, mut c_aux) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for f in vals {
+        count += 1.0;
+        let delta = f - (mean + c_mean);
+        (mean, c_mean) = kahan_inc(delta / count, mean, c_mean);
+        (aux, c_aux) = kahan_inc(delta * (f - (mean + c_mean)), aux, c_aux);
+    }
+    (aux + c_aux) / count
+}
+
 pub(super) fn kahan_inc(inc: f64, sum: f64, c: f64) -> (f64, f64) {
     let t = sum + inc;
     if t.is_infinite() {
@@ -233,17 +246,8 @@ fn apply_range_fn(
         "ts_of_min_over_time" => ts_of_extreme(vals, |cur, best| cur <= best),
         "integral" => integral(vals, scalars.first().copied()),
         "present_over_time" => 1.0,
-        "stddev_over_time" => {
-            let n = vals.len() as f64;
-            let mean = vals.iter().map(|(_, v)| *v).sum::<f64>() / n;
-            let var = vals.iter().map(|(_, v)| (*v - mean).powi(2)).sum::<f64>() / n;
-            var.sqrt()
-        }
-        "stdvar_over_time" => {
-            let n = vals.len() as f64;
-            let mean = vals.iter().map(|(_, v)| *v).sum::<f64>() / n;
-            vals.iter().map(|(_, v)| (*v - mean).powi(2)).sum::<f64>() / n
-        }
+        "stddev_over_time" => welford_variance(vals.iter().map(|(_, v)| *v)).sqrt(),
+        "stdvar_over_time" => welford_variance(vals.iter().map(|(_, v)| *v)),
         "changes" => {
             let mut n = 0.0;
             for w in vals.windows(2) {
@@ -640,8 +644,15 @@ impl<'a> Evaluator<'a> {
         // absent_over_time: emits 1 (with the selector's equality labels)
         // when NO series had samples in the window — Prometheus semantics.
         if name == "absent_over_time" {
-            if windows.is_empty() {
-                if let crate::ast::Expr::Selector(sel) = &*range_expr.expr {
+            let has_hist = self
+                .hist_range_windows(range_expr, ctx)?
+                .is_some_and(|w| !w.is_empty());
+            if windows.is_empty() && !has_hist {
+                // Only a matrix selector lends its labels; a subquery result has none (engine.go
+                // createLabelsForAbsentFunction is called with the MatrixSelector only).
+                if let (crate::ast::Expr::Selector(sel), None) =
+                    (&*range_expr.expr, &range_expr.step_ns)
+                {
                     let labels = super::calls::absent_labels(&sel.matchers);
                     return Ok(InstantVector {
                         series: vec![(crate::ast::shared_labels(labels), 1.0)],

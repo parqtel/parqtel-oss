@@ -525,6 +525,19 @@ impl QueryExecutor {
         // Downsample and format results.
         let mut results = Vec::new();
         for (_, (mut labels, mut points)) in series_map {
+            // Float functions skip native histogram samples (Prometheus filterFloats); only
+            // histogram_quantile reads them here.
+            if plan.aggregation != Some(crate::plan::AggregationOp::HistogramQuantile) {
+                points.retain(|(_, v)| {
+                    !matches!(
+                        v,
+                        MetricValue::Histogram(_) | MetricValue::NativeHistogram(_)
+                    )
+                });
+                if points.is_empty() {
+                    continue;
+                }
+            }
             points.sort_by_key(|(timestamp, _)| *timestamp);
             // Selectors and label-preserving functions keep the name; value transforms do not.
             if !matches!(

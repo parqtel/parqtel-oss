@@ -135,9 +135,21 @@ fn build_series_data_with_summary(
                         sum: h.sum,
                         boundaries: h.boundaries,
                         counts: h.counts.into_iter().map(|c| c as f64).collect(),
+                        exp: None,
                     })
                 }
-                other => num_pts.push((t, v_to_f64(&other))),
+                MetricValue::NativeHistogram(h) => hist_pts.push(crate::ast::HistSample {
+                    timestamp_ns: t,
+                    count: h.count,
+                    sum: h.sum,
+                    boundaries: Vec::new(),
+                    counts: Vec::new(),
+                    exp: Some(Box::new(crate::native_hist::ExpBuckets::from_value(&h))),
+                }),
+                other
+                @ (MetricValue::Double(_) | MetricValue::Int(_) | MetricValue::Summary(_)) => {
+                    num_pts.push((t, v_to_f64(&other)))
+                }
             }
         }
         // One Arc per series, shared by every step that evaluates it: cloning it
@@ -247,6 +259,7 @@ pub(super) fn v_to_f64(v: &MetricValue) -> f64 {
         MetricValue::Int(i) => *i as f64,
         MetricValue::Histogram(h) => h.sum,
         MetricValue::Summary(s) => s.sum,
+        MetricValue::NativeHistogram(h) => h.sum,
     }
 }
 
@@ -547,6 +560,12 @@ fn is_sort(expr: &crate::ast::Expr) -> bool {
         crate::ast::Expr::Call(c) => matches!(
             c.name.as_str(),
             "sort" | "sort_desc" | "sort_by_label" | "sort_by_label_desc"
+        ),
+        // engine.go:2250: an instant topk/bottomk keeps its ranked order (range output is sorted
+        // by labels downstream, as Prometheus sorts matrices).
+        crate::ast::Expr::Aggregation(a) => matches!(
+            a.op,
+            crate::ast::AggregationOp::TopK | crate::ast::AggregationOp::BottomK
         ),
         _ => false,
     }

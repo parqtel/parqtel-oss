@@ -119,10 +119,12 @@ pub fn aggregate(
 
         AggregationOp::HistogramQuantile => {
             let q = quantile?;
-            if let (_, MetricValue::Histogram(h)) = &points[points.len() - 1] {
-                Some(estimate_quantile(&h.boundaries, &h.counts, q))
-            } else {
-                None
+            match &points[points.len() - 1].1 {
+                MetricValue::Histogram(h) => Some(estimate_quantile(&h.boundaries, &h.counts, q)),
+                MetricValue::NativeHistogram(h) => {
+                    Some(crate::native_hist::ExpBuckets::from_value(h).quantile(q, h.count, h.sum))
+                }
+                MetricValue::Double(_) | MetricValue::Int(_) | MetricValue::Summary(_) => None,
             }
         }
 
@@ -132,12 +134,9 @@ pub fn aggregate(
         AggregationOp::Floor => Some(v_to_float(&points[points.len() - 1].1).floor()),
         AggregationOp::Round => {
             let v = v_to_float(&points[points.len() - 1].1);
-            if let Some(to_nearest) = scalar_param {
-                if to_nearest != 0.0 {
-                    return Some((v / to_nearest).round() * to_nearest);
-                }
-            }
-            Some(v.round())
+            // funcRound (functions.go:1365): ties round up, through the inverse multiply.
+            let inv = 1.0 / scalar_param.unwrap_or(1.0);
+            Some((v * inv + 0.5).floor() / inv)
         }
         AggregationOp::ClampMin => {
             let v = v_to_float(&points[points.len() - 1].1);
@@ -167,6 +166,7 @@ fn v_to_float(v: &MetricValue) -> f64 {
         MetricValue::Int(i) => *i as f64,
         MetricValue::Histogram(h) => h.sum,
         MetricValue::Summary(s) => s.sum,
+        MetricValue::NativeHistogram(h) => h.sum,
     }
 }
 

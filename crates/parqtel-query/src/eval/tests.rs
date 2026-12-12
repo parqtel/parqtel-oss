@@ -738,6 +738,7 @@ fn fn_histogram_native_family() {
         sum: 150.0,
         boundaries: vec![1.0, 5.0, 10.0],
         counts: vec![10.0, 30.0, 10.0], // +10 in +Inf bucket
+        exp: None,
     };
     let mut hist = crate::ast::HistData::new();
     let ls = LabelSet::try_from_iter(vec![("service".to_string(), "a".to_string())]).unwrap();
@@ -1582,6 +1583,7 @@ fn instant_lookback_is_left_open_for_float_and_histogram() {
         sum: 150.0,
         boundaries: vec![1.0, 5.0, 10.0],
         counts: vec![10.0, 30.0, 10.0],
+        exp: None,
     };
     let ctx = EvalContext {
         ts_ns: 10 * M,
@@ -2191,6 +2193,7 @@ fn histogram_quantiles_reads_native_histograms_like_histogram_quantile() {
         sum: 150.0,
         boundaries: vec![1.0, 5.0, 10.0],
         counts: vec![10.0, 30.0, 10.0],
+        exp: None,
     };
     let mut hist = crate::ast::HistData::new();
     let ls = LabelSet::try_from_iter(vec![("service".to_string(), "a".to_string())]).unwrap();
@@ -3216,6 +3219,7 @@ fn resets_walks_float_and_histogram_samples_of_one_metric_in_time_order() {
         sum: count,
         boundaries: vec![1.0],
         counts: vec![count, 0.0],
+        exp: None,
     };
     let mut hist = crate::ast::HistData::new();
     hist.insert(
@@ -3314,4 +3318,49 @@ fn anchored_increase_and_rate_take_the_left_edge_from_the_sample_at_or_before_th
     // A sample older than one lookback before the start is not the edge.
     let d = series(vec![(0, 10.0), (500 * S, 20.0), (590 * S, 40.0)]);
     assert_eq!(at(&d, "increase(m[1m] anchored)", 600 * S), Some(20.0));
+}
+
+#[test]
+fn histogram_range_functions_apply_the_range_offset_once() {
+    // `resets(h[15s] offset 10s)` at 40s reads (15s, 30s]; counting the offset twice would read
+    // (5s, 20s] and see the 5 -> 1 reset at 20s.
+    const S: i64 = 1_000_000_000;
+    let ls = crate::ast::shared_labels(
+        LabelSet::try_from_iter(vec![("j".to_string(), "a".to_string())]).unwrap(),
+    );
+    let h = |ts: i64, count: f64| crate::ast::HistSample {
+        timestamp_ns: ts,
+        count,
+        sum: count,
+        boundaries: vec![1.0],
+        counts: vec![count, 0.0],
+        exp: None,
+    };
+    let mut hist = crate::ast::HistData::new();
+    hist.insert(
+        "h".into(),
+        vec![(
+            ls,
+            vec![
+                h(10 * S, 5.0),
+                h(20 * S, 1.0),
+                h(25 * S, 2.0),
+                h(30 * S, 3.0),
+            ],
+        )],
+    );
+    let data = SeriesData::new();
+    let ev = Evaluator::new(&data).with_hist_data(&hist);
+    let ctx = EvalContext {
+        ts_ns: 40 * S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let at = |q: &str| {
+        let expr = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
+        ev.eval(&expr, ctx).unwrap().series.first().map(|(_, v)| *v)
+    };
+    assert_eq!(at("resets(h[15s] offset 10s)"), Some(0.0));
+    assert_eq!(at("resets(h[25s] offset 10s)"), Some(1.0));
 }

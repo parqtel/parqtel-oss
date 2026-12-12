@@ -145,7 +145,8 @@ impl<'a> Evaluator<'a> {
                         continue;
                     };
                     let mut vals: Vec<f64> = members.iter().map(|(_, v)| *v).collect();
-                    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    // vectorByValueHeap order: NaN sorts as the smallest value.
+                    vals.sort_by(|a, b| super::functions::cmp_nan_last(*b, *a, true));
                     let qv = if q.is_nan() {
                         f64::NAN
                     } else if q < 0.0 {
@@ -161,14 +162,8 @@ impl<'a> Evaluator<'a> {
             _ => {
                 let n = param.unwrap_or(1.0) as usize;
                 for (_, mut members) in groups {
-                    members.sort_by(|a, b| {
-                        let o = a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal);
-                        if agg.op == AggregationOp::TopK {
-                            o.reverse()
-                        } else {
-                            o
-                        }
-                    });
+                    let desc = agg.op == AggregationOp::TopK;
+                    members.sort_by(|a, b| super::functions::cmp_nan_last(a.1, b.1, desc));
                     members.truncate(n);
                     series.extend(members);
                 }
@@ -214,12 +209,17 @@ impl<'a> Evaluator<'a> {
                 .as_ref()
                 .ok_or_else(|| Error::Validation("count_values requires a label".into()))?;
             let label_name = self.eval_string(label_param, ctx)?;
+            // Histogram samples count too, labelled with FloatHistogram.String (engine.go
+            // count_values formats h.String()).
+            let hists = self.eval_hist_expr(&agg.expr, ctx)?.unwrap_or_default();
             let stamped = v
                 .series
                 .into_iter()
-                .map(|(labels, val)| {
+                .map(|(labels, val)| (labels, fmt_num(val)))
+                .chain(hists.into_iter().map(|(labels, h)| (labels, h.display())))
+                .map(|(labels, value)| {
                     (
-                        crate::ast::shared_labels(labels.with(&label_name, &fmt_num(val))),
+                        crate::ast::shared_labels(labels.with(&label_name, &value)),
                         1.0,
                     )
                 })
@@ -326,9 +326,15 @@ impl<'a> Evaluator<'a> {
                 AggregationOp::Count => Some(vals.len() as f64),
                 AggregationOp::Group => Some(1.0),
                 AggregationOp::Stddev | AggregationOp::Stdvar => {
-                    let n = vals.len() as f64;
-                    let mean = vals.iter().sum::<f64>() / n;
-                    let var = vals.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
+                    // engine.go:4533: Welford's update over the group, uncompensated.
+                    let (mut count, mut mean, mut aux) = (0.0, 0.0, 0.0);
+                    for &f in vals.iter() {
+                        count += 1.0;
+                        let delta = f - mean;
+                        mean += delta / count;
+                        aux += delta * (f - mean);
+                    }
+                    let var = aux / count;
                     Some(if agg.op == AggregationOp::Stddev {
                         var.sqrt()
                     } else {

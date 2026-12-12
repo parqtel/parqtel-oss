@@ -335,6 +335,8 @@ pub(crate) fn binary_op_text(op: BinaryOp) -> &'static str {
         BinaryOp::Or => "or",
         BinaryOp::Unless => "unless",
         BinaryOp::Atan2 => "atan2",
+        BinaryOp::TrimUpper => "</",
+        BinaryOp::TrimLower => ">/",
     }
 }
 

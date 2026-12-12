@@ -34,10 +34,24 @@ pub(super) fn math_fn(name: &str, x: f64) -> f64 {
             } else if x < 0.0 {
                 -1.0
             } else {
-                0.0
+                // Go math.Copysign-free sgn: NaN stays NaN, ±0 is 0.
+                x * 0.0
             }
         }
         _ => x,
+    }
+}
+
+/// Value order for sort/sort_desc/topk/bottomk: ascending or descending, NaN always last
+/// (functions.go vectorByValueHeap / vectorByReverseValueHeap Less puts NaN at the far end).
+pub(super) fn cmp_nan_last(a: f64, b: f64, descending: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        _ if descending => b.partial_cmp(&a).unwrap_or(Ordering::Equal),
+        _ => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
     }
 }
 

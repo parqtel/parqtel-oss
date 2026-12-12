@@ -9,6 +9,7 @@ pub mod lint;
 pub mod logql;
 pub mod matcher;
 pub mod models;
+pub mod native_hist;
 pub mod parser;
 pub mod pipeline;
 pub mod pipeline_exec;

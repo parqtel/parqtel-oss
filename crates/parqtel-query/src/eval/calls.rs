@@ -91,6 +91,19 @@ impl<'a> Evaluator<'a> {
                 if s.timestamp_ns <= shifted - lookback {
                     continue;
                 }
+                // `smoothed` (engine.go smoothSeries): interpolate toward the next sample within one
+                // lookback, as a counter; with no next sample the previous one carries forward.
+                if sel.modifier == Some(RangeModifier::Smoothed) && s.timestamp_ns != shifted {
+                    if let Some(next) = samples
+                        .get(idx)
+                        .filter(|n| n.timestamp_ns <= shifted + self.lookback_ns)
+                    {
+                        if let Some(h) = s.interpolate(next, shifted, true) {
+                            found.push((std::sync::Arc::clone(labels), h));
+                            continue;
+                        }
+                    }
+                }
                 // `labels` is shared across every step; cloning the Arc is a
                 // refcount bump where cloning the LabelSet was one allocation per
                 // label per step.
@@ -113,8 +126,8 @@ impl<'a> Evaluator<'a> {
                 offset_ns: ctx.offset_ns + fn_range.offset_ns.ns()?,
                 ..ctx
             };
-            if fn_name == "resets" {
-                if let Some(v) = self.hist_resets(fn_range, ctx)? {
+            if fn_name == "resets" || fn_name == "changes" {
+                if let Some(v) = self.hist_transitions(fn_range, ctx, fn_name == "changes")? {
                     return Ok(v);
                 }
             }
@@ -199,7 +212,7 @@ impl<'a> Evaluator<'a> {
                 let bound = self.eval_scalar(&call.args[1], ctx)?;
                 // Go clamp: math.Max/math.Min return NaN for a NaN operand, so a NaN sample stays NaN.
                 Ok(map_values(v, |x| {
-                    if x.is_nan() {
+                    if x.is_nan() || bound.is_nan() {
                         f64::NAN
                     } else if call.name == "clamp_min" {
                         x.max(bound)
@@ -290,20 +303,20 @@ impl<'a> Evaluator<'a> {
                         .collect();
                     return Ok(InstantVector { series });
                 }
-                let v = self.eval(arg, ctx)?;
+                let mut v = self.eval(arg, ctx)?;
+                // Histogram-valued results have a timestamp too (funcTimestamp reads every sample).
+                if let Some(h) = self.eval_hist_expr(arg, ctx)? {
+                    v.series.extend(h.into_iter().map(|(l, _)| (l, 0.0)));
+                }
                 let ts_secs = ctx.ts_ns as f64 / 1e9;
                 Ok(map_values(v, |_| ts_secs))
             }
             "info" => self.eval_info(call, ctx),
             "sort" | "sort_desc" => {
                 let mut v = self.eval(&call.args[0], ctx)?;
-                if call.name == "sort" {
-                    v.series
-                        .sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-                } else {
-                    v.series
-                        .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                }
+                let desc = call.name == "sort_desc";
+                v.series
+                    .sort_by(|a, b| super::functions::cmp_nan_last(a.1, b.1, desc));
                 Ok(v)
             }
             "sort_by_label" | "sort_by_label_desc" => {
@@ -406,7 +419,12 @@ impl<'a> Evaluator<'a> {
         // If the arg vector is empty, emit 1 with the selector's equality
         // matchers as labels (Prometheus behaviour).
         let v = self.eval(&call.args[0], ctx)?;
-        if v.series.is_empty() {
+        // Histogram samples are present samples too; the float vector does not carry them.
+        let has_hist = match self.eval_hist_expr(&call.args[0], ctx)? {
+            Some(h) => !h.is_empty(),
+            None => false,
+        };
+        if v.series.is_empty() && !has_hist {
             if let Expr::Selector(sel) = &call.args[0] {
                 let labels = absent_labels(&sel.matchers);
                 return Ok(InstantVector {
@@ -529,6 +547,30 @@ impl<'a> Evaluator<'a> {
         // Newest info sample at or before this step, per (info metric name, instance, job).
         type IdentKey = (String, Option<String>, Option<String>);
         let mut info_by_key: BTreeMap<IdentKey, (LabelSet, i64)> = BTreeMap::new();
+        // An info series must have float samples (engine.go:2470 "this should be an info metric,
+        // with float samples").
+        if let Some(hist) = self.hist_data {
+            for (info_name, series) in hist.iter().filter(|(_, s)| !s.is_empty()) {
+                let name_ok = name_matchers.iter().all(|m| {
+                    crate::matcher::evaluate_matchers(
+                        std::slice::from_ref(m),
+                        &LabelSet::default(),
+                        info_name,
+                    )
+                });
+                if name_ok
+                    && series.iter().any(|(_, pts)| {
+                        pts.iter().any(|p| {
+                            p.timestamp_ns <= info_ts && p.timestamp_ns > info_ts - self.lookback_ns
+                        })
+                    })
+                {
+                    return Err(Error::Validation(format!(
+                        "this should be an info metric, with float samples: {info_name}"
+                    )));
+                }
+            }
+        }
         for (info_name, info_series) in self.data.iter() {
             let name_ok = name_matchers.iter().all(|m| {
                 crate::matcher::evaluate_matchers(
@@ -907,6 +949,16 @@ fn classic_quantile(v: InstantVector, q: f64, extra: Option<(&str, f64)>) -> Ins
 /// Prometheus `labels.FormatOpenMetricsFloat` (model/labels/float.go:35): NaN, +Inf and -Inf by name,
 /// the shortest float form otherwise, and `.0` appended when there is neither a `.` nor an `e`.
 pub(super) fn format_openmetrics_float(f: f64) -> String {
+    let mut s = go_g(f);
+    if f.is_finite() && !s.contains('.') && !s.contains('e') {
+        s.push_str(".0");
+    }
+    s
+}
+
+/// Go `%g` / `strconv.FormatFloat(f, 'g', -1, 64)`: shortest digits, exponent form when the
+/// exponent is below -4 or at least 6 (checked against Go: 1e+06, 123456, 1e-05, 0.0001).
+pub(super) fn go_g(f: f64) -> String {
     if f.is_nan() {
         return "NaN".into();
     }
@@ -922,16 +974,12 @@ pub(super) fn format_openmetrics_float(f: f64) -> String {
     let sci = format!("{f:e}");
     let (mant, exp) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
-    let mut s = if !(-4..6).contains(&exp) {
+    if !(-4..6).contains(&exp) {
         let sign = if exp < 0 { '-' } else { '+' };
         format!("{mant}e{sign}{:02}", exp.abs())
     } else {
         format!("{f}")
-    };
-    if !s.contains('.') && !s.contains('e') {
-        s.push_str(".0");
     }
-    s
 }
 
 /// A destination label name must be non-empty. Rust strings are always valid UTF-8, so

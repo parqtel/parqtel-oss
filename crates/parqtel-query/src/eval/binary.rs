@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 /// Whether `e` has PromQL type scalar: a literal, a scalar-returning call, or
 /// arithmetic over scalars. Such an operand broadcasts over the other side.
-fn is_scalar(e: &Expr) -> bool {
+pub(super) fn is_scalar(e: &Expr) -> bool {
     match e {
         Expr::Number(_) => true,
         Expr::Paren(inner) | Expr::Unary(_, inner) => is_scalar(inner),
@@ -27,14 +27,10 @@ pub(crate) const FILL_ORIGIN_LABEL: &str = "\u{0}fill_origin";
 /// Reserved label marking a series whose metric name a Drop node removed; the executor strips it at output.
 pub(crate) const DROP_NAME_LABEL: &str = "\u{0}drop_name";
 
-fn filter_cmp(b: &BinaryExpr, v: f64) -> Option<f64> {
-    if b.return_bool {
-        Some(v)
-    } else if b.op.is_comparison() && v == 0.0 {
-        None // filtered out
-    } else {
-        Some(v)
-    }
+/// A vector-vector element: a filtering comparison keeps the left value when the comparison holds
+/// (including a value of 0); `bool` and arithmetic return the operator result.
+fn binop_kept(b: &BinaryExpr, l: f64, r: f64) -> Result<Option<f64>> {
+    scalar_vector_value(b, l, r, l)
 }
 
 /// Result labels for a binary op: the label projection.
@@ -73,7 +69,7 @@ fn drops_metadata_labels(b: &BinaryExpr) -> bool {
 /// The label-set identity two operands are matched on, under a matching clause (engine.go signature
 /// setup). `on(...)` keeps exactly the listed labels, `__name__` included when listed. Default and
 /// `ignoring(...)` drop all three metadata labels, so an arithmetic result matches its raw operand.
-fn match_key(vm: &VectorMatch, labels: &LabelSet) -> Vec<(String, String)> {
+pub(super) fn match_key(vm: &VectorMatch, labels: &LabelSet) -> Vec<(String, String)> {
     let mut k: Vec<(String, String)> = labels
         .iter()
         .filter(|(lk, _)| {
@@ -175,7 +171,22 @@ fn apply_binary_op(op: BinaryOp, a: f64, b: f64, return_bool: bool) -> Result<f6
         BinaryOp::And | BinaryOp::Or | BinaryOp::Unless => {
             return Err(Error::Validation("set op in scalar position".into()))
         }
+        // Histogram-only operators; eval_binary answers them before any float arithmetic.
+        BinaryOp::TrimUpper | BinaryOp::TrimLower => {
+            return Err(Error::Validation("trim operator in scalar position".into()))
+        }
     })
+}
+
+/// One scalar-vector element (engine.go VectorscalarBinop): a filtering comparison keeps the
+/// vector's own value (`elem`) whichever side the scalar is on, including a value of 0; `bool`
+/// returns 1/0; arithmetic returns the result.
+fn scalar_vector_value(b: &BinaryExpr, l: f64, r: f64, elem: f64) -> Result<Option<f64>> {
+    if b.op.is_comparison() && !b.return_bool {
+        let keep = apply_binary_op(b.op, l, r, true)? == 1.0;
+        return Ok(keep.then_some(elem));
+    }
+    Ok(Some(apply_binary_op(b.op, l, r, b.return_bool)?))
 }
 
 fn bool_f(cond: bool, return_bool: bool, value: f64) -> f64 {
@@ -188,12 +199,17 @@ fn bool_f(cond: bool, return_bool: bool, value: f64) -> f64 {
     } else if cond {
         value
     } else {
-        0.0 // filtered by filter_cmp for comparisons
+        0.0
     }
 }
 
 impl<'a> Evaluator<'a> {
     pub(super) fn eval_binary(&self, b: &BinaryExpr, ctx: EvalContext) -> Result<InstantVector> {
+        // `</` and `>/` act on native histograms only; a float operand is an incompatible-types
+        // info upstream and yields no sample (engine.go vectorElemBinop TRIM_*).
+        if matches!(b.op, BinaryOp::TrimUpper | BinaryOp::TrimLower) {
+            return Ok(InstantVector::default());
+        }
         let lhs = self.eval(&b.lhs, ctx)?;
         let rhs = self.eval(&b.rhs, ctx)?;
 
@@ -208,8 +224,7 @@ impl<'a> Evaluator<'a> {
                 let a = scalar_of(&lhs);
                 let mut out = Vec::new();
                 for (labels, rv) in rhs.series {
-                    let v = apply_binary_op(b.op, a, rv, b.return_bool)?;
-                    if let Some(v) = filter_cmp(b, v) {
+                    if let Some(v) = scalar_vector_value(b, a, rv, rv)? {
                         out.push((scalar_side_labels(b, labels), v));
                     }
                 }
@@ -219,8 +234,7 @@ impl<'a> Evaluator<'a> {
                 let bb = scalar_of(&rhs);
                 let mut out = Vec::new();
                 for (labels, lv) in lhs.series {
-                    let v = apply_binary_op(b.op, lv, bb, b.return_bool)?;
-                    if let Some(v) = filter_cmp(b, v) {
+                    if let Some(v) = scalar_vector_value(b, lv, bb, lv)? {
                         out.push((scalar_side_labels(b, labels), v));
                     }
                 }
@@ -357,8 +371,7 @@ impl<'a> Evaluator<'a> {
                     if let Some(matches) = matches {
                         if matches.len() == 1 {
                             let (rlabels, rv) = &matches[0];
-                            let v = apply_binary_op(b.op, lv, *rv, b.return_bool)?;
-                            if let Some(v) = filter_cmp(b, v) {
+                            if let Some(v) = binop_kept(b, lv, *rv)? {
                                 out.push((result_labels(b, &llabels, rlabels), v));
                             }
                         } else {
@@ -370,8 +383,7 @@ impl<'a> Evaluator<'a> {
                     } else if let Some(fill_r) = b.fill.rhs {
                         // `fill` / `fill_right`: a left series with no right match takes the
                         // right fill value.
-                        let v = apply_binary_op(b.op, lv, fill_r, b.return_bool)?;
-                        if let Some(v) = filter_cmp(b, v) {
+                        if let Some(v) = binop_kept(b, lv, fill_r)? {
                             out.push((result_labels(b, &llabels, &llabels), v));
                         }
                     }
@@ -381,16 +393,14 @@ impl<'a> Evaluator<'a> {
                         // `fill` / `fill_right`: an unmatched many-side series takes the
                         // right fill value, keeping its own labels.
                         if let Some(fill_r) = b.fill.rhs {
-                            let v = apply_binary_op(b.op, lv, fill_r, b.return_bool)?;
-                            if let Some(v) = filter_cmp(b, v) {
+                            if let Some(v) = binop_kept(b, lv, fill_r)? {
                                 out.push((result_labels(b, &llabels, &llabels), v));
                             }
                         }
                     }
                     if let Some(matches) = matches {
                         for (rlabels, rv) in matches {
-                            let v = apply_binary_op(b.op, lv, *rv, b.return_bool)?;
-                            if let Some(v) = filter_cmp(b, v) {
+                            if let Some(v) = binop_kept(b, lv, *rv)? {
                                 // group_left: LHS labels plus extras from RHS; Go resultMetric
                                 // sets each include label from the one side, or deletes it when absent.
                                 let mut labels = (*result_labels(b, &llabels, rlabels)).clone();
@@ -409,8 +419,7 @@ impl<'a> Evaluator<'a> {
                     // group_right: RHS side may have many LHS matches; swap roles
                     if let Some(matches) = matches {
                         for (rlabels, rv) in matches {
-                            let v = apply_binary_op(b.op, lv, *rv, b.return_bool)?;
-                            if let Some(v) = filter_cmp(b, v) {
+                            if let Some(v) = binop_kept(b, lv, *rv)? {
                                 // group_right: many side is rlabels; include labels come from the one side (llabels).
                                 let mut labels = (*result_labels(b, rlabels, &llabels)).clone();
                                 for e in extra.iter() {
@@ -425,8 +434,7 @@ impl<'a> Evaluator<'a> {
                     } else if let Some(fill_r) = b.fill.rhs {
                         // `fill_right` on group_right: an unmatched "many" left series
                         // takes the right fill value, keeping its own labels.
-                        let v = apply_binary_op(b.op, lv, fill_r, b.return_bool)?;
-                        if let Some(v) = filter_cmp(b, v) {
+                        if let Some(v) = binop_kept(b, lv, fill_r)? {
                             out.push((result_labels(b, &llabels, &llabels), v));
                         }
                     }
@@ -448,8 +456,7 @@ impl<'a> Evaluator<'a> {
                     continue;
                 }
                 for (rlabels, rv) in matches {
-                    let v = apply_binary_op(b.op, fill_l, *rv, b.return_bool)?;
-                    if let Some(v) = filter_cmp(b, v) {
+                    if let Some(v) = binop_kept(b, fill_l, *rv)? {
                         let labels = match card {
                             // group_left: the unmatched "one" side has no many-side labels,
                             // so the result is the match group only (the key pairs).
