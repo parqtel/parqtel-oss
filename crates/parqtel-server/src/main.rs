@@ -52,6 +52,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(Commands::Translate { from, to, expr }) = &cli.command {
         return commands::run_translate(from, to, expr);
     }
+    if let Some(Commands::Lint { lang, expr }) = &cli.command {
+        return commands::run_lint(lang, expr);
+    }
 
     // 1. Load Configuration
     let mut figment = Figment::from(Serialized::defaults(Config::default()));
@@ -209,6 +212,7 @@ async fn main() -> anyhow::Result<()> {
         } => commands::run_export(config, index, metric, start, end, output).await?,
         // Handled before config and logging load; see the early return above.
         Commands::Translate { .. } => unreachable!("translate returns before the server starts"),
+        Commands::Lint { .. } => unreachable!("lint returns before the server starts"),
     }
 
     Ok(())

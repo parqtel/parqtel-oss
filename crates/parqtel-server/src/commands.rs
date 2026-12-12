@@ -152,6 +152,20 @@ pub(crate) fn run_translate(from: &str, to: &str, expr: &str) -> anyhow::Result<
     Ok(())
 }
 
+/// `lint --lang promql <expr>`: findings on stdout, one per line. Any finding or a syntax error is
+/// an error, so the exit code is non-zero; an expression PromQL accepts prints nothing and exits zero.
+pub(crate) fn run_lint(lang: &str, expr: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(lang == "promql", "lint supports only --lang promql");
+    let findings = parqtel_query::lint::lint_promql(expr).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if findings.is_empty() {
+        return Ok(());
+    }
+    for f in &findings {
+        println!("{}", f.0);
+    }
+    anyhow::bail!("{} finding(s) for PromQL", findings.len())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

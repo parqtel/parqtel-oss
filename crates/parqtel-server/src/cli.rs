@@ -73,6 +73,15 @@ pub(crate) enum Commands {
         /// ParQL expression to translate
         expr: String,
     },
+    /// Report the constructs that make an expression fail in PromQL. Exits non-zero when there
+    /// are findings or a syntax error; exits zero with no output when PromQL accepts it.
+    Lint {
+        /// Language to lint against; only `promql` is supported
+        #[arg(long, default_value = "promql")]
+        lang: String,
+        /// Expression to lint
+        expr: String,
+    },
 }
 
 #[cfg(test)]

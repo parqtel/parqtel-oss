@@ -4,6 +4,7 @@ pub mod conformance;
 pub mod eval;
 pub mod executor;
 pub mod lang;
+pub mod lint;
 pub mod logql;
 pub mod matcher;
 pub mod models;
