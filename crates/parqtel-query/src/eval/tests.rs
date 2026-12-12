@@ -3590,3 +3590,43 @@ fn label_caches_do_not_grow_with_the_number_of_steps() {
         );
     }
 }
+
+/// A set operator matches on every sample, native histograms included (engine.go VectorAnd,
+/// VectorUnless, VectorOr). The float vector does not carry them, so membership must add them.
+#[test]
+fn set_operators_count_native_histogram_series() {
+    const S: i64 = 1_000_000_000;
+    let labels = |s: &str| {
+        crate::ast::shared_labels(
+            parqtel_core::LabelSet::try_from_iter([("series".to_string(), s.to_string())]).unwrap(),
+        )
+    };
+    let hist = |ts: i64| crate::ast::HistSample {
+        timestamp_ns: ts,
+        count: 1.0,
+        sum: 1.0,
+        boundaries: vec![1.0],
+        counts: vec![1.0, 0.0],
+        exp: None,
+    };
+    let mut hist_data = crate::ast::HistData::new();
+    hist_data.insert("m".into(), vec![(labels("h"), vec![hist(10 * S)])]);
+    let mut data = SeriesData::new();
+    data.insert("m".into(), vec![(labels("f"), vec![(10 * S, 1.0)])]);
+    data.insert("only_h".into(), Vec::new());
+    let ev = Evaluator::new(&data).with_hist_data(&hist_data);
+    let ctx = EvalContext {
+        ts_ns: 10 * S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let count = |q: &str| {
+        let e = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
+        ev.eval(&e, ctx).unwrap().series.first().map(|(_, v)| *v)
+    };
+    // Both m series (float f and histogram h) are on each side, so `and` keeps both.
+    assert_eq!(count("count(limitk(10, m) and m)"), Some(2.0));
+    // `unless` against a side holding both leaves nothing.
+    assert_eq!(count("count(limitk(10, m) unless m)"), None);
+}

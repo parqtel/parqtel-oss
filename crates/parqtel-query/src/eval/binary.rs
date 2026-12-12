@@ -239,9 +239,38 @@ impl<'a> Evaluator<'a> {
             }
             _ => {
                 // vector op vector with optional matching
-                self.eval_vector_binary(b, lhs, rhs)
+                let (lhs_hist, rhs_hist) =
+                    if matches!(b.op, BinaryOp::And | BinaryOp::Or | BinaryOp::Unless) {
+                        (
+                            self.hist_keys(b, &b.lhs, ctx)?,
+                            self.hist_keys(b, &b.rhs, ctx)?,
+                        )
+                    } else {
+                        Default::default()
+                    };
+                self.eval_vector_binary(b, lhs, rhs, lhs_hist, rhs_hist)
             }
         }
+    }
+
+    /// Match keys of the native-histogram series `expr` yields. The float vector does not carry them, but a
+    /// set operator's membership test counts them (engine.go VectorAnd/Unless/Or match on every sample).
+    fn hist_keys(
+        &self,
+        b: &BinaryExpr,
+        expr: &Expr,
+        ctx: EvalContext,
+    ) -> Result<Vec<Vec<(String, String)>>> {
+        let vm = b
+            .matching
+            .as_ref()
+            .map_or(VectorMatch::All, |(vm, _)| vm.clone());
+        Ok(self
+            .eval_hist_expr(expr, ctx)?
+            .unwrap_or_default()
+            .iter()
+            .map(|(l, _)| match_key(&vm, l))
+            .collect())
     }
 
     fn eval_vector_binary(
@@ -249,6 +278,8 @@ impl<'a> Evaluator<'a> {
         b: &BinaryExpr,
         lhs: InstantVector,
         rhs: InstantVector,
+        lhs_hist: Vec<Vec<(String, String)>>,
+        rhs_hist: Vec<Vec<(String, String)>>,
     ) -> Result<InstantVector> {
         // Set operators operate on label-set membership under the matching clause (default: all labels).
         let vm = b
@@ -256,7 +287,9 @@ impl<'a> Evaluator<'a> {
             .as_ref()
             .map(|(vm, _)| vm.clone())
             .unwrap_or(VectorMatch::All);
-        let (lhs_keys, rhs_keys) = (key_set(&vm, &lhs), key_set(&vm, &rhs));
+        let (mut lhs_keys, mut rhs_keys) = (key_set(&vm, &lhs), key_set(&vm, &rhs));
+        lhs_keys.extend(lhs_hist);
+        rhs_keys.extend(rhs_hist);
         match b.op {
             BinaryOp::And => {
                 let mut out = Vec::new();

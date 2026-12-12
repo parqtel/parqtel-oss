@@ -23,10 +23,6 @@ pub const SELECTED: &[(&str, usize)] = &[("selectors.test", 7), ("selectors.test
 
 /// Known deviations keyed `file:line`, each with its rationale. An entry that starts passing fails the run.
 const KNOWN: &[(&str, &str)] = &[
-    ("limit.test:34", "set operators (`and`) drop native-histogram series, so count(limitk(..) and http_requests) sees 6 of 8 series (compat/KNOWN_DEVIATIONS.md, Set operators and native histograms)"),
-    ("limit.test:44", "set operators (`and`) drop native-histogram series, so count(limitk(..) and http_requests) sees 6 of 8 series (compat/KNOWN_DEVIATIONS.md, Set operators and native histograms)"),
-    ("limit.test:110", "set operators (`and`) drop native-histogram series, so count(limitk(..) and http_requests) sees 6 of 8 series (compat/KNOWN_DEVIATIONS.md, Set operators and native histograms)"),
-    ("limit.test:114", "set operators (`and`) drop native-histogram series, so count(limitk(..) and http_requests) sees 6 of 8 series (compat/KNOWN_DEVIATIONS.md, Set operators and native histograms)"),
     ("functions.test:1749", "year() with no argument reads the T0-shifted clock: upstream time 0 is 1970, the runner evaluates at T0 (2026)"),
     ("at_modifier.test:199", "time() in an @-modified subquery reads the shifted clock: upstream's unshifted time sums to about 2.9e3 and the engine's T0-shifted time multiplies that offset across the count, so the absolute-time sum cannot match"),
     ("at_modifier.test:203", "time() in an @-modified subquery reads the shifted clock: upstream's unshifted time sums to about 2.9e3 and the engine's T0-shifted time multiplies that offset across the count, so the absolute-time sum cannot match"),

@@ -6,14 +6,8 @@ Prometheus v3.16.0 corpus is listed here with its rationale. The strict upstream
 is a `KNOWN` entry in `tests/compat/src/upstream/mod.rs`, and an entry that starts passing
 fails the run.
 
-## Set operators and native histograms
+## `limit_ratio` selection
 
-- Statements: `limit.test:34`, `:44`, `:110`, `:114` (`count(limitk(..) and http_requests)` and the
-  `limit_ratio` equivalents over a metric that also holds native histograms).
-- `and`, `or` and `unless` work on the float vector, so native-histogram series on either side are
-  dropped. `count(... and http_requests)` sees 6 of the 8 series where Prometheus counts 8.
-- `limitk` and `limit_ratio` themselves pass; the remaining difference is the set operator.
-  Real parity gap, tracked with the native-histogram work.
 - `limit_ratio` picks series by a stable per-label-set offset. Prometheus uses xxhash of the encoded
   labels, so the exact subset kept for a ratio differs while its size, determinism and the
   `r` / `-(1-r)` complement property hold.
