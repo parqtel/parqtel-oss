@@ -38,6 +38,110 @@ tags:
 
 components:
   schemas:
+    # @generated:promql-functions begin
+    PromQLFunction:
+      type: string
+      description: >-
+        Every function the query engine knows, generated from the function registry
+        (crates/parqtel-query/src/lang/functions.yaml). Not every name is available in every
+        language mode or without the experimental-functions setting.
+      enum:
+        - abs
+        - absent
+        - absent_over_time
+        - acos
+        - acosh
+        - asin
+        - asinh
+        - atan
+        - atan2
+        - atanh
+        - avg_over_time
+        - ceil
+        - changes
+        - clamp
+        - clamp_max
+        - clamp_min
+        - cos
+        - cosh
+        - count_over_time
+        - day_of_month
+        - day_of_month_iso
+        - day_of_week
+        - day_of_year
+        - days_in_month
+        - deg
+        - delta
+        - deriv
+        - double_exponential_smoothing
+        - end
+        - exp
+        - first_over_time
+        - floor
+        - histogram_avg
+        - histogram_count
+        - histogram_fraction
+        - histogram_quantile
+        - histogram_quantiles
+        - histogram_stddev
+        - histogram_stdvar
+        - histogram_sum
+        - holt_winters
+        - hour
+        - idelta
+        - increase
+        - info
+        - integral
+        - irate
+        - label_del
+        - label_join
+        - label_replace
+        - last_over_time
+        - ln
+        - log10
+        - log2
+        - mad_over_time
+        - max_of
+        - max_over_time
+        - min_of
+        - min_over_time
+        - minute
+        - month
+        - pi
+        - predict_linear
+        - present_over_time
+        - quantile_over_time
+        - rad
+        - range
+        - rate
+        - resets
+        - round
+        - scalar
+        - sgn
+        - sin
+        - sinh
+        - sort
+        - sort_by_label
+        - sort_by_label_desc
+        - sort_desc
+        - sqrt
+        - start
+        - start_timestamp
+        - stddev_over_time
+        - stdvar_over_time
+        - step
+        - sum_over_time
+        - tan
+        - tanh
+        - time
+        - timestamp
+        - ts_of_first_over_time
+        - ts_of_last_over_time
+        - ts_of_max_over_time
+        - ts_of_min_over_time
+        - vector
+        - year
+    # @generated:promql-functions end
     HealthResponse:
       type: object
       properties:
@@ -1544,7 +1648,8 @@ paths:
           required: true
           schema:
             type: string
-          description: PromQL expression
+          description: >-
+            PromQL expression. Function names it may call are listed in the PromQLFunction schema.
         - name: time
           in: query
           schema:
@@ -1583,7 +1688,8 @@ paths:
           required: true
           schema:
             type: string
-          description: PromQL expression
+          description: >-
+            PromQL expression. Function names it may call are listed in the PromQLFunction schema.
         - name: start
           in: query
           required: true

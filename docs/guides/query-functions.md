@@ -330,6 +330,115 @@ cpu_usage > bool 80
 
 ---
 
+## Function Reference
+
+Every function the engine registers, generated from `crates/parqtel-query/src/lang/functions.yaml`
+(`cargo run -p xtask -- gen-functions`). "Modes" are the query languages that accept it; a function marked
+experimental needs `query.experimental_functions`. The sections above describe behavior; this table is the
+complete list.
+
+<!-- @generated:function-reference begin -->
+| Function | Arguments | Modes | Source | Rollup |
+|---|---|---|---|---|
+| `abs` | instant vector | promql, parql | Prometheus | no |
+| `absent` | instant vector | promql, parql | Prometheus | no |
+| `absent_over_time` | range vector | promql, parql | Prometheus | no |
+| `acos` | instant vector | promql, parql | Prometheus | no |
+| `acosh` | instant vector | promql, parql | Prometheus | no |
+| `asin` | instant vector | promql, parql | Prometheus | no |
+| `asinh` | instant vector | promql, parql | Prometheus | no |
+| `atan` | instant vector | promql, parql | Prometheus | no |
+| `atan2` | instant vector, scalar | parql | ParQL only | no |
+| `atanh` | instant vector | promql, parql | Prometheus | no |
+| `avg_over_time` | range vector | promql, parql | Prometheus | yes |
+| `ceil` | instant vector | promql, parql | Prometheus | no |
+| `changes` | range vector | promql, parql | Prometheus | no |
+| `clamp` | instant vector, scalar, scalar | promql, parql | Prometheus | no |
+| `clamp_max` | instant vector, scalar | promql, parql | Prometheus | no |
+| `clamp_min` | instant vector, scalar | promql, parql | Prometheus | no |
+| `cos` | instant vector | promql, parql | Prometheus | no |
+| `cosh` | instant vector | promql, parql | Prometheus | no |
+| `count_over_time` | range vector | promql, parql | Prometheus | yes |
+| `day_of_month` | instant vector, ... | promql, parql | Prometheus | no |
+| `day_of_month_iso` | instant vector, ... | parql | ParQL only | no |
+| `day_of_week` | instant vector, ... | promql, parql | Prometheus | no |
+| `day_of_year` | instant vector, ... | promql, parql | Prometheus | no |
+| `days_in_month` | instant vector, ... | promql, parql | Prometheus | no |
+| `deg` | instant vector | promql, parql | Prometheus | no |
+| `delta` | range vector | promql, parql | Prometheus | yes |
+| `deriv` | range vector | promql, parql | Prometheus | no |
+| `double_exponential_smoothing` | range vector, scalar, scalar | promql, parql | Prometheus (experimental) | no |
+| `end` | none | promql, parql | Prometheus (experimental) | no |
+| `exp` | instant vector | promql, parql | Prometheus | no |
+| `first_over_time` | range vector | promql, parql | Prometheus | no |
+| `floor` | instant vector | promql, parql | Prometheus | no |
+| `histogram_avg` | instant vector | promql, parql | Prometheus | no |
+| `histogram_count` | instant vector | promql, parql | Prometheus | no |
+| `histogram_fraction` | scalar, scalar, instant vector | promql, parql | Prometheus | no |
+| `histogram_quantile` | scalar, instant vector | promql, parql | Prometheus | no |
+| `histogram_quantiles` | instant vector, string, scalar, scalar, ... | promql, parql | Prometheus (experimental) | no |
+| `histogram_stddev` | instant vector | promql, parql | Prometheus | no |
+| `histogram_stdvar` | instant vector | promql, parql | Prometheus | no |
+| `histogram_sum` | instant vector | promql, parql | Prometheus | no |
+| `holt_winters` | range vector, scalar, scalar | parql | ParQL only | no |
+| `hour` | instant vector, ... | promql, parql | Prometheus | no |
+| `idelta` | range vector | promql, parql | Prometheus | no |
+| `increase` | range vector | promql, parql | Prometheus | yes |
+| `info` | instant vector, instant vector, ... | promql, parql | Prometheus (experimental) | no |
+| `integral` | range vector, scalar, ... | promql, parql | Prometheus (experimental) | no |
+| `irate` | range vector | promql, parql | Prometheus | no |
+| `label_del` | instant vector, ... | parql | ParQL only | no |
+| `label_join` | instant vector, string, string, string, ... | promql, parql | Prometheus | no |
+| `label_replace` | instant vector, string, string, string, string | promql, parql | Prometheus | no |
+| `last_over_time` | range vector | promql, parql | Prometheus | yes |
+| `ln` | instant vector | promql, parql | Prometheus | no |
+| `log10` | instant vector | promql, parql | Prometheus | no |
+| `log2` | instant vector | promql, parql | Prometheus | no |
+| `mad_over_time` | range vector | promql, parql | Prometheus (experimental) | no |
+| `max_of` | scalar, scalar | promql, parql | Prometheus (experimental) | no |
+| `max_over_time` | range vector | promql, parql | Prometheus | yes |
+| `min_of` | scalar, scalar | promql, parql | Prometheus (experimental) | no |
+| `min_over_time` | range vector | promql, parql | Prometheus | yes |
+| `minute` | instant vector, ... | promql, parql | Prometheus | no |
+| `month` | instant vector, ... | promql, parql | Prometheus | no |
+| `pi` | none | promql, parql | Prometheus | no |
+| `predict_linear` | range vector, scalar | promql, parql | Prometheus | no |
+| `present_over_time` | range vector | promql, parql | Prometheus | yes |
+| `quantile_over_time` | scalar, range vector | promql, parql | Prometheus | no |
+| `rad` | instant vector | promql, parql | Prometheus | no |
+| `range` | none | promql, parql | Prometheus (experimental) | no |
+| `rate` | range vector | promql, parql | Prometheus | yes |
+| `resets` | range vector | promql, parql | Prometheus | no |
+| `round` | instant vector, scalar, ... | promql, parql | Prometheus | no |
+| `scalar` | instant vector | promql, parql | Prometheus | no |
+| `sgn` | instant vector | promql, parql | Prometheus | no |
+| `sin` | instant vector | promql, parql | Prometheus | no |
+| `sinh` | instant vector | promql, parql | Prometheus | no |
+| `sort` | instant vector | promql, parql | Prometheus | no |
+| `sort_by_label` | instant vector, string, ... | promql, parql | Prometheus (experimental) | no |
+| `sort_by_label_desc` | instant vector, string, ... | promql, parql | Prometheus (experimental) | no |
+| `sort_desc` | instant vector | promql, parql | Prometheus | no |
+| `sqrt` | instant vector | promql, parql | Prometheus | no |
+| `start` | none | promql, parql | Prometheus (experimental) | no |
+| `start_timestamp` | instant vector | promql, parql | Prometheus (experimental) | no |
+| `stddev_over_time` | range vector | promql, parql | Prometheus | no |
+| `stdvar_over_time` | range vector | promql, parql | Prometheus | no |
+| `step` | none | promql, parql | Prometheus (experimental) | no |
+| `sum_over_time` | range vector | promql, parql | Prometheus | yes |
+| `tan` | instant vector | promql, parql | Prometheus | no |
+| `tanh` | instant vector | promql, parql | Prometheus | no |
+| `time` | none | promql, parql | Prometheus | no |
+| `timestamp` | instant vector | promql, parql | Prometheus | no |
+| `ts_of_first_over_time` | range vector | promql, parql | Prometheus (experimental) | no |
+| `ts_of_last_over_time` | range vector | promql, parql | Prometheus (experimental) | no |
+| `ts_of_max_over_time` | range vector | promql, parql | Prometheus (experimental) | no |
+| `ts_of_min_over_time` | range vector | promql, parql | Prometheus (experimental) | no |
+| `vector` | scalar | promql, parql | Prometheus | no |
+| `year` | instant vector, ... | promql, parql | Prometheus | no |
+<!-- @generated:function-reference end -->
+
+---
+
 ## Not Yet Supported
 
 - **`offset`.** The parser accepts `x offset 5m` and `x[5m] offset 1h` but the evaluator never applies the offset. A bare `x offset 5m` returns an error or no data, and `rate(x[5m] offset 1h)` returns the same values as `rate(x[5m])`. Query the earlier time range with `start`/`end` instead.

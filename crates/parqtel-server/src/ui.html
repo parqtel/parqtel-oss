@@ -759,6 +759,7 @@ const BLD_FNS=[
   {id:'bottomk',label:'bottomk(k, …) — smallest k',kind:'agg',args:[['k','s','3']]},
   {id:'quantile',label:'quantile(φ, …) — φ-quantile',kind:'agg',args:[['φ','q','0.9']]},
   {id:'count_values',label:'count_values(label, …) — value frequency',kind:'agg',args:[['label','str','val']]},
+  /* @generated:bld-fns begin (cargo run -p xtask -- gen-functions; edit functions.yaml) */
   // rate family — need a range window
   {id:'rate',label:'rate(m[r]) — per-second rate',kind:'fn',args:[['r','r','5m']],rangeFn:true},
   {id:'irate',label:'irate(m[r]) — instant rate',kind:'fn',args:[['r','r','5m']],rangeFn:true},
@@ -846,6 +847,7 @@ const BLD_FNS=[
   {id:'histogram_stddev',label:'histogram_stddev(m)',kind:'fn',args:[]},
   {id:'histogram_stdvar',label:'histogram_stdvar(m)',kind:'fn',args:[]},
   {id:'histogram_fraction',label:'histogram_fraction(lo, hi, m)',kind:'fn',args:[['lo','s','0'],['hi','s','1']],harg:2},
+  /* @generated:bld-fns end */
 ];
 const BLD_RANGES=['1m','5m','10m','15m','30m','1h','3h','6h','12h','1d'];
 function bldFnDef(id){return BLD_FNS.find(f=>f.id===id)||BLD_FNS[0];}

@@ -121,7 +121,7 @@ jobs:
         run: cargo test --workspace --locked
       - name: Run doc tests
         run: cargo test --workspace --doc --locked
-      - name: Function registry output is current
+      - name: Function registry outputs are current (parser table, UI catalog, docs, OpenAPI enum)
         run: cargo run --locked -q -p xtask -- gen-functions --check
 
   # ── MSRV Check ───────────────────────────────────────────────────────────

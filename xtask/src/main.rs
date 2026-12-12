@@ -1,8 +1,14 @@
 //! Repository code generators.
 //!
-//! `gen-functions` turns `crates/parqtel-query/src/lang/functions.yaml` into
-//! `crates/parqtel-query/src/lang/generated.rs`. Pass `--check` to fail when the
-//! committed output is stale instead of rewriting it.
+//! `gen-functions` turns `crates/parqtel-query/src/lang/functions.yaml` into four outputs:
+//!
+//! - `crates/parqtel-query/src/lang/generated.rs`, the parser's function table;
+//! - the query-builder catalog between the `@generated:bld-fns` markers in `crates/parqtel-server/src/ui.html`;
+//! - the function reference between the `@generated:function-reference` markers in
+//!   `docs/guides/query-functions.md`;
+//! - the `PromQLFunction` enum between the `@generated:promql-functions` markers in `docs/api/openapi.yaml`.
+//!
+//! Pass `--check` to fail when any committed output is stale instead of rewriting it.
 
 use serde::Deserialize;
 use std::fmt::Write as _;
@@ -11,6 +17,9 @@ use std::process::ExitCode;
 
 const REGISTRY: &str = "crates/parqtel-query/src/lang/functions.yaml";
 const OUTPUT: &str = "crates/parqtel-query/src/lang/generated.rs";
+const UI_HTML: &str = "crates/parqtel-server/src/ui.html";
+const DOCS_MD: &str = "docs/guides/query-functions.md";
+const OPENAPI: &str = "docs/api/openapi.yaml";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +43,33 @@ struct Function {
     rollup: bool,
     #[serde(default)]
     min_args: Option<usize>,
+    /// Required, so a new function must say whether the query builder offers it.
+    ui: UiSpec,
+}
+
+/// `ui: false` keeps a function out of the query builder; a table describes its entry.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum UiSpec {
+    Off(bool),
+    On(UiEntry),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UiEntry {
+    order: u32,
+    group: String,
+    label: String,
+    /// `[label, kind, default]` per builder input.
+    #[serde(default)]
+    args: Vec<(String, String, String)>,
+    #[serde(default)]
+    range_fn: bool,
+    #[serde(default)]
+    no_metric: bool,
+    #[serde(default)]
+    harg: Option<u32>,
 }
 
 fn main() -> ExitCode {
@@ -76,16 +112,174 @@ fn run_gen_functions(check: bool) -> Result<(), String> {
     let reg: Registry =
         serde_yaml_ng::from_str(&yaml).map_err(|e| format!("parse {REGISTRY}: {e}"))?;
     let generated = format_rust(&render(&reg)?)?;
-    if check {
-        let committed = std::fs::read_to_string(&out_path).unwrap_or_default();
-        if committed != generated {
-            return Err(format!(
-                "{OUTPUT} is stale; run `cargo run -p xtask -- gen-functions`"
-            ));
-        }
-        return Ok(());
+    let mut outputs: Vec<(&str, String)> = vec![(OUTPUT, generated)];
+    for (path, block, body) in [
+        (UI_HTML, "bld-fns", render_ui(&reg)?),
+        (DOCS_MD, "function-reference", render_docs(&reg)),
+        (OPENAPI, "promql-functions", render_openapi(&reg)),
+    ] {
+        let current =
+            std::fs::read_to_string(root.join(path)).map_err(|e| format!("read {path}: {e}"))?;
+        outputs.push((path, splice(&current, block, &body, path)?));
     }
-    std::fs::write(&out_path, generated).map_err(|e| format!("write {}: {e}", out_path.display()))
+    let mut stale = Vec::new();
+    for (path, text) in &outputs {
+        let full = root.join(path);
+        let committed = std::fs::read_to_string(&full).unwrap_or_default();
+        if committed == *text {
+            continue;
+        }
+        if check {
+            stale.push(*path);
+        } else {
+            std::fs::write(&full, text).map_err(|e| format!("write {}: {e}", full.display()))?;
+        }
+    }
+    if stale.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "stale: {}; run `cargo run -p xtask -- gen-functions`",
+            stale.join(", ")
+        ))
+    }
+}
+
+/// Replaces the lines between `@generated:<block> begin` and `@generated:<block> end` marker lines.
+/// The marker lines stay; any text before and after them is untouched.
+fn splice(text: &str, block: &str, body: &str, path: &str) -> Result<String, String> {
+    let begin = format!("@generated:{block} begin");
+    let end = format!("@generated:{block} end");
+    let lines: Vec<&str> = text.split('\n').collect();
+    let b = lines
+        .iter()
+        .position(|l| l.contains(&begin))
+        .ok_or_else(|| format!("{path}: missing marker `{begin}`"))?;
+    let e = lines
+        .iter()
+        .position(|l| l.contains(&end))
+        .ok_or_else(|| format!("{path}: missing marker `{end}`"))?;
+    if e <= b {
+        return Err(format!("{path}: `{end}` comes before `{begin}`"));
+    }
+    let mut out: Vec<&str> = lines[..=b].to_vec();
+    out.extend(body.trim_end_matches('\n').split('\n'));
+    out.extend_from_slice(&lines[e..]);
+    Ok(out.join("\n"))
+}
+
+fn js_str(s: &str) -> Result<String, String> {
+    if s.contains(['\'', '\\', '\n']) {
+        return Err(format!("ui text {s:?} needs escaping; keep it plain"));
+    }
+    Ok(format!("'{s}'"))
+}
+
+/// The query-builder catalog: one `{id, label, kind, args, ...}` line per function, grouped by `ui.group`.
+fn render_ui(reg: &Registry) -> Result<String, String> {
+    let mut entries: Vec<(&Function, &UiEntry)> = Vec::new();
+    for f in &reg.functions {
+        match &f.ui {
+            UiSpec::Off(false) => {}
+            UiSpec::Off(true) => {
+                return Err(format!(
+                    "{}: `ui: true` is not valid; give a table or `false`",
+                    f.name
+                ))
+            }
+            UiSpec::On(u) => entries.push((f, u)),
+        }
+    }
+    entries.sort_by_key(|(f, u)| (u.order, f.name.as_str()));
+    let mut out = String::new();
+    let mut group: Option<&str> = None;
+    for (f, u) in entries {
+        if group != Some(u.group.as_str()) {
+            let _ = writeln!(out, "  // {}", u.group);
+            group = Some(u.group.as_str());
+        }
+        let args = u
+            .args
+            .iter()
+            .map(|(l, k, d)| Ok(format!("[{},{},{}]", js_str(l)?, js_str(k)?, js_str(d)?)))
+            .collect::<Result<Vec<_>, String>>()?
+            .join(",");
+        let mut line = format!(
+            "  {{id:{},label:{},kind:'fn',args:[{args}]",
+            js_str(&f.name)?,
+            js_str(&u.label)?
+        );
+        if u.range_fn {
+            line.push_str(",rangeFn:true");
+        }
+        if u.no_metric {
+            line.push_str(",noMetric:true");
+        }
+        if let Some(h) = u.harg {
+            let _ = write!(line, ",harg:{h}");
+        }
+        line.push_str("},");
+        out.push_str(&line);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn arg_kind(a: &str) -> &'static str {
+    match a {
+        "Vector" => "instant vector",
+        "Scalar" => "scalar",
+        "Matrix" => "range vector",
+        _ => "string",
+    }
+}
+
+/// A markdown table of every registry function: arguments, language modes, where it comes from, rollup.
+fn render_docs(reg: &Registry) -> String {
+    let mut fs: Vec<&Function> = reg.functions.iter().collect();
+    fs.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut out =
+        String::from("| Function | Arguments | Modes | Source | Rollup |\n|---|---|---|---|---|\n");
+    for f in fs {
+        let mut args = f
+            .args
+            .iter()
+            .map(|a| arg_kind(a))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if args.is_empty() {
+            args.push_str("none");
+        }
+        if f.variadic != 0 {
+            args.push_str(", ...");
+        }
+        let source = match (f.prometheus, f.experimental) {
+            (true, false) => "Prometheus",
+            (true, true) => "Prometheus (experimental)",
+            (false, _) => "ParQL only",
+        };
+        let _ = writeln!(
+            out,
+            "| `{}` | {args} | {} | {source} | {} |",
+            f.name,
+            f.modes.join(", "),
+            if f.rollup { "yes" } else { "no" }
+        );
+    }
+    out
+}
+
+/// The `PromQLFunction` schema: every registry function name, sorted, as a string enum.
+fn render_openapi(reg: &Registry) -> String {
+    let mut names: Vec<&str> = reg.functions.iter().map(|f| f.name.as_str()).collect();
+    names.sort_unstable();
+    let mut out = String::from(
+        "    PromQLFunction:\n      type: string\n      description: >-\n        Every function the query engine knows, generated from the function registry\n        (crates/parqtel-query/src/lang/functions.yaml). Not every name is available in every\n        language mode or without the experimental-functions setting.\n      enum:\n",
+    );
+    for n in names {
+        let _ = writeln!(out, "        - {n}");
+    }
+    out
 }
 
 /// Runs rustfmt over the generated source so `--check` compares formatted text.

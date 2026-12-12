@@ -21,24 +21,25 @@ fails the run.
   presence-only `1.0` entry, so `sum(limitk(10, m))` adds 1 for every histogram series. `count` and `group` are
   unaffected.
 
-## S4: the function registry generates one of its six outputs
+## S4: the function registry generates four of its six outputs
 
-- `crates/parqtel-query/src/lang/functions.yaml` generates `lang/generated.rs` through `xtask gen-functions`
-  (`--check` passes). The parser reads the generated table through `lang::lookup` for arity and argument kinds.
-  The evaluator dispatches by `match name`, not from the table; a test (`every_registry_owner_dispatches_to_its_evaluator`)
-  ties each entry's `owner` and name to an evaluator that answers it, and another ties each `rollup` flag to a
-  bucket implementation.
-- Not generated from the registry, measured by comparison: the UI function catalog (`ui.html`, 79 hand-written
-  entries, 16 registry functions absent from it); the function docs (`docs/guides/query-functions.md`, 8 `###`
-  headings for 95 registry functions, written by hand); the OpenAPI document (no function list at all); and the
-  parity matrix, which `compat/scripts/build_parity_matrix.py` builds from a separate pinned Prometheus
-  inventory and committed evidence, not from `functions.yaml`.
-- CI runs `xtask gen-functions --check` (test job). It does not run `build_parity_matrix.py --check`: that check
-  passes only with `--results compat/evidence/differential-promql-58a1c2b.json --upstream
-  compat/fixtures/out/upstream.json`, and the upstream file is gitignored, so CI cannot reproduce the committed
-  matrix until that evidence is committed.
-- Real gap against S4 as written; the "implemented or named in a deviation" half of S4 is covered
-  (`compat_guards`, and the report's S4 line).
+- `crates/parqtel-query/src/lang/functions.yaml` generates, through `xtask gen-functions`:
+  - the parser's function table (`lang/generated.rs`);
+  - the query-builder catalog in `ui.html` (79 entries; a `ui` field on every row says whether the builder offers it,
+    and 16 functions say `ui: false`);
+  - the function reference table in `docs/guides/query-functions.md` (all 95 functions);
+  - the `PromQLFunction` enum in `docs/api/openapi.yaml`, referenced from the `query` parameter.
+  `--check` covers all four and CI runs it, so editing a generated block by hand, or adding a function without
+  regenerating, fails the test job.
+- Not generated from the registry: evaluator dispatch and the parity matrix.
+  - The evaluator dispatches by `match name`. Tests tie each entry's `owner` and name to an evaluator that answers
+    it (`every_registry_owner_dispatches_to_its_evaluator`) and each `rollup` flag to a bucket implementation.
+    ADR-0001 records the decision to keep name-based dispatch.
+  - The matrix comes from `compat/scripts/build_parity_matrix.py` and a separate pinned Prometheus inventory. It is
+    not run in CI: its check passes only with `--results compat/evidence/differential-promql-58a1c2b.json --upstream
+    compat/fixtures/out/upstream.json`, and the upstream file is gitignored.
+- The prose sections of `query-functions.md` are still hand-written; only the reference table is generated.
+- The "implemented or named in a deviation" half of S4 is covered (`compat_guards`, and the report's S4 line).
 
 ## `limit_ratio` selection (matches the oracle)
 
