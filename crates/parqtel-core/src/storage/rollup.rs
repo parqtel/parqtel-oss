@@ -669,7 +669,9 @@ fn scan_raw_metric(
             let v = match p.value {
                 MetricValue::Double(d) => d,
                 MetricValue::Int(i) => i as f64,
-                MetricValue::Histogram(_) | MetricValue::Summary(_) => return Ok(None),
+                MetricValue::Histogram(_)
+                | MetricValue::Summary(_)
+                | MetricValue::NativeHistogram(_) => return Ok(None),
             };
             by_series
                 .entry(p.labels.fingerprint())
