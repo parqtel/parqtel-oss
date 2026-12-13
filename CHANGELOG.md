@@ -11,6 +11,12 @@ build cannot reach a registry or the release page.
 
 ## [Unreleased]
 
+<!-- changelog:auto-start -->
+_No unreleased changes._
+<!-- changelog:auto-end -->
+
+## [0.6.0] - 2026-12-13
+
 ### Breaking: query results now follow Prometheus v3.16.0
 
 Numbers returned by metric queries change in the places below. Dashboards, recording rules and alerts that read
@@ -59,7 +65,6 @@ Evaluator speed: range queries run 1.2x to 1.6x the v0.5.1 time on the in-proces
 above as the largest part. See `compat/FINAL_REPORT.md`, section S5. The parity status, measured gaps and accepted
 deviations are in `compat/FINAL_REPORT.md` and `compat/KNOWN_DEVIATIONS.md`.
 
-<!-- changelog:auto-start -->
 #### Features
 
 - integrate W1 function registry and PromQL/ParQL parse modes
@@ -208,6 +213,7 @@ deviations are in `compat/FINAL_REPORT.md` and `compat/KNOWN_DEVIATIONS.md`.
 - limit_ratio keeps the series Prometheus keeps; limitk/limit_ratio keep __name__
 - limit_ratio hashes name-dropping inputs and nameless selectors like Prometheus
 - make Lint, Docs and Release pass on the compat branch
+- include xtask in the workspace lock versions
 
 #### Performance
 
@@ -226,7 +232,6 @@ deviations are in `compat/FINAL_REPORT.md` and `compat/KNOWN_DEVIATIONS.md`.
 
 - one ms-truncation helper for all duration seconds-to-ns paths
 - duration slots as Dur, DurExpr tree evaluator
-<!-- changelog:auto-end -->
 
 ## [0.5.1] - 2026-12-10
 
@@ -1009,8 +1014,9 @@ each. They are recorded deliberately rather than left to be discovered.
 
 - Initial internal release.
 
-[Unreleased]: https://github.com/parqtel/parqtel-oss/compare/v0.5.1...HEAD
-[0.5.1]: https://github.com/parqtel/parqtel-oss/compare/v0.5.1...v0.5.1
+[Unreleased]: https://github.com/parqtel/parqtel-oss/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/parqtel/parqtel-oss/compare/v0.6.0...v0.6.0
+[0.6.0]: https://github.com/parqtel/parqtel-oss/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/parqtel/parqtel-oss/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/parqtel/parqtel-oss/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/parqtel/parqtel-oss/compare/v0.3.1...v0.4.0
