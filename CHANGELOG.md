@@ -12,6 +12,10 @@ build cannot reach a registry or the release page.
 ## [Unreleased]
 
 <!-- changelog:auto-start -->
+#### Features
+
+- use brand-guide logo, icon and outlined header wordmark
+
 #### Bug Fixes
 
 - favicon, header mark stroke, and overview scroll; annotate multi-arch manifest
