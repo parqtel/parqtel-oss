@@ -195,6 +195,7 @@ jobs:
             args+=(-t "$tag")
           done < /tmp/tags
           docker buildx imagetools create "${args[@]}" \
+            --annotation "index:org.opencontainers.image.description=Ultra-lightweight SRE observability engine" \
             "$image:$version-amd64" "$image:$version-arm64"
 
       - name: Read the manifest digest
