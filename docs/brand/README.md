@@ -152,7 +152,7 @@ rules.
 | [`parqtel-logo-primary.svg`](../assets/brand/parqtel-logo-primary.svg) | 440 × 134 | Navy wordmark for light surfaces |
 | [`parqtel-logo-reverse.svg`](../assets/brand/parqtel-logo-reverse.svg) | 440 × 134 | White wordmark for dark surfaces |
 | [`parqtel-icon.svg`](../assets/brand/parqtel-icon.svg) | 100 × 100 | Transparent background |
-| [`parqtel-app-icon.svg`](../assets/brand/parqtel-app-icon.svg) | 512 × 512 | Midnight Navy rounded square |
+| [`parqtel-app-icon.svg`](../assets/brand/parqtel-app-icon.svg) | 120 × 120 | Midnight Navy rounded square |
 | [`palette.svg`](../assets/brand/palette.svg) | 1000 × 420 | Colour tokens with hex values |
 | [`parqtel-hero.svg`](../assets/brand/parqtel-hero.svg) | 1200 × 420 | README and landing-page banner |
 
