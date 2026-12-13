@@ -12,7 +12,9 @@ build cannot reach a registry or the release page.
 ## [Unreleased]
 
 <!-- changelog:auto-start -->
-_No unreleased changes._
+#### Bug Fixes
+
+- favicon, header mark stroke, and overview scroll; annotate multi-arch manifest
 <!-- changelog:auto-end -->
 
 ## [0.6.0] - 2026-12-13
