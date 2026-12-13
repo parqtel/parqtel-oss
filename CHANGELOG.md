@@ -15,10 +15,12 @@ build cannot reach a registry or the release page.
 #### Features
 
 - use brand-guide logo, icon and outlined header wordmark
+- redraw icon as dodecahedron with dashed back edges
 
 #### Bug Fixes
 
 - favicon, header mark stroke, and overview scroll; annotate multi-arch manifest
+- brand logo, favicon, overview scroll; manifest description (#131)
 <!-- changelog:auto-end -->
 
 ## [0.6.0] - 2026-12-13
