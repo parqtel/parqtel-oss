@@ -54,6 +54,7 @@ WORKSPACE_CRATES = (
     "parqtel-server",
     "parqtel-mcp-core",
     "parqtel-mcp-parqtel",
+    "xtask",
 )
 
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
