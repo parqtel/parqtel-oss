@@ -12,6 +12,11 @@ build cannot reach a registry or the release page.
 ## [Unreleased]
 
 <!-- changelog:auto-start -->
+_No unreleased changes._
+<!-- changelog:auto-end -->
+
+## [0.6.1] - 2026-12-13
+
 #### Features
 
 - use brand-guide logo, icon and outlined header wordmark
@@ -19,7 +24,7 @@ build cannot reach a registry or the release page.
 #### Bug Fixes
 
 - favicon, header mark stroke, and overview scroll; annotate multi-arch manifest
-<!-- changelog:auto-end -->
+- brand logo, favicon, overview scroll; manifest description (#131)
 
 ## [0.6.0] - 2026-12-13
 
@@ -1020,8 +1025,9 @@ each. They are recorded deliberately rather than left to be discovered.
 
 - Initial internal release.
 
-[Unreleased]: https://github.com/parqtel/parqtel-oss/compare/v0.6.0...HEAD
-[0.6.0]: https://github.com/parqtel/parqtel-oss/compare/v0.6.0...v0.6.0
+[Unreleased]: https://github.com/parqtel/parqtel-oss/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/parqtel/parqtel-oss/compare/v0.6.1...v0.6.1
+[0.6.1]: https://github.com/parqtel/parqtel-oss/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/parqtel/parqtel-oss/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/parqtel/parqtel-oss/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/parqtel/parqtel-oss/compare/v0.4.0...v0.5.0
