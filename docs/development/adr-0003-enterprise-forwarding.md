@@ -31,8 +31,8 @@ removing a block that enterprise has not yet ingested.
 `PutMode::Create` and treats `AlreadyExists` as success once `head` confirms the object, so a
 re-upload after a crash is a no-op, not a second copy. Block filenames carry a random UUIDv4
 (`crates/parqtel-ingest/src/writer.rs`, `m_l0_{start}_{end}_{uuid}.parquet`), which makes every block key unique
-and immutable. (ADR 0001's code comment calls this a ULID; it is a UUIDv4. Both are unique, which
-is what matters here.)
+and immutable. (The comment at `crates/parqtel-core/src/storage/block_store.rs`, line 564, calls this a ULID; it is a
+UUIDv4. Both are unique, which is what matters here.)
 
 **Enterprise ingests over HTTP, with tenancy.** Paths marked "enterprise:" are in the
 parqtel-enterprise repository, not this one. The enterprise server serves OTLP `POST /v1/metrics`,
@@ -332,6 +332,13 @@ logs and traces follow in steps 7 and 8.
 9. **Docs and metrics.** Operations doc for the new config, and the
    `forward_pending_blocks`, `forward_acked_seq` and `forward_dropped_blocks_total` metrics.
    *Test:* `make docs-check`, plus a metrics-endpoint test asserting the three series exist.
+
+## Decisions
+
+- **Upload credentials:** enterprise mints short-lived, prefix-scoped upload credentials per
+  source. The OSS node holds no long-lived bucket key.
+- **Hold bounds:** when a size or age bound is reached, the oldest held blocks are dropped. Each
+  drop is logged and counted in `forward_dropped_blocks_total`. Local ingest is never throttled.
 
 ## Open questions
 
