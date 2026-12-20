@@ -74,10 +74,12 @@ impl FlushOrder {
         advanced.map(|p| (p, self.wal_unregistered.clone()))
     }
 
-    /// Called after `wal_complete` returned `keys` and the commit then succeeded. Removes
-    /// exactly those keys. A key released by a later job stays pending.
+    /// Called after `wal_complete` returned `keys` and the commit then succeeded. Drops
+    /// exactly the first `keys.len()` pending keys, which are the ones just returned. The
+    /// WAL lock is held across `wal_complete`, the commit and this call, so nothing can be
+    /// appended in between.
     pub(super) fn wal_committed(&mut self, keys: &[String]) {
-        self.wal_unregistered.retain(|k| !keys.contains(k));
+        self.wal_unregistered.drain(..keys.len());
     }
 
     /// Records the buffer epochs flush `seq` sealed (all zero when it failed),
@@ -223,6 +225,8 @@ async fn encode_publish_commit(
         None => (PendingIndex::untracked(metadata), None),
     };
     let _ = metadata_tx.send(pending);
+    // Keys this job's commit made durable. Registered after the WAL lock is released.
+    let mut released_keys: Vec<String> = Vec::new();
     if let Some(durable) = durable {
         // Bounded: a wedged index task must not stall ingest, and committing
         // while the index is behind is exactly the window this handshake
@@ -250,9 +254,7 @@ async fn encode_publish_commit(
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .wal_committed(&keys);
-                                for key in &keys {
-                                    register_for_forwarding(ledger.as_ref(), key);
-                                }
+                                released_keys = keys;
                             }
                             Err(e) => {
                                 tracing::error!(
@@ -261,7 +263,10 @@ async fn encode_publish_commit(
                             }
                         }
                     }
+                    // The WAL lock is released here, before the ledger's fsync, so ingest
+                    // appends are not blocked by it. Order is already settled.
                 }
+                register_many_for_forwarding(ledger.as_ref(), &released_keys);
             }
             Ok(Ok(IndexReceipt::Failed { reason, .. })) => tracing::error!(
                 "index save failed; leaving the WAL uncommitted so the rows are replayed: {reason}"
@@ -287,11 +292,20 @@ async fn encode_publish_commit(
 /// Records a committed block in the forward ledger as `pending`. A write failure is
 /// logged and does not fail the flush: the block is already durable locally, and
 /// the ledger is only a shipping queue.
-fn register_for_forwarding(ledger: Option<&Arc<std::sync::Mutex<ForwardLedger>>>, block_key: &str) {
+fn register_many_for_forwarding(
+    ledger: Option<&Arc<std::sync::Mutex<ForwardLedger>>>,
+    block_keys: &[String],
+) {
+    if block_keys.is_empty() {
+        return;
+    }
     let Some(ledger) = ledger else { return };
     let mut ledger = ledger.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(e) = ledger.register(block_key) {
-        tracing::error!(block = block_key, "forward ledger register failed: {e}");
+    if let Err(e) = ledger.register_many(block_keys.iter().map(String::as_str)) {
+        tracing::error!(
+            blocks = block_keys.len(),
+            "forward ledger register failed: {e}"
+        );
     }
 }
 

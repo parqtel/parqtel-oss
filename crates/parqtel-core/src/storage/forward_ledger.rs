@@ -169,6 +169,46 @@ impl ForwardLedger {
         Ok(seq)
     }
 
+    /// Registers many blocks with one write and one `fsync`. Keys already present are
+    /// skipped, as with [`Self::register`]. Returns how many were newly added.
+    pub fn register_many<'a>(
+        &mut self,
+        block_keys: impl IntoIterator<Item = &'a str>,
+    ) -> Result<usize> {
+        let mut buf = Vec::new();
+        let mut fresh: Vec<ForwardRecord> = Vec::new();
+        let mut seq = self.next_seq;
+        for key in block_keys {
+            if self.records.contains_key(key) || fresh.iter().any(|r| r.block_key == key) {
+                continue;
+            }
+            let rec = ForwardRecord {
+                batch_seq: seq,
+                block_key: key.to_string(),
+                state: ForwardState::Pending,
+            };
+            seq += 1;
+            let payload = serde_json::to_vec(&rec).map_err(|e| {
+                Error::Io(std::io::Error::other(format!("forward ledger encode: {e}")))
+            })?;
+            buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
+            buf.extend_from_slice(&payload);
+            fresh.push(rec);
+        }
+        if fresh.is_empty() {
+            return Ok(0);
+        }
+        self.file.write_all(&buf)?;
+        self.file.sync_data()?;
+        self.next_seq = seq;
+        let n = fresh.len();
+        for rec in fresh {
+            self.records.insert(rec.block_key.clone(), rec);
+        }
+        Ok(n)
+    }
+
     /// Moves a block to `state`. Unknown keys are an error: the sender only
     /// transitions blocks it registered.
     pub fn set_state(&mut self, block_key: &str, state: ForwardState) -> Result<()> {
@@ -328,5 +368,37 @@ mod tests {
         let (_d, p) = tmp();
         let mut l = ForwardLedger::open(&p).unwrap();
         assert!(l.set_state("nope", ForwardState::Acked).is_err());
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn register_many_assigns_contiguous_sequences_and_skips_known_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("ledger");
+        {
+            let mut l = ForwardLedger::open(&p).unwrap();
+            assert_eq!(l.register("a").unwrap(), 1);
+            let added = l.register_many(["a", "b", "c", "b"]).unwrap();
+            assert_eq!(added, 2, "a is known and the repeated b is added once");
+            assert_eq!(l.get("b").unwrap().batch_seq, 2);
+            assert_eq!(l.get("c").unwrap().batch_seq, 3);
+        }
+        let l = ForwardLedger::open(&p).unwrap();
+        let seqs: Vec<u64> = l.unacked().iter().map(|r| r.batch_seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3], "batch registration survives a reopen");
+    }
+
+    #[test]
+    fn register_many_with_nothing_new_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("ledger");
+        let mut l = ForwardLedger::open(&p).unwrap();
+        assert_eq!(l.register_many(std::iter::empty::<&str>()).unwrap(), 0);
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), 0);
     }
 }

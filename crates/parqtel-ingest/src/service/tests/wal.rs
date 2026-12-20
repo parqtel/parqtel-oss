@@ -1347,3 +1347,40 @@ fn test_wal_committed_leaves_keys_released_after_the_commit_started() {
         "kb was released after ka's commit began, so it must still be pending"
     );
 }
+
+/// Reverse-order completion releases every key in seq order from the first finisher's
+/// release, not from the order the flushes finished.
+#[test]
+fn test_reverse_order_completion_registers_in_seq_order() {
+    let key = |s: &str| Some(s.to_string());
+    let mut f = FlushOrder::default();
+    let (a, b, c) = (f.begin(), f.begin(), f.begin());
+    assert_eq!(f.wal_complete(c, WalPosition(30), key("kc")), None);
+    assert_eq!(f.wal_complete(b, WalPosition(20), key("kb")), None);
+    let (pos, keys) = f.wal_complete(a, WalPosition(10), key("ka")).unwrap();
+    assert_eq!(pos, WalPosition(30));
+    assert_eq!(keys, vec!["ka", "kb", "kc"]);
+}
+
+/// A failed commit keeps its keys pending, and the next successful commit registers
+/// them together with its own key. No block is forgotten.
+#[test]
+fn test_failed_commit_keys_are_registered_by_the_next_successful_commit() {
+    let key = |s: &str| Some(s.to_string());
+    let mut f = FlushOrder::default();
+    let (a, b) = (f.begin(), f.begin());
+    // A releases and its commit fails: the job does not call wal_committed.
+    let (_, failed) = f.wal_complete(a, WalPosition(10), key("ka")).unwrap();
+    assert_eq!(failed, vec!["ka"]);
+    // B releases and its commit succeeds: ka rides with it.
+    let (pos, keys) = f.wal_complete(b, WalPosition(20), key("kb")).unwrap();
+    assert_eq!(pos, WalPosition(20));
+    assert_eq!(keys, vec!["ka", "kb"]);
+    f.wal_committed(&keys);
+    let c = f.begin();
+    assert_eq!(
+        f.wal_complete(c, WalPosition(30), key("kc")).unwrap().1,
+        vec!["kc"],
+        "nothing is registered twice"
+    );
+}
