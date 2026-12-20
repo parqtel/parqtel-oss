@@ -34,14 +34,16 @@ re-upload after a crash is a no-op, not a second copy. Block filenames carry a r
 and immutable. (ADR 0001's code comment calls this a ULID; it is a UUIDv4. Both are unique, which
 is what matters here.)
 
-**Enterprise ingests over HTTP, with tenancy.** `parqtel-enterprise/parqtel/parqtel-server` serves
-OTLP `POST /v1/metrics`, `/v1/logs`, `/v1/traces` and their `/json` variants. Paths in this
-paragraph are in the enterprise repo, under `parqtel-enterprise/parqtel`: parqtel-server/src/router.rs
-lines 124–130 register the routes; each route requires the `DataIngest` permission
-(parqtel-server/src/authz.rs line 94), resolves the tenant only from the authenticated
-`AuthContext.org_id`, never from a header (parqtel-server/src/handlers/ingest.rs line 20), and is
-metered by a per-tenant daily quota (parqtel-server/src/middleware/quota.rs). Ingest API keys use
-the `pqt_ing_` prefix (parqtel-auth/src/apikey.rs). Enterprise serves **no gRPC**: `aether.proto`'s
+**Enterprise ingests over HTTP, with tenancy.** Paths marked "enterprise:" are in the
+parqtel-enterprise repository, not this one. The enterprise server serves OTLP `POST /v1/metrics`,
+`/v1/logs`, `/v1/traces` and their `/json` variants (enterprise: parqtel-server/src/router.rs,
+lines 124–130). Each route requires the `DataIngest` permission (enterprise:
+parqtel-server/src/authz.rs, line 94), resolves the tenant only from the authenticated
+`AuthContext.org_id`, never from a header (enterprise: parqtel-server/src/handlers/ingest.rs,
+line 20), and is metered by a per-tenant daily quota (enterprise:
+parqtel-server/src/middleware/quota.rs). Ingest API keys use the `pqt_ing_` prefix (enterprise:
+parqtel-auth/src/apikey.rs). The handlers write through `StorageBackend::write_*_batch`, which is
+backed by Aether, ClickHouse, SereneDB or Parquet (enterprise: parqtel-core/src/engine/). Enterprise serves **no gRPC**: `aether.proto`'s
 `IngestService` exists there only as a generated client for the external Aether engine. Enterprise
 already depends on `object_store` with AWS, GCP and Azure features.
 
@@ -83,10 +85,14 @@ the lowest latency per batch. It needs three new pieces:
 **Option B: block references through `parqtel-server` (recommended).** Upload each committed
 block, unchanged, to object storage with the existing `ObjectBlockStore::publish`. Then call one
 new authenticated `parqtel-server` endpoint with the block's key, checksum and sequence number.
-Enterprise reads the object and ingests its rows into the caller's tenant. The block bytes cross
+Enterprise fetches the object, decodes its rows and writes them through its own
+`StorageBackend` into the caller's tenant. It does **not** adopt the file as one of its blocks:
+adoption would work only on the Parquet backend, needs the OSS and enterprise block schemas to
+match, and would skip the tenant enforcement the write path applies. The block bytes cross
 the network once, already compressed by Parquet's per-column zstd. The control call carries a few
-hundred bytes. The upload is idempotent by construction (`PutMode::Create` on a unique key), and the
-ingest call dedups on `(source_id, block_key)`.
+hundred bytes. `PutMode::Create` on a unique key stops a second upload only. It does nothing about a block
+being ingested twice. That is the job of enterprise's dedup on `(org_id, source_id, block_key)`,
+described under Durability.
 
 ## Comparison table
 
@@ -97,7 +103,7 @@ engineering estimate that the implementation must measure before this ADR is acc
 |---|---|---|---|
 | Latency, flush to enterprise ack | one POST round trip, plus re-encode. Estimate: tens of ms | one stream message, no new connection. Estimate: lowest, single-digit ms on a warm stream | object upload, then one control call. Estimate: 50–300 ms, set by the object PUT (estimate) |
 | OSS CPU | decode Parquet, encode OTLP, then gzip | decode Parquet, encode proto, then zstd | none beyond the upload; the block bytes are sent unchanged |
-| Enterprise CPU | decode OTLP, write rows | decompress, decode proto, write rows | read and decode the Parquet block, write rows. If enterprise stores Parquet, it can adopt the block file with no decode (open question) |
+| Enterprise CPU | decode OTLP, write rows | decompress, decode proto, write rows | fetch the object, then decode the whole Parquet block (decompress and decode every column) and write rows. Memory holds one decoded block, bounded by the OSS block size. Estimate: comparable to decoding OTLP, since columnar decode is cheaper per row than protobuf (estimate) |
 | OSS memory | one OTLP batch in memory | one stream message, plus the decoded rows | streams the file from disk; no decode |
 | Egress bytes from OSS | OTLP is larger than Parquet per row, because attribute keys and labels repeat per point. Estimate: several times the Parquet size | zstd over proto narrows the gap but does not reach columnar encoding. Estimate: larger than Parquet | the Parquet block size (`BlockMetadata.size_bytes`, measured at flush), plus a few hundred bytes of control |
 | Ingress bytes at enterprise | as egress | as egress | control call only to `parqtel-server`. The block is read from object storage, often in-region and free of internet egress (estimate) |
@@ -151,7 +157,8 @@ Rules that make this exactly-once:
 - **Ingest is idempotent.** No enterprise backend has a transaction that spans a dedup record and
   the row write, so atomicity has to come from the write itself, keyed by `block_key`:
   - **Parquet backend:** enterprise writes the ingested rows as one block whose filename is derived
-    from `(org_id, source_id, block_key)`, using the existing write-then-rename. Forwarded
+    from `(org_id, source_id, block_key)`, where `block_key` is the UUID in the OSS L0
+    filename (not a ULID, whatever the old comment in `crates/parqtel-core/src/storage/block_store.rs` says), using the existing write-then-rename. Forwarded
     blocks bypass the shared rotator, which mixes rows from many requests into one block and so
     cannot give a per-block commit. The rename is the
     commit, and an existing file with that name is the dedup record. A crash before the rename
@@ -159,8 +166,13 @@ Rules that make this exactly-once:
   - **ClickHouse backend:** proposed change: the insert sets `insert_deduplication_token =
     block_key`, which makes ClickHouse drop a repeated insert of the same block. Enterprise does not
     set this token today.
-  - **Aether backend:** it has no idempotency key today, so exactly-once is not guaranteed there.
-    This is an open question.
+  - **SereneDB and Aether backends:** neither has an idempotency key. Enterprise writes a dedup
+    *intent* row `(org_id, source_id, block_key, state = writing)` before the backend write, and
+    marks it `done` after. A retry that finds `done` acks without writing. A retry that finds
+    `writing` means a crash mid-write, and the rows may be partly present. On SereneDB, which is
+    SQL, enterprise deletes rows tagged with that `block_key` and rewrites them; this needs a
+    `block_key` column (a schema change). Aether has no delete-by-tag, so it is **at-least-once**
+    until Aether's `IngestService` gains an idempotency key.
 
   After the write commits, enterprise records `(org_id, source_id, signal, batch_seq, block_key,
   block_sha256)` in a dedup table, which `acked_seq` and the fast duplicate check read. Losing that
@@ -168,8 +180,8 @@ Rules that make this exactly-once:
   rebuilt. A repeat call with a known key returns the stored ack without ingesting again. A known key
   arriving with a different checksum is rejected: the key is supposed to be immutable, so a
   mismatch means corruption or a bug.
-- **In-order acks.** Enterprise acks the highest `batch_seq` for which it holds every lower
-  sequence, as `acked_seq`. The sender releases every block at or below `acked_seq`. Gaps are
+- **In-order acks.** Each block is acked by key, and enterprise also returns `acked_seq`: the
+  contiguous low-water mark, meaning the highest `batch_seq` for which it holds every lower sequence. The sender releases every block at or below `acked_seq`. Gaps are
   allowed, because an out-of-order block is still deduped by key, but release happens only up to
   the contiguous prefix.
 - **Resume.** On start, the sender reads the ledger and re-drives every `pending` and `uploaded`
@@ -191,7 +203,7 @@ Crash table, same shape as the WAL's:
 Enterprise serves HTTP, not gRPC, so the new contract is a protobuf message posted to a new
 `parqtel-server` route, `POST /v1/forward/blocks`, with `Content-Type: application/x-protobuf`.
 This matches how `/v1/metrics` takes OTLP protobuf over HTTP today. It is a new file,
-`parqtel-server/proto/forward/v1/forward.proto`, so it collides with no existing field numbers.
+enterprise: parqtel-server/proto/forward/v1/forward.proto, so it collides with no existing field numbers.
 `aether.proto` is not changed.
 
 ```proto
