@@ -56,6 +56,9 @@ pub struct ForwardLedger {
 }
 
 const FRAME_HEADER: usize = 8;
+/// Largest plausible record. A record is one block's key and state, well under this.
+/// A length above it is corruption, not a torn tail, so it must not truncate the file.
+const MAX_PAYLOAD: usize = 64 * 1024;
 
 impl ForwardLedger {
     /// Opens or creates the ledger at `path`, replaying every complete frame.
@@ -85,6 +88,12 @@ impl ForwardLedger {
             }
             let len = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
             let crc = u32::from_le_bytes([rest[4], rest[5], rest[6], rest[7]]);
+            if len > MAX_PAYLOAD {
+                return Err(Error::Io(std::io::Error::other(format!(
+                    "forward ledger {} corrupt at byte {good}: record length {len}",
+                    path.display()
+                ))));
+            }
             if rest.len() < FRAME_HEADER + len {
                 break;
             }
@@ -265,6 +274,29 @@ mod tests {
         assert_eq!(l.get("a").unwrap().state, ForwardState::Dropped);
         assert!(!l.holds("a"));
         assert!(l.unacked().is_empty());
+    }
+
+    #[test]
+    fn corrupt_length_mid_file_is_an_error_not_a_truncation() {
+        let (_d, p) = tmp();
+        {
+            let mut l = ForwardLedger::open(&p).unwrap();
+            l.register("a").unwrap();
+            l.register("b").unwrap();
+            l.register("c").unwrap();
+        }
+        let mut raw = std::fs::read(&p).unwrap();
+        let first_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        let second = FRAME_HEADER + first_len;
+        raw[second..second + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&p, &raw).unwrap();
+        let before = raw.len() as u64;
+        assert!(ForwardLedger::open(&p).is_err());
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().len(),
+            before,
+            "file must not be truncated"
+        );
     }
 
     #[test]
