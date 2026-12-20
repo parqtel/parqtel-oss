@@ -60,6 +60,7 @@ Documentation for Parqtel, an open-source SRE telemetry store.
 | [HA pair design record](development/ha-pair-plan.md) | Design and UAT record for the two-replica mode (shipped) |
 | [ADR 0001: object storage](development/adr-0001-object-storage.md) | Decision record for the S3-compatible block store (accepted) |
 | [ADR 0002: SQL surface](development/adr-0002-sql-surface.md) | Proposed; not pursued in this build |
+| [ADR 0003: enterprise forwarding](development/adr-0003-enterprise-forwarding.md) | Proposed; forward blocks to Parqtel Enterprise by reference |
 | [Glossary](development/glossary.md) | Terminology |
 
 ## Reference
