@@ -74,9 +74,10 @@ impl FlushOrder {
         advanced.map(|p| (p, self.wal_unregistered.clone()))
     }
 
-    /// Called after `wal_complete` returned keys and the commit then succeeded.
-    pub(super) fn wal_committed(&mut self) {
-        self.wal_unregistered.clear();
+    /// Called after `wal_complete` returned `keys` and the commit then succeeded. Removes
+    /// exactly those keys. A key released by a later job stays pending.
+    pub(super) fn wal_committed(&mut self, keys: &[String]) {
+        self.wal_unregistered.retain(|k| !keys.contains(k));
     }
 
     /// Records the buffer epochs flush `seq` sealed (all zero when it failed),
@@ -229,29 +230,35 @@ async fn encode_publish_commit(
         // replay restores them into a fresh block.
         match tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, durable).await {
             Ok(Ok(IndexReceipt::Durable { .. })) => {
-                // Only the contiguous prefix of finished flushes may be
-                // committed; see `FlushOrder`.
-                let releasable = order
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .wal_complete(seq, covered, block_key);
-                if let (Some(wal), Some((position, keys))) = (wal, releasable) {
-                    // A failed commit leaves the rows in the WAL, which only
-                    // costs a replay; it must not keep them in the buffer too.
-                    match wal.lock().await.commit(position) {
-                        // Blocks are registered only once their rows are committed. Keys from
-                        // a failed commit stay pending in `FlushOrder` and join the next one.
-                        Ok(()) => {
-                            order
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .wal_committed();
-                            for key in &keys {
-                                register_for_forwarding(ledger.as_ref(), key);
+                // The WAL lock is taken before `FlushOrder` is consulted, and held through
+                // the commit and the registration. Two jobs can therefore never commit out of
+                // order: a commit at a lower position cannot land after one at a higher one.
+                // Only the contiguous prefix of finished flushes may be committed; see
+                // `FlushOrder`.
+                if let Some(wal) = wal {
+                    let mut wal = wal.lock().await;
+                    let releasable = order
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .wal_complete(seq, covered, block_key);
+                    if let Some((position, keys)) = releasable {
+                        // A failed commit leaves the rows in the WAL, which only costs a
+                        // replay. Its keys stay pending in `FlushOrder` for the next commit.
+                        match wal.commit(position) {
+                            Ok(()) => {
+                                order
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .wal_committed(&keys);
+                                for key in &keys {
+                                    register_for_forwarding(ledger.as_ref(), key);
+                                }
                             }
-                        }
-                        Err(e) => {
-                            tracing::error!("WAL commit failed; the rows will be replayed: {e}")
+                            Err(e) => {
+                                tracing::error!(
+                                    "WAL commit failed; the rows will be replayed: {e}"
+                                )
+                            }
                         }
                     }
                 }

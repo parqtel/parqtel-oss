@@ -1292,7 +1292,7 @@ fn test_registration_keys_follow_the_commit_point_through_out_of_order_and_faile
     let (pos, keys) = f.wal_complete(d, WalPosition(40), key("kd")).unwrap();
     assert_eq!(pos, WalPosition(40));
     assert_eq!(keys, vec!["ka", "kb", "kc", "kd"]);
-    f.wal_committed();
+    f.wal_committed(&keys);
 
     // Once committed, the next release carries only what is new.
     let e = f.begin();
@@ -1319,4 +1319,31 @@ fn test_registration_skips_a_flush_without_a_block_key() {
         .unwrap();
     assert_eq!(pos, WalPosition(20));
     assert_eq!(keys, vec!["kb"]);
+}
+
+/// `wal_committed` removes only the keys its commit covered. A key a later job released
+/// while the commit was in flight must stay pending, or its block is never registered.
+#[test]
+fn test_wal_committed_leaves_keys_released_after_the_commit_started() {
+    let key = |s: &str| Some(s.to_string());
+    let mut f = FlushOrder::default();
+    let (a, b) = (f.begin(), f.begin());
+    let (_, first) = f.wal_complete(a, WalPosition(10), key("ka")).unwrap();
+    assert_eq!(first, vec!["ka"]);
+    // kb is released before the commit for ka reports back.
+    let (_, second) = f.wal_complete(b, WalPosition(20), key("kb")).unwrap();
+    assert_eq!(
+        second,
+        vec!["ka", "kb"],
+        "ka was never confirmed, so it is still pending"
+    );
+    // The commit that covered ka succeeds: only ka leaves the pending list.
+    f.wal_committed(&first);
+    let c = f.begin();
+    let (_, third) = f.wal_complete(c, WalPosition(30), key("kc")).unwrap();
+    assert_eq!(
+        third,
+        vec!["kb", "kc"],
+        "kb was released after ka's commit began, so it must still be pending"
+    );
 }
