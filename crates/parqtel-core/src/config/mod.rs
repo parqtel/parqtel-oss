@@ -100,6 +100,11 @@ impl Config {
         if self.forward.enabled && self.server.role != NodeRole::All {
             errors.push("forward.enabled requires server.role = \"all\"".to_string());
         }
+        // Forwarding registers blocks only on the WAL commit path. With the WAL off there is
+        // no commit, so a block would never be registered and never be held or shipped.
+        if self.forward.enabled && !self.ingest.wal_enabled {
+            errors.push("forward.enabled requires ingest.wal_enabled = true".to_string());
+        }
         self.rollup.validate_into(&mut errors);
         self.ingest.kafka.validate_into(&mut errors);
 
@@ -224,6 +229,21 @@ mod tests {
                 "role {role:?} must be refused, got: {err}"
             );
         }
+    }
+
+    /// Forwarding is refused with the WAL off: no commit means no block is ever registered.
+    #[test]
+    fn test_forward_requires_the_wal() {
+        let mut config = Config::default();
+        config.ingest.wal_enabled = false;
+        config.forward.enabled = true;
+        config.forward.endpoint = "https://parqtel.example.com".into();
+        config.forward.api_key = Some("pqt_ing_example".into());
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("forward.enabled requires ingest.wal_enabled"),
+            "got: {err}"
+        );
     }
 
     /// The all-in-one role with a complete forward section validates, and forwarding
