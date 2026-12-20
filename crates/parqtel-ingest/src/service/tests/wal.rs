@@ -101,14 +101,20 @@ fn test_wal_commit_never_passes_an_unfinished_flush() {
     let mut f = FlushOrder::default();
     let (a, b, c) = (f.begin(), f.begin(), f.begin());
     // The latest block finishes first: nothing may be committed.
-    assert_eq!(f.wal_complete(c, WalPosition(30)), None);
+    assert_eq!(f.wal_complete(c, WalPosition(30), None).map(|r| r.0), None);
     // The middle one next: still blocked on the first.
-    assert_eq!(f.wal_complete(b, WalPosition(20)), None);
+    assert_eq!(f.wal_complete(b, WalPosition(20), None).map(|r| r.0), None);
     // The first completing releases all three, up to the highest position.
-    assert_eq!(f.wal_complete(a, WalPosition(10)), Some(WalPosition(30)));
+    assert_eq!(
+        f.wal_complete(a, WalPosition(10), None).map(|r| r.0),
+        Some(WalPosition(30))
+    );
     // And the frontier keeps going for later flushes.
     let d = f.begin();
-    assert_eq!(f.wal_complete(d, WalPosition(40)), Some(WalPosition(40)));
+    assert_eq!(
+        f.wal_complete(d, WalPosition(40), None).map(|r| r.0),
+        Some(WalPosition(40))
+    );
 }
 
 /// A later flush whose receipt arrives first must not release its WAL position
@@ -118,9 +124,12 @@ fn test_barrier_later_receipt_first_waits_for_the_earlier_flush() {
     let mut f = FlushOrder::default();
     let (a, b) = (f.begin(), f.begin());
     // B's receipt lands first: nothing is releasable yet.
-    assert_eq!(f.wal_complete(b, WalPosition(20)), None);
+    assert_eq!(f.wal_complete(b, WalPosition(20), None).map(|r| r.0), None);
     // A lands: both release, up to B's position, in order.
-    assert_eq!(f.wal_complete(a, WalPosition(10)), Some(WalPosition(20)));
+    assert_eq!(
+        f.wal_complete(a, WalPosition(10), None).map(|r| r.0),
+        Some(WalPosition(20))
+    );
 }
 
 /// A flush that never reports (a failed or dropped receipt) holds every later
@@ -130,10 +139,13 @@ fn test_barrier_unreported_flush_blocks_all_later_commits() {
     let mut f = FlushOrder::default();
     let (_failed, ok) = (f.begin(), f.begin());
     // The later flush is durable but the earlier one never reports.
-    assert_eq!(f.wal_complete(ok, WalPosition(30)), None);
+    assert_eq!(f.wal_complete(ok, WalPosition(30), None).map(|r| r.0), None);
     // More flushes finishing afterwards still cannot pass the unreported one.
     let later = f.begin();
-    assert_eq!(f.wal_complete(later, WalPosition(40)), None);
+    assert_eq!(
+        f.wal_complete(later, WalPosition(40), None).map(|r| r.0),
+        None
+    );
 }
 
 /// A `Failed` receipt must not commit the WAL. The rows stay in the WAL and a
@@ -890,8 +902,14 @@ async fn test_block_on_disk_without_a_wal_commit_is_not_replayed() {
 fn test_wal_commit_holds_back_behind_a_failed_flush() {
     let mut f = FlushOrder::default();
     let (_failed, ok1, ok2) = (f.begin(), f.begin(), f.begin());
-    assert_eq!(f.wal_complete(ok1, WalPosition(20)), None);
-    assert_eq!(f.wal_complete(ok2, WalPosition(30)), None);
+    assert_eq!(
+        f.wal_complete(ok1, WalPosition(20), None).map(|r| r.0),
+        None
+    );
+    assert_eq!(
+        f.wal_complete(ok2, WalPosition(30), None).map(|r| r.0),
+        None
+    );
 }
 
 /// The service must still work with no contention sink attached, so an
@@ -1244,4 +1262,61 @@ async fn test_each_committed_block_is_registered_once_with_contiguous_sequences(
     let seqs: Vec<u64> = seen.iter().map(|r| r.batch_seq).collect();
     assert_eq!(seqs, vec![1, 2, 3, 4], "sequences must be contiguous");
     assert!(seen.iter().all(|r| r.state == ForwardState::Pending));
+}
+
+/// Keys follow the commit point, not the flush that happens to advance it.
+///
+/// Flushes finish out of order: the latest first, then the middle one, then the first, which
+/// releases all three. Every key must come back exactly once, in seq order, with the commit
+/// that covers it. A failed commit keeps its keys for the next one. The next commit must
+/// return them again, plus anything newer, so no block is forgotten.
+#[test]
+fn test_registration_keys_follow_the_commit_point_through_out_of_order_and_failed_commits() {
+    let key = |s: &str| Some(s.to_string());
+    let mut f = FlushOrder::default();
+    let (a, b, c) = (f.begin(), f.begin(), f.begin());
+
+    // The latest finishes first: nothing releases, nothing is registered.
+    assert_eq!(f.wal_complete(c, WalPosition(30), key("kc")), None);
+    // The middle one: still blocked on the first.
+    assert_eq!(f.wal_complete(b, WalPosition(20), key("kb")), None);
+    // The first releases all three, in seq order, under the highest position.
+    let (pos, keys) = f.wal_complete(a, WalPosition(10), key("ka")).unwrap();
+    assert_eq!(pos, WalPosition(30));
+    assert_eq!(keys, vec!["ka", "kb", "kc"]);
+    // The commit fails: nothing has been confirmed yet, so the keys must stay pending.
+    // (The job does not call `wal_committed` on failure.)
+
+    // The next flush releases, and its commit succeeds: the earlier keys ride with it.
+    let d = f.begin();
+    let (pos, keys) = f.wal_complete(d, WalPosition(40), key("kd")).unwrap();
+    assert_eq!(pos, WalPosition(40));
+    assert_eq!(keys, vec!["ka", "kb", "kc", "kd"]);
+    f.wal_committed();
+
+    // Once committed, the next release carries only what is new.
+    let e = f.begin();
+    let (_, keys) = f.wal_complete(e, WalPosition(50), key("ke")).unwrap();
+    assert_eq!(
+        keys,
+        vec!["ke"],
+        "a committed key is never registered twice"
+    );
+}
+
+/// A flush with no key (never a real L0 block) is released with the commit but adds
+/// nothing to the registration list.
+#[test]
+fn test_registration_skips_a_flush_without_a_block_key() {
+    let mut f = FlushOrder::default();
+    let (a, b) = (f.begin(), f.begin());
+    assert_eq!(
+        f.wal_complete(a, WalPosition(10), None),
+        Some((WalPosition(10), vec![]))
+    );
+    let (pos, keys) = f
+        .wal_complete(b, WalPosition(20), Some("kb".into()))
+        .unwrap();
+    assert_eq!(pos, WalPosition(20));
+    assert_eq!(keys, vec!["kb"]);
 }

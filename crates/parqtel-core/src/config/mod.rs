@@ -1,5 +1,6 @@
 mod alert;
 mod audit;
+mod forward;
 mod auth;
 mod ingest;
 mod object_storage;
@@ -17,6 +18,7 @@ pub use alert::{
 pub use audit::AuditConfig;
 pub use auth::{AuthConfig, AuthScope, AuthTokenConfig, OidcConfig};
 pub use ingest::{BufferOverflowPolicy, IngestConfig, TailSamplingConfig};
+pub use forward::ForwardConfig;
 pub use object_storage::ObjectStoreConfig;
 pub use query::{QueryConfig, QueryLanguageSetting, UIConfig};
 pub use rollup::RollupConfig;
@@ -43,6 +45,8 @@ pub struct Config {
     pub ingest: IngestConfig,
     #[serde(default)]
     pub object_store: ObjectStoreConfig,
+    #[serde(default)]
+    pub forward: ForwardConfig,
     #[serde(default)]
     pub auth: AuthConfig,
     #[serde(default)]
@@ -89,6 +93,7 @@ impl Config {
         self.storage.validate_into("storage", &mut errors);
         self.logs.validate_into("logs", &mut errors);
         self.object_store.validate_into(&mut errors);
+        self.forward.validate_into(&mut errors);
         self.rollup.validate_into(&mut errors);
         self.ingest.kafka.validate_into(&mut errors);
 
