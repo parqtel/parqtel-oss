@@ -97,6 +97,7 @@ engineering estimate that the implementation must measure before this ADR is acc
 |---|---|---|---|
 | Latency, flush to enterprise ack | one POST round trip, plus re-encode. Estimate: tens of ms | one stream message, no new connection. Estimate: lowest, single-digit ms on a warm stream | object upload, then one control call. Estimate: 50–300 ms, set by the object PUT (estimate) |
 | OSS CPU | decode Parquet, encode OTLP, then gzip | decode Parquet, encode proto, then zstd | none beyond the upload; the block bytes are sent unchanged |
+| Enterprise CPU | decode OTLP, write rows | decompress, decode proto, write rows | read and decode the Parquet block, write rows. If enterprise stores Parquet, it can adopt the block file with no decode (open question) |
 | OSS memory | one OTLP batch in memory | one stream message, plus the decoded rows | streams the file from disk; no decode |
 | Egress bytes from OSS | OTLP is larger than Parquet per row, because attribute keys and labels repeat per point. Estimate: several times the Parquet size | zstd over proto narrows the gap but does not reach columnar encoding. Estimate: larger than Parquet | the Parquet block size (`BlockMetadata.size_bytes`, measured at flush), plus a few hundred bytes of control |
 | Ingress bytes at enterprise | as egress | as egress | control call only to `parqtel-server`. The block is read from object storage, often in-region and free of internet egress (estimate) |
@@ -134,7 +135,11 @@ Rules that make this exactly-once:
 
 - **The hold.** Retention (`crates/parqtel-core/src/storage/retention.rs`), the compactor (`crates/parqtel-core/src/storage/compactor.rs`)
   and the stream compactor (`crates/parqtel-core/src/storage/stream_compactor.rs`) skip any block whose ledger state
-  is not `acked`. The compactor also must not *merge* a block that is not acked: merging would
+  is not `acked`. **Only flush blocks are forwarded**: the ledger is written only from the rotator's
+  flush path, so compaction outputs (`m_l1_`, `m_l2_`) and rollups (`m_n_`) never enter it.
+  Forwarding them would re-ship rows their L0 sources already sent. Their rows reach enterprise
+  through the L0 sources, and enterprise runs its own compaction and rollups. The compactor also
+  must not *merge* a block that is not acked: merging would
   produce a new key that enterprise has never seen, and orphan the reference that is in flight.
 - **Sequence assignment is durable before upload.** `batch_seq` is written to the ledger together
   with the block key before the upload starts, so a restart re-sends the same `(key, seq)` pair,
@@ -143,9 +148,24 @@ Rules that make this exactly-once:
   crash returns `AlreadyExists`, and `head` confirms it. This path already exists and is tested
   (`publish_retry_after_a_crash_adopts_the_uploaded_block` and
   `publish_never_overwrites_an_existing_block` in `crates/parqtel-core/src/storage/block_store.rs`).
-- **Ingest is idempotent.** Enterprise records `(org_id, source_id, signal, block_key)` and
-  `block_sha256` in a dedup table, inside the same transaction that publishes the ingested rows.
-  A repeat call with a known key returns the stored ack without ingesting again. A known key
+- **Ingest is idempotent.** No enterprise backend has a transaction that spans a dedup record and
+  the row write, so atomicity has to come from the write itself, keyed by `block_key`:
+  - **Parquet backend:** enterprise writes the ingested rows as one block whose filename is derived
+    from `(org_id, source_id, block_key)`, using the existing write-then-rename. Forwarded
+    blocks bypass the shared rotator, which mixes rows from many requests into one block and so
+    cannot give a per-block commit. The rename is the
+    commit, and an existing file with that name is the dedup record. A crash before the rename
+    leaves nothing; a crash after it is seen as a duplicate on retry.
+  - **ClickHouse backend:** proposed change: the insert sets `insert_deduplication_token =
+    block_key`, which makes ClickHouse drop a repeated insert of the same block. Enterprise does not
+    set this token today.
+  - **Aether backend:** it has no idempotency key today, so exactly-once is not guaranteed there.
+    This is an open question.
+
+  After the write commits, enterprise records `(org_id, source_id, signal, batch_seq, block_key,
+  block_sha256)` in a dedup table, which `acked_seq` and the fast duplicate check read. Losing that
+  record in a crash is safe, because the retry reaches the idempotent write above and the record is
+  rebuilt. A repeat call with a known key returns the stored ack without ingesting again. A known key
   arriving with a different checksum is rejected: the key is supposed to be immutable, so a
   mismatch means corruption or a bug.
 - **In-order acks.** Enterprise acks the highest `batch_seq` for which it holds every lower
@@ -160,7 +180,7 @@ Crash table, same shape as the WAL's:
 
 | Crash after | Result |
 |---|---|
-| local commit, before `batch_seq` written | block is not in the ledger. On start, the sender scans committed blocks newer than the ledger's last key and assigns them sequences. Nothing lost |
+| local commit, before `batch_seq` written | block is not in the ledger. On start, the sender lists the committed flush blocks in the local index that are absent from the ledger (a set difference on block key; UUIDv4 keys have no order), sorts them by `(start_ns, key)`, and assigns them sequences. Nothing lost |
 | `batch_seq` written, before upload | re-uploaded with the same key and sequence |
 | upload, before ingest call | `publish` returns `AlreadyExists`, then the ingest call is made. One object |
 | ingest committed, before the ack is received | re-sent call hits the dedup table, which returns the stored ack. One copy |
@@ -311,6 +331,14 @@ logs and traces follow in steps 7 and 8.
 - **Bucket ownership.** Is the bucket enterprise-owned, with a per-tenant prefix, or customer-owned,
   with enterprise granted read? The answer changes the credential model and who pays for storage
   and transfer.
+- **Telling logs and traces flush blocks apart.** Metrics flush blocks carry the `m_l0_` prefix.
+  Logs and traces keep the `logs_` and `traces_` prefixes after compaction, so the restart scan
+  cannot tell a flush block from a compacted one by name alone. Options are a new `_l0_` prefix,
+  or reading the compacted-sources footer that the stream compactor already writes. Decide before
+  step 7.
+- **Aether exactly-once.** The Aether backend has no idempotency key. Either Aether's
+  `IngestService` gains one, or forwarding to an Aether-backed tenant is documented as
+  at-least-once.
 - **Blocks after ingest.** Should enterprise delete the uploaded object once it has ingested the
   rows, or keep it as its own block, avoiding a re-encode if enterprise's storage is also Parquet?
 - **Latency target.** Is a flush-plus-upload latency of a few hundred ms acceptable, or does some
