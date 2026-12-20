@@ -1158,3 +1158,90 @@ async fn test_log_and_trace_wal_recover_and_commit() {
         );
     }
 }
+
+/// Every committed metrics block is registered in the forward ledger exactly once,
+/// with a contiguous sequence, and nothing else is registered.
+///
+/// Four separate flushes produce four blocks. Each block's ledger key is the UUID in its
+/// filename, so the check is that the ledger's keys equal the blocks on disk.
+#[tokio::test]
+async fn test_each_committed_block_is_registered_once_with_contiguous_sequences() {
+    use parqtel_core::storage::forward_ledger::{ForwardLedger, ForwardState};
+
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let config = BlockConfig {
+        data_dir: data_dir.clone(),
+        max_rows_per_block: 10_000,
+        block_duration_secs: 3600,
+        ..Default::default()
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel::<PendingIndex>();
+    let index_task = tokio::spawn(async move {
+        while let Some(pending) = rx.recv().await {
+            if let Some(ack) = pending.durable {
+                let _ = ack.send(IndexReceipt::Durable {
+                    generation: 1,
+                    path: pending.meta.path.clone(),
+                    wal_range: pending.meta.wal_range,
+                });
+            }
+        }
+    });
+
+    let ledger_path = data_dir.join("forward").join("metrics").join("ledger");
+    let svc = IngestionService::with_shards(
+        config,
+        tx,
+        1,
+        Some(
+            WalWriter::open_with_segment_limit(
+                &data_dir,
+                "metrics",
+                WalSyncMode::Always,
+                Duration::from_millis(0),
+                64 * 1024 * 1024,
+            )
+            .unwrap(),
+        ),
+    )
+    .with_forward_ledger(ForwardLedger::open(&ledger_path).unwrap());
+
+    for i in 0..4 {
+        svc.ingest_metrics(vec![metric_named(&format!("m{i}"), 1)])
+            .await
+            .unwrap();
+        svc.shutdown().await.unwrap();
+    }
+    index_task.abort();
+
+    let mut on_disk: Vec<String> = std::fs::read_dir(&data_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "parquet"))
+        .filter_map(|p| {
+            p.file_stem()?
+                .to_str()?
+                .rsplit('_')
+                .next()
+                .map(str::to_string)
+        })
+        .collect();
+    on_disk.sort();
+    assert_eq!(on_disk.len(), 4, "expected one block per flush");
+
+    let ledger = ForwardLedger::open(&ledger_path).unwrap();
+    let mut seen: Vec<_> = ledger.unacked().into_iter().collect();
+    seen.sort_by_key(|r| r.batch_seq);
+    let keys: Vec<String> = seen.iter().map(|r| r.block_key.clone()).collect();
+    let mut sorted_keys = keys.clone();
+    sorted_keys.sort();
+    assert_eq!(
+        sorted_keys, on_disk,
+        "ledger keys must equal committed blocks"
+    );
+    let seqs: Vec<u64> = seen.iter().map(|r| r.batch_seq).collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4], "sequences must be contiguous");
+    assert!(seen.iter().all(|r| r.state == ForwardState::Pending));
+}

@@ -4,6 +4,7 @@
 
 use super::common::INDEX_DURABILITY_TIMEOUT;
 use crate::writer::{BlockMetadata, BlockWriter};
+use parqtel_core::storage::forward_ledger::ForwardLedger;
 use parqtel_core::storage::{IndexReceipt, PendingIndex};
 use parqtel_core::wal::{WalPosition, WalWriter};
 use parqtel_core::MemoryBuffer;
@@ -97,6 +98,8 @@ pub(super) struct FlushJob {
     /// Capacity reserved before the shards were swapped, held until this job's
     /// index receipt lands. Dropping it is what admits the next flush.
     pub(super) permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// Forwarding ledger; a block is registered for shipping only after its WAL commit.
+    pub(super) ledger: Option<Arc<std::sync::Mutex<ForwardLedger>>>,
 }
 
 /// Encodes a job into a block and publishes it, in the order the WAL contract
@@ -155,6 +158,7 @@ async fn encode_publish_commit(
         covered,
         row_count,
         contention,
+        ledger,
         // Named to keep it alive for the whole job: the receipt at the end of
         // this function is what releases the capacity.
         permit: _permit,
@@ -177,6 +181,7 @@ async fn encode_publish_commit(
         guard.count_rows(meta.row_count as u64);
     }
     let metadata = metadata?;
+    let block_key = block_key_of(&metadata.path);
     tracing::debug!(
         signal = "metrics",
         rows = row_count,
@@ -212,8 +217,14 @@ async fn encode_publish_commit(
                 if let (Some(wal), Some(position)) = (wal, releasable) {
                     // A failed commit leaves the rows in the WAL, which only
                     // costs a replay; it must not keep them in the buffer too.
-                    if let Err(e) = wal.lock().await.commit(position) {
-                        tracing::error!("WAL commit failed; the rows will be replayed: {e}");
+                    match wal.lock().await.commit(position) {
+                        // Registered only once the rows are committed. A block whose
+                        // commit failed keeps its rows in the WAL and is never shipped
+                        // under this key; replay writes them into a new block.
+                        Ok(()) => register_for_forwarding(ledger.as_ref(), &block_key),
+                        Err(e) => {
+                            tracing::error!("WAL commit failed; the rows will be replayed: {e}")
+                        }
                     }
                 }
             }
@@ -236,6 +247,26 @@ async fn encode_publish_commit(
     // block landed. Only the rows this block holds leave; newer ones stay.
     release_buffer_drops(&order, seq, sealed, buffer).await;
     Ok(())
+}
+
+/// The block's forwarding key: the UUID in its L0 filename, which is unique per block.
+fn block_key_of(path: &std::path::Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|stem| stem.rsplit('_').next())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Records a committed block in the forward ledger as `pending`. A write failure is
+/// logged and does not fail the flush: the block is already durable locally, and
+/// the ledger is only a shipping queue.
+fn register_for_forwarding(ledger: Option<&Arc<std::sync::Mutex<ForwardLedger>>>, block_key: &str) {
+    let Some(ledger) = ledger else { return };
+    let mut ledger = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = ledger.register(block_key) {
+        tracing::error!(block = block_key, "forward ledger register failed: {e}");
+    }
 }
 
 /// Merges every shard writer's rows into one block and encodes it.

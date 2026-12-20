@@ -4,6 +4,7 @@
 use super::common::{record_block_written, shard_for, unix_millis, INDEX_DURABILITY_TIMEOUT};
 use super::flush::{run_flush_job, FlushJob, FlushOrder};
 use crate::writer::{BlockMetadata, BlockWriter};
+use parqtel_core::storage::forward_ledger::ForwardLedger;
 use parqtel_core::storage::PendingIndex;
 use parqtel_core::wal::{WalPosition, WalWriter};
 use parqtel_core::MemoryBuffer;
@@ -84,6 +85,8 @@ pub struct BlockRotator {
     /// sync interval — but it will show up in
     /// `parqtel_ingest_lock_wait_seconds` and is worth watching.
     pub(super) wal: Option<Arc<tokio::sync::Mutex<WalWriter>>>,
+    /// Blocks awaiting forwarding; see [`FlushJob::ledger`].
+    pub(super) ledger: std::sync::Mutex<Option<Arc<std::sync::Mutex<ForwardLedger>>>>,
     /// Orders WAL commits and buffer drops across concurrent flushes.
     pub(super) order: Arc<std::sync::Mutex<FlushOrder>>,
     /// Where the previous flush's WAL span ended, so each block can record the
@@ -119,6 +122,7 @@ impl BlockRotator {
                 .map(|_| Mutex::new(BlockWriter::new(config.clone())))
                 .collect(),
             wal: None,
+            ledger: std::sync::Mutex::new(None),
             order: Arc::new(std::sync::Mutex::new(FlushOrder::default())),
             wal_cursor: std::sync::Mutex::new(WalPosition::START),
             flush_lock: tokio::sync::Mutex::new(()),
@@ -144,6 +148,13 @@ impl BlockRotator {
     pub fn with_wal(mut self, wal: WalWriter) -> Self {
         self.wal = Some(Arc::new(Mutex::new(wal)));
         self
+    }
+
+    /// Attaches the forwarding ledger. Every flushed block is registered in it after its
+    /// WAL commit, so no block is shipped before it is durable locally.
+    pub fn set_ledger(&self, ledger: Option<ForwardLedger>) {
+        *self.ledger.lock().unwrap_or_else(|e| e.into_inner()) =
+            ledger.map(|l| Arc::new(std::sync::Mutex::new(l)));
     }
 
     /// Gives the rotator the buffer to drain once a flush is durable.
@@ -594,6 +605,11 @@ impl BlockRotator {
             row_count,
             contention,
             permit,
+            ledger: self
+                .ledger
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         };
 
         // Clone the sender out and drop the guard before any await: holding a
