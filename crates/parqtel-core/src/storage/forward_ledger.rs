@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Delivery state of one block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +47,20 @@ pub struct ForwardRecord {
     pub state: ForwardState,
 }
 
+/// A ledger shared between the flush path (which registers blocks) and the retention
+/// and compaction paths (which ask whether a block is still held).
+pub type SharedLedger = Arc<Mutex<ForwardLedger>>;
+
+/// The forwarding key of an L0 block file: the UUID in `m_l0_{start}_{end}_{uuid}.parquet`.
+/// `None` for any other file name, which is never forward-held.
+pub fn block_key_of(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    if !stem.starts_with("m_l0_") {
+        return None;
+    }
+    stem.rsplit('_').next().map(str::to_string)
+}
+
 /// Append-only ledger for one signal directory.
 pub struct ForwardLedger {
     path: PathBuf,
@@ -59,6 +74,15 @@ const FRAME_HEADER: usize = 8;
 /// Largest plausible record. A record is one block's key and state, well under this.
 /// A length above it is corruption, not a torn tail, so it must not truncate the file.
 const MAX_PAYLOAD: usize = 64 * 1024;
+
+impl std::fmt::Debug for ForwardLedger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForwardLedger")
+            .field("path", &self.path)
+            .field("blocks", &self.records.len())
+            .finish()
+    }
+}
 
 impl ForwardLedger {
     /// Opens or creates the ledger at `path`, replaying every complete frame.

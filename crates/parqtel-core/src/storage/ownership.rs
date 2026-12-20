@@ -17,6 +17,9 @@ use std::sync::{Arc, RwLock};
 /// Records the block keys that belong to other writers.
 #[derive(Debug, Clone, Default)]
 pub struct OwnershipRegistry {
+    /// Blocks the forward ledger has not released. Checked before any other rule: a
+    /// block awaiting enterprise acknowledgement is never retired, scoped or not.
+    forward: Option<crate::storage::forward_ledger::SharedLedger>,
     /// Keys published by another writer. Empty means "no scoping": every block
     /// is retirable, which is the local single-node behaviour.
     foreign: Arc<RwLock<HashSet<String>>>,
@@ -48,6 +51,7 @@ impl OwnershipRegistry {
     /// does not assign to another writer may be retired.
     pub fn scoped() -> Self {
         Self {
+            forward: None,
             foreign: Arc::new(RwLock::new(HashSet::new())),
             scoped: true,
             compactor: false,
@@ -64,12 +68,32 @@ impl OwnershipRegistry {
     /// single authority for that bucket/prefix.
     pub fn compactor() -> Self {
         Self {
+            forward: None,
             foreign: Arc::new(RwLock::new(HashSet::new())),
             scoped: true,
             compactor: true,
             unsettled: Arc::default(),
             seeded: Arc::default(),
         }
+    }
+
+    /// Attaches the forward ledger, so blocks it still holds are never retired.
+    pub fn with_forward_ledger(
+        mut self,
+        ledger: crate::storage::forward_ledger::SharedLedger,
+    ) -> Self {
+        self.forward = Some(ledger);
+        self
+    }
+
+    fn forward_holds(&self, path: &Path) -> bool {
+        let Some(ledger) = &self.forward else {
+            return false;
+        };
+        let Some(key) = crate::storage::forward_ledger::block_key_of(path) else {
+            return false;
+        };
+        ledger.lock().map(|l| l.holds(&key)).unwrap_or(true)
     }
 
     /// True when the registry distinguishes owners.
@@ -130,6 +154,9 @@ impl OwnershipRegistry {
     /// another writer, and the block is staged locally rather than being a
     /// read-cache artefact of an adopted remote block.
     pub fn may_retire(&self, path: &Path) -> bool {
+        if self.forward_holds(path) {
+            return false;
+        }
         if !self.scoped {
             return true;
         }
