@@ -26,6 +26,7 @@ build cannot reach a registry or the release page.
 - commit and register under the WAL lock; clear only confirmed keys
 - batch ledger registration off the WAL lock; refuse forwarding on split roles
 - refuse forward.enabled with the WAL off
+- bump golang.org/x/net to 0.64.0 for CVE-2026-97044
 <!-- changelog:auto-end -->
 
 ## [0.6.1] - 2026-12-13
