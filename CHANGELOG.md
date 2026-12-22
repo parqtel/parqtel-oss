@@ -12,7 +12,21 @@ build cannot reach a registry or the release page.
 ## [Unreleased]
 
 <!-- changelog:auto-start -->
-_No unreleased changes._
+#### Features
+
+- durable forward ledger for enterprise block forwarding
+- register committed metric blocks in the forward ledger
+- hold forward-pending L0 blocks against retention and compaction
+- public read_metric_block for whole L0 block files
+
+#### Bug Fixes
+
+- reject corrupt mid-file record length instead of truncating
+- register every released block after its WAL commit, in order
+- commit and register under the WAL lock; clear only confirmed keys
+- batch ledger registration off the WAL lock; refuse forwarding on split roles
+- refuse forward.enabled with the WAL off
+- bump golang.org/x/net to 0.64.0 for CVE-2026-97044
 <!-- changelog:auto-end -->
 
 ## [0.6.1] - 2026-12-13

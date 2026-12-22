@@ -149,6 +149,15 @@ impl IngestionService {
         self
     }
 
+    /// Registers every flushed block in `ledger` for forwarding; see [`BlockRotator::set_ledger`].
+    pub fn with_forward_ledger(
+        self,
+        ledger: parqtel_core::storage::forward_ledger::ForwardLedger,
+    ) -> Self {
+        self.rotator.set_ledger(Some(ledger));
+        self
+    }
+
     /// Share lock-wait and flush counters with the `/metrics` renderer.
     pub fn with_contention(mut self, contention: Arc<ContentionMetrics>) -> Self {
         self.contention = Some(contention);

@@ -4,6 +4,7 @@
 
 use super::common::INDEX_DURABILITY_TIMEOUT;
 use crate::writer::{BlockMetadata, BlockWriter};
+use parqtel_core::storage::forward_ledger::{self as forward_ledger, ForwardLedger};
 use parqtel_core::storage::{IndexReceipt, PendingIndex};
 use parqtel_core::wal::{WalPosition, WalWriter};
 use parqtel_core::MemoryBuffer;
@@ -33,7 +34,11 @@ use tokio::sync::{mpsc, Mutex};
 pub(super) struct FlushOrder {
     pub(super) next_seq: u64,
     pub(super) wal_frontier: u64,
-    pub(super) wal_done: std::collections::BTreeMap<u64, WalPosition>,
+    /// Finished flushes not yet released, by seq: where each covers, and its block key.
+    pub(super) wal_done: std::collections::BTreeMap<u64, (WalPosition, Option<String>)>,
+    /// Keys released by the frontier whose WAL commit has not succeeded yet, in seq order.
+    /// They ride along on the next successful commit. See [`FlushOrder::wal_complete`].
+    pub(super) wal_unregistered: Vec<String>,
     pub(super) drop_frontier: u64,
     pub(super) drop_done: std::collections::BTreeMap<u64, Vec<u64>>,
 }
@@ -46,16 +51,35 @@ impl FlushOrder {
         seq
     }
 
-    /// Records that flush `seq` is durable, returning the position that may now
-    /// be committed, if the frontier moved.
-    pub(super) fn wal_complete(&mut self, seq: u64, covered: WalPosition) -> Option<WalPosition> {
-        self.wal_done.insert(seq, covered);
+    /// Records that flush `seq` is durable with block `key`, returning the position that
+    /// may now be committed and every block key that commit makes durable, if the frontier
+    /// moved.
+    ///
+    /// Keys come back in seq order and include any earlier keys whose commit failed. Those
+    /// stay here until a commit succeeds, so no block is forgotten when a commit fails.
+    /// A later commit covers every earlier position, so its keys are always complete.
+    pub(super) fn wal_complete(
+        &mut self,
+        seq: u64,
+        covered: WalPosition,
+        key: Option<String>,
+    ) -> Option<(WalPosition, Vec<String>)> {
+        self.wal_done.insert(seq, (covered, key));
         let mut advanced: Option<WalPosition> = None;
-        while let Some(p) = self.wal_done.remove(&self.wal_frontier) {
+        while let Some((p, k)) = self.wal_done.remove(&self.wal_frontier) {
             advanced = Some(advanced.map_or(p, |a| a.max(p)));
+            self.wal_unregistered.extend(k);
             self.wal_frontier += 1;
         }
-        advanced
+        advanced.map(|p| (p, self.wal_unregistered.clone()))
+    }
+
+    /// Called after `wal_complete` returned `keys` and the commit then succeeded. Drops
+    /// exactly the first `keys.len()` pending keys, which are the ones just returned. The
+    /// WAL lock is held across `wal_complete`, the commit and this call, so nothing can be
+    /// appended in between.
+    pub(super) fn wal_committed(&mut self, keys: &[String]) {
+        self.wal_unregistered.drain(..keys.len());
     }
 
     /// Records the buffer epochs flush `seq` sealed (all zero when it failed),
@@ -97,6 +121,8 @@ pub(super) struct FlushJob {
     /// Capacity reserved before the shards were swapped, held until this job's
     /// index receipt lands. Dropping it is what admits the next flush.
     pub(super) permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// Forwarding ledger; a block is registered for shipping only after its WAL commit.
+    pub(super) ledger: Option<Arc<std::sync::Mutex<ForwardLedger>>>,
 }
 
 /// Encodes a job into a block and publishes it, in the order the WAL contract
@@ -155,6 +181,7 @@ async fn encode_publish_commit(
         covered,
         row_count,
         contention,
+        ledger,
         // Named to keep it alive for the whole job: the receipt at the end of
         // this function is what releases the capacity.
         permit: _permit,
@@ -177,6 +204,8 @@ async fn encode_publish_commit(
         guard.count_rows(meta.row_count as u64);
     }
     let metadata = metadata?;
+    // Flush output is always L0, so the key is present; a path without one is never forwarded.
+    let block_key = forward_ledger::block_key_of(&metadata.path);
     tracing::debug!(
         signal = "metrics",
         rows = row_count,
@@ -196,6 +225,8 @@ async fn encode_publish_commit(
         None => (PendingIndex::untracked(metadata), None),
     };
     let _ = metadata_tx.send(pending);
+    // Keys this job's commit made durable. Registered after the WAL lock is released.
+    let mut released_keys: Vec<String> = Vec::new();
     if let Some(durable) = durable {
         // Bounded: a wedged index task must not stall ingest, and committing
         // while the index is behind is exactly the window this handshake
@@ -203,19 +234,39 @@ async fn encode_publish_commit(
         // replay restores them into a fresh block.
         match tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, durable).await {
             Ok(Ok(IndexReceipt::Durable { .. })) => {
-                // Only the contiguous prefix of finished flushes may be
-                // committed; see `FlushOrder`.
-                let releasable = order
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .wal_complete(seq, covered);
-                if let (Some(wal), Some(position)) = (wal, releasable) {
-                    // A failed commit leaves the rows in the WAL, which only
-                    // costs a replay; it must not keep them in the buffer too.
-                    if let Err(e) = wal.lock().await.commit(position) {
-                        tracing::error!("WAL commit failed; the rows will be replayed: {e}");
+                // The WAL lock is taken before `FlushOrder` is consulted, and held through
+                // the commit and the registration. Two jobs can therefore never commit out of
+                // order: a commit at a lower position cannot land after one at a higher one.
+                // Only the contiguous prefix of finished flushes may be committed; see
+                // `FlushOrder`.
+                if let Some(wal) = wal {
+                    let mut wal = wal.lock().await;
+                    let releasable = order
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .wal_complete(seq, covered, block_key);
+                    if let Some((position, keys)) = releasable {
+                        // A failed commit leaves the rows in the WAL, which only costs a
+                        // replay. Its keys stay pending in `FlushOrder` for the next commit.
+                        match wal.commit(position) {
+                            Ok(()) => {
+                                order
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .wal_committed(&keys);
+                                released_keys = keys;
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    "WAL commit failed; the rows will be replayed: {e}"
+                                )
+                            }
+                        }
                     }
+                    // The WAL lock is released here, before the ledger's fsync, so ingest
+                    // appends are not blocked by it. Order is already settled.
                 }
+                register_many_for_forwarding(ledger.as_ref(), &released_keys);
             }
             Ok(Ok(IndexReceipt::Failed { reason, .. })) => tracing::error!(
                 "index save failed; leaving the WAL uncommitted so the rows are replayed: {reason}"
@@ -236,6 +287,26 @@ async fn encode_publish_commit(
     // block landed. Only the rows this block holds leave; newer ones stay.
     release_buffer_drops(&order, seq, sealed, buffer).await;
     Ok(())
+}
+
+/// Records a committed block in the forward ledger as `pending`. A write failure is
+/// logged and does not fail the flush: the block is already durable locally, and
+/// the ledger is only a shipping queue.
+fn register_many_for_forwarding(
+    ledger: Option<&Arc<std::sync::Mutex<ForwardLedger>>>,
+    block_keys: &[String],
+) {
+    if block_keys.is_empty() {
+        return;
+    }
+    let Some(ledger) = ledger else { return };
+    let mut ledger = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = ledger.register_many(block_keys.iter().map(String::as_str)) {
+        tracing::error!(
+            blocks = block_keys.len(),
+            "forward ledger register failed: {e}"
+        );
+    }
 }
 
 /// Merges every shard writer's rows into one block and encodes it.

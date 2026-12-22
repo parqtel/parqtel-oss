@@ -1,6 +1,7 @@
 pub mod block_file;
 pub mod block_store;
 pub mod compactor;
+pub mod forward_ledger;
 pub mod index;
 pub mod log_index;
 pub mod object_catalog;
