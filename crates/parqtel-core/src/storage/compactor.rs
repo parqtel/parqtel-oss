@@ -429,147 +429,167 @@ impl Compactor {
         let mut all_spans = Vec::new();
 
         for meta in blocks {
-            let file = match crate::storage::block_store::open(&meta.path) {
-                Ok(f) => f,
-                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                    tracing::warn!("Compaction source block not found: {:?}", meta.path);
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
+            let (points, logs, spans) = Self::read_one_block(&meta.path, signal_type)?;
+            all_points.extend(points);
+            all_logs.extend(logs);
+            all_spans.extend(spans);
+        }
+        Ok((all_points, all_logs, all_spans))
+    }
 
-            let reader_builder = ParquetRecordBatchReaderBuilder::try_new(file)
-                .map_err(|e| Error::Parquet(e.to_string()))?;
-            let series_table = if signal_type == SignalType::Metrics
-                && reader_builder.schema().index_of("labels").is_err()
-            {
-                let footer = reader_builder
-                    .metadata()
-                    .file_metadata()
-                    .key_value_metadata()
-                    .and_then(|kv| kv.iter().find(|k| k.key == SERIES_INDEX_FOOTER_KEY))
-                    .and_then(|kv| kv.value.as_deref())
-                    .ok_or_else(|| {
-                        Error::Internal(format!(
-                            "metrics block {:?} has no labels column or series index",
-                            meta.path
-                        ))
-                    })?;
-                let table = SeriesTable::from_footer_value(footer)?;
-                let series_count = table.series_count();
-                let rows = reader_builder.metadata().file_metadata().num_rows().max(0) as u64;
-                let mut next_row = 0u64;
-                for series_id in 0..series_count {
-                    let (start, series_rows, _, _) = table
-                        .series_bounds(series_id)
-                        .ok_or_else(|| Error::Internal("series index entry is missing".into()))?;
-                    if start != next_row {
-                        return Err(Error::Internal(
-                            "series index row ranges are not contiguous".into(),
-                        ));
-                    }
-                    next_row = start
-                        .checked_add(u64::from(series_rows))
-                        .ok_or_else(|| Error::Internal("series index row range overflow".into()))?;
-                }
-                if next_row != rows || table.total_rows() != rows {
-                    return Err(Error::Internal(
-                        "series index row count disagrees with compaction source".into(),
-                    ));
-                }
-                Some(table)
-            } else {
-                None
-            };
-
-            let reader = reader_builder
-                .build()
-                .map_err(|e| Error::Parquet(e.to_string()))?;
-            let mut block_row = 0u64;
-            let mut series_cursor = 0usize;
-            let mut current_series = None;
-
-            for record_batch in reader {
-                let record_batch = record_batch.map_err(|e| Error::Parquet(e.to_string()))?;
-
-                // Cache keys borrow from this chunk — recreate per chunk.
-                let mut attr_cache = std::collections::HashMap::new();
-                let mut res_cache = std::collections::HashMap::new();
-                for row in 0..record_batch.num_rows() {
-                    match signal_type {
-                        SignalType::Metrics => {
-                            let point = if let Some(table) = &series_table {
-                                let labels = loop {
-                                    let (start, series_rows, _, _) =
-                                        table.series_bounds(series_cursor).ok_or_else(|| {
-                                            Error::Internal(
-                                                "series index ended before compaction source rows"
-                                                    .into(),
-                                            )
-                                        })?;
-                                    let end = start
-                                        .checked_add(u64::from(series_rows))
-                                        .ok_or_else(|| {
-                                            Error::Internal(
-                                                "series index row range overflow".into(),
-                                            )
-                                        })?;
-                                    if block_row < start {
-                                        return Err(Error::Internal(
-                                            "gap in series index row ranges".into(),
-                                        ));
-                                    }
-                                    if block_row >= end {
-                                        series_cursor += 1;
-                                        current_series = None;
-                                        continue;
-                                    }
-                                    if current_series.is_none() {
-                                        current_series = Some(table.series_entry(series_cursor)?);
-                                    }
-                                    break current_series
-                                        .as_ref()
-                                        .map(|series| series.labels.clone())
-                                        .ok_or_else(|| {
-                                            Error::Internal(
-                                                "series index ended before compaction source rows"
-                                                    .into(),
-                                            )
-                                        })?;
-                                };
-                                StorageModel::row_to_point_with_labels(&record_batch, row, labels)?
-                            } else {
-                                StorageModel::row_to_point(&record_batch, row)?
-                            };
-                            all_points.push(point);
-                            block_row += 1;
-                        }
-                        SignalType::Logs => {
-                            all_logs.push(StorageModel::row_to_log(
-                                &record_batch,
-                                row,
-                                &mut attr_cache,
-                                &mut res_cache,
-                            )?);
-                        }
-                        // Trace blocks used to be skipped entirely, so they
-                        // never merged and accumulated until retention deleted
-                        // them.
-                        SignalType::Traces => {
-                            all_spans.push(StorageModel::row_to_span(&record_batch, row)?);
-                        }
-                    }
-                }
+    /// Decodes one block file into its rows, in the order they are stored. Labels come from
+    /// the series index when the block has no per-row `labels` column. A missing file yields
+    /// nothing.
+    fn read_one_block(path: &std::path::Path, signal_type: SignalType) -> Result<DecodedBlocks> {
+        let mut all_points = Vec::new();
+        let mut all_logs = Vec::new();
+        let mut all_spans = Vec::new();
+        let file = match crate::storage::block_store::open(path) {
+            Ok(f) => f,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::warn!("Compaction source block not found: {:?}", path);
+                return Ok((Vec::new(), Vec::new(), Vec::new()));
             }
-            if let Some(table) = &series_table {
-                if block_row != table.total_rows() {
+            Err(e) => return Err(e),
+        };
+
+        let reader_builder = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| Error::Parquet(e.to_string()))?;
+        let series_table = if signal_type == SignalType::Metrics
+            && reader_builder.schema().index_of("labels").is_err()
+        {
+            let footer = reader_builder
+                .metadata()
+                .file_metadata()
+                .key_value_metadata()
+                .and_then(|kv| kv.iter().find(|k| k.key == SERIES_INDEX_FOOTER_KEY))
+                .and_then(|kv| kv.value.as_deref())
+                .ok_or_else(|| {
+                    Error::Internal(format!(
+                        "metrics block {:?} has no labels column or series index",
+                        path
+                    ))
+                })?;
+            let table = SeriesTable::from_footer_value(footer)?;
+            let series_count = table.series_count();
+            let rows = reader_builder.metadata().file_metadata().num_rows().max(0) as u64;
+            let mut next_row = 0u64;
+            for series_id in 0..series_count {
+                let (start, series_rows, _, _) = table
+                    .series_bounds(series_id)
+                    .ok_or_else(|| Error::Internal("series index entry is missing".into()))?;
+                if start != next_row {
                     return Err(Error::Internal(
-                        "series index did not cover compaction source rows".into(),
+                        "series index row ranges are not contiguous".into(),
                     ));
+                }
+                next_row = start
+                    .checked_add(u64::from(series_rows))
+                    .ok_or_else(|| Error::Internal("series index row range overflow".into()))?;
+            }
+            if next_row != rows || table.total_rows() != rows {
+                return Err(Error::Internal(
+                    "series index row count disagrees with compaction source".into(),
+                ));
+            }
+            Some(table)
+        } else {
+            None
+        };
+
+        let reader = reader_builder
+            .build()
+            .map_err(|e| Error::Parquet(e.to_string()))?;
+        let mut block_row = 0u64;
+        let mut series_cursor = 0usize;
+        let mut current_series = None;
+
+        for record_batch in reader {
+            let record_batch = record_batch.map_err(|e| Error::Parquet(e.to_string()))?;
+
+            // Cache keys borrow from this chunk — recreate per chunk.
+            let mut attr_cache = std::collections::HashMap::new();
+            let mut res_cache = std::collections::HashMap::new();
+            for row in 0..record_batch.num_rows() {
+                match signal_type {
+                    SignalType::Metrics => {
+                        let point = if let Some(table) = &series_table {
+                            let labels = loop {
+                                let (start, series_rows, _, _) =
+                                    table.series_bounds(series_cursor).ok_or_else(|| {
+                                        Error::Internal(
+                                            "series index ended before compaction source rows"
+                                                .into(),
+                                        )
+                                    })?;
+                                let end =
+                                    start.checked_add(u64::from(series_rows)).ok_or_else(|| {
+                                        Error::Internal("series index row range overflow".into())
+                                    })?;
+                                if block_row < start {
+                                    return Err(Error::Internal(
+                                        "gap in series index row ranges".into(),
+                                    ));
+                                }
+                                if block_row >= end {
+                                    series_cursor += 1;
+                                    current_series = None;
+                                    continue;
+                                }
+                                if current_series.is_none() {
+                                    current_series = Some(table.series_entry(series_cursor)?);
+                                }
+                                break current_series
+                                    .as_ref()
+                                    .map(|series| series.labels.clone())
+                                    .ok_or_else(|| {
+                                        Error::Internal(
+                                            "series index ended before compaction source rows"
+                                                .into(),
+                                        )
+                                    })?;
+                            };
+                            StorageModel::row_to_point_with_labels(&record_batch, row, labels)?
+                        } else {
+                            StorageModel::row_to_point(&record_batch, row)?
+                        };
+                        all_points.push(point);
+                        block_row += 1;
+                    }
+                    SignalType::Logs => {
+                        all_logs.push(StorageModel::row_to_log(
+                            &record_batch,
+                            row,
+                            &mut attr_cache,
+                            &mut res_cache,
+                        )?);
+                    }
+                    // Trace blocks used to be skipped entirely, so they
+                    // never merged and accumulated until retention deleted
+                    // them.
+                    SignalType::Traces => {
+                        all_spans.push(StorageModel::row_to_span(&record_batch, row)?);
+                    }
                 }
             }
         }
+        if let Some(table) = &series_table {
+            if block_row != table.total_rows() {
+                return Err(Error::Internal(
+                    "series index did not cover compaction source rows".into(),
+                ));
+            }
+        }
         Ok((all_points, all_logs, all_spans))
+    }
+
+    /// Reads one metric block file into `(name, kind, labels, point)` rows, for callers
+    /// outside the compactor (the enterprise forward handler). Traces and logs are not
+    /// read by this entry point.
+    pub fn read_metric_block(
+        path: &std::path::Path,
+    ) -> Result<Vec<(String, MetricKind, LabelSet, DataPoint)>> {
+        Ok(Self::read_one_block(path, SignalType::Metrics)?.0)
     }
 
     #[allow(clippy::too_many_arguments)]

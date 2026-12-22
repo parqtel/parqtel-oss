@@ -510,3 +510,87 @@ async fn test_compaction_defers_sidecar_write_to_the_store() {
     persist_once(&index, &store).await.unwrap();
     assert!(dir.path().join("index.json").exists());
 }
+
+/// `read_metric_block` returns every row of a real L0 block with its name, kind, labels
+/// (joined from the series index) and value, in the order the block stores them.
+///
+/// The block is written the way the flush path writes one: series-contiguous, time-ordered
+/// inside each series, with a series-index footer and no per-row `labels` column.
+#[test]
+fn read_metric_block_returns_every_row_with_its_series_labels() {
+    use crate::models::storage::MetricRun;
+    use crate::storage::block_file::{write_block_file, FooterIndex};
+
+    let dir = tempdir().unwrap();
+    let path = dir
+        .path()
+        .join("m_l0_1000_3000_0123456789abcdef0123456789abcdef.parquet");
+
+    let host_a = LabelSet::try_from_iter(vec![("host", "a")]).unwrap();
+    let host_b = LabelSet::try_from_iter(vec![("host", "b")]).unwrap();
+    let mut points_a = [
+        DataPoint::new(1000, MetricValue::Double(1.5), host_a.clone()).unwrap(),
+        DataPoint::new(2000, MetricValue::Double(2.5), host_a.clone()).unwrap(),
+    ];
+    let mut points_b = [DataPoint::new(1500, MetricValue::Int(7), host_b.clone()).unwrap()];
+    // The flush path orders by series fingerprint, then time.
+    points_a.sort_by_key(|p| p.timestamp_ns);
+    points_b.sort_by_key(|p| p.timestamp_ns);
+    let resource = LabelSet::try_from_iter(vec![("service.name", "svc")]).unwrap();
+    let runs = vec![
+        MetricRun {
+            name: "cpu",
+            kind: MetricKind::Gauge,
+            resource: &resource,
+            points: points_a.iter().collect(),
+        },
+        MetricRun {
+            name: "mem",
+            kind: MetricKind::Gauge,
+            resource: &resource,
+            points: points_b.iter().collect(),
+        },
+    ];
+    let (chunk, series) = StorageModel::metric_runs_to_block(&runs).unwrap();
+    write_block_file(
+        &path,
+        chunk,
+        "zstd",
+        None,
+        1024,
+        None,
+        Some(FooterIndex::Series(&series)),
+    )
+    .unwrap();
+
+    let rows = crate::storage::Compactor::read_metric_block(&path).unwrap();
+    let got: Vec<(String, i64, String)> = rows
+        .iter()
+        .map(|(name, _, _resource, point)| {
+            (
+                name.clone(),
+                point.timestamp_ns,
+                point.labels.get("host").unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("cpu".to_string(), 1000, "a".to_string()),
+            ("cpu".to_string(), 2000, "a".to_string()),
+            ("mem".to_string(), 1500, "b".to_string()),
+        ],
+        "every row comes back with its metric name and series labels"
+    );
+    // The third element is the resource attributes, not the series labels: the labels a
+    // point is keyed by live on `point.labels`.
+    for (_, _, resource, _) in &rows {
+        assert_eq!(resource.get("service.name"), Some("svc"));
+    }
+    let kinds: Vec<MetricKind> = rows.iter().map(|(_, kind, _, _)| *kind).collect();
+    assert!(kinds.iter().all(|k| *k == MetricKind::Gauge));
+    let values: Vec<MetricValue> = rows.iter().map(|(_, _, _, p)| p.value.clone()).collect();
+    assert_eq!(values[0], MetricValue::Double(1.5));
+    assert_eq!(values[2], MetricValue::Int(7));
+}

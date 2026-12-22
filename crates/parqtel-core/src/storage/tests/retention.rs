@@ -249,3 +249,59 @@ async fn retention_keeps_a_block_past_its_writers_commit() {
         assert_eq!(idx.blocks[0].path, pending);
     }
 }
+
+/// An expired L0 block the forward ledger still holds is kept, on a single-node registry
+/// with no ownership scoping. Once the ledger releases it, retention deletes it.
+#[tokio::test]
+async fn retention_keeps_a_forward_held_block_until_it_is_acked() {
+    use crate::storage::forward_ledger::{ForwardLedger, ForwardState};
+    let dir = tempfile::tempdir().unwrap();
+    let key = "0123456789abcdef0123456789abcdef";
+    let held = dir.path().join(format!("m_l0_1_2_{key}.parquet"));
+    fs::write(&held, b"h").unwrap();
+
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let old_ns = now_ns - (10 * 24 * 3600 * 1_000_000_000);
+    let mut index = BlockIndex::new(dir.path());
+    index.add(BlockMetadata {
+        path: held.clone(),
+        start_timestamp_ns: old_ns - 1000,
+        end_timestamp_ns: old_ns,
+        row_count: 5,
+        size_bytes: 100,
+        metric_names: HashSet::from(["cpu".into()]),
+        label_names: HashSet::new(),
+        label_values: Default::default(),
+        signal_type: SignalType::Metrics,
+        wal_range: Some((0, 10)),
+        services: None,
+    });
+
+    let ledger_path = dir.path().join("forward").join("metrics").join("ledger");
+    let ledger = Arc::new(std::sync::Mutex::new(
+        ForwardLedger::open(&ledger_path).unwrap(),
+    ));
+    ledger.lock().unwrap().register(key).unwrap();
+    let ownership = OwnershipRegistry::everything().with_forward_ledger(ledger.clone());
+
+    let index = Arc::new(RwLock::new(index));
+    let store = Arc::new(BlockIndexStore::at_path(dir.path().join("index.json")));
+    RetentionPolicy::enforce_scoped(&index, &store, 7, &ownership, None)
+        .await
+        .unwrap();
+    assert!(
+        held.exists(),
+        "a block the ledger holds must not be expired"
+    );
+    assert_eq!(index.read().await.total_blocks(), 1);
+
+    ledger
+        .lock()
+        .unwrap()
+        .set_state(key, ForwardState::Acked)
+        .unwrap();
+    RetentionPolicy::enforce_scoped(&index, &store, 7, &ownership, None)
+        .await
+        .unwrap();
+    assert!(!held.exists(), "an acked block is expired as before");
+}

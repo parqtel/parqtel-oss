@@ -1,6 +1,7 @@
 mod alert;
 mod audit;
 mod auth;
+mod forward;
 mod ingest;
 mod object_storage;
 mod query;
@@ -16,6 +17,7 @@ pub use alert::{
 };
 pub use audit::AuditConfig;
 pub use auth::{AuthConfig, AuthScope, AuthTokenConfig, OidcConfig};
+pub use forward::ForwardConfig;
 pub use ingest::{BufferOverflowPolicy, IngestConfig, TailSamplingConfig};
 pub use object_storage::ObjectStoreConfig;
 pub use query::{QueryConfig, QueryLanguageSetting, UIConfig};
@@ -43,6 +45,8 @@ pub struct Config {
     pub ingest: IngestConfig,
     #[serde(default)]
     pub object_store: ObjectStoreConfig,
+    #[serde(default)]
+    pub forward: ForwardConfig,
     #[serde(default)]
     pub auth: AuthConfig,
     #[serde(default)]
@@ -89,6 +93,18 @@ impl Config {
         self.storage.validate_into("storage", &mut errors);
         self.logs.validate_into("logs", &mut errors);
         self.object_store.validate_into(&mut errors);
+        self.forward.validate_into(&mut errors);
+        // The ledger lives in one process, and only the all-in-one role runs the retention and
+        // compaction that must honour it. A split deployment would let a compactor expire an
+        // un-acked block, so it is refused until the ledger state is shared through the catalog.
+        if self.forward.enabled && self.server.role != NodeRole::All {
+            errors.push("forward.enabled requires server.role = \"all\"".to_string());
+        }
+        // Forwarding registers blocks only on the WAL commit path. With the WAL off there is
+        // no commit, so a block would never be registered and never be held or shipped.
+        if self.forward.enabled && !self.ingest.wal_enabled {
+            errors.push("forward.enabled requires ingest.wal_enabled = true".to_string());
+        }
         self.rollup.validate_into(&mut errors);
         self.ingest.kafka.validate_into(&mut errors);
 
@@ -195,6 +211,55 @@ mod tests {
         assert_eq!(config.server.bind_address, "0.0.0.0:8080");
         assert_eq!(config.storage.compression, "zstd");
         assert!(config.ui.enabled);
+    }
+
+    /// Forwarding is refused on every split role: the ledger would live in a process that
+    /// the compactor never sees, so it could expire un-acked blocks.
+    #[test]
+    fn test_forward_requires_the_all_in_one_role() {
+        for role in [NodeRole::Writer, NodeRole::Reader, NodeRole::Compactor] {
+            let mut config = Config::default();
+            config.server.role = role;
+            config.forward.enabled = true;
+            config.forward.endpoint = "https://parqtel.example.com".into();
+            config.forward.api_key = Some("pqt_ing_example".into());
+            let err = config.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("forward.enabled requires server.role"),
+                "role {role:?} must be refused, got: {err}"
+            );
+        }
+    }
+
+    /// Forwarding is refused with the WAL off: no commit means no block is ever registered.
+    #[test]
+    fn test_forward_requires_the_wal() {
+        let mut config = Config::default();
+        config.ingest.wal_enabled = false;
+        config.forward.enabled = true;
+        config.forward.endpoint = "https://parqtel.example.com".into();
+        config.forward.api_key = Some("pqt_ing_example".into());
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("forward.enabled requires ingest.wal_enabled"),
+            "got: {err}"
+        );
+    }
+
+    /// The all-in-one role with a complete forward section validates, and forwarding
+    /// off validates for any role.
+    #[test]
+    fn test_forward_is_accepted_on_all_and_ignored_when_disabled() {
+        let mut config = Config::default();
+        config.forward.enabled = true;
+        config.forward.endpoint = "https://parqtel.example.com".into();
+        config.forward.api_key = Some("pqt_ing_example".into());
+        assert!(config.validate().is_ok());
+
+        let mut config = Config::default();
+        config.server.role = NodeRole::Compactor;
+        config.forward.enabled = false;
+        assert!(config.validate().is_ok());
     }
 
     #[test]
