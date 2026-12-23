@@ -20,6 +20,7 @@ build cannot reach a registry or the release page.
 - public read_metric_block for whole L0 block files
 - durable L0 ledger and retention hold for enterprise forwarding (#135)
 - scale object-store reads, catalog and compaction
+- add a production example values file
 
 #### Bug Fixes
 
@@ -29,6 +30,7 @@ build cannot reach a registry or the release page.
 - batch ledger registration off the WAL lock; refuse forwarding on split roles
 - refuse forward.enabled with the WAL off
 - bump golang.org/x/net to 0.64.0 for CVE-2026-97044
+- fix compose dev image build for the current workspace
 <!-- changelog:auto-end -->
 
 ## [0.6.1] - 2026-12-13
