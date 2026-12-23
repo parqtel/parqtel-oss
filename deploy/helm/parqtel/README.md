@@ -16,7 +16,7 @@ parqtel is an ultra-lightweight SRE observability engine — streaming OTel metr
 
 ```bash
 # Published chart (public GHCR package, no login needed)
-helm install parqtel oci://ghcr.io/parqtel/charts/parqtel --version 0.5.0
+helm install parqtel oci://ghcr.io/parqtel/charts/parqtel --version 0.6.1
 
 # From the charts directory
 helm install my-parqtel ./charts/parqtel
@@ -161,6 +161,7 @@ Pre-configured value files for different environments (in `deploy/k8s/overlays/`
 | `production/values.yaml` | Production with HPA, PDB, NetworkPolicy |
 | `load-test/values.yaml` | High-resource for load testing |
 | `ci/values.yaml` | CI/CD pipeline testing |
+| `ci/production-values.yaml` | Example for one pod at 1k pts/s with 120 s blocks (3 GiB limit); see `docs/operations/performance-sizing.md` |
 | `orbstack/values.yaml` | OrbStack local development |
 
 ---
