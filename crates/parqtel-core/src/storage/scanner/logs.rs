@@ -384,7 +384,7 @@ impl Scanner {
     ) -> Result<(Vec<LogRecord>, usize, Vec<u64>)> {
         // The cached footer carries the page index, which is what lets the row
         // filter below skip pages rather than decode them.
-        let Some(opened) = open_block(&meta.path)? else {
+        let Some(opened) = open_block(&meta.path, meta.size_bytes)? else {
             return Ok((Vec::new(), 0, vec![0; 60]));
         };
         if let Some(pre) = prefilter.as_ref().filter(|p| p.exact && !p.is_empty()) {
@@ -405,7 +405,7 @@ impl Scanner {
             return Ok((Vec::new(), 0, vec![0; 60]));
         }
         let reader_builder =
-            ParquetRecordBatchReaderBuilder::new_with_metadata(opened.file, opened.meta);
+            ParquetRecordBatchReaderBuilder::new_with_metadata(opened.source, opened.meta);
         let reader_builder = restrict_to_ranges(reader_builder, &ranges);
 
         // Late materialisation: decide from timestamp, severity and body alone,
@@ -504,7 +504,7 @@ impl Scanner {
             return Ok(Some((Vec::new(), 0, vec![0; 60])));
         }
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
-            opened.file.try_clone().map_err(Error::Io)?,
+            opened.source.clone(),
             opened.meta.clone(),
         );
         let cols = project_present(
@@ -609,7 +609,7 @@ impl Scanner {
             }
         }
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
-            opened.file.try_clone().map_err(Error::Io)?,
+            opened.source.clone(),
             opened.meta.clone(),
         );
         let (groups, selection) = plan_row_selection(builder.metadata(), &ranges);

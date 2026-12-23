@@ -217,6 +217,11 @@ Parqtel ships three query surfaces over one storage engine:
 5. **Evaluation** runs on the blocking pool, folding each step into the result
    instead of holding every step's vector.
 
+Both per-block indexes (the series table and the log skip index) are stored as a
+raw region after the last row group; the footer holds only a pointer, so the
+footer stays small however many series a block has. The index is parsed when the
+block's footer is first loaded and cached with it.
+
 Log search additionally uses the per-block skip index (`parqtel.log_index`):
 per 4,096-row granule it stores time bounds, the highest severity, and a bloom
 filter over body three-byte windows and attribute `name=value` pairs. A granule
@@ -334,8 +339,9 @@ build a day that retention would delete on the pass that built it.
 `[object_store]` uploads a block **after** its local temp file has been renamed
 to the final Parquet name. The bucket key is the block filename under the
 configured prefix. The catalog lives at
-`<prefix>/_catalog/manifest.json` and is updated with compare-and-swap; a
-writer retires only blocks it wrote. Readers poll the catalog, adopt unseen
+`<prefix>/_catalog/manifest.json` (a snapshot) plus append-only delta objects
+under `<prefix>/_catalog/deltas/`, folded into the snapshot with one
+compare-and-swap; a writer retires only blocks it wrote. Readers poll the catalog, adopt unseen
 keys, and materialise a cache file for Parquet seeks. The cache is LRU-bounded
 by `object_store.cache_bytes` and never evicts the block it is opening.
 

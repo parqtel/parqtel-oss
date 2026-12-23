@@ -1,10 +1,13 @@
 pub mod block_file;
+pub mod block_source;
 pub mod block_store;
 pub mod compactor;
 pub mod forward_ledger;
-pub mod index;
+mod index;
+pub mod index_region;
 pub mod log_index;
 pub mod object_catalog;
+pub mod object_io;
 pub mod ownership;
 pub mod persist;
 pub mod retention;
@@ -13,16 +16,18 @@ pub mod scanner;
 pub mod series_index;
 mod stream_compactor;
 
-pub use block_file::{footer_metadata, write_block_file, FooterIndex};
+pub use block_file::{write_block_file, FooterIndex};
 pub use block_store::{BlockObject, BlockStore, LocalBlockStore};
 pub use compactor::Compactor;
 pub use index::{
     advance_wal_commit, block_footer_wal_range, reconcile, BlockIndex, BlockIndexStore,
     DatasetStats, IndexReceipt, PendingIndex,
 };
+pub use index_region::{index_text, index_text_from, RegionPointer};
 pub use log_index::{LogIndexBuilder, LogIndexTable, LogSkipIndex, LOG_INDEX_FOOTER_KEY};
 pub use object_catalog::{
-    signal_name, unsettled_keys, CatalogBlock, CatalogManifest, ObjectCatalog,
+    signal_name, unsettled_keys, CatalogBlock, CatalogDelta, CatalogManifest, CatalogView,
+    ObjectCatalog,
 };
 pub use ownership::OwnershipRegistry;
 pub use persist::{persist_blocking, persist_once, run_index_persist_loop, PersistOutcome};
@@ -31,11 +36,12 @@ pub use rollup::{
     read_tier, record_rollup_read, rollup_metrics_snapshot, start_rollups, Bucket, RollupHandle,
     RollupMetricsSnapshot, RollupService, Tier, TierRead,
 };
+pub use scanner::{
+    block_level, LogColumnPrefilter, LogRowFilter, LogScanStats, ScanMetricsSnapshot, Scanner,
+    TraceSearch, SCAN_BLOCK_LEVELS,
+};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use scanner::{set_between_passes, BetweenPasses};
-pub use scanner::{
-    LogColumnPrefilter, LogRowFilter, LogScanStats, ScanMetricsSnapshot, Scanner, TraceSearch,
-};
 pub use series_index::{
     SeriesIndex, SeriesSelector, SeriesTable, SeriesTableBuilder, SeriesTableRun, ValueTest,
     SERIES_INDEX_FOOTER_KEY,

@@ -125,6 +125,7 @@ impl AppState {
         index_stores: [Arc<parqtel_core::BlockIndexStore>; 3],
         object_catalog: Option<Arc<parqtel_core::storage::ObjectCatalog>>,
     ) -> anyhow::Result<Self> {
+        let signal_indexes = query_executor.signal_indexes();
         let data_dir = config.storage.data_dir.clone();
         let saved_search_dir = config.storage.data_dir.clone();
         let dashboard_dir = config.storage.data_dir.clone();
@@ -186,6 +187,7 @@ impl AppState {
                 ui_etag,
                 metrics: crate::metrics::ServerMetrics::with_contention(contention)
                     .with_index_stores(index_stores)
+                    .with_signal_indexes(signal_indexes)
                     .with_routing_metrics(routing_metrics.clone()),
                 alert_registry,
                 alert_store,

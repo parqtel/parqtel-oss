@@ -98,7 +98,7 @@ pub(crate) async fn recover_wal(
     let manifest = if config.object_store.enabled {
         let catalog =
             catalog.ok_or_else(|| anyhow::anyhow!("WAL recovery requires the remote catalog"))?;
-        catalog.read().await?.map(|(manifest, _)| manifest)
+        catalog.manifest().await?
     } else {
         None
     };
@@ -732,7 +732,7 @@ pub(crate) async fn replay_all_wals(
         match replay_traces(
             &config.storage.data_dir,
             traces,
-            config.storage.max_rows_per_block,
+            config.trace_storage().max_rows_per_block,
             &indexed.traces,
         )
         .await
@@ -1792,9 +1792,7 @@ mod tests {
         let (log_tx, log_index) = real_log_index(&config.logs.data_dir);
         {
             let mut index = log_index.write().await;
-            index
-                .blocks
-                .push(block_at(&config.logs.data_dir.join("logs"), None));
+            index.add(block_at(&config.logs.data_dir.join("logs"), None));
         }
         let logs = LogIngestionService::new(config.logs.clone(), log_tx);
         let (metric_tx, metric_index) = real_log_index(&dir.path().join("metric-index"));
@@ -1864,9 +1862,7 @@ mod tests {
         let (log_tx, log_index) = real_log_index(&config.logs.data_dir);
         {
             let mut index = log_index.write().await;
-            index
-                .blocks
-                .push(block_at(&config.logs.data_dir.join("logs"), None));
+            index.add(block_at(&config.logs.data_dir.join("logs"), None));
         }
         let logs = LogIngestionService::new(config.logs.clone(), log_tx);
         let (metric_tx, metric_index) = real_log_index(&dir.path().join("metric-index"));
@@ -2831,7 +2827,7 @@ mod tests {
         let staged = data_dir.join("m_l0_1_2_staged.parquet");
         std::fs::write(&staged, b"block").unwrap();
         let mut index = parqtel_core::BlockIndex::new(&data_dir);
-        index.blocks.push(block_at(&staged, Some((0, 100))));
+        index.add(block_at(&staged, Some((0, 100))));
         let index = Arc::new(tokio::sync::RwLock::new(index));
 
         let mut config = parqtel_core::Config::default();
@@ -2877,7 +2873,7 @@ mod tests {
         let staged = data_dir.join("m_l0_1_2_staged.parquet");
         std::fs::write(&staged, b"block").unwrap();
         let mut index = parqtel_core::BlockIndex::new(&data_dir);
-        index.blocks.push(block_at(&staged, Some((0, 100))));
+        index.add(block_at(&staged, Some((0, 100))));
         let index = Arc::new(tokio::sync::RwLock::new(index));
 
         let mut config = parqtel_core::Config::default();
@@ -2957,7 +2953,7 @@ mod tests {
         let staged = data_dir.join("m_l0_1_2_staged.parquet");
         std::fs::write(&staged, b"block").unwrap();
         let mut index = parqtel_core::BlockIndex::new(&data_dir);
-        index.blocks.push(block_at(&staged, Some((0, 100))));
+        index.add(block_at(&staged, Some((0, 100))));
         let index = Arc::new(tokio::sync::RwLock::new(index));
 
         let mut config = parqtel_core::Config::default();
@@ -3003,7 +2999,7 @@ mod tests {
         let bucket = Arc::new(FakeBucket::default());
         for path in [&cached, &missing] {
             let mut index = BlockIndex::new(data_dir);
-            index.blocks.push(block_at(path, Some((0, 100))));
+            index.add(block_at(path, Some((0, 100))));
             let index = IndexRef::new(index);
             bucket.objects.lock().unwrap().insert(path.clone());
             let error = verified_recovery_spans(

@@ -5,6 +5,10 @@ use crate::pipeline_exec::{apply_stage, PreparedRowPredicate, Row, StageOutcome}
 use parqtel_core::{Error, Result, Scanner};
 use serde_json::json;
 
+/// Most distinct trace ids sent to the scanner's row-group pruning in one
+/// correlate. Above it the ids are matched per span instead.
+const MAX_PRUNED_TRACE_IDS: usize = 2_048;
+
 impl QueryExecutor {
     /// Executes a parsed ParqtelQL pipeline, stage by stage in the order written.
     ///
@@ -90,10 +94,26 @@ impl QueryExecutor {
         end_ns: i64,
         filter: Option<std::sync::Arc<PreparedRowPredicate>>,
     ) -> Result<Vec<parqtel_core::Span>> {
-        let keep = move |span: &parqtel_core::Span| match &filter {
-            Some(f) => f.matches(&super::traces::span_row(span)),
-            None => true,
-        };
+        self.pipeline_spans_where(
+            start_ns,
+            end_ns,
+            move |span: &parqtel_core::Span| match &filter {
+                Some(f) => f.matches(&super::traces::span_row(span)),
+                None => true,
+            },
+        )
+        .await
+    }
+
+    /// As [`Self::pipeline_spans`], with the span predicate given directly. It
+    /// runs on every span while scanning, so only matches count against the row
+    /// budget.
+    pub(super) async fn pipeline_spans_where(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        keep: impl Fn(&parqtel_core::Span) -> bool + Clone + Send + Sync + 'static,
+    ) -> Result<Vec<parqtel_core::Span>> {
         let found = self
             .search_spans(start_ns, end_ns, None, self.max_pipeline_rows, keep)
             .await?;
@@ -120,7 +140,61 @@ impl QueryExecutor {
     ) -> Result<Vec<Row>> {
         match corr_signal {
             "traces" => {
-                let spans = self.pipeline_spans(start_ns, end_ns, None).await?;
+                // Phase one: the spans of the rows' traces. The ids reach the
+                // scanner, which drops row groups that cannot hold any of them.
+                // An all-zero id is what a record without a trace carries, so it
+                // names no trace.
+                let trace_ids: std::collections::BTreeSet<[u8; 16]> = rows
+                    .iter()
+                    .filter_map(|r| r.fields.get("trace_id").and_then(|v| v.as_str()))
+                    .filter_map(|t| hex::decode(t).ok()?.try_into().ok())
+                    .filter(|id| *id != [0u8; 16])
+                    .collect();
+                let mut spans = if trace_ids.is_empty() {
+                    Vec::new()
+                } else if trace_ids.len() <= MAX_PRUNED_TRACE_IDS {
+                    self.pipeline_spans_for_ids(start_ns, end_ns, trace_ids.into_iter().collect())
+                        .await?
+                } else {
+                    // Each row group's bloom check costs one lookup per id, so a
+                    // large set is matched row by row with no pruning.
+                    let ids: std::collections::HashSet<[u8; 16]> = trace_ids.into_iter().collect();
+                    self.pipeline_spans_where(start_ns, end_ns, move |span| {
+                        ids.contains(&span.trace_id)
+                    })
+                    .await?
+                };
+                // Phase two: a row whose trace has no spans joins by service and
+                // time, so only then are the services' spans scanned too.
+                let found: std::collections::HashSet<String> =
+                    spans.iter().map(|s| hex::encode(s.trace_id)).collect();
+                let unmatched_services: std::collections::HashSet<String> = rows
+                    .iter()
+                    .filter(|r| {
+                        !r.fields
+                            .get("trace_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|t| found.contains(t))
+                    })
+                    .filter_map(|r| r.fields.get("service").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .collect();
+                if !unmatched_services.is_empty() {
+                    let by_service = self
+                        .pipeline_spans_where(start_ns, end_ns, move |span| {
+                            span.attributes
+                                .get("service.name")
+                                .is_some_and(|svc| unmatched_services.contains(svc))
+                        })
+                        .await?;
+                    let seen: std::collections::HashSet<_> =
+                        spans.iter().map(|s| (s.trace_id, s.span_id)).collect();
+                    spans.extend(
+                        by_service
+                            .into_iter()
+                            .filter(|s| !seen.contains(&(s.trace_id, s.span_id))),
+                    );
+                }
                 let mut by_trace: std::collections::HashMap<String, Vec<&parqtel_core::Span>> =
                     std::collections::HashMap::new();
                 for s in &spans {

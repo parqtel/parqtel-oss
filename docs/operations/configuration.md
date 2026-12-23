@@ -52,6 +52,9 @@ compaction_interval_secs = 300
 row_group_size = 100000
 compaction_max_merge_blocks = 12
 compaction_max_merges_per_pass = 8
+compaction_max_level_one_merges_per_pass = 2
+compaction_max_tier_two_merges_per_pass = 2
+compaction_max_rows_per_pass = 16000000
 
 [logs]
 data_dir = "data/logs"
@@ -64,6 +67,9 @@ compaction_interval_secs = 3600
 row_group_size = 20000
 compaction_max_merge_blocks = 12
 compaction_max_merges_per_pass = 8
+compaction_max_level_one_merges_per_pass = 2
+compaction_max_tier_two_merges_per_pass = 2
+compaction_max_rows_per_pass = 16000000
 
 [ingest]
 max_body_size = 10485760            # decompressed body limit
@@ -117,6 +123,7 @@ max_pipeline_rows = 250000
 timeout_secs = 30
 lookback_delta_ns = 300000000000    # 5 minutes
 footer_cache_bytes = 201326592      # 192 MiB; must be greater than 0
+index_cache_bytes = 201326592       # 192 MiB; parsed series tables and log indexes; must be greater than 0
 max_scan_blocks = 1024              # per-metric scan cap; must be greater than 0
 # max_concurrent_scans defaults to the CPU count, capped at 8; must be greater than 0.
 # max_concurrent_scans = 8
@@ -353,7 +360,10 @@ shared, so a rule cannot drift between metrics and logs.
 | `compaction_interval_secs` | `300` | `3600` | Compaction pass interval. Metric passes are floored at 60 s. |
 | `row_group_size` | `100000` | `20000` | Rows per Parquet row group. Must be `> 0` and `<= max_rows_per_block`. |
 | `compaction_max_merge_blocks` | `12` | `12` | Maximum source blocks merged into one output. |
-| `compaction_max_merges_per_pass` | `8` | `8` | Maximum merges one cycle performs. |
+| `compaction_max_merges_per_pass` | `8` | `8` | Maximum merges one cycle performs. Also caps consecutive immediate reruns while a pass leaves work behind. |
+| `compaction_max_level_one_merges_per_pass` | `2` | `2` | Maximum L0 to L1 metric merges one pass performs. |
+| `compaction_max_tier_two_merges_per_pass` | `2` | `2` | Maximum L1 to L2 metric merges one pass performs. |
+| `compaction_max_rows_per_pass` | `16000000` | `16000000` | Maximum rows one pass rewrites across its merges. A group that would exceed the remaining budget waits for a later pass. |
 
 **Trace blocks** use the metrics `BlockConfig` and live under
 `<storage.data_dir>/traces`, with their own `index.json`. Do not set
@@ -374,6 +384,35 @@ are readable by level:
 Both metric passes are bounded (8 sources, 2 groups, 16M rows, at most two L2
 merges per pass) and reserve their own scan slots (`query.compaction_scan_slots`,
 default 2). `parqtel compact` runs the same passes offline.
+
+**Trace blocks.** Trace blocks are written under `<data_dir>/traces` with the
+`[storage]` settings. `[storage.traces]` overrides four of them for traces only,
+because spans are wider than metric points and are looked up by trace id. A key
+you leave out inherits the `[storage]` value.
+
+```toml
+[storage.traces]
+block_duration_secs = 3600
+max_rows_per_block = 200000
+row_group_size = 10000
+retention_days = 3
+```
+
+The resolved trace row group size must be greater than 0 and no larger than the
+resolved trace block size; startup rejects a config where it is not. The
+`compression`, compaction and `data_dir` keys are not overridable here. Trace
+compaction uses the `[storage]` compaction budgets, and the trace WAL stays under
+the `[storage]` `data_dir`.
+
+**Compactor role.** `server.role = "compactor"` serves no ingest or queries, so
+it starts from larger budgets in both `[storage]` and `[logs]`:
+`compaction_max_rows_per_pass = 64000000`,
+`compaction_max_level_one_merges_per_pass = 8`,
+`compaction_max_tier_two_merges_per_pass = 8` and
+`compaction_max_merges_per_pass = 32`. A value you set in the config file, the
+environment or on the command line replaces the role's value. Other roles keep
+the defaults in the table above. Scan slots (`query.compaction_scan_slots`) are
+unchanged, so raise them too when a compactor has spare cores.
 
 ## `[ingest]`
 
@@ -454,7 +493,8 @@ and traces.
 | `query.lookback_delta_ns` | Integer | `300000000000` | Instant-query lookback (5 minutes). |
 | `query.language` | String | `parql` | Default language for metrics instant/range queries: `parql` or `promql`. Set via `PARQTEL__QUERY__LANGUAGE` or `--query-language` (CLI wins over environment and TOML). |
 | `query.allow_language_override` | Boolean | `true` | Allow request param/header and route-prefix language selection. When false, all metrics queries use `query.language` regardless of selectors. |
-| `query.footer_cache_bytes` | Integer | `201326592` | Process-wide LRU budget for cached block footers and indexes; must be greater than 0. |
+| `query.footer_cache_bytes` | Integer | `201326592` | Process-wide LRU budget for cached block footers; must be greater than 0. |
+| `query.index_cache_bytes` | Integer | `201326592` | Process-wide LRU budget for parsed series tables and log skip indexes, kept apart from footers so a few large indexes do not evict hot footers; must be greater than 0. Before this key existed, footers and indexes shared the 192 MiB of `footer_cache_bytes`; the two budgets now add up, so a node that fills both holds up to 192 MiB more than before. Lower either to keep the old total. |
 | `query.max_scan_blocks` | Integer | `1024` | Maximum blocks scanned per query metric. A scan that hits the cap returns `"warnings": ["scan truncated to N of M blocks"]` and the response header `X-Parqtel-Truncated: true`; must be greater than 0. |
 | `query.max_concurrent_scans` | Integer | CPU count, capped at 8 | Query scan admission limit, shared by all query paths. Must be greater than 0. Fixed at startup; a second install is ignored. |
 | `query.compaction_scan_slots` | Integer | `2` | Scan slots reserved for background compaction, so maintenance never starves queries. Must be greater than 0. |
@@ -534,7 +574,7 @@ Parquet name. Local disk remains the WAL staging area and read cache.
 | `secret_key` | String | unset | Static secret key. |
 | `prefix` | String | `"parqtel"` | Key prefix; must not be empty. |
 | `cache_dir` | Path | unset | Read-cache directory; defaults to `<storage.data_dir>/cache`. |
-| `cache_bytes` | Integer | `1073741824` | LRU cache quota; must be greater than 0. |
+| `cache_bytes` | Integer | `1073741824` | LRU cache quota; must be greater than 0. A quarter of it, at most 256 MiB, is also held in memory as chunks of blocks read by byte range (4 MiB and larger), on top of the footer and index cache budgets. |
 | `catalog_interval_secs` | Integer | `5` | Catalog publish/poll interval; must be greater than 0. |
 
 Validation: enabled requires non-empty bucket, region and prefix, a non-zero
@@ -1023,7 +1063,7 @@ they are validated and compiled before storage.
 | `server.tls` | Both `cert_path` and `key_path` set |
 | `storage` / `logs` | `data_dir` non-empty; codec in `zstd`, `snappy`, `lz4`, `none`; zstd level 1–22; `row_group_size` > 0 and ≤ `max_rows_per_block` |
 | `object_store` | Enabled requires bucket, region, prefix, `cache_bytes > 0`, `catalog_interval_secs > 0` |
-| `query` | Zero values for `footer_cache_bytes`, `max_raw_samples`, `max_pipeline_rows`, `max_scan_blocks`, `max_concurrent_scans` and `compaction_scan_slots` are rejected while the file is parsed, before `validate()` runs |
+| `query` | Zero values for `footer_cache_bytes`, `index_cache_bytes`, `max_raw_samples`, `max_pipeline_rows`, `max_scan_blocks`, `max_concurrent_scans` and `compaction_scan_slots` are rejected while the file is parsed, before `validate()` runs |
 | `rollup` | `retention_5m_days` > 0; `retention_1h_days` ≥ `retention_5m_days`; `interval_secs` ≥ 10; `max_points_per_build` > 0 |
 | `ingest.kafka` | Enabled requires brokers, a log topic (`topic` or `logs_topic`), a non-empty group, format `json` or `otlp_proto`, and distinct signal topics |
 | `ingest.tail_sampling` | Every ratio in `[0.0, 1.0]` |

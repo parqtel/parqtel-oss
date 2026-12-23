@@ -45,6 +45,8 @@ struct Args {
     reqs: u64,
     /// Concurrent clients for the read workload.
     query_conc: usize,
+    /// Target ingest rate in items per second across all workers (0 = unthrottled).
+    rate: u64,
 }
 
 fn parse_args() -> Args {
@@ -61,6 +63,7 @@ fn parse_args() -> Args {
         phases: "metrics,logs,traces,query".into(),
         reqs: 0,
         query_conc: 8,
+        rate: 0,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -79,6 +82,7 @@ fn parse_args() -> Args {
             "--phases" => a.phases = v,
             "--reqs" => a.reqs = v.parse().unwrap(),
             "--query-conc" => a.query_conc = v.parse().unwrap(),
+            "--rate" => a.rate = v.parse().unwrap(),
             other => panic!("unknown arg {other}"),
         }
         i += 2;
@@ -296,7 +300,15 @@ async fn ingest_phase(
     let seq = Arc::new(AtomicU64::new(0));
     let t0 = Instant::now();
     let mut handles = Vec::new();
+    // Requests per second across all workers. Each request takes the next slot
+    // of a shared schedule, so the rate holds however many workers run.
+    let interval_ns = (items_per_req as u64)
+        .saturating_mul(1_000_000_000)
+        .checked_div(args.rate)
+        .unwrap_or(0);
+    let slot = Arc::new(AtomicU64::new(0));
     for _ in 0..args.workers {
+        let slot = slot.clone();
         let client = client.clone();
         let url = format!("{}{}", args.url, path);
         let seq = seq.clone();
@@ -311,6 +323,14 @@ async fn ingest_phase(
                 let n = seq.fetch_add(1, Ordering::Relaxed);
                 if max_reqs > 0 && n >= max_reqs {
                     break;
+                }
+                if interval_ns > 0 {
+                    let at = t0
+                        + Duration::from_nanos(slot.fetch_add(1, Ordering::Relaxed) * interval_ns);
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+                    if Instant::now() >= deadline {
+                        break;
+                    }
                 }
                 let body = build(n, now_ns());
                 let t = Instant::now();
@@ -513,13 +533,20 @@ async fn main() {
     let base_ts = now_ns() - 10 * 60 * 1_000_000_000;
 
     if args.phases.contains("metrics") {
-        let build: Arc<dyn Fn(u64, u64) -> Vec<u8> + Send + Sync> = Arc::new(move |n, _now| {
+        let rate = args.rate;
+        let build: Arc<dyn Fn(u64, u64) -> Vec<u8> + Send + Sync> = Arc::new(move |n, now| {
             let slice = (n as usize) % slices;
             let metric_idx = ((n as usize) / slices) % nmetrics;
             let tick = (n as usize) / (slices * nmetrics);
             let lo = slice * per_req;
             let hi = (lo + per_req).min(series);
-            let ts = base_ts + tick as u64 * 1_000_000_000;
+            // A throttled run stamps points at the current time, so the age gauges
+            // measure compaction lag and not the fixture's 10-minute head start.
+            let ts = if rate > 0 {
+                now
+            } else {
+                base_ts + tick as u64 * 1_000_000_000
+            };
             MAX_TS.fetch_max(ts, Ordering::Relaxed);
             metrics_request(metric_idx, lo, hi, ts, tick as u64)
         });

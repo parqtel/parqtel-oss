@@ -148,7 +148,7 @@ fn assert_buckets(got: &[Bucket], want: &[Bucket]) {
 
 /// Every block of one tier's index, in time order.
 async fn tier_blocks(index: &Arc<RwLock<BlockIndex>>) -> Vec<BlockMetadata> {
-    index.read().await.blocks.clone()
+    index.read().await.blocks.to_vec()
 }
 
 fn read_all(blocks: &[BlockMetadata], metric: &str, host: &str) -> Vec<(String, Vec<Bucket>)> {

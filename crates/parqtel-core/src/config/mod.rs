@@ -29,7 +29,7 @@ pub use routing::{
     SlackReceiverConfig, TeamsReceiverConfig, WebhookReceiverConfig,
 };
 pub use server::{NodeRole, ServerConfig, TlsConfig};
-pub use storage::{BlockConfig, LogBlockConfig, RetentionConfig};
+pub use storage::{BlockConfig, LogBlockConfig, RetentionConfig, TraceBlockConfig};
 pub use telemetry::{K8sProviderConfig, TelemetryConfig};
 
 use crate::error::{Error, Result};
@@ -63,6 +63,14 @@ pub struct Config {
 }
 
 impl Config {
+    /// The block config trace ingest, compaction, retention and WAL replay use:
+    /// `[storage]` with the `[storage.traces]` overrides applied, pointed at the
+    /// trace block directory. The trace WAL stays under `storage.data_dir`.
+    pub fn trace_storage(&self) -> BlockConfig {
+        self.storage
+            .for_traces(self.storage.data_dir.join("traces"))
+    }
+
     /// Validates the configuration and returns all errors found.
     pub fn validate(&self) -> Result<()> {
         let mut errors = Vec::new();
@@ -547,6 +555,34 @@ mod tests {
         let config = ServerConfig::default();
         assert_eq!(config.max_connections, 1024);
         assert_eq!(config.shutdown_timeout_secs, 30);
+    }
+
+    /// Every trace consumer reads `trace_storage()`: the trace retention and the
+    /// WAL replay cap follow `[storage.traces]`, the block directory is the trace
+    /// one, and the metrics config is untouched.
+    #[test]
+    fn trace_storage_applies_the_overrides_for_every_trace_consumer() {
+        let mut config = Config::default();
+        config.storage.data_dir = "root".into();
+        config.storage.retention_days = 7;
+        config.storage.max_rows_per_block = 1_000_000;
+        config.storage.traces.retention_days = Some(2);
+        config.storage.traces.max_rows_per_block = Some(200_000);
+        config.storage.traces.row_group_size = Some(10_000);
+
+        let traces = config.trace_storage();
+        assert_eq!(traces.data_dir, std::path::PathBuf::from("root/traces"));
+        assert_eq!(traces.retention_days, 2);
+        assert_eq!(traces.max_rows_per_block, 200_000);
+        assert_eq!(traces.row_group_size, 10_000);
+        assert_eq!(config.storage.retention_days, 7);
+        assert_eq!(config.storage.max_rows_per_block, 1_000_000);
+        assert!(config.validate().is_ok());
+
+        // A trace row group larger than the trace block is refused.
+        config.storage.traces.row_group_size = Some(300_000);
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("storage.traces.row_group_size"), "{err}");
     }
 
     #[test]

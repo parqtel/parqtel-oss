@@ -150,6 +150,7 @@ pub async fn stats(State(state): State<AppState>, Query(params): Query<StatsPara
                     "max_pipeline_rows": cfg.query.max_pipeline_rows,
                     "timeout_secs": cfg.query.timeout_secs,
                     "footer_cache_bytes": cfg.query.footer_cache_bytes,
+                    "index_cache_bytes": cfg.query.index_cache_bytes,
                 },
             },
         }
@@ -213,6 +214,10 @@ pub async fn metrics(State(state): State<AppState>) -> (StatusCode, String) {
     body.push_str(&format!(
         "# HELP parqtel_scan_footer_cache_budget_bytes Maximum estimated bytes held by the block footer cache\n# TYPE parqtel_scan_footer_cache_budget_bytes gauge\nparqtel_scan_footer_cache_budget_bytes {}\n",
         scans.footer_cache_budget_bytes
+    ));
+    body.push_str(&format!(
+        "# HELP parqtel_scan_index_cache_budget_bytes Maximum estimated bytes held by the parsed block index cache\n# TYPE parqtel_scan_index_cache_budget_bytes gauge\nparqtel_scan_index_cache_budget_bytes {}\n",
+        scans.index_cache_budget_bytes
     ));
     (StatusCode::OK, body)
 }

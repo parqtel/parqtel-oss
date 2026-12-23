@@ -6,10 +6,11 @@ use super::OwnershipRegistry;
 use crate::config::BlockConfig;
 use crate::error::{Error, Result};
 use crate::models::labels::LabelSet;
+use crate::models::logs::LogRecord;
 use crate::models::metrics::{DataPoint, MetricKind, MetricValue};
 use crate::models::storage::{BlockMetadata, MetricRun, SignalType, StorageModel};
 use crate::storage::scanner::Scanner;
-use crate::storage::{SeriesTable, SeriesTableBuilder};
+use crate::storage::{LogIndexBuilder, SeriesTable, SeriesTableBuilder, LOG_INDEX_FOOTER_KEY};
 use arrow_array::{Array, Float64Array, Int64Array, StringArray, TimestampNanosecondArray};
 use parquet::arrow::arrow_reader::{
     ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder, RowSelection,
@@ -27,13 +28,17 @@ use uuid::Uuid;
 const MAX_MERGE_FAN_IN: usize = 8;
 const LEVEL_ONE_WINDOW_NS: i64 = 5 * 60 * 1_000_000_000;
 const LEVEL_TWO_WINDOW_NS: i64 = 2 * 60 * 60 * 1_000_000_000;
+const LOG_LEVEL_ONE_WINDOW_NS: i64 = 30 * 60 * 1_000_000_000;
+const LOG_LEVEL_TWO_WINDOW_NS: i64 = 6 * 60 * 60 * 1_000_000_000;
 const SOURCE_DELETE_GRACE: Duration = Duration::from_secs(5 * 60);
+const TRACE_WINDOW_NS: i64 = 60 * 60 * 1_000_000_000;
+/// A trace group is sorted in memory, so one merge reads at most this many rows.
+/// shortcut: a fixed cap, raise it with a streaming external sort. A window whose
+/// blocks do not fit leaves the rest as L0 for the next pass.
+const TRACE_MERGE_MAX_ROWS: u64 = 2_000_000;
 const MERGE_BATCH_ROWS: usize = 8192;
 const MAX_NORMALIZE_ROWS: usize = 500_000;
 const MAX_NORMALIZATIONS_PER_PASS: usize = 1;
-const MAX_LEVEL_MERGES_PER_PASS: usize = 2;
-const MAX_TIER_TWO_MERGES_PER_PASS: usize = 2;
-const MAX_COMPACTION_ROWS_PER_PASS: u64 = 16_000_000;
 const METRIC_GROUP_COLUMNS: [&str; 9] = [
     "metric_kind",
     "service_name",
@@ -144,26 +149,22 @@ impl LabelCatalog {
 impl SourceTable {
     fn load(meta: BlockMetadata) -> Result<Self> {
         let file = crate::storage::block_store::open(&meta.path)?;
+        let index_file = file.try_clone()?;
         let builder = ParquetRecordBatchReaderBuilder::try_new(file)
             .map_err(|e| Error::Parquet(e.to_string()))?;
         let row_count = builder.metadata().file_metadata().num_rows().max(0) as u64;
-        let footer = builder
-            .metadata()
-            .file_metadata()
-            .key_value_metadata()
-            .and_then(|items| {
-                items
-                    .iter()
-                    .find(|item| item.key == crate::storage::SERIES_INDEX_FOOTER_KEY)
-            })
-            .and_then(|item| item.value.as_deref())
-            .ok_or_else(|| {
-                Error::Internal(format!(
-                    "metrics block {:?} has no series index; leaving it unmodified",
-                    meta.path
-                ))
-            })?;
-        let table = SeriesTable::from_footer_value(footer)?;
+        let footer = crate::storage::index_text(
+            &index_file,
+            builder.metadata(),
+            crate::storage::SERIES_INDEX_FOOTER_KEY,
+        )?
+        .ok_or_else(|| {
+            Error::Internal(format!(
+                "metrics block {:?} has no series index; leaving it unmodified",
+                meta.path
+            ))
+        })?;
+        let table = SeriesTable::from_footer_value(&footer)?;
         if table.total_rows() != row_count {
             return Err(Error::Internal(format!(
                 "series index row count disagrees with compaction source {:?}",
@@ -1037,6 +1038,7 @@ impl Drop for TempBlock {
 
 fn validate_compacted_file(path: &Path, plan: &OutputPlan) -> Result<()> {
     let file = File::open(path)?;
+    let index_file = file.try_clone()?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)
         .map_err(|e| Error::Parquet(e.to_string()))?;
     let rows = builder.metadata().file_metadata().num_rows().max(0) as u64;
@@ -1045,18 +1047,13 @@ fn validate_compacted_file(path: &Path, plan: &OutputPlan) -> Result<()> {
             "compacted Parquet row count disagrees with output plan".into(),
         ));
     }
-    let value = builder
-        .metadata()
-        .file_metadata()
-        .key_value_metadata()
-        .and_then(|items| {
-            items
-                .iter()
-                .find(|item| item.key == crate::storage::SERIES_INDEX_FOOTER_KEY)
-        })
-        .and_then(|item| item.value.as_deref())
-        .ok_or_else(|| Error::Internal("compacted block has no series index".into()))?;
-    let table = SeriesTable::from_footer_value(value)?;
+    let value = crate::storage::index_text(
+        &index_file,
+        builder.metadata(),
+        crate::storage::SERIES_INDEX_FOOTER_KEY,
+    )?
+    .ok_or_else(|| Error::Internal("compacted block has no series index".into()))?;
+    let table = SeriesTable::from_footer_value(&value)?;
     if table != plan.table || table.total_rows() != rows {
         return Err(Error::Internal(
             "compacted series index disagrees with output plan".into(),
@@ -1140,33 +1137,54 @@ fn metric_compaction_level(path: &Path) -> u8 {
     }
 }
 
+fn log_compaction_level(path: &Path) -> u8 {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if name.starts_with("logs_l2_") {
+        2
+    } else if name.starts_with("logs_l1_") {
+        1
+    } else {
+        0
+    }
+}
+
+fn trace_compaction_level(path: &Path) -> u8 {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    u8::from(name.starts_with("traces_l1_"))
+}
+
+fn compaction_level(path: &Path, signal: SignalType) -> u8 {
+    match signal {
+        SignalType::Logs => log_compaction_level(path),
+        SignalType::Traces => trace_compaction_level(path),
+        SignalType::Metrics => metric_compaction_level(path),
+    }
+}
+
+/// Every log block is a compaction source; metric blocks must be normalised
+/// first.
+fn is_compactable_path(path: &Path, signal: SignalType) -> bool {
+    signal != SignalType::Metrics || is_normalized_metric_path(path)
+}
+
+fn is_levelled_log_path(path: &Path) -> bool {
+    matches!(log_compaction_level(path), 1 | 2)
+}
+
+fn is_levelled_trace_path(path: &Path) -> bool {
+    trace_compaction_level(path) == 1
+}
+
 fn completed_bucket(timestamp_ns: i64, window_ns: i64, now_ns: i64) -> Option<i64> {
     let start = timestamp_ns.div_euclid(window_ns) * window_ns;
     let end = start.checked_add(window_ns)?;
     (end <= now_ns).then_some(start)
-}
-
-fn candidate_groups_scoped(
-    index: &BlockIndex,
-    now_ns: i64,
-    window_ns: i64,
-    target_level: u8,
-    fan_in: usize,
-    skipped: &BTreeSet<i64>,
-    ownership: &OwnershipRegistry,
-) -> Vec<(i64, Vec<BlockMetadata>)> {
-    collect_candidate_groups(
-        index,
-        now_ns,
-        &GroupSpec {
-            window_ns,
-            levels: 0..=target_level,
-            fan_in,
-            skipped,
-            require_lower_source: false,
-            ownership: Some(ownership),
-        },
-    )
 }
 
 /// Two-hour groups of normalized metric blocks below level two.
@@ -1185,12 +1203,14 @@ fn tier_two_candidate_groups(
         index,
         now_ns,
         &GroupSpec {
+            signal: SignalType::Metrics,
             window_ns: LEVEL_TWO_WINDOW_NS,
             levels: 1..=2,
             fan_in,
             skipped,
             require_lower_source: true,
             ownership: None,
+            max_rewrite_rows: u64::MAX,
         },
     )
 }
@@ -1206,24 +1226,32 @@ fn tier_two_candidate_groups_scoped(
         index,
         now_ns,
         &GroupSpec {
+            signal: SignalType::Metrics,
             window_ns: LEVEL_TWO_WINDOW_NS,
             levels: 1..=2,
             fan_in,
             skipped,
             require_lower_source: true,
             ownership: Some(ownership),
+            max_rewrite_rows: u64::MAX,
         },
     )
 }
 
 /// Which blocks a compaction pass may group, and how many.
 struct GroupSpec<'a> {
+    signal: SignalType,
     window_ns: i64,
     levels: std::ops::RangeInclusive<u8>,
     fan_in: usize,
     skipped: &'a BTreeSet<i64>,
     require_lower_source: bool,
     ownership: Option<&'a OwnershipRegistry>,
+    /// A level-one block at or above this many rows is not merged again with
+    /// newer level-zero blocks. Rewriting it each pass costs more rows than the
+    /// window holds; the level-two pass folds the several L1 files later.
+    /// `u64::MAX` keeps every block eligible.
+    max_rewrite_rows: u64,
 }
 
 fn collect_candidate_groups(
@@ -1240,9 +1268,11 @@ fn collect_candidate_groups(
     let max_level = *spec.levels.end();
     let mut by_bucket: BTreeMap<i64, Vec<BlockMetadata>> = BTreeMap::new();
     for block in &index.blocks {
-        if block.signal_type != SignalType::Metrics
-            || !is_normalized_metric_path(&block.path)
-            || !spec.levels.contains(&metric_compaction_level(&block.path))
+        if block.signal_type != spec.signal
+            || !is_compactable_path(&block.path, spec.signal)
+            || !spec
+                .levels
+                .contains(&compaction_level(&block.path, spec.signal))
             || block.end_timestamp_ns > now_ns
             || spec
                 .ownership
@@ -1259,7 +1289,17 @@ fn collect_candidate_groups(
     }
     by_bucket
         .into_iter()
-        .filter_map(|(bucket, mut blocks)| {
+        .filter_map(|(bucket, blocks)| {
+            let (small, large): (Vec<_>, Vec<_>) = blocks.into_iter().partition(|block| {
+                compaction_level(&block.path, spec.signal) != 1
+                    || (block.row_count as u64) < spec.max_rewrite_rows
+            });
+            let mut blocks = small;
+            // A lone L0 left beside large L1 blocks would never compact: the L2
+            // pass ignores L0. Let it absorb the smallest L1 once.
+            if blocks.len() == 1 && compaction_level(&blocks[0].path, spec.signal) == 0 {
+                blocks.extend(large.into_iter().min_by_key(|block| block.row_count));
+            }
             if blocks.len() < 2 {
                 return None;
             }
@@ -1267,7 +1307,7 @@ fn collect_candidate_groups(
             if require_lower_source {
                 let has_lower = blocks
                     .iter()
-                    .any(|block| metric_compaction_level(&block.path) < max_level);
+                    .any(|block| compaction_level(&block.path, spec.signal) < max_level);
                 if !has_lower {
                     return None;
                 }
@@ -1275,13 +1315,13 @@ fn collect_candidate_groups(
                     && blocks
                         .iter()
                         .take(fan_in)
-                        .all(|block| metric_compaction_level(&block.path) == max_level)
+                        .all(|block| compaction_level(&block.path, spec.signal) == max_level)
                 {
                     // Keep a level-one source in the batch so the window keeps
                     // converging even when older level-two blocks sort first.
                     let lower = blocks
                         .iter()
-                        .find(|block| metric_compaction_level(&block.path) < max_level)?
+                        .find(|block| compaction_level(&block.path, spec.signal) < max_level)?
                         .clone();
                     blocks.truncate(fan_in - 1);
                     blocks.push(lower);
@@ -1309,6 +1349,33 @@ pub(crate) async fn compact_metrics_levels_once_scoped(
     config: &BlockConfig,
     ownership: &OwnershipRegistry,
 ) -> Result<usize> {
+    Ok(
+        compact_metrics_levels_pass_scoped(index, store, config, ownership)
+            .await?
+            .merges,
+    )
+}
+
+/// What one level pass did, and whether another immediate pass is worth running.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LevelPass {
+    /// Merges that completed (L0 to L1 plus L1 to L2).
+    pub merges: usize,
+    /// True only when this pass completed at least one merge and stopped on a
+    /// merge cap or the row budget, so more ready work may remain. A pass whose
+    /// groups all failed reports false: those groups fail again next pass, and
+    /// rerunning immediately would spin on them.
+    pub more_pending: bool,
+}
+
+/// As [`compact_metrics_levels_once_scoped`], and reports whether more work is
+/// pending so the caller can run another pass without its interval wait.
+pub(crate) async fn compact_metrics_levels_pass_scoped(
+    index: &Arc<RwLock<BlockIndex>>,
+    store: &BlockIndexStore,
+    config: &BlockConfig,
+    ownership: &OwnershipRegistry,
+) -> Result<LevelPass> {
     let has_metrics = index
         .read()
         .await
@@ -1316,13 +1383,13 @@ pub(crate) async fn compact_metrics_levels_once_scoped(
         .iter()
         .any(|block| block.signal_type == SignalType::Metrics);
     if !has_metrics {
-        return Ok(0);
+        return Ok(LevelPass::default());
     }
     // Compaction draws on its own budget: query load cannot starve it, and it
     // cannot take slots a dashboard query is waiting for.
     let Some(_scan_slots) = Scanner::try_reserve_compaction_slots(2) else {
         tracing::debug!("metrics compaction deferred while the compaction budget is busy");
-        return Ok(0);
+        return Ok(LevelPass::default());
     };
     let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
     // A compactor merges blocks several writers produced: there is no single
@@ -1338,145 +1405,87 @@ pub(crate) async fn compact_metrics_levels_once_scoped(
     let normalization_limit = config
         .compaction_max_merges_per_pass
         .clamp(1, MAX_NORMALIZATIONS_PER_PASS);
+    let max_level_one_merges = config.compaction_max_level_one_merges_per_pass;
+    let max_rows_per_pass = config.compaction_max_rows_per_pass;
     let (normalized, mut rows_processed) = normalize_legacy_metrics_once(
         index,
         store,
         config,
         normalization_limit,
-        MAX_COMPACTION_ROWS_PER_PASS,
+        max_rows_per_pass,
         ownership,
     )
     .await?;
-    let max_merges = config
-        .compaction_max_merges_per_pass
-        .clamp(1, MAX_LEVEL_MERGES_PER_PASS);
     let mut completed = 0usize;
+    let mut stopped_on_limit = false;
 
-    let mut skipped_buckets = BTreeSet::new();
-    let mut attempted_merges = 0usize;
-    while attempted_merges < max_merges {
-        let candidates = {
-            let idx = index.read().await;
-            candidate_groups_scoped(
-                &idx,
+    let (done, stopped) = merge_round(
+        index,
+        store,
+        &MergeRound {
+            signal: "metrics",
+            target_level: 1,
+            max_merges: max_level_one_merges,
+            max_rows_per_pass,
+        },
+        &mut rows_processed,
+        |idx, skipped| {
+            collect_candidate_groups(
+                idx,
                 now_ns,
-                LEVEL_ONE_WINDOW_NS,
-                1,
-                fan_in,
-                &skipped_buckets,
-                ownership,
+                &GroupSpec {
+                    signal: SignalType::Metrics,
+                    window_ns: LEVEL_ONE_WINDOW_NS,
+                    levels: 0..=1,
+                    fan_in,
+                    skipped,
+                    require_lower_source: false,
+                    ownership: Some(ownership),
+                    max_rewrite_rows: max_rows_per_pass / 2,
+                },
             )
-        };
-        let Some((bucket, blocks)) = candidates.into_iter().next() else {
-            break;
-        };
-        attempted_merges += 1;
-        let group_rows = blocks
-            .iter()
-            .try_fold(0u64, |sum, block| sum.checked_add(block.row_count as u64))
-            .ok_or_else(|| Error::Internal("compaction row count overflow".into()))?;
-        if rows_processed.saturating_add(group_rows) > MAX_COMPACTION_ROWS_PER_PASS {
-            skipped_buckets.insert(bucket);
-            continue;
-        }
-        let paths: Vec<_> = blocks.iter().map(|block| block.path.clone()).collect();
-        let config = config.clone();
-        let merged = tokio::task::spawn_blocking(move || {
-            compact_metric_blocks(&blocks, &config, 1, wal_check)
-        })
-        .await
-        .map_err(|e| Error::Internal(format!("metrics compaction task panicked: {e}")))?;
-        let new_meta = match merged {
-            Ok(meta) => meta,
-            Err(error) => {
-                tracing::warn!(
-                    target_level = 1,
-                    bucket_start_ns = bucket,
-                    error = %error,
-                    "metrics compaction group skipped"
-                );
-                skipped_buckets.insert(bucket);
-                continue;
-            }
-        };
+        },
         {
-            let mut idx = index.write().await;
-            idx.replace(&paths, Some(new_meta.clone()));
-            store.mark_dirty();
-        }
-        completed += 1;
-        rows_processed += group_rows;
-        tracing::info!(
-            target_level = 1,
-            source_blocks = paths.len(),
-            rows = new_meta.row_count,
-            bytes = new_meta.size_bytes,
-            "metrics blocks compacted"
-        );
-    }
+            let config = config.clone();
+            move |blocks| compact_metric_blocks(&blocks, &config, 1, wal_check)
+        },
+    )
+    .await?;
+    completed += done;
+    stopped_on_limit |= stopped;
 
     // L1 -> L2: merge completed two-hour windows. Runs after the L0 -> L1
-    // loop so the blocks produced above are eligible in the same pass.
-    let mut tier_two_skipped = BTreeSet::new();
-    let mut tier_two_merges = 0usize;
-    while tier_two_merges < MAX_TIER_TWO_MERGES_PER_PASS {
-        let candidates = {
-            let idx = index.read().await;
-            tier_two_candidate_groups_scoped(&idx, now_ns, fan_in, &tier_two_skipped, ownership)
-        };
-        let Some((bucket, blocks)) = candidates.into_iter().next() else {
-            break;
-        };
-        tier_two_merges += 1;
-        let group_rows = blocks
-            .iter()
-            .try_fold(0u64, |sum, block| sum.checked_add(block.row_count as u64))
-            .ok_or_else(|| Error::Internal("compaction row count overflow".into()))?;
-        if rows_processed.saturating_add(group_rows) > MAX_COMPACTION_ROWS_PER_PASS {
-            tier_two_skipped.insert(bucket);
-            continue;
-        }
-        let paths: Vec<_> = blocks.iter().map(|block| block.path.clone()).collect();
-        let config = config.clone();
-        let merged = tokio::task::spawn_blocking(move || {
-            compact_metric_blocks(&blocks, &config, 2, wal_check)
-        })
-        .await
-        .map_err(|e| Error::Internal(format!("metrics compaction task panicked: {e}")))?;
-        let new_meta = match merged {
-            Ok(meta) => meta,
-            Err(error) => {
-                tracing::warn!(
-                    target_level = 2,
-                    bucket_start_ns = bucket,
-                    error = %error,
-                    "metrics compaction group skipped"
-                );
-                tier_two_skipped.insert(bucket);
-                continue;
-            }
-        };
+    // round so the blocks produced above are eligible in the same pass.
+    let (done, stopped) = merge_round(
+        index,
+        store,
+        &MergeRound {
+            signal: "metrics",
+            target_level: 2,
+            max_merges: config.compaction_max_tier_two_merges_per_pass,
+            max_rows_per_pass,
+        },
+        &mut rows_processed,
+        |idx, skipped| tier_two_candidate_groups_scoped(idx, now_ns, fan_in, skipped, ownership),
         {
-            let mut idx = index.write().await;
-            idx.replace(&paths, Some(new_meta.clone()));
-            store.mark_dirty();
-        }
-        completed += 1;
-        rows_processed += group_rows;
-        tracing::info!(
-            target_level = 2,
-            source_blocks = paths.len(),
-            rows = new_meta.row_count,
-            bytes = new_meta.size_bytes,
-            "metrics blocks compacted"
-        );
-    }
+            let config = config.clone();
+            move |blocks| compact_metric_blocks(&blocks, &config, 2, wal_check)
+        },
+    )
+    .await?;
+    completed += done;
+    stopped_on_limit |= stopped;
 
     let data_dir = config.data_dir.clone();
     tokio::task::spawn_blocking(move || prune_compacted_sources(&data_dir))
         .await
         .map_err(|e| Error::Internal(format!("compaction cleanup task panicked: {e}")))??;
-    Ok(normalized + completed)
+    Ok(LevelPass {
+        merges: normalized + completed,
+        // Progress is required: a pass that only hit failing groups must not
+        // rerun, because those groups fail again.
+        more_pending: completed > 0 && stopped_on_limit,
+    })
 }
 
 async fn normalize_legacy_metrics_once(
@@ -1642,7 +1651,10 @@ fn prune_compacted_sources(data_dir: &Path) -> Result<usize> {
     let mut deleted = 0usize;
     for entry in fs::read_dir(data_dir)? {
         let path = entry?.path();
-        if !is_levelled_metric_path(&path) {
+        if !(is_levelled_metric_path(&path)
+            || is_levelled_log_path(&path)
+            || is_levelled_trace_path(&path))
+        {
             continue;
         }
         let modified = match fs::metadata(&path).and_then(|metadata| metadata.modified()) {
@@ -1688,6 +1700,623 @@ fn is_normalized_metric_path(path: &Path) -> bool {
         .and_then(|name| name.to_str())
         .unwrap_or_default();
     name.starts_with("m_l0_") || is_levelled_metric_path(path)
+}
+
+/// Limits and labels for one round of merges at a single target level.
+struct MergeRound<'a> {
+    signal: &'a str,
+    target_level: u8,
+    max_merges: usize,
+    max_rows_per_pass: u64,
+}
+
+/// Runs merges for one target level until no candidate group is left or a limit
+/// stops it. Returns `(merges completed, stopped on a limit with work left)`.
+///
+/// The first group of a pass is always admitted: a window larger than the row
+/// budget would otherwise be skipped on every pass and never compact. A group
+/// whose merge fails is skipped for the rest of the pass.
+async fn merge_round<C, M>(
+    index: &Arc<RwLock<BlockIndex>>,
+    store: &BlockIndexStore,
+    round: &MergeRound<'_>,
+    rows_processed: &mut u64,
+    mut candidates: C,
+    merge: M,
+) -> Result<(usize, bool)>
+where
+    C: FnMut(&BlockIndex, &BTreeSet<i64>) -> Vec<(i64, Vec<BlockMetadata>)>,
+    M: Fn(Vec<BlockMetadata>) -> Result<BlockMetadata> + Send + Clone + 'static,
+{
+    let mut skipped = BTreeSet::new();
+    let mut attempted = 0usize;
+    let mut completed = 0usize;
+    let mut stopped_on_limit = false;
+    loop {
+        let next = {
+            let idx = index.read().await;
+            candidates(&idx, &skipped).into_iter().next()
+        };
+        let Some((bucket, blocks)) = next else {
+            break;
+        };
+        if attempted >= round.max_merges {
+            // Work remains but the cap blocks it: the pass is not finished.
+            stopped_on_limit = true;
+            break;
+        }
+        attempted += 1;
+        let group_rows = blocks
+            .iter()
+            .try_fold(0u64, |sum, block| sum.checked_add(block.row_count as u64))
+            .ok_or_else(|| Error::Internal("compaction row count overflow".into()))?;
+        if *rows_processed > 0
+            && rows_processed.saturating_add(group_rows) > round.max_rows_per_pass
+        {
+            skipped.insert(bucket);
+            stopped_on_limit = true;
+            continue;
+        }
+        let paths: Vec<_> = blocks.iter().map(|block| block.path.clone()).collect();
+        let merge = merge.clone();
+        let merged = tokio::task::spawn_blocking(move || merge(blocks))
+            .await
+            .map_err(|e| {
+                Error::Internal(format!("{} compaction task panicked: {e}", round.signal))
+            })?;
+        let new_meta = match merged {
+            Ok(meta) => meta,
+            Err(error) => {
+                tracing::warn!(
+                    signal = round.signal,
+                    target_level = round.target_level,
+                    bucket_start_ns = bucket,
+                    error = %error,
+                    "compaction group skipped"
+                );
+                skipped.insert(bucket);
+                continue;
+            }
+        };
+        {
+            let mut idx = index.write().await;
+            idx.replace(&paths, Some(new_meta.clone()));
+            store.mark_dirty();
+        }
+        completed += 1;
+        *rows_processed += group_rows;
+        tracing::info!(
+            signal = round.signal,
+            target_level = round.target_level,
+            source_blocks = paths.len(),
+            rows = new_meta.row_count,
+            bytes = new_meta.size_bytes,
+            "blocks compacted"
+        );
+    }
+    Ok((completed, stopped_on_limit))
+}
+
+/// One bounded pass over log blocks: L0 -> L1 in 30 minute windows, then
+/// L1 -> L2 in 6 hour windows. Mirrors the metrics pass.
+pub(crate) async fn compact_logs_levels_pass_scoped(
+    index: &Arc<RwLock<BlockIndex>>,
+    store: &BlockIndexStore,
+    config: &BlockConfig,
+    ownership: &OwnershipRegistry,
+) -> Result<LevelPass> {
+    let has_logs = index
+        .read()
+        .await
+        .blocks
+        .iter()
+        .any(|block| block.signal_type == SignalType::Logs);
+    if !has_logs {
+        return Ok(LevelPass::default());
+    }
+    let Some(_scan_slots) = Scanner::try_reserve_compaction_slots(1) else {
+        tracing::debug!("log compaction deferred while the compaction budget is busy");
+        return Ok(LevelPass::default());
+    };
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let wal_check = if ownership.is_compactor() {
+        WalCheck::Published
+    } else {
+        WalCheck::LocalWal(crate::wal::read_commit(&config.data_dir, "logs").0)
+    };
+    let fan_in = config.compaction_max_merge_blocks.max(2);
+    let max_rows_per_pass = config.compaction_max_rows_per_pass;
+    let mut rows_processed = 0u64;
+    let mut completed = 0usize;
+    let mut stopped_on_limit = false;
+
+    let (done, stopped) = merge_round(
+        index,
+        store,
+        &MergeRound {
+            signal: "logs",
+            target_level: 1,
+            max_merges: config.compaction_max_level_one_merges_per_pass,
+            max_rows_per_pass,
+        },
+        &mut rows_processed,
+        |idx, skipped| {
+            collect_candidate_groups(
+                idx,
+                now_ns,
+                &GroupSpec {
+                    signal: SignalType::Logs,
+                    window_ns: LOG_LEVEL_ONE_WINDOW_NS,
+                    levels: 0..=1,
+                    fan_in,
+                    skipped,
+                    require_lower_source: false,
+                    ownership: Some(ownership),
+                    max_rewrite_rows: max_rows_per_pass / 2,
+                },
+            )
+        },
+        {
+            let config = config.clone();
+            move |blocks| compact_log_blocks(&blocks, &config, 1, wal_check)
+        },
+    )
+    .await?;
+    completed += done;
+    stopped_on_limit |= stopped;
+
+    let (done, stopped) = merge_round(
+        index,
+        store,
+        &MergeRound {
+            signal: "logs",
+            target_level: 2,
+            max_merges: config.compaction_max_tier_two_merges_per_pass,
+            max_rows_per_pass,
+        },
+        &mut rows_processed,
+        |idx, skipped| {
+            collect_candidate_groups(
+                idx,
+                now_ns,
+                &GroupSpec {
+                    signal: SignalType::Logs,
+                    window_ns: LOG_LEVEL_TWO_WINDOW_NS,
+                    levels: 1..=2,
+                    fan_in,
+                    skipped,
+                    require_lower_source: true,
+                    ownership: Some(ownership),
+                    max_rewrite_rows: u64::MAX,
+                },
+            )
+        },
+        {
+            let config = config.clone();
+            move |blocks| compact_log_blocks(&blocks, &config, 2, wal_check)
+        },
+    )
+    .await?;
+    completed += done;
+    stopped_on_limit |= stopped;
+
+    let data_dir = config.data_dir.clone();
+    tokio::task::spawn_blocking(move || prune_compacted_sources(&data_dir))
+        .await
+        .map_err(|e| Error::Internal(format!("compaction cleanup task panicked: {e}")))??;
+    Ok(LevelPass {
+        merges: completed,
+        more_pending: completed > 0 && stopped_on_limit,
+    })
+}
+
+/// A log source block read one Arrow batch at a time, in stored order.
+struct LogCursor {
+    path: PathBuf,
+    reader: ParquetRecordBatchReader,
+    rows: std::vec::IntoIter<LogRecord>,
+    last_ts: i64,
+}
+
+impl LogCursor {
+    fn open(path: &Path) -> Result<(Self, u64)> {
+        let file = crate::storage::block_store::open(path)?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| Error::Parquet(e.to_string()))?
+            .with_batch_size(MERGE_BATCH_ROWS);
+        let rows = builder.metadata().file_metadata().num_rows().max(0) as u64;
+        let reader = builder.build().map_err(|e| Error::Parquet(e.to_string()))?;
+        Ok((
+            Self {
+                path: path.to_path_buf(),
+                reader,
+                rows: Vec::new().into_iter(),
+                last_ts: i64::MIN,
+            },
+            rows,
+        ))
+    }
+
+    /// The next row. Errors if the block is not in timestamp order, because the
+    /// merge would then write an unordered output.
+    fn next_record(&mut self) -> Result<Option<LogRecord>> {
+        loop {
+            if let Some(record) = self.rows.next() {
+                if record.timestamp_ns < self.last_ts {
+                    return Err(Error::Internal(format!(
+                        "log block {:?} is not in timestamp order",
+                        self.path
+                    )));
+                }
+                self.last_ts = record.timestamp_ns;
+                return Ok(Some(record));
+            }
+            let Some(batch) = self.reader.next() else {
+                return Ok(None);
+            };
+            let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
+            let mut attr_cache = std::collections::HashMap::new();
+            let mut res_cache = std::collections::HashMap::new();
+            let mut decoded = Vec::with_capacity(batch.num_rows());
+            for row in 0..batch.num_rows() {
+                decoded.push(StorageModel::row_to_log(
+                    &batch,
+                    row,
+                    &mut attr_cache,
+                    &mut res_cache,
+                )?);
+            }
+            self.rows = decoded.into_iter();
+        }
+    }
+}
+
+/// Merges log blocks into one block at `target_level`, in time order, one
+/// Arrow batch per source in memory. The skip index (`parqtel.log_index`) is
+/// rebuilt from the rows as they are written, so its granules match the output.
+fn compact_log_blocks(
+    blocks: &[BlockMetadata],
+    config: &BlockConfig,
+    target_level: u8,
+    wal_check: WalCheck,
+) -> Result<BlockMetadata> {
+    let wal_range = merged_wal_range(blocks, wal_check)?;
+    let superseded = collect_superseded_paths(blocks)?;
+    let mut ordered: Vec<&BlockMetadata> = blocks.iter().collect();
+    ordered.sort_by_key(|block| block.start_timestamp_ns);
+
+    let mut cursors = Vec::with_capacity(ordered.len());
+    let mut expected_rows = 0u64;
+    for block in &ordered {
+        let (cursor, rows) = LogCursor::open(&block.path)?;
+        expected_rows += rows;
+        cursors.push(cursor);
+    }
+    let mut heads: Vec<Option<LogRecord>> = Vec::with_capacity(cursors.len());
+    let mut queue = BinaryHeap::new();
+    for (i, cursor) in cursors.iter_mut().enumerate() {
+        let head = cursor.next_record()?;
+        if let Some(record) = &head {
+            queue.push(Reverse((record.timestamp_ns, i)));
+        }
+        heads.push(head);
+    }
+
+    let mut index_builder = LogIndexBuilder::new();
+    let mut label_names = HashSet::new();
+    let mut pending: Vec<LogRecord> = Vec::with_capacity(MERGE_BATCH_ROWS);
+    let mut writer: Option<BlockFileWriter> = None;
+    let mut written = 0u64;
+    let mut start_ts = i64::MAX;
+    let mut end_ts = i64::MIN;
+
+    let filename = format!(
+        "logs_l{target_level}_{{}}_{{}}_{}.parquet",
+        Uuid::new_v4().simple()
+    );
+    let temp_path = config
+        .data_dir
+        .join(format!(".tmp_{}", filename.replace("{}", "x")));
+    fs::create_dir_all(&config.data_dir)?;
+    let _temp = TempBlock(temp_path.clone());
+
+    let flush = |pending: &mut Vec<LogRecord>,
+                 writer: &mut Option<BlockFileWriter>,
+                 index_builder: &mut LogIndexBuilder|
+     -> Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let batch = StorageModel::logs_to_chunk(pending)?;
+        for record in pending.iter() {
+            index_builder.push_record(record);
+        }
+        if writer.is_none() {
+            *writer = Some(BlockFileWriter::create(
+                &temp_path,
+                batch.schema(),
+                &config.compression,
+                config.compression_level,
+                config.row_group_size,
+                wal_range,
+                None,
+                &superseded,
+            )?);
+        }
+        writer
+            .as_mut()
+            .ok_or_else(|| Error::Internal("log block writer missing".into()))?
+            .write(&batch)?;
+        pending.clear();
+        Ok(())
+    };
+
+    while let Some(Reverse((_, i))) = queue.pop() {
+        let record = heads[i]
+            .take()
+            .ok_or_else(|| Error::Internal("log compaction head missing".into()))?;
+        if let Some(next) = cursors[i].next_record()? {
+            queue.push(Reverse((next.timestamp_ns, i)));
+            heads[i] = Some(next);
+        }
+        start_ts = start_ts.min(record.timestamp_ns);
+        end_ts = end_ts.max(record.timestamp_ns);
+        label_names.extend(record.attributes.keys().cloned());
+        label_names.extend(record.resource_attributes.keys().cloned());
+        pending.push(record);
+        written += 1;
+        if pending.len() >= MERGE_BATCH_ROWS {
+            flush(&mut pending, &mut writer, &mut index_builder)?;
+        }
+    }
+    flush(&mut pending, &mut writer, &mut index_builder)?;
+    if written != expected_rows {
+        return Err(Error::Internal(
+            "merged log row count disagrees with its sources".into(),
+        ));
+    }
+    let mut writer =
+        writer.ok_or_else(|| Error::Internal("log compaction produced no rows".into()))?;
+    writer.append_index(
+        LOG_INDEX_FOOTER_KEY,
+        index_builder.finish().to_footer_value()?,
+    );
+    writer.close_and_sync()?;
+
+    let final_path =
+        config
+            .data_dir
+            .join(filename.replacen("{}", &start_ts.to_string(), 1).replacen(
+                "{}",
+                &end_ts.to_string(),
+                1,
+            ));
+    fs::rename(&temp_path, &final_path)?;
+    sync_parent_dir(&final_path)?;
+    crate::storage::block_store::store().publish(&final_path)?;
+    let size_bytes = fs::metadata(&final_path)?.len();
+    let owned: Vec<BlockMetadata> = blocks.to_vec();
+    Ok(BlockMetadata {
+        path: final_path,
+        start_timestamp_ns: start_ts,
+        end_timestamp_ns: end_ts,
+        row_count: usize::try_from(written)
+            .map_err(|_| Error::Internal("compacted row count exceeds usize".into()))?,
+        size_bytes,
+        metric_names: HashSet::new(),
+        label_names,
+        label_values: super::compactor::union_label_values(
+            &owned,
+            super::compactor::MAX_LABEL_VALUES_PER_FIELD,
+        ),
+        signal_type: SignalType::Logs,
+        wal_range,
+        services: BlockMetadata::union_services(&owned),
+    })
+}
+
+/// One bounded pass over trace blocks: L0 -> L1 in one-hour windows.
+///
+/// Trace blocks are written time-ordered; the merged block is sorted by
+/// `(service, trace_id, start_time)`, so a trace is contiguous and `trace_id`
+/// statistics and bloom filters prune whole row groups.
+pub(crate) async fn compact_traces_levels_pass_scoped(
+    index: &Arc<RwLock<BlockIndex>>,
+    store: &BlockIndexStore,
+    config: &BlockConfig,
+    ownership: &OwnershipRegistry,
+) -> Result<LevelPass> {
+    let has_traces = index
+        .read()
+        .await
+        .blocks
+        .iter()
+        .any(|block| block.signal_type == SignalType::Traces);
+    if !has_traces {
+        return Ok(LevelPass::default());
+    }
+    let Some(_scan_slots) = Scanner::try_reserve_compaction_slots(1) else {
+        tracing::debug!("trace compaction deferred while the compaction budget is busy");
+        return Ok(LevelPass::default());
+    };
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    // The trace WAL sits in the parent of the trace block directory.
+    let wal_check = if ownership.is_compactor() {
+        WalCheck::Published
+    } else {
+        let wal_dir = config.data_dir.parent().unwrap_or(&config.data_dir);
+        WalCheck::LocalWal(crate::wal::read_commit(wal_dir, "traces").0)
+    };
+    let fan_in = config.compaction_max_merge_blocks.max(2);
+    let max_rows_per_pass = config
+        .compaction_max_rows_per_pass
+        .min(TRACE_MERGE_MAX_ROWS);
+    let mut rows_processed = 0u64;
+
+    let (completed, stopped_on_limit) = merge_round(
+        index,
+        store,
+        &MergeRound {
+            signal: "traces",
+            target_level: 1,
+            max_merges: config.compaction_max_level_one_merges_per_pass,
+            max_rows_per_pass,
+        },
+        &mut rows_processed,
+        |idx, skipped| {
+            collect_candidate_groups(
+                idx,
+                now_ns,
+                &GroupSpec {
+                    signal: SignalType::Traces,
+                    window_ns: TRACE_WINDOW_NS,
+                    levels: 0..=1,
+                    fan_in,
+                    skipped,
+                    require_lower_source: false,
+                    ownership: Some(ownership),
+                    // A large L1 stays out, and a lone L0 beside it absorbs the
+                    // smallest one so the window still converges.
+                    max_rewrite_rows: TRACE_MERGE_MAX_ROWS / 2,
+                },
+            )
+            .into_iter()
+            .filter_map(|(bucket, blocks)| {
+                // The merge holds its group in memory, and `merge_round` always
+                // admits a pass's first group, so the cap is applied here.
+                // A lone L0 paired with one large L1 is exempt: it can only
+                // converge by merging with that L1, and the pair is bounded by
+                // one L1 (at most the cap) plus one L0 (at most a block).
+                let absorb_pair = blocks.len() == 2
+                    && blocks
+                        .iter()
+                        .any(|block| trace_compaction_level(&block.path) == 1);
+                if absorb_pair {
+                    return Some((bucket, blocks));
+                }
+                let mut rows = 0u64;
+                let fitting: Vec<_> = blocks
+                    .into_iter()
+                    .take_while(|block| {
+                        rows += block.row_count as u64;
+                        rows <= TRACE_MERGE_MAX_ROWS
+                    })
+                    .collect();
+                (fitting.len() >= 2).then_some((bucket, fitting))
+            })
+            .collect()
+        },
+        {
+            let config = config.clone();
+            move |blocks| compact_trace_blocks(&blocks, &config, wal_check)
+        },
+    )
+    .await?;
+
+    let data_dir = config.data_dir.clone();
+    tokio::task::spawn_blocking(move || prune_compacted_sources(&data_dir))
+        .await
+        .map_err(|e| Error::Internal(format!("compaction cleanup task panicked: {e}")))??;
+    Ok(LevelPass {
+        merges: completed,
+        more_pending: completed > 0 && stopped_on_limit,
+    })
+}
+
+/// Merges trace blocks into one `traces_l1_` block ordered by
+/// `(service, trace_id, start_time)`.
+///
+/// The group is decoded and sorted in memory. The pass trims every candidate
+/// group to `TRACE_MERGE_MAX_ROWS`, because a span row is far wider than a log
+/// row.
+fn compact_trace_blocks(
+    blocks: &[BlockMetadata],
+    config: &BlockConfig,
+    wal_check: WalCheck,
+) -> Result<BlockMetadata> {
+    let wal_range = merged_wal_range(blocks, wal_check)?;
+    let superseded = collect_superseded_paths(blocks)?;
+    let mut expected_rows = 0u64;
+    let mut spans = Vec::new();
+    for block in blocks {
+        let file = crate::storage::block_store::open(&block.path)?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| Error::Parquet(e.to_string()))?
+            .with_batch_size(MERGE_BATCH_ROWS);
+        expected_rows += builder.metadata().file_metadata().num_rows().max(0) as u64;
+        let reader = builder.build().map_err(|e| Error::Parquet(e.to_string()))?;
+        for batch in reader {
+            let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
+            for row in 0..batch.num_rows() {
+                spans.push(StorageModel::row_to_span(&batch, row)?);
+            }
+        }
+    }
+    if spans.len() as u64 != expected_rows {
+        return Err(Error::Internal(
+            "decoded span count disagrees with its sources".into(),
+        ));
+    }
+    spans.sort_by(|a, b| {
+        let service = |span: &crate::models::traces::Span| {
+            span.attributes
+                .get("service.name")
+                .unwrap_or_default()
+                .to_string()
+        };
+        service(a)
+            .cmp(&service(b))
+            .then(a.trace_id.cmp(&b.trace_id))
+            .then(a.start_time_ns.cmp(&b.start_time_ns))
+    });
+    let start_ts = spans.iter().map(|s| s.start_time_ns).min().unwrap_or(0);
+    let end_ts = spans.iter().map(|s| s.end_time_ns).max().unwrap_or(0);
+    let mut label_names = HashSet::new();
+    for span in &spans {
+        label_names.extend(span.attributes.keys().cloned());
+    }
+
+    let filename = format!(
+        "traces_l1_{start_ts}_{end_ts}_{}.parquet",
+        Uuid::new_v4().simple()
+    );
+    let final_path = config.data_dir.join(&filename);
+    let temp_path = config.data_dir.join(format!(".tmp_{filename}"));
+    fs::create_dir_all(&config.data_dir)?;
+    let _temp = TempBlock(temp_path.clone());
+    let batch = StorageModel::traces_to_chunk(&spans)?;
+    let mut writer = BlockFileWriter::create(
+        &temp_path,
+        batch.schema(),
+        &config.compression,
+        config.compression_level,
+        config.row_group_size,
+        wal_range,
+        None,
+        &superseded,
+    )?;
+    writer.write(&batch)?;
+    writer.close_and_sync()?;
+    fs::rename(&temp_path, &final_path)?;
+    sync_parent_dir(&final_path)?;
+    crate::storage::block_store::store().publish(&final_path)?;
+    let size_bytes = fs::metadata(&final_path)?.len();
+    Ok(BlockMetadata {
+        path: final_path,
+        start_timestamp_ns: start_ts,
+        end_timestamp_ns: end_ts,
+        row_count: spans.len(),
+        size_bytes,
+        metric_names: HashSet::new(),
+        label_names,
+        label_values: super::compactor::union_label_values(
+            blocks,
+            super::compactor::MAX_LABEL_VALUES_PER_FIELD,
+        ),
+        signal_type: SignalType::Traces,
+        wal_range,
+        services: BlockMetadata::union_services(blocks),
+    })
 }
 
 #[cfg(test)]
@@ -1828,19 +2457,13 @@ mod tests {
             "sources stay readable during query grace"
         );
 
-        let file = File::open(&merged.path).unwrap();
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
-        let footer = builder
-            .metadata()
-            .file_metadata()
-            .key_value_metadata()
-            .unwrap()
-            .iter()
-            .find(|item| item.key == SERIES_INDEX_FOOTER_KEY)
-            .and_then(|item| item.value.as_deref())
+        let footer = crate::storage::index_region::test_support::index_text_at(
+            &merged.path,
+            SERIES_INDEX_FOOTER_KEY,
+        )
+        .unwrap();
+        let index = SeriesIndex::from_owned_table(SeriesTable::from_footer_value(&footer).unwrap())
             .unwrap();
-        let index =
-            SeriesIndex::from_owned_table(SeriesTable::from_footer_value(footer).unwrap()).unwrap();
         assert_eq!(index.series_count(), 2, "one entry per logical series");
         assert!((0..index.series_count()).all(|id| {
             index
@@ -2069,18 +2692,12 @@ mod tests {
             ..Default::default()
         };
         let legacy = write_metrics_block(dir.path(), "legacy.parquet", 100, (0, 4), false);
-        let file = File::open(&legacy.path).unwrap();
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
-        let footer = builder
-            .metadata()
-            .file_metadata()
-            .key_value_metadata()
-            .unwrap()
-            .iter()
-            .find(|item| item.key == SERIES_INDEX_FOOTER_KEY)
-            .and_then(|item| item.value.as_deref())
-            .unwrap();
-        let legacy_table = SeriesTable::from_footer_value(footer).unwrap();
+        let footer = crate::storage::index_region::test_support::index_text_at(
+            &legacy.path,
+            SERIES_INDEX_FOOTER_KEY,
+        )
+        .unwrap();
+        let legacy_table = SeriesTable::from_footer_value(&footer).unwrap();
         let legacy_fingerprints: Vec<_> = (0..legacy_table.series_count())
             .map(|id| legacy_table.series_entry(id).unwrap().labels.fingerprint())
             .collect();
@@ -2104,18 +2721,12 @@ mod tests {
             vec![PathBuf::from("legacy.parquet")]
         );
 
-        let file = File::open(&normalized.path).unwrap();
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
-        let footer = builder
-            .metadata()
-            .file_metadata()
-            .key_value_metadata()
-            .unwrap()
-            .iter()
-            .find(|item| item.key == SERIES_INDEX_FOOTER_KEY)
-            .and_then(|item| item.value.as_deref())
-            .unwrap();
-        let table = SeriesTable::from_footer_value(footer).unwrap();
+        let footer = crate::storage::index_region::test_support::index_text_at(
+            &normalized.path,
+            SERIES_INDEX_FOOTER_KEY,
+        )
+        .unwrap();
+        let table = SeriesTable::from_footer_value(&footer).unwrap();
         let fingerprints: Vec<_> = (0..table.series_count())
             .map(|id| table.series_entry(id).unwrap().labels.fingerprint())
             .collect();
@@ -2467,7 +3078,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let (manifest, _) = catalog.read().await.unwrap().unwrap();
+        let manifest = catalog.manifest().await.unwrap().unwrap();
         assert_eq!(
             manifest.blocks.len(),
             4,

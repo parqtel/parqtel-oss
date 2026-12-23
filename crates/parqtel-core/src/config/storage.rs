@@ -40,6 +40,33 @@ pub struct BlockConfig {
     /// cannot monopolise the disk on a busy cluster.
     #[serde(default = "default_compaction_max_merges_per_pass")]
     pub compaction_max_merges_per_pass: usize,
+    /// Maximum rows one compaction cycle may rewrite across both merge passes.
+    #[serde(default = "default_compaction_max_rows_per_pass")]
+    pub compaction_max_rows_per_pass: u64,
+    /// Maximum L0 to L1 merges a single compaction cycle performs.
+    #[serde(default = "default_compaction_max_level_one_merges_per_pass")]
+    pub compaction_max_level_one_merges_per_pass: usize,
+    /// Maximum L1 to L2 merges a single compaction cycle performs.
+    #[serde(default = "default_compaction_max_tier_two_merges_per_pass")]
+    pub compaction_max_tier_two_merges_per_pass: usize,
+    /// Trace-only overrides of the block settings above (`[storage.traces]`).
+    #[serde(default)]
+    pub traces: TraceBlockConfig,
+}
+
+/// Trace block settings that differ from `[storage]`. Spans are wider than
+/// metric points and are queried by trace id, so their block and row group sizes
+/// are tuned separately. A key left unset inherits the `[storage]` value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceBlockConfig {
+    /// Duration of a single trace block in seconds.
+    pub block_duration_secs: Option<u64>,
+    /// Maximum number of spans in a single trace block.
+    pub max_rows_per_block: Option<usize>,
+    /// Number of spans per row group in trace blocks.
+    pub row_group_size: Option<usize>,
+    /// Trace retention in days.
+    pub retention_days: Option<u64>,
 }
 
 fn default_backend() -> String {
@@ -52,6 +79,18 @@ fn default_compaction_max_merge_blocks() -> usize {
 
 fn default_compaction_max_merges_per_pass() -> usize {
     8
+}
+
+fn default_compaction_max_rows_per_pass() -> u64 {
+    16_000_000
+}
+
+fn default_compaction_max_level_one_merges_per_pass() -> usize {
+    2
+}
+
+fn default_compaction_max_tier_two_merges_per_pass() -> usize {
+    2
 }
 
 impl Default for BlockConfig {
@@ -68,11 +107,36 @@ impl Default for BlockConfig {
             row_group_size: 100_000,
             compaction_max_merge_blocks: default_compaction_max_merge_blocks(),
             compaction_max_merges_per_pass: default_compaction_max_merges_per_pass(),
+            compaction_max_rows_per_pass: default_compaction_max_rows_per_pass(),
+            compaction_max_level_one_merges_per_pass:
+                default_compaction_max_level_one_merges_per_pass(),
+            compaction_max_tier_two_merges_per_pass:
+                default_compaction_max_tier_two_merges_per_pass(),
+            traces: TraceBlockConfig::default(),
         }
     }
 }
 
 impl BlockConfig {
+    /// The settings trace blocks use: this config with the `[storage.traces]`
+    /// overrides applied and `data_dir` pointed at the trace block directory.
+    pub fn for_traces(&self, data_dir: PathBuf) -> BlockConfig {
+        let overrides = &self.traces;
+        BlockConfig {
+            data_dir,
+            block_duration_secs: overrides
+                .block_duration_secs
+                .unwrap_or(self.block_duration_secs),
+            max_rows_per_block: overrides
+                .max_rows_per_block
+                .unwrap_or(self.max_rows_per_block),
+            row_group_size: overrides.row_group_size.unwrap_or(self.row_group_size),
+            retention_days: overrides.retention_days.unwrap_or(self.retention_days),
+            traces: TraceBlockConfig::default(),
+            ..self.clone()
+        }
+    }
+
     /// Validates this block config on its own.
     pub fn validate(&self) -> Result<()> {
         let mut errors = Vec::new();
@@ -117,6 +181,28 @@ impl BlockConfig {
                 self.row_group_size, self.max_rows_per_block
             ));
         }
+        // The trace overrides resolve against this config, so they are checked
+        // as the config trace blocks actually use.
+        let traces = &self.traces;
+        if traces.max_rows_per_block == Some(0) {
+            errors.push(format!(
+                "{prefix}.traces.max_rows_per_block must be greater than 0"
+            ));
+        }
+        if traces.row_group_size == Some(0) {
+            errors.push(format!(
+                "{prefix}.traces.row_group_size must be greater than 0"
+            ));
+        }
+        let resolved = self.for_traces(self.data_dir.clone());
+        if resolved.row_group_size > resolved.max_rows_per_block
+            && (traces.row_group_size.is_some() || traces.max_rows_per_block.is_some())
+        {
+            errors.push(format!(
+                "{prefix}.traces.row_group_size ({}) must not exceed the trace max_rows_per_block ({})",
+                resolved.row_group_size, resolved.max_rows_per_block
+            ));
+        }
     }
 }
 
@@ -147,6 +233,12 @@ pub struct LogBlockConfig {
     /// Maximum number of merges a single compaction cycle performs.
     #[serde(default = "default_compaction_max_merges_per_pass")]
     pub compaction_max_merges_per_pass: usize,
+    #[serde(default = "default_compaction_max_rows_per_pass")]
+    pub compaction_max_rows_per_pass: u64,
+    #[serde(default = "default_compaction_max_level_one_merges_per_pass")]
+    pub compaction_max_level_one_merges_per_pass: usize,
+    #[serde(default = "default_compaction_max_tier_two_merges_per_pass")]
+    pub compaction_max_tier_two_merges_per_pass: usize,
 }
 
 impl Default for LogBlockConfig {
@@ -162,6 +254,11 @@ impl Default for LogBlockConfig {
             row_group_size: 20_000,
             compaction_max_merge_blocks: default_compaction_max_merge_blocks(),
             compaction_max_merges_per_pass: default_compaction_max_merges_per_pass(),
+            compaction_max_rows_per_pass: default_compaction_max_rows_per_pass(),
+            compaction_max_level_one_merges_per_pass:
+                default_compaction_max_level_one_merges_per_pass(),
+            compaction_max_tier_two_merges_per_pass:
+                default_compaction_max_tier_two_merges_per_pass(),
         }
     }
 }
@@ -180,6 +277,10 @@ impl From<LogBlockConfig> for BlockConfig {
             row_group_size: log.row_group_size,
             compaction_max_merge_blocks: log.compaction_max_merge_blocks,
             compaction_max_merges_per_pass: log.compaction_max_merges_per_pass,
+            compaction_max_rows_per_pass: log.compaction_max_rows_per_pass,
+            compaction_max_level_one_merges_per_pass: log.compaction_max_level_one_merges_per_pass,
+            compaction_max_tier_two_merges_per_pass: log.compaction_max_tier_two_merges_per_pass,
+            traces: TraceBlockConfig::default(),
         }
     }
 }
@@ -257,5 +358,86 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(BlockConfig::from(log).compression_level, Some(3));
+    }
+
+    /// A key left out of `[storage.traces]` inherits the `[storage]` value, a key
+    /// that is set replaces it, and the trace config gets the trace directory.
+    #[test]
+    fn trace_config_inherits_unset_keys_and_overrides_set_ones() {
+        let storage = BlockConfig {
+            block_duration_secs: 7200,
+            max_rows_per_block: 1_000_000,
+            row_group_size: 100_000,
+            retention_days: 7,
+            traces: TraceBlockConfig {
+                max_rows_per_block: Some(200_000),
+                row_group_size: Some(10_000),
+                retention_days: Some(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let traces = storage.for_traces(PathBuf::from("data/traces"));
+        assert_eq!(traces.data_dir, PathBuf::from("data/traces"));
+        assert_eq!(traces.block_duration_secs, 7200, "unset: inherited");
+        assert_eq!(traces.max_rows_per_block, 200_000);
+        assert_eq!(traces.row_group_size, 10_000);
+        assert_eq!(traces.retention_days, 2);
+        // Metrics blocks keep their own values.
+        assert_eq!(storage.max_rows_per_block, 1_000_000);
+        assert_eq!(storage.row_group_size, 100_000);
+    }
+
+    /// The overrides deserialize under the `traces` key, and a block config
+    /// without one gets none.
+    #[test]
+    fn trace_overrides_deserialize_under_the_traces_key() {
+        let base = serde_json::json!({
+            "data_dir": "d", "block_duration_secs": 1, "max_rows_per_block": 1_000_000,
+            "compression": "zstd", "retention_days": 7, "compaction_interval_secs": 300,
+            "row_group_size": 100_000,
+        });
+        let plain: BlockConfig = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(plain.traces, TraceBlockConfig::default());
+
+        let mut with = base;
+        with["traces"] = serde_json::json!({ "row_group_size": 5000 });
+        let config: BlockConfig = serde_json::from_value(with).unwrap();
+        assert_eq!(config.traces.row_group_size, Some(5000));
+        assert_eq!(config.traces.max_rows_per_block, None);
+    }
+
+    /// A trace row group larger than the trace block, or a zero, is refused.
+    #[test]
+    fn trace_overrides_are_validated_as_the_config_traces_use() {
+        let bad_group = BlockConfig {
+            traces: TraceBlockConfig {
+                max_rows_per_block: Some(1_000),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Inherits the 100K row group, which exceeds the 1K trace block.
+        let err = bad_group.validate().unwrap_err().to_string();
+        assert!(err.contains("storage.traces.row_group_size"), "{err}");
+
+        let zero = BlockConfig {
+            traces: TraceBlockConfig {
+                row_group_size: Some(0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(zero.validate().is_err());
+
+        let fine = BlockConfig {
+            traces: TraceBlockConfig {
+                max_rows_per_block: Some(200_000),
+                row_group_size: Some(20_000),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(fine.validate().is_ok());
     }
 }

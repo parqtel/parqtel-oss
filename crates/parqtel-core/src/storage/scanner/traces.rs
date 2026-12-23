@@ -2,6 +2,7 @@
 
 use super::pruning::{
     page_ranges_in_time, project_present, restrict_to_ranges, row_groups_in_range,
+    row_groups_matching_trace_ids,
 };
 use super::Scanner;
 use super::{acquire_scan_slot, record_scan_block, record_scan_output, scan_slot_limit};
@@ -18,7 +19,7 @@ use parquet::file::metadata::PageIndexPolicy;
 /// What phase one of a trace block scan found: the open block and the file rows
 /// (timestamp, row) inside the window.
 struct TracePhaseOne {
-    file: std::fs::File,
+    file: crate::storage::block_source::BlockSource,
     metadata: std::sync::Arc<parquet::file::metadata::ParquetMetaData>,
     options: ArrowReaderOptions,
     selected: Vec<(i64, u64)>,
@@ -124,9 +125,9 @@ impl Scanner {
         start_ns: i64,
         end_ns: i64,
         stop_at: Option<usize>,
-        trace_id_filter: Option<[u8; 16]>,
+        trace_ids: Option<&[[u8; 16]]>,
     ) -> Result<Option<TracePhaseOne>> {
-        let file = match crate::storage::block_store::open(&meta.path) {
+        let file = match crate::storage::block_store::open_source(&meta.path, meta.size_bytes) {
             Ok(f) => f,
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 tracing::warn!("Trace block file not found, skipping: {:?}", meta.path);
@@ -136,11 +137,9 @@ impl Scanner {
         };
 
         let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
-        let base = ParquetRecordBatchReaderBuilder::try_new_with_options(
-            file.try_clone().map_err(Error::Io)?,
-            options.clone(),
-        )
-        .map_err(|e| Error::Parquet(e.to_string()))?;
+        let base =
+            ParquetRecordBatchReaderBuilder::try_new_with_options(file.clone(), options.clone())
+                .map_err(|e| Error::Parquet(e.to_string()))?;
         let metadata = base.metadata().clone();
         let parquet_schema = base.parquet_schema().clone();
 
@@ -149,6 +148,20 @@ impl Scanner {
             Some(groups) if groups.is_empty() => return Ok(None),
             Some(groups) => Some(groups),
             None => None,
+        };
+        // A trace-id lookup also drops row groups whose bloom filter rules the
+        // id out. The decoded comparison below stays the final judge.
+        let groups = match trace_ids {
+            Some(ids) => {
+                let candidates = groups
+                    .unwrap_or_else(|| (0..metadata.num_row_groups()).collect::<Vec<usize>>());
+                let kept = row_groups_matching_trace_ids(&base, &candidates, "trace_id", ids);
+                if kept.is_empty() {
+                    return Ok(None);
+                }
+                Some(kept)
+            }
+            None => groups,
         };
         let page_ranges = groups.as_ref().and_then(|groups| {
             page_ranges_in_time(&metadata, "start_time_ns", start_ns, end_ns, groups)
@@ -224,7 +237,7 @@ impl Scanner {
                 .as_any()
                 .downcast_ref::<TimestampNanosecondArray>()
                 .ok_or_else(|| Error::Arrow("Invalid start_time_ns column".into()))?;
-            let trace_ids = match trace_id_filter {
+            let id_column = match trace_ids {
                 Some(_) => {
                     let index = record_batch
                         .schema()
@@ -247,16 +260,21 @@ impl Scanner {
                 if start_time_ns < start_ns || start_time_ns > end_ns {
                     continue;
                 }
-                if let (Some(target), Some(column)) = (trace_id_filter, trace_ids) {
-                    let matches =
+                if let (Some(targets), Some(column)) = (trace_ids, id_column) {
+                    let value: Option<&[u8]> =
                         if let Some(ids) = column.as_any().downcast_ref::<FixedSizeBinaryArray>() {
-                            !ids.is_null(row) && ids.value(row) == target.as_slice()
+                            (!ids.is_null(row)).then(|| ids.value(row))
                         } else if let Some(ids) = column.as_any().downcast_ref::<BinaryArray>() {
-                            !ids.is_null(row) && ids.value(row) == target.as_slice()
+                            (!ids.is_null(row)).then(|| ids.value(row))
                         } else {
                             return Err(Error::Arrow("Invalid trace_id column".into()));
                         };
-                    if !matches {
+                    // `targets` is sorted: the single-id callers pass one id and
+                    // `search_traces_in` sorts and dedups the set once.
+                    let found = value
+                        .and_then(|v| <[u8; 16]>::try_from(v).ok())
+                        .is_some_and(|id| targets.binary_search(&id).is_ok());
+                    if !found {
                         continue;
                     }
                 }
@@ -287,6 +305,13 @@ impl Scanner {
         limit: usize,
         trace_id_filter: Option<[u8; 16]>,
     ) -> Result<Vec<Span>> {
+        // Flushed blocks are written in start-time order, so the first `limit`
+        // in-window rows are the oldest. Compacted blocks are not.
+        let time_sorted = !meta
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("traces_l1_"));
         let Some(TracePhaseOne {
             file,
             metadata,
@@ -296,14 +321,21 @@ impl Scanner {
             meta,
             start_ns,
             end_ns,
-            trace_id_filter.is_none().then_some(limit),
-            trace_id_filter,
+            (trace_id_filter.is_none() && time_sorted).then_some(limit),
+            trace_id_filter.as_ref().map(std::slice::from_ref),
         )?
         else {
             return Ok(Vec::new());
         };
-        if trace_id_filter.is_some() && selected.len() > limit {
-            selected.sort_by_key(|(ts, row)| (std::cmp::Reverse(*ts), *row));
+        if selected.len() > limit {
+            if trace_id_filter.is_some() {
+                selected.sort_by_key(|(ts, row)| (std::cmp::Reverse(*ts), *row));
+            } else if !time_sorted {
+                // A compacted block is ordered by trace, so file order says
+                // nothing about time. An unfiltered scan keeps the oldest rows,
+                // as it does on a flushed block.
+                selected.sort_by_key(|(ts, row)| (*ts, *row));
+            }
             selected.truncate(limit);
         }
         selected.sort_by_key(|(_, row)| *row);
@@ -311,7 +343,7 @@ impl Scanner {
 
         let mut spans = Self::decode_trace_rows(meta, file, metadata, options, &selected_ranges)?;
         spans.sort_by_key(|s| s.start_time_ns);
-        if trace_id_filter.is_some() && spans.len() > limit {
+        if (trace_id_filter.is_some() || !time_sorted) && spans.len() > limit {
             spans.truncate(limit);
         }
         Ok(spans)
@@ -320,7 +352,7 @@ impl Scanner {
     /// Phase two: decodes every column of exactly the rows in `ranges`.
     fn decode_trace_rows(
         meta: &BlockMetadata,
-        file: std::fs::File,
+        file: crate::storage::block_source::BlockSource,
         metadata: std::sync::Arc<parquet::file::metadata::ParquetMetaData>,
         options: ArrowReaderOptions,
         selected_ranges: &[(u64, u64)],
@@ -386,6 +418,30 @@ impl Scanner {
     where
         F: Fn(&Span) -> bool + Send + Sync + 'static,
     {
+        let ids = trace_id_filter.map(|id| vec![id]);
+        Self::search_traces_in(blocks, start_ns, end_ns, ids, want, examine_cap, keep).await
+    }
+
+    /// As [`Self::search_traces`], restricted to spans whose trace id is in
+    /// `trace_ids`. Row groups where none of the ids can be are dropped by
+    /// statistics and bloom filter before they are decoded; the decoded
+    /// comparison stays the final judge. `None` means no id restriction. The set
+    /// is sorted and deduplicated here; callers should keep it small (the
+    /// pipeline caps it), since each row group's bloom check costs one lookup per
+    /// id.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_traces_in<F>(
+        blocks: Vec<BlockMetadata>,
+        start_ns: i64,
+        end_ns: i64,
+        trace_ids: Option<Vec<[u8; 16]>>,
+        want: usize,
+        examine_cap: usize,
+        keep: std::sync::Arc<F>,
+    ) -> Result<TraceSearch>
+    where
+        F: Fn(&Span) -> bool + Send + Sync + 'static,
+    {
         const CHUNK_ROWS: usize = 4096;
         if want == 0 {
             return Ok(TraceSearch {
@@ -394,19 +450,33 @@ impl Scanner {
             });
         }
         // Plan: phase one of every block, concurrently, bounded by scan slots.
+        let trace_ids = trace_ids.map(|mut ids| {
+            ids.sort_unstable();
+            ids.dedup();
+            std::sync::Arc::new(ids)
+        });
         let planned = stream::iter(blocks)
-            .map(|block| async move {
-                let permit = acquire_scan_slot().await?;
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    record_scan_block(&block.path);
-                    let plan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        Self::trace_phase_one(&block, start_ns, end_ns, None, trace_id_filter)
-                    }));
-                    (block, plan)
-                })
-                .await
-                .map_err(|e| Error::Internal(e.to_string()))
+            .map(|block| {
+                let trace_ids = trace_ids.clone();
+                async move {
+                    let permit = acquire_scan_slot().await?;
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        record_scan_block(&block.path);
+                        let plan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            Self::trace_phase_one(
+                                &block,
+                                start_ns,
+                                end_ns,
+                                None,
+                                trace_ids.as_deref().map(Vec::as_slice),
+                            )
+                        }));
+                        (block, plan)
+                    })
+                    .await
+                    .map_err(|e| Error::Internal(e.to_string()))
+                }
             })
             .buffered(scan_slot_limit())
             .collect::<Vec<_>>()
@@ -524,7 +594,7 @@ impl Scanner {
             rows.sort_by_key(|(_, row)| *row);
             let spans = Self::decode_trace_rows(
                 meta,
-                file.try_clone().map_err(Error::Io)?,
+                file.clone(),
                 metadata.clone(),
                 options.clone(),
                 &row_ranges(&rows),

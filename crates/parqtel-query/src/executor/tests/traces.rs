@@ -246,3 +246,124 @@ async fn an_unreadable_block_makes_the_search_incomplete() {
     assert!(!res.truncated, "one readable match, limit 100");
     assert_eq!(res.spans.len(), 1);
 }
+
+/// `correlate traces` over disk blocks scans only the row groups that can hold
+/// its rows' traces: the same enrichment as a full scan, with far fewer spans
+/// decoded and the unrelated spans never charged to the row budget.
+#[tokio::test]
+async fn correlate_traces_prunes_disk_row_groups_by_trace_id() {
+    use crate::pipeline::parse_pipeline;
+    use crate::pipeline_exec::PipelineResult;
+
+    let dir = tempdir().unwrap();
+    // 3,000 spans of 30 other traces (ids 0x20..0x3e) in small row groups, then
+    // the one trace the log row names, at the end.
+    let mut spans: Vec<Span> = (1..=3_000)
+        .map(|i| span(i, 0x20 + (i % 30) as u8, "noise"))
+        .collect();
+    spans.extend((0..3).map(|i| span(5_000 + i, 0x7a, "web")));
+    let path = dir.path().join("t.parquet");
+    let batch = StorageModel::traces_to_chunk(&spans).unwrap();
+    parqtel_core::storage::write_block_file(&path, batch, "none", None, 100, None, None).unwrap();
+    let mut meta = block(dir.path(), "unused.parquet", &spans);
+    meta.path = path;
+    let exec = executor(vec![meta], dir.path());
+
+    let mut record = parqtel_core::LogRecord::new(
+        5_001,
+        5_001,
+        9,
+        "INFO".into(),
+        "hello".into(),
+        LabelSet::try_from_iter(vec![("k8s_namespace", "prod")]).unwrap(),
+        LabelSet::try_from_iter(vec![("service.name", "web")]).unwrap(),
+        [0x7a; 16],
+        [0u8; 8],
+        0,
+        "".into(),
+        "".into(),
+    );
+    record.trace_id = [0x7a; 16];
+    exec.memory_buffer().push_logs(&[record]).await;
+
+    // The row budget (100) is far below the 3,003 spans in range: a full scan
+    // would fail it, so passing proves unrelated spans are not charged.
+    let exec = exec.with_max_pipeline_rows(100);
+    let p = parse_pipeline("fetch logs | correlate traces window=5s").unwrap();
+    let PipelineResult::Rows(rows) = exec.execute_pipeline(&p, 0, i64::MAX).await.unwrap() else {
+        panic!("expected rows");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].fields["correlated.span_count"].as_i64(),
+        Some(3),
+        "joined by trace id to its three spans"
+    );
+}
+
+/// More distinct trace ids than the pruning cap are matched per span instead, and
+/// an all-zero id names no trace. Both give the enrichment a full scan would.
+#[tokio::test]
+async fn correlate_traces_over_the_id_cap_and_with_zero_ids_still_enriches() {
+    use crate::pipeline::parse_pipeline;
+    use crate::pipeline_exec::PipelineResult;
+
+    let dir = tempdir().unwrap();
+    let mut spans: Vec<Span> = Vec::new();
+    // 2,100 traces, one span each, ids 1..=2100 spread over the last two bytes.
+    for i in 1..=2_100u32 {
+        let mut s = span(i64::from(i), 0, "web");
+        s.trace_id = {
+            let mut id = [0u8; 16];
+            id[14] = (i >> 8) as u8;
+            id[15] = (i & 0xff) as u8;
+            id
+        };
+        spans.push(s);
+    }
+    let exec = executor(vec![block(dir.path(), "t.parquet", &spans)], dir.path());
+
+    let log = |ts: i64, trace: [u8; 16], service: &str| {
+        let mut record = parqtel_core::LogRecord::new(
+            ts,
+            ts,
+            9,
+            "INFO".into(),
+            "x".into(),
+            LabelSet::try_from_iter(vec![("k8s_namespace", "prod")]).unwrap(),
+            LabelSet::try_from_iter(vec![("service.name", service)]).unwrap(),
+            trace,
+            [0u8; 8],
+            0,
+            "".into(),
+            "".into(),
+        );
+        record.trace_id = trace;
+        record
+    };
+    let mut records: Vec<_> = (1..=2_100u32)
+        .map(|i| {
+            let mut id = [0u8; 16];
+            id[14] = (i >> 8) as u8;
+            id[15] = (i & 0xff) as u8;
+            log(i64::from(i), id, "web")
+        })
+        .collect();
+    // No trace id: falls back to its service within the window.
+    records.push(log(5_000, [0u8; 16], "ghost"));
+    exec.memory_buffer().push_logs(&records).await;
+
+    let p = parse_pipeline("fetch logs | correlate traces window=1s").unwrap();
+    let PipelineResult::Rows(rows) = exec.execute_pipeline(&p, 0, i64::MAX).await.unwrap() else {
+        panic!("expected rows");
+    };
+    assert_eq!(rows.len(), 2_101);
+    let enriched = rows
+        .iter()
+        .filter(|r| r.fields.contains_key("correlated.span_count"))
+        .count();
+    assert_eq!(
+        enriched, 2_100,
+        "every traced row joined; the ghost did not"
+    );
+}

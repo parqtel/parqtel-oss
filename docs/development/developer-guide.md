@@ -129,9 +129,13 @@ We use the `perf_bench` example for hot-path micro-benchmarking (hand-rolled tim
 
 ### Changing the storage layout
 
-Metric blocks are written series-by-series and carry a series table in the
-Parquet footer (`parqtel.series_index`). Anything that writes a metric block
-must go through `metric_runs_to_block`, and `write_block_file` is the single
-place the footer, bloom filters and page statistics are applied. If you change
-the layout, keep `SeriesTable::validate` and the
-`indexed_scan_equals_unindexed_scan` equivalence test passing.
+Metric blocks are written series-by-series and carry a series table
+(`parqtel.series_index`). The table is not footer text: `BlockFileWriter` writes
+it as raw bytes after the last row group and the footer holds a pointer
+`{v, offset, length, crc32}`. Blocks written before this carry the table as footer
+text, so read it through `storage::index_text` (never from the footer key/value
+directly), which accepts both. Anything that writes a metric block must go
+through `metric_runs_to_block`, and `write_block_file` is the single place the
+footer, bloom filters and page statistics are applied. If you change the layout,
+keep `SeriesTable::validate` and the `indexed_scan_equals_unindexed_scan`
+equivalence test passing.

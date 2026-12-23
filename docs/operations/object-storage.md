@@ -15,10 +15,10 @@ cache before a scan opens it.
 | AWS credential chain (instance role, env, profile) | Yes |
 | Static access/secret keys | Yes |
 | Upload on block close | Yes |
-| Shared catalog with compare-and-swap | Yes |
+| Shared catalog: a folded snapshot plus append-only deltas | Yes |
 | Multi-node block adoption | Yes |
 | Several writers on one prefix (`server.role`: writer, reader, compactor) | Yes, with a unique `server.node_id` per writer and a single compactor |
-| Writer fencing / lease enforcement | **No** — the catalog records `writer_lease` but nothing enforces it |
+| Writer fencing / lease enforcement | **No** — the catalog has no lease; a block is owned by the `writer` recorded on it |
 | GCS / Azure Blob | No |
 | Object Lock / immutability policy | Not enforced by Parqtel |
 | SSE-KMS | Depends on bucket policy; not managed by Parqtel |
@@ -104,30 +104,52 @@ Parqtel writes:
 ```text
 <prefix>/<block>.parquet
 <prefix>/_catalog/manifest.json
+<prefix>/_catalog/deltas/<id>.json
 ```
 
-The manifest is a normal object. The bucket does **not** need versioning for
-the CAS loop to work, but versioning makes accidental deletion recoverable.
+`manifest.json` is the snapshot. Each change a writer makes is one small
+immutable object under `deltas/`, created with a conditional create under a
+unique name, so writers never contend and a publish does not read or rewrite the
+snapshot. The bucket does **not** need versioning for this to work, but
+versioning makes accidental deletion recoverable.
 
 ## Write path
 
 1. The ingest flush writes the Parquet block to a temporary path.
 2. The temporary file is renamed to its final block name.
-3. `BlockStore::publish` uploads the final object.
-4. The local catalog task publishes metadata with a compare-and-swap update.
+3. `BlockStore::publish` uploads the final object: one PUT below 64 MiB, 8 MiB parts at or above it. See ADR 0001 for how no-overwrite holds on the multipart path.
+4. The local catalog task publishes metadata as one delta object. A reader lists the deltas, then sends the snapshot's last ETag in `If-None-Match`, so an unchanged snapshot costs a 304 with no body (`parqtel_catalog_not_modified_total`), and a delta body it already holds is not fetched again.
 
 The upload is deliberately **after** the rename. A `.tmp_` key is never a
 readable block, and compaction never sees a half-written name.
 
-The catalog merge:
+A delta lists blocks to add, keys to retire, and a writer's committed WAL
+positions. Every delta is idempotent, so no ordering or cursor is needed: adds
+are a set union keyed by filename, a retired key stays retired (block keys are
+never reused) and beats an add, and commit positions only move forward. The
+catalog also:
 
-- keys blocks by filename;
-- increments `generation`;
-- records a `writer` (`server.node_id`, default `HOSTNAME`);
+- records a `writer` on each block (`server.node_id`, default `HOSTNAME`);
 - lets a writer retire only blocks it wrote; the compactor can also retire the
   sources it merges (`publish_with_retirements`);
-- retries on `Precondition`/`AlreadyExists` up to 16 times with jittered
-  5-200 ms backoff.
+- folds deltas into the snapshot with one compare-and-swap, then deletes exactly
+  the deltas it applied. The compactor does this on every sync tick, and any other publisher
+  does it on its sync tick once more than 64 deltas are waiting (a flush only
+  appends), so a deployment with no compactor still bounds
+  what a new reader lists. Retired keys stay in the snapshot as `tombstones` for
+  one fold so a late add of a retired key is still ignored;
+- retries a refused conditional create or a lost snapshot swap up to 16 times
+  with jittered 5-200 ms backoff.
+
+A block key is never re-added after it is retired: the retire wins for good, which is safe because block keys are unique ULIDs. A fold takes a create-only lock object (`_catalog/fold.lock`, 30 s TTL) so that publishers crossing the threshold together do not each download the snapshot; the lock saves work and the snapshot swap still decides correctness.
+
+Readers list the deltas before they read the snapshot, and a fold deletes
+deltas only after its swap lands, so a reader that holds an older snapshot never
+sees a view with blocks missing.
+
+**Upgrade every node together.** A node from before this change reads only
+`manifest.json` and ignores `deltas/`, so it would not see blocks that newer
+nodes published, and a rolling upgrade would hide them from old readers.
 
 A reader polls the catalog every `catalog_interval_secs`, adopts keys it has not
 seen, and marks its sidecar dirty. Local indexes remain authoritative for the
@@ -186,6 +208,10 @@ A second node with an empty data directory can query the shared prefix after
 one catalog interval. It does not need a copy of the bucket, only read access
 and cache space for the blocks it touches.
 
+## Range reads
+
+A block of 4 MiB or more that is not already whole in the cache is read by byte range: the scan fetches 1 MiB aligned chunks holding the footer, the index region and the pages of the row groups and columns it selects, through an in-memory cache. A cold single-series query fetched about 3 MiB from a 21 MB block (14.9%) and from a 152 MB block (2.1%); the cost is nearly fixed, so the saving is large only for big blocks (see `docs/performance/scale-baseline.md`). Chunks are held in memory, a quarter of `object_store.cache_bytes` and at most 256 MiB per process, on top of the footer and index cache budgets. Smaller blocks are downloaded whole into the disk cache. Compaction still reads whole objects.
+
 ## Failure behaviour
 
 | Failure | Behaviour |
@@ -199,9 +225,11 @@ and cache space for the blocks it touches.
 | Cache disk full | Cache materialisation fails; query fails for that remote block. Free space or raise the cache disk |
 | Cache eviction race | Active block is retained; another cached block is evicted |
 
-Readiness (`/ready`) checks the local storage path, not S3 reachability. Parqtel exports no object-store-specific metrics (`/metrics` has only
-`parqtel_scan_footer_cache_*` for footer caching). Alert on the catalog and
-upload warnings in the log.
+Readiness (`/ready`) checks the local storage path, not S3 reachability. The
+object-store metrics are `parqtel_object_store_*` (GET and PUT requests and
+bytes) and `parqtel_catalog_*` (manifest size, reads, sync time and CAS
+retries); see [troubleshooting](troubleshooting.md). Alert on the catalog and
+upload warnings in the log as well.
 
 ## Docker and TLS trust
 
@@ -221,8 +249,9 @@ docker run \
 # 1. Upload: final names, no .tmp_ keys
 aws s3 ls --recursive s3://parqtel-blocks/prod/ | head
 
-# 2. Catalog exists and is normal JSON
+# 2. Catalog exists and is normal JSON (the snapshot exists once a fold has run)
 aws s3 cp s3://parqtel-blocks/prod/_catalog/manifest.json - | jq '.generation, (.blocks|length)'
+aws s3 ls s3://parqtel-blocks/prod/_catalog/deltas/ | wc -l   # waiting for a fold
 
 # 3. Restart with an empty cache and query over the block range
 curl -sG http://localhost:8080/api/v1/query_range \

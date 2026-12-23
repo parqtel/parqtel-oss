@@ -53,6 +53,23 @@ temporary-name uploads, local staging resurrection, an encoded catalog key,
 trace-block reconciliation and active-cache eviction; those fixes are part of
 the current implementation.
 
+## Upload and overwrite
+
+A block under 64 MiB uploads in one `PutMode::Create` PUT, which the store
+refuses if the key exists. A block of 64 MiB or more uploads in 8 MiB parts, two
+in flight, so publish memory is bounded by the part size and a block can exceed
+the 5 GB single-PUT limit.
+
+`object_store` 0.14 has no create-only mode for completing a multipart upload:
+`PutMultipartOptions` carries no `mode`. No-overwrite on that path therefore
+rests on the key. A block key embeds a ULID, so an object already at a key is
+the same block uploaded by an earlier attempt. The multipart path runs a `HEAD`
+first and adopts an existing object of the same length; a different length is an
+error and the stored bytes are kept. A multipart upload that never completes
+leaves no object, so a crash mid-upload is retried from the start. The window
+between the `HEAD` and the completion is closed by the same property: two
+uploads of one key write identical bytes.
+
 ## Shared catalog
 
 `index.json` relies on atomic rename, which an object store does not provide.
@@ -67,8 +84,12 @@ Phase 2 therefore adds a per-signal manifest:
 }
 ```
 
-Writers publish with a conditional PUT on `generation` and a short lease;
-readers poll/list and keep the last good manifest. Compaction publishes a new
+Writers do not rewrite that manifest. Each change is one immutable delta object
+under `_catalog/deltas/`, created with a conditional create; a fold applies the
+listed deltas to the manifest with one conditional PUT on `generation` and then
+deletes them. The `writer_lease` shown above existed only in the first design and
+is gone: a block is owned by its `writer` field. Readers list deltas, then read
+the manifest, and keep the last good view. Compaction publishes a new
 generation that removes sources and adds the merged block; readers must finish
 in-flight scans against the old generation (grace period), then the sources are
 deleted.

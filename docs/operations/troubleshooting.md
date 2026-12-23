@@ -59,6 +59,16 @@ wider than `query.max_scan_blocks` (default 1024) is truncated and says so in
 | `parqtel_scan_blocks_total` | Blocks scanned across all signals |
 | `parqtel_scan_rows_considered_total` / `parqtel_scan_rows_returned_total` | Rows read vs rows kept — the ratio shows how well the series table and row-group pruning are working |
 | `parqtel_scan_footer_cache_hits_total` / `parqtel_scan_footer_cache_misses_total` | Footer cache effectiveness |
+| `parqtel_block_index_blocks{signal}` | Blocks in the in-memory index per signal |
+| `parqtel_compaction_backlog_blocks{signal,level}` | Metric blocks by level (`l0`, `l1`, `l2`, `normalized`). Metrics only: logs and traces backlog is not measured, so use `parqtel_block_index_blocks` for their totals. A growing `l0` means compaction is behind |
+| `parqtel_compaction_oldest_uncompacted_seconds{signal}` | Age of the oldest unmerged metric L0 block (`signal="metrics"` only), `0` when none. Alert on this for compaction lag |
+| `parqtel_object_store_get_requests_total{kind}` / `parqtel_object_store_get_bytes_total` | GETs by kind (`block` cache fills, `catalog` manifest reads), and block-fill bytes |
+| `parqtel_object_store_put_requests_total` / `parqtel_object_store_put_bytes_total` | Block PUTs that succeeded, and their bytes |
+| `parqtel_catalog_manifest_bytes` | Size of the last catalog manifest read |
+| `parqtel_catalog_not_modified_total` | Manifest reads the store answered "not modified" (no body downloaded or parsed) |
+| `parqtel_catalog_reads_total` / `parqtel_catalog_sync_seconds` / `parqtel_catalog_syncs_total` | Catalog manifest reads, total read time, and read count (mean read latency = seconds / syncs) |
+| `parqtel_catalog_publish_retries_total` | Refused conditional creates while appending a catalog delta; a sustained rise means the store is rejecting them |
+| `parqtel_catalog_fold_retries_total` | Snapshot swaps a fold lost to another folder; a few are normal when a compactor and a writer both fold |
 
 A rising `parqtel_scan_low_priority_skips_total` means alert evaluation (and
 the compaction pass) are being deferred because interactive queries are using

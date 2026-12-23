@@ -100,6 +100,8 @@ pub(crate) async fn run_server(
     let runs_alert_evaluator = role.runs_alert_evaluator(config.server.alert_evaluator);
     parqtel_core::Scanner::configure_footer_cache_budget(config.query.footer_cache_bytes)
         .map_err(anyhow::Error::msg)?;
+    parqtel_core::Scanner::configure_index_cache_budget(config.query.index_cache_bytes)
+        .map_err(anyhow::Error::msg)?;
     parqtel_core::Scanner::configure_limits(
         config.query.max_scan_blocks,
         config.query.max_concurrent_scans,
@@ -267,8 +269,7 @@ pub(crate) async fn run_server(
     // the metrics directory made a restart drop every trace entry as orphaned.
     let trace_data_dir = config.storage.data_dir.join("traces");
     std::fs::create_dir_all(&trace_data_dir).unwrap_or_default();
-    let mut trace_storage = config.storage.clone();
-    trace_storage.data_dir = trace_data_dir.clone();
+    let trace_storage = config.trace_storage();
 
     let traces_wal = if role.runs_ingest() {
         open_wal(
@@ -461,22 +462,13 @@ pub(crate) async fn run_server(
             )),
         ));
     }
-    // Traces: retention only. Trace blocks share the metrics BlockConfig
-    // (TraceWriter is built from config.storage), but the compactor's
-    // read_source_blocks only decodes metrics/logs schemas — running full
-    // maintenance would attempt trace merges and fail on schema mismatch.
-    // Without retention the trace index grows without bound (observed:
-    // 62 blocks/700K rows in ~8h on the OOM-affected deployment).
-    // Traces run retention only (compaction for traces is a separate decision),
-    // which meant they also had **no index persist loop** - `start_maintenance`
-    // owns the loop, and it is called for metrics and logs only. The trace
-    // sidecar was therefore written on exactly one line of the shutdown
-    // sequence, after every flush and every maintenance task. Anything slow
-    // earlier in shutdown (a large WAL replay, a slow flush) meant the grace
-    // period expired first and the sidecar was never written at all - leaving
-    // orphaned trace blocks that reconcile cannot adopt, because reconcile
-    // scans the index's own directory while trace blocks are written to its
-    // parent.
+    // Traces compact on the same loop as the other signals, with the trace
+    // block directory as the config's data dir. The loop also persists nothing:
+    // the trace index has its own persist loop below, because `start_maintenance`
+    // owns that loop for metrics and logs only. Without it the sidecar was only
+    // written on the shutdown path, and a slow shutdown meant orphaned trace
+    // blocks that reconcile cannot adopt, since trace blocks are written to the
+    // index's parent directory.
     //
     // Persist the trace index continuously, like every other signal.
     let (trace_persist_shutdown_tx, trace_persist_shutdown_rx) = tokio::sync::watch::channel(false);
@@ -488,11 +480,21 @@ pub(crate) async fn run_server(
     ));
 
     let (trace_shutdown_tx, trace_shutdown_rx) = tokio::sync::watch::channel(false);
+    let trace_compactor = role.runs_compaction().then(|| {
+        let trace_config = config.trace_storage();
+        tokio::spawn(parqtel_core::storage::Compactor::run_loop_scoped(
+            trace_index.clone(),
+            trace_index_store.clone(),
+            trace_config,
+            trace_shutdown_rx.clone(),
+            ownership.clone(),
+        ))
+    });
     let trace_retention = if role.runs_retention() {
         Some(tokio::spawn(RetentionPolicy::run_loop_scoped(
             trace_index.clone(),
             trace_index_store.clone(),
-            config.storage.clone(),
+            config.trace_storage(),
             retention_interval_secs,
             trace_shutdown_rx,
             ownership.clone(),
@@ -828,6 +830,9 @@ pub(crate) async fn run_server(
         let _ = tokio::time::timeout(stop_timeout, task).await;
     }
     let _ = trace_shutdown_tx.send(true);
+    if let Some(task) = trace_compactor {
+        let _ = tokio::time::timeout(stop_timeout, task).await;
+    }
     if let Some(task) = trace_retention {
         let _ = tokio::time::timeout(stop_timeout, task).await;
     }

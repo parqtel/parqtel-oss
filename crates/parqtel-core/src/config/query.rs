@@ -9,6 +9,14 @@ pub struct QueryConfig {
         deserialize_with = "deserialize_nonzero_footer_cache_bytes"
     )]
     pub footer_cache_bytes: usize,
+    /// Maximum estimated bytes held by the process-wide cache of parsed block
+    /// indexes (series tables and log skip indexes). Separate from the footer
+    /// cache so a few large indexes cannot evict every hot footer.
+    #[serde(
+        default = "default_index_cache_bytes",
+        deserialize_with = "deserialize_nonzero_index_cache_bytes"
+    )]
+    pub index_cache_bytes: usize,
     /// Maximum number of series returned by one query.
     pub max_series: usize,
     /// Maximum number of points per series in a range-query response. A
@@ -84,6 +92,8 @@ pub struct QueryConfig {
 
 impl QueryConfig {
     pub const DEFAULT_FOOTER_CACHE_BYTES: usize = 192 * 1024 * 1024;
+    /// Parsed block indexes. A 280 K-series block costs about 37 MB parsed.
+    pub const DEFAULT_INDEX_CACHE_BYTES: usize = 192 * 1024 * 1024;
     /// Blocks one query may scan before truncating.
     pub const DEFAULT_MAX_SCAN_BLOCKS: usize = 1024;
     /// Raw samples one query may materialise: about 100 bytes each while a
@@ -193,6 +203,21 @@ fn default_footer_cache_bytes() -> usize {
     QueryConfig::DEFAULT_FOOTER_CACHE_BYTES
 }
 
+fn default_index_cache_bytes() -> usize {
+    QueryConfig::DEFAULT_INDEX_CACHE_BYTES
+}
+
+fn deserialize_nonzero_index_cache_bytes<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let bytes = usize::deserialize(deserializer)?;
+    if bytes == 0 {
+        return Err(serde::de::Error::custom("must be greater than 0"));
+    }
+    Ok(bytes)
+}
+
 fn deserialize_nonzero_footer_cache_bytes<'de, D>(deserializer: D) -> Result<usize, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -216,6 +241,7 @@ impl Default for QueryConfig {
     fn default() -> Self {
         Self {
             footer_cache_bytes: default_footer_cache_bytes(),
+            index_cache_bytes: default_index_cache_bytes(),
             max_series: 1000,
             max_samples_per_series: 10000,
             max_raw_samples: default_max_raw_samples(),
@@ -267,6 +293,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.footer_cache_bytes, 192 * 1024 * 1024);
+    }
+
+    #[test]
+    fn index_cache_budget_defaults_and_rejects_zero() {
+        assert_eq!(QueryConfig::default().index_cache_bytes, 192 * 1024 * 1024);
+        let config: QueryConfig = serde_json::from_str(
+            r#"{"max_series":1000,"max_samples_per_series":10000,"timeout_secs":30}"#,
+        )
+        .unwrap();
+        assert_eq!(config.index_cache_bytes, 192 * 1024 * 1024);
+        let result = serde_json::from_str::<QueryConfig>(
+            r#"{"index_cache_bytes":0,"max_series":1000,"max_samples_per_series":10000,"timeout_secs":30}"#,
+        );
+        assert!(result.is_err());
     }
 
     #[test]

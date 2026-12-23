@@ -261,7 +261,7 @@ async fn measure(
     raw_index.load()?;
     if variant == "rollup" {
         let kept_from = end - RAW_RETENTION_DAYS * DAY_NS;
-        raw_index.blocks.retain(|b| b.end_timestamp_ns >= kept_from);
+        raw_index.retain(|b| b.end_timestamp_ns >= kept_from);
     }
     let raw_blocks = raw_index.blocks.len();
     println!(

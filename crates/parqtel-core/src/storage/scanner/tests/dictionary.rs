@@ -32,8 +32,8 @@ fn labels_are_read_as_a_dictionary() {
     w.write(&chunk).unwrap();
     w.close().unwrap();
 
-    let opened = open_block(&path).unwrap().unwrap();
-    let (file, meta) = (opened.file, opened.meta);
+    let opened = open_block(&path, 0).unwrap().unwrap();
+    let (file, meta) = (opened.source, opened.meta);
     let idx = meta.schema().index_of("labels").unwrap();
     assert!(
         matches!(
@@ -55,6 +55,6 @@ fn labels_are_read_as_a_dictionary() {
     ));
 
     // A second open is served from the footer cache and behaves the same.
-    let again = open_block(&path).unwrap().unwrap().meta;
+    let again = open_block(&path, 0).unwrap().unwrap().meta;
     assert_eq!(again.schema().as_ref(), batch.schema_ref().as_ref());
 }

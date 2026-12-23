@@ -185,6 +185,11 @@ impl QueryExecutor {
         )
     }
 
+    /// Handles to the log and trace block indexes, for `/metrics` block counts.
+    pub fn signal_indexes(&self) -> (Arc<RwLock<BlockIndex>>, Arc<RwLock<BlockIndex>>) {
+        (self.log_index.clone(), self.trace_index.clone())
+    }
+
     /// Returns a clone of the memory buffer for use by ingestion services.
     pub fn memory_buffer(&self) -> MemoryBuffer {
         self.buffer.clone()

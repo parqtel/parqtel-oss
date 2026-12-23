@@ -76,6 +76,36 @@ impl QueryExecutor {
             .await
     }
 
+    /// Spans whose trace id is in `trace_ids`, newest first, for a pipeline.
+    ///
+    /// The ids reach the scanner, which drops row groups where none can be by
+    /// statistics and bloom filter before decoding them. As for every pipeline
+    /// scan the result is complete or an error, never silently partial.
+    pub(super) async fn pipeline_spans_for_ids(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        trace_ids: Vec<[u8; 16]>,
+    ) -> Result<Vec<parqtel_core::Span>> {
+        let found = self
+            .search_spans_in(
+                start_ns,
+                end_ns,
+                Some(trace_ids),
+                self.max_pipeline_rows,
+                |_| true,
+            )
+            .await?;
+        if found.truncated || !found.scan_complete {
+            return Err(parqtel_core::Error::Validation(format!(
+                "pipeline reads more than {} spans or the span scan was cut short \
+                 (query.max_pipeline_rows); narrow the time range",
+                self.max_pipeline_rows
+            )));
+        }
+        Ok(found.spans)
+    }
+
     /// The trace search over any span predicate: it runs on every candidate span
     /// on disk, in the live buffer and from remote writers, before the limit.
     pub(super) async fn search_spans(
@@ -83,6 +113,43 @@ impl QueryExecutor {
         start_ns: i64,
         end_ns: i64,
         trace_id_filter: Option<&str>,
+        limit: usize,
+        keep: impl Fn(&parqtel_core::Span) -> bool + Clone + Send + Sync + 'static,
+    ) -> Result<crate::models::TraceQueryResult> {
+        let ids = match trace_id_filter {
+            Some(value) => match parse_trace_id(value) {
+                Some(id) => Some(vec![id]),
+                None => {
+                    let total: usize = {
+                        let idx = self.trace_index.read().await;
+                        idx.query(start_ns, end_ns, None)
+                            .iter()
+                            .map(|b| b.row_count)
+                            .sum()
+                    };
+                    return Ok(crate::models::TraceQueryResult {
+                        spans: Vec::new(),
+                        execution_time: Instant::now().elapsed(),
+                        total_spans_in_range: total,
+                        spans_matched: 0,
+                        truncated: false,
+                        scan_complete: true,
+                        spans_examined: 0,
+                    });
+                }
+            },
+            None => None,
+        };
+        self.search_spans_in(start_ns, end_ns, ids, limit, keep)
+            .await
+    }
+
+    /// As [`Self::search_spans`], restricted to the given trace ids.
+    pub(super) async fn search_spans_in(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        trace_ids: Option<Vec<[u8; 16]>>,
         limit: usize,
         keep: impl Fn(&parqtel_core::Span) -> bool + Clone + Send + Sync + 'static,
     ) -> Result<crate::models::TraceQueryResult> {
@@ -101,24 +168,8 @@ impl QueryExecutor {
         // Exact volume from block metadata — the row_count of every block
         // overlapping the range. Never requires decoding a single span.
         let total_spans_in_range: usize = blocks.iter().map(|b| b.row_count).sum();
-        let trace_id = match trace_id_filter {
-            Some(value) => match parse_trace_id(value) {
-                Some(id) => Some(id),
-                None => {
-                    return Ok(crate::models::TraceQueryResult {
-                        spans: Vec::new(),
-                        execution_time: start_time.elapsed(),
-                        total_spans_in_range,
-                        spans_matched: 0,
-                        truncated: false,
-                        scan_complete: true,
-                        spans_examined: 0,
-                    });
-                }
-            },
-            None => None,
-        };
-
+        let id_set: Option<std::collections::HashSet<[u8; 16]>> =
+            trace_ids.as_ref().map(|ids| ids.iter().copied().collect());
         // The predicate runs on every candidate while scanning, before any limit.
         // A trace-id lookup is the same idea at row level: the scanner prunes on
         // it before decoding.
@@ -135,11 +186,11 @@ impl QueryExecutor {
                 ..Default::default()
             }
         } else {
-            Scanner::search_traces(
+            Scanner::search_traces_in(
                 blocks,
                 start_ns,
                 end_ns,
-                trace_id,
+                trace_ids.clone(),
                 want,
                 MAX_SPANS_EXAMINED,
                 std::sync::Arc::new(keep.clone()),
@@ -164,7 +215,11 @@ impl QueryExecutor {
             .into_iter()
             .chain(self.remote_spans(start_ns, end_ns).await)
         {
-            if trace_id.is_some_and(|id| span.trace_id != id) || !keep(&span) {
+            if id_set
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&span.trace_id))
+                || !keep(&span)
+            {
                 continue;
             }
             if seen.insert((span.trace_id, span.span_id)) {

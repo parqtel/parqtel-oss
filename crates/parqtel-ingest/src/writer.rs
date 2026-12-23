@@ -930,18 +930,17 @@ mod tests {
         assert_eq!(hosts, vec!["w", "x", "y", "z"]);
 
         let file = std::fs::File::open(&meta.path).unwrap();
-        let builder =
-            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
-        let footer = builder
-            .metadata()
-            .file_metadata()
-            .key_value_metadata()
-            .and_then(|kv| {
-                kv.iter()
-                    .find(|k| k.key == parqtel_core::storage::SERIES_INDEX_FOOTER_KEY)
-            })
-            .and_then(|k| k.value.clone())
-            .unwrap();
+        let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+            file.try_clone().unwrap(),
+        )
+        .unwrap();
+        let footer = parqtel_core::storage::index_text(
+            &file,
+            builder.metadata(),
+            parqtel_core::storage::SERIES_INDEX_FOOTER_KEY,
+        )
+        .unwrap()
+        .unwrap();
         let mut rows = Vec::new();
         for name in ["a", "b"] {
             let scan = parqtel_core::storage::Scanner::scan_block_filtered(

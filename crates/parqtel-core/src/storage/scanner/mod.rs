@@ -20,7 +20,8 @@ pub use metrics::{
     MAX_SCAN_SELECTORS, METRIC_SCAN_COLUMNS,
 };
 pub use pruning::{
-    project_present, row_groups_in_range, row_groups_matching_metric, row_groups_matching_value,
+    project_present, row_groups_in_range, row_groups_matching_metric, row_groups_matching_trace_id,
+    row_groups_matching_trace_ids, row_groups_matching_value,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -30,7 +31,8 @@ pub use traces::TraceSearch;
 pub const SCAN_BLOCK_LEVELS: [&str; 7] =
     ["l0", "l1", "l2", "normalized", "other", "logs", "traces"];
 
-fn block_level(path: &std::path::Path) -> &'static str {
+/// Level name of a block file, as used for scan metrics and compaction gauges.
+pub fn block_level(path: &std::path::Path) -> &'static str {
     let filename = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -207,13 +209,14 @@ async fn prefetch_block_footers(blocks: &[BlockMetadata]) {
     let mut tasks = Vec::with_capacity(blocks.len().min(PREFETCH_BLOCK_SCANS));
     for block in blocks {
         let path = block.path.clone();
+        let size_bytes = block.size_bytes;
         let permit = match admission.clone().acquire_owned().await {
             Ok(permit) => permit,
             Err(_) => return,
         };
         tasks.push(tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let _ = block::open_block(&path);
+            let _ = block::open_block(&path, size_bytes);
         }));
     }
     for task in tasks {
@@ -267,6 +270,8 @@ pub struct ScanMetricsSnapshot {
     pub footer_cache_misses: u64,
     pub footer_cache_bytes: u64,
     pub footer_cache_budget_bytes: u64,
+    pub index_cache_bytes: u64,
+    pub index_cache_budget_bytes: u64,
     pub footer_load_ns: u64,
     pub index_estimated_bytes: u64,
     pub blocks_by_level: [u64; SCAN_BLOCK_LEVELS.len()],
@@ -446,6 +451,12 @@ impl Scanner {
         block::configure_footer_cache_budget(bytes)
     }
 
+    /// Installs the process-wide budget of the parsed block index cache before
+    /// the first scan.
+    pub fn configure_index_cache_budget(bytes: usize) -> std::result::Result<(), &'static str> {
+        block::configure_index_cache_budget(bytes)
+    }
+
     /// Installs the process-wide scan limits. Call once at startup, before any
     /// scan: the admission pools are sized here, so a later call fails rather
     /// than leaving the pools and limits disagreeing.
@@ -516,6 +527,8 @@ impl Scanner {
             footer_cache_misses: metrics.footer_cache_misses.load(Ordering::Relaxed),
             footer_cache_bytes: block::cached_bytes() as u64,
             footer_cache_budget_bytes: block::cache_budget_bytes() as u64,
+            index_cache_bytes: block::index_cached_bytes() as u64,
+            index_cache_budget_bytes: block::index_cache_budget_bytes() as u64,
             footer_load_ns: metrics.footer_load_ns.load(Ordering::Relaxed),
             index_estimated_bytes: metrics.index_estimated_bytes.load(Ordering::Relaxed),
             blocks_by_level: std::array::from_fn(|i| {

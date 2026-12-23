@@ -6,11 +6,13 @@
 //! every key as a filesystem path and is byte-for-byte the previous behavior.
 
 use crate::error::{Error, Result};
+use crate::storage::block_source::{BlockSource, ChunkCache, RemoteBlock, RANGE_READ_MIN_BYTES};
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -19,6 +21,16 @@ use std::time::Duration;
 const FILL_PREFIX: &str = ".fill-";
 /// A download that has not finished in this long was left by a crash.
 const STALE_FILL: Duration = Duration::from_secs(60 * 60);
+
+/// Blocks at or above this size upload in parts instead of one PUT, so peak
+/// memory is bounded by the part size and a block can pass the 5 GB single-PUT
+/// limit.
+const MULTIPART_THRESHOLD: u64 = 64 * 1024 * 1024;
+/// Part size. Above S3's 5 MiB minimum, and the same for every part but the last
+/// (some stores require it).
+const MULTIPART_PART_BYTES: usize = 8 * 1024 * 1024;
+/// Parts in flight at once, so memory is at most this many parts.
+const MULTIPART_IN_FLIGHT: usize = 2;
 
 /// Metadata a store can answer without opening the block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +47,17 @@ pub trait BlockStore: Send + Sync + std::fmt::Debug {
     /// Opens a block for Parquet reading. The returned file must support
     /// `Seek`; object stores satisfy this with a local cache file.
     fn open(&self, key: &Path) -> Result<File>;
+
+    /// Opens a block for a scan that may read only part of it.
+    ///
+    /// `size_hint` is the block's size from the index. A store that can read by
+    /// range returns a ranged source for a block big enough to be worth it,
+    /// where the scan then fetches only the footer, index and pages it selects.
+    /// Everything else, and every local store, returns the file as [`Self::open`]
+    /// does. A hint of 0 means "unknown" and takes the file.
+    fn open_source(&self, key: &Path, _size_hint: u64) -> Result<BlockSource> {
+        Ok(BlockSource::local(self.open(key)?))
+    }
 
     /// Deletes a block. `Ok(false)` means it was already absent.
     fn delete(&self, key: &Path) -> Result<bool>;
@@ -180,6 +203,12 @@ pub fn open(key: &Path) -> Result<File> {
     store().open(key)
 }
 
+/// Opens a block for a scan that may read only part of it. See
+/// [`BlockStore::open_source`].
+pub fn open_source(key: &Path, size_hint: u64) -> Result<BlockSource> {
+    store().open_source(key, size_hint)
+}
+
 /// Deletes a block through the configured store.
 pub fn delete(key: &Path) -> Result<bool> {
     store().delete(key)
@@ -230,13 +259,45 @@ pub struct ObjectBlockStore {
     prefix: object_store::path::Path,
     cache_dir: PathBuf,
     cache_bytes: u64,
+    /// Bytes in the cache directory. Seeded by one scan at construction, grown by
+    /// each fill, and reset to the measured total whenever an eviction scan runs,
+    /// so drift from files removed outside the store corrects itself.
+    cached_bytes: AtomicU64,
+    /// Eviction scans run, so a test can show an under-quota fill does none.
+    evict_scans: AtomicU64,
     handle: tokio::runtime::Handle,
+    /// Chunks fetched by range reads, shared by every ranged block of this store.
+    chunks: Arc<ChunkCache>,
+    /// Object length by key, from the first HEAD. A block key embeds a ULID, so
+    /// the bytes behind it never change and the length is asked for once.
+    lengths: Mutex<HashMap<object_store::path::Path, u64>>,
+    /// HEADs sent for lengths, so a test can show a warm open sends none.
+    length_heads: AtomicU64,
+    /// Blocks under this size are downloaded whole; larger ones are read by range.
+    range_read_min_bytes: u64,
+    /// Size from which `publish` uploads in parts.
+    multipart_threshold: u64,
+    multipart_part_bytes: usize,
     /// One gate per cache entry being filled, so concurrent opens of the same
     /// cold key share one download.
     fills: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl ObjectBlockStore {
+    /// Changes when a block is read by range and how large a range chunk is, for a
+    /// measurement that compares settings. Production keeps the defaults
+    /// ([`RANGE_READ_MIN_BYTES`], [`crate::storage::block_source::CHUNK_BYTES`]).
+    pub fn with_range_read(mut self, min_bytes: u64, chunk_bytes: u64) -> Self {
+        self.range_read_min_bytes = min_bytes;
+        self.chunks = Arc::new(ChunkCache::with_chunk_bytes(
+            usize::try_from(self.cache_bytes / 4)
+                .unwrap_or(usize::MAX)
+                .min(256 << 20),
+            chunk_bytes,
+        ));
+        self
+    }
+
     pub fn new(
         store: Arc<dyn object_store::ObjectStore>,
         prefix: &str,
@@ -245,14 +306,93 @@ impl ObjectBlockStore {
         handle: tokio::runtime::Handle,
     ) -> Result<Self> {
         fs::create_dir_all(&cache_dir)?;
+        let cached_bytes = AtomicU64::new(Self::scan_cache(&cache_dir).1);
         Ok(Self {
             store,
             prefix: object_store::path::Path::from(prefix),
             cache_dir,
             cache_bytes,
+            cached_bytes,
+            evict_scans: AtomicU64::new(0),
             handle,
+            // shortcut: a quarter of the disk cache budget, capped, since no
+            // separate setting exists yet; give it its own key if it needs tuning.
+            chunks: Arc::new(ChunkCache::new(
+                usize::try_from(cache_bytes / 4)
+                    .unwrap_or(usize::MAX)
+                    .min(256 << 20),
+            )),
+            lengths: Mutex::new(HashMap::new()),
+            length_heads: AtomicU64::new(0),
+            range_read_min_bytes: RANGE_READ_MIN_BYTES,
+            multipart_threshold: MULTIPART_THRESHOLD,
+            multipart_part_bytes: MULTIPART_PART_BYTES,
             fills: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Uploads `key`'s file in parts of `multipart_part_bytes`, never holding more
+    /// than `MULTIPART_IN_FLIGHT` of them.
+    ///
+    /// `object_store` 0.14 has no create-only mode for completing a multipart
+    /// upload, so no-overwrite rests on the key being immutable: it embeds a ULID,
+    /// so an object already there is this same block from an earlier attempt, and
+    /// a `HEAD` first adopts it. A multipart upload that never completes leaves no
+    /// object, so a crash mid-upload is retried from the start.
+    fn publish_multipart(&self, key: &Path, len: u64) -> Result<()> {
+        if let Some(existing) = self.head(key)? {
+            if existing.size_bytes == len {
+                return Ok(());
+            }
+            return Err(Error::Io(std::io::Error::other(format!(
+                "block {} already exists with {} bytes, local file has {len}",
+                key.display(),
+                existing.size_bytes
+            ))));
+        }
+        let object_key = self.key(key);
+        let mut file = File::open(key)?;
+        let part_bytes = self.multipart_part_bytes;
+        let outcome = self.block_on(async {
+            let upload = self
+                .store
+                .put_multipart(&object_key)
+                .await
+                .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+            let mut writer = object_store::WriteMultipart::new_with_chunk_size(upload, part_bytes);
+            let mut buf = vec![0u8; part_bytes];
+            let sent: Result<()> = async {
+                loop {
+                    let n = read_full(&mut file, &mut buf)?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    writer
+                        .wait_for_capacity(MULTIPART_IN_FLIGHT)
+                        .await
+                        .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+                    writer.write(&buf[..n]);
+                    if n < buf.len() {
+                        return Ok(());
+                    }
+                }
+            }
+            .await;
+            match sent {
+                Ok(()) => writer
+                    .finish()
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| Error::Io(std::io::Error::other(e.to_string()))),
+                Err(e) => {
+                    let _ = writer.abort().await;
+                    Err(e)
+                }
+            }
+        })?;
+        outcome?;
+        crate::storage::object_io::record_put(len);
+        Ok(())
     }
 
     /// Builds an S3 client from explicit configuration.
@@ -317,10 +457,11 @@ impl ObjectBlockStore {
         }
     }
 
-    fn evict(&self, keep: &Path) {
+    /// Lists the cache entries and their total size, removing downloads a crash abandoned.
+    fn scan_cache(cache_dir: &Path) -> (Vec<(PathBuf, u64, std::time::SystemTime)>, u64) {
         let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-        let Ok(dir) = fs::read_dir(&self.cache_dir) else {
-            return;
+        let Ok(dir) = fs::read_dir(cache_dir) else {
+            return (entries, 0);
         };
         for entry in dir.flatten() {
             let Ok(meta) = entry.metadata() else { continue };
@@ -339,13 +480,62 @@ impl ObjectBlockStore {
             }
             entries.push((entry.path(), meta.len(), used));
         }
-        let mut total: u64 = entries.iter().map(|(_, size, _)| *size).sum();
+        let total = entries.iter().map(|(_, size, _)| *size).sum();
+        (entries, total)
+    }
+
+    /// HEAD requests sent to learn a block's length. A warm open sends none.
+    pub fn length_heads(&self) -> u64 {
+        self.length_heads.load(Ordering::Relaxed)
+    }
+
+    /// Drops the remembered length of a block that is gone or no longer wanted.
+    fn forget_length(&self, key: &Path) {
+        self.lengths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key(key));
+    }
+
+    /// Removes a cache entry and takes its size off the running total.
+    fn remove_cached(&self, cached: &Path) {
+        let size = fs::metadata(cached).map(|m| m.len()).unwrap_or(0);
+        if fs::remove_file(cached).is_ok() {
+            // Compare-exchange loop: `fetch_update` is deprecated on current
+            // toolchains and `try_update` needs Rust 1.95, above the 1.88 MSRV.
+            let mut current = self.cached_bytes.load(Ordering::Relaxed);
+            while let Err(seen) = self.cached_bytes.compare_exchange_weak(
+                current,
+                current.saturating_sub(size),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                current = seen;
+            }
+        }
+    }
+
+    /// Frees space once the running total passes the quota, down to a low
+    /// watermark so one scan makes room for many fills. A fill under quota does
+    /// not touch the directory.
+    fn evict(&self, keep: &Path, added: u64) {
+        let running = self
+            .cached_bytes
+            .fetch_add(added, Ordering::Relaxed)
+            .saturating_add(added);
+        if running <= self.cache_bytes {
+            return;
+        }
+        self.evict_scans.fetch_add(1, Ordering::Relaxed);
+        let (mut entries, mut total) = Self::scan_cache(&self.cache_dir);
+        self.cached_bytes.store(total, Ordering::Relaxed);
         if total <= self.cache_bytes {
             return;
         }
         entries.sort_by_key(|(_, _, used)| *used);
+        let target = self.cache_bytes / 10 * 9;
         for (path, size, _) in entries {
-            if total <= self.cache_bytes {
+            if total <= target {
                 break;
             }
             // Never evict the block this call is about to open. A cache quota
@@ -358,6 +548,7 @@ impl ObjectBlockStore {
                 total = total.saturating_sub(size);
             }
         }
+        self.cached_bytes.store(total, Ordering::Relaxed);
     }
 }
 
@@ -396,6 +587,7 @@ impl ObjectBlockStore {
             Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
         };
         let expected = got.meta.size;
+        crate::storage::object_io::record_get(expected);
         let tmp = self.cache_dir.join(format!(
             "{FILL_PREFIX}{}.tmp",
             uuid::Uuid::new_v4().simple()
@@ -429,7 +621,7 @@ impl ObjectBlockStore {
         .await;
         match written {
             Ok(reader) => {
-                self.evict(cached);
+                self.evict(cached, expected);
                 Ok(reader)
             }
             Err(e) => {
@@ -441,6 +633,56 @@ impl ObjectBlockStore {
 }
 
 impl BlockStore for ObjectBlockStore {
+    fn open_source(&self, key: &Path, size_hint: u64) -> Result<BlockSource> {
+        // A block already whole in the cache is read from it. A small block is
+        // cheaper to download whole than to read in pieces.
+        if size_hint < self.range_read_min_bytes {
+            return Ok(BlockSource::local(self.open(key)?));
+        }
+        if let Some(file) = open_cached(&self.cache_path(key))? {
+            return Ok(BlockSource::local(file));
+        }
+        // The hint comes from the index, which can be stale; reading a footer at
+        // the wrong end of the object would fail to decode. One HEAD settles the
+        // real length, once per key, and an object that is gone reads as a
+        // missing block.
+        let object_key = self.key(key);
+        let known = self
+            .lengths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&object_key)
+            .copied();
+        let length = match known {
+            Some(length) => length,
+            None => {
+                self.length_heads.fetch_add(1, Ordering::Relaxed);
+                let length = match self.block_on(async { self.store.head(&object_key).await })? {
+                    Ok(meta) => meta.size,
+                    Err(object_store::Error::NotFound { .. }) => {
+                        return Err(Error::Io(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("S3 object not found: {object_key}"),
+                        )));
+                    }
+                    Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
+                };
+                self.lengths
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(object_key.clone(), length);
+                length
+            }
+        };
+        Ok(BlockSource::Remote(Arc::new(RemoteBlock::new(
+            self.store.clone(),
+            object_key,
+            length,
+            self.handle.clone(),
+            self.chunks.clone(),
+        ))))
+    }
+
     fn open(&self, key: &Path) -> Result<File> {
         let cached = self.cache_path(key);
         // Opening is the check: a separate `exists()` could be overtaken by an
@@ -477,7 +719,8 @@ impl BlockStore for ObjectBlockStore {
     }
 
     fn delete(&self, key: &Path) -> Result<bool> {
-        let _ = fs::remove_file(self.cache_path(key));
+        self.forget_length(key);
+        self.remove_cached(&self.cache_path(key));
         // The local file is the WAL staging copy, not a permanent second copy.
         // Leaving it behind lets startup reconciliation adopt a block that was
         // compacted or expired, resurrecting an index entry with no object.
@@ -491,7 +734,8 @@ impl BlockStore for ObjectBlockStore {
     }
 
     fn discard_local(&self, key: &Path) -> Result<()> {
-        let _ = fs::remove_file(self.cache_path(key));
+        self.forget_length(key);
+        self.remove_cached(&self.cache_path(key));
         match fs::remove_file(key) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -548,6 +792,10 @@ impl BlockStore for ObjectBlockStore {
     }
 
     fn publish(&self, key: &Path) -> Result<()> {
+        let len = fs::metadata(key)?.len();
+        if len >= self.multipart_threshold {
+            return self.publish_multipart(key, len);
+        }
         let bytes = fs::read(key)?;
         let object_key = self.key(key);
         let options = PutOptions {
@@ -560,7 +808,10 @@ impl BlockStore for ObjectBlockStore {
                 .await
         })?;
         match outcome {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                crate::storage::object_io::record_put(len);
+                Ok(())
+            }
             // Block keys embed an immutable ULID, so an existing object is the
             // same block uploaded by an earlier attempt. Never overwrite it;
             // report success only when the key is really there.
@@ -571,6 +822,19 @@ impl BlockStore for ObjectBlockStore {
             Err(e) => Err(Error::Io(std::io::Error::other(e.to_string()))),
         }
     }
+}
+
+/// Fills `buf` from `file`, short only at the end of the file.
+fn read_full(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    Ok(filled)
 }
 
 #[cfg(test)]
@@ -599,6 +863,242 @@ mod object_tests {
             local.open(&src).is_ok(),
             "active cache file must survive eviction"
         );
+    }
+
+    async fn published(local: &ObjectBlockStore, dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let src = dir.join(name);
+        File::create(&src).unwrap().write_all(bytes).unwrap();
+        local.publish(&src).unwrap();
+        fs::remove_file(&src).unwrap();
+        src
+    }
+
+    /// A block above the range-read threshold is opened by range and never lands
+    /// in the whole-block cache, while a small one still downloads whole.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn large_blocks_open_by_range_and_small_ones_whole() {
+        use parquet::file::reader::{ChunkReader, Length};
+        let dir = tempfile::tempdir().unwrap();
+        let local = ObjectBlockStore::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "blocks",
+            dir.path().join("cache"),
+            1 << 30,
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let big_body: Vec<u8> = (0..(6 << 20)).map(|i: usize| (i % 253) as u8).collect();
+        let big = published(&local, dir.path(), "big.parquet", &big_body).await;
+        let small = published(&local, dir.path(), "small.parquet", b"tiny").await;
+
+        let ranged = local.open_source(&big, big_body.len() as u64).unwrap();
+        assert!(matches!(ranged, BlockSource::Remote(_)));
+        assert_eq!(ranged.len(), big_body.len() as u64);
+        let got = ranged.get_bytes(3 << 20, 1000).unwrap();
+        assert_eq!(got.as_ref(), &big_body[3 << 20..(3 << 20) + 1000]);
+        assert!(ranged.fetched_bytes() < (big_body.len() as u64) / 2);
+        assert!(
+            !local.cache_path(&big).exists(),
+            "a ranged read must not materialise the whole block"
+        );
+
+        let whole = local.open_source(&small, 4).unwrap();
+        assert!(matches!(whole, BlockSource::Local(_)));
+        assert!(local.cache_path(&small).exists());
+
+        // A stale hint does not matter: the length comes from the store, and it
+        // is asked for once per key.
+        let heads = local.length_heads.load(Ordering::Relaxed);
+        let stale = local.open_source(&big, 5 << 20).unwrap();
+        assert_eq!(stale.len(), big_body.len() as u64);
+        for _ in 0..5 {
+            local.open_source(&big, 5 << 20).unwrap();
+        }
+        assert_eq!(
+            local.length_heads.load(Ordering::Relaxed),
+            heads,
+            "a block whose length is known sends no HEAD"
+        );
+        // Forgetting the block (delete or discard) makes the next open ask again.
+        local.forget_length(&big);
+        local.open_source(&big, 5 << 20).unwrap();
+        assert_eq!(local.length_heads.load(Ordering::Relaxed), heads + 1);
+        // An object that is gone is a missing block, not a decode error.
+        let gone = dir.path().join("gone.parquet");
+        let err = local.open_source(&gone, 8 << 20).err().unwrap();
+        assert!(matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound));
+
+        // Size unknown (0) takes the file, as does a block already cached whole.
+        assert!(matches!(
+            local.open_source(&big, 0).unwrap(),
+            BlockSource::Local(_)
+        ));
+        assert!(local.cache_path(&big).exists());
+        assert!(matches!(
+            local.open_source(&big, big_body.len() as u64).unwrap(),
+            BlockSource::Local(_)
+        ));
+    }
+
+    /// `with_range_read` changes both knobs: a block under the default threshold
+    /// opens whole until the threshold is lowered, and a smaller chunk fetches
+    /// less for the same read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn range_read_settings_change_threshold_and_chunk_size() {
+        use parquet::file::reader::{ChunkReader, Length};
+        let dir = tempfile::tempdir().unwrap();
+        let build = |cache: &str| {
+            ObjectBlockStore::new(
+                Arc::new(object_store::memory::InMemory::new()),
+                "blocks",
+                dir.path().join(cache),
+                1 << 30,
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap()
+        };
+        // 3 MiB: under the 4 MiB default, over a 256 KiB threshold.
+        let body: Vec<u8> = (0..(3 << 20)).map(|i: usize| (i % 251) as u8).collect();
+
+        let default = build("c-default");
+        let key = published(&default, dir.path(), "mid.parquet", &body).await;
+        assert!(
+            matches!(
+                default.open_source(&key, body.len() as u64).unwrap(),
+                BlockSource::Local(_)
+            ),
+            "a 3 MiB block opens whole by default"
+        );
+
+        // Same object, lowered threshold, 64 KiB chunks.
+        let tuned = build("c-tuned").with_range_read(256 * 1024, 64 * 1024);
+        let key = published(&tuned, dir.path(), "mid.parquet", &body).await;
+        let ranged = tuned.open_source(&key, body.len() as u64).unwrap();
+        assert!(matches!(ranged, BlockSource::Remote(_)));
+        assert_eq!(ranged.len(), body.len() as u64);
+        let got = ranged.get_bytes(1 << 20, 100).unwrap();
+        assert_eq!(got.as_ref(), &body[1 << 20..(1 << 20) + 100]);
+        assert_eq!(
+            ranged.fetched_bytes(),
+            64 * 1024,
+            "a 100 byte read fetches one 64 KiB chunk"
+        );
+        assert!(!tuned.cache_path(&key).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fills_under_quota_do_not_scan_the_cache_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = ObjectBlockStore::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "blocks",
+            dir.path().join("cache"),
+            1024,
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        for i in 0..5 {
+            let src = published(&local, dir.path(), &format!("b{i}.parquet"), b"12345678").await;
+            drop(local.open(&src).unwrap());
+        }
+        assert_eq!(local.evict_scans.load(Ordering::Relaxed), 0);
+        assert_eq!(local.cached_bytes.load(Ordering::Relaxed), 40);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn going_over_quota_evicts_the_oldest_and_resets_the_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = ObjectBlockStore::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "blocks",
+            dir.path().join("cache"),
+            16,
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let mut sources = Vec::new();
+        for i in 0..3 {
+            let src = published(&local, dir.path(), &format!("b{i}.parquet"), b"12345678").await;
+            drop(local.open(&src).unwrap());
+            sources.push(src);
+            // Distinct mtimes, so "oldest" is well defined.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(local.evict_scans.load(Ordering::Relaxed) >= 1);
+        assert!(local.cached_bytes.load(Ordering::Relaxed) <= 16);
+        let cache = dir.path().join("cache");
+        assert!(
+            !cache.join("b0.parquet").exists(),
+            "oldest entry is evicted"
+        );
+        assert!(cache.join("b2.parquet").exists(), "newest entry is kept");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_eviction_scan_makes_room_for_several_more_fills() {
+        let dir = tempfile::tempdir().unwrap();
+        // Quota of 160 bytes holds 20 blocks of 8; the scan trims to 144, so two more fit.
+        let local = ObjectBlockStore::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "blocks",
+            dir.path().join("cache"),
+            160,
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        for i in 0..21 {
+            let src = published(&local, dir.path(), &format!("b{i:02}.parquet"), b"12345678").await;
+            drop(local.open(&src).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let after_first = local.evict_scans.load(Ordering::Relaxed);
+        assert_eq!(after_first, 1, "the 21st fill crosses the quota once");
+        assert!(local.cached_bytes.load(Ordering::Relaxed) <= 144);
+        // Room for a few more before the next scan.
+        for i in 21..23 {
+            let src = published(&local, dir.path(), &format!("b{i:02}.parquet"), b"12345678").await;
+            drop(local.open(&src).unwrap());
+        }
+        assert_eq!(local.evict_scans.load(Ordering::Relaxed), after_first);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_and_discard_take_their_bytes_off_the_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = ObjectBlockStore::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "blocks",
+            dir.path().join("cache"),
+            1024,
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let a = published(&local, dir.path(), "a.parquet", b"12345678").await;
+        let b = published(&local, dir.path(), "b.parquet", b"12345678").await;
+        drop(local.open(&a).unwrap());
+        drop(local.open(&b).unwrap());
+        assert_eq!(local.cached_bytes.load(Ordering::Relaxed), 16);
+        local.delete(&a).unwrap();
+        assert_eq!(local.cached_bytes.load(Ordering::Relaxed), 8);
+        local.discard_local(&b).unwrap();
+        assert_eq!(local.cached_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_store_counts_files_already_in_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("old.parquet"), b"123456789012").unwrap();
+        let local = ObjectBlockStore::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "blocks",
+            cache,
+            1024,
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        assert_eq!(local.cached_bytes.load(Ordering::Relaxed), 12);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -732,6 +1232,80 @@ mod object_tests {
         let mut got = String::new();
         opened.read_to_string(&mut got).unwrap();
         assert_eq!(got, "first", "second upload must not overwrite the block");
+    }
+
+    fn multipart_store(dir: &Path, store: Arc<dyn ObjectStore>, cache: &str) -> ObjectBlockStore {
+        let mut local = ObjectBlockStore::new(
+            store,
+            "blocks",
+            dir.join(cache),
+            1 << 20,
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        // Parts of 5 bytes and a threshold of 10, so a 23-byte block is four
+        // parts and an 8-byte one is a single PUT.
+        local.multipart_threshold = 10;
+        local.multipart_part_bytes = 5;
+        local
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn large_block_uploads_in_parts_and_reads_back_identically() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let local = multipart_store(dir.path(), store.clone(), "cache");
+        let src = dir.path().join("big.parquet");
+        let body: Vec<u8> = (0u8..23).collect();
+        File::create(&src).unwrap().write_all(&body).unwrap();
+
+        let before = crate::storage::object_io::snapshot();
+        local.publish(&src).unwrap();
+        let after = crate::storage::object_io::snapshot();
+        assert!(after.put_bytes >= before.put_bytes + 23);
+
+        let got = store
+            .get(&local.key(&src))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(got.as_ref(), body.as_slice());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn multipart_retry_adopts_the_uploaded_block_and_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let src = dir.path().join("big.parquet");
+        File::create(&src)
+            .unwrap()
+            .write_all(b"0123456789abcdefghijklm")
+            .unwrap();
+        multipart_store(dir.path(), store.clone(), "before")
+            .publish(&src)
+            .unwrap();
+
+        // A fresh store retrying after a crash adopts the object.
+        let after = multipart_store(dir.path(), store.clone(), "after");
+        after.publish(&src).unwrap();
+
+        // A local file of a different length under the same key is an error, and
+        // the stored bytes stay the first upload's.
+        File::create(&src)
+            .unwrap()
+            .write_all(b"0123456789abcdefghijklmNOPQRS")
+            .unwrap();
+        assert!(after.publish(&src).is_err());
+        let got = store
+            .get(&after.key(&src))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(got.as_ref(), b"0123456789abcdefghijklm");
     }
 
     /// Delegates to an in-memory store, counting `get`s and optionally holding

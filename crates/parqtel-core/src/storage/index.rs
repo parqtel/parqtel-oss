@@ -7,6 +7,25 @@ use std::path::{Path, PathBuf};
 /// Per-field cap on the global label-value dictionary, matching the flush path.
 const MAX_LABEL_VALUES_PER_FIELD: usize = 10_000;
 
+/// The index's blocks: readable as a slice, changed only through [`BlockIndex`].
+#[derive(Default, Clone)]
+pub struct Blocks(Vec<BlockMetadata>);
+
+impl std::ops::Deref for Blocks {
+    type Target = [BlockMetadata];
+    fn deref(&self) -> &[BlockMetadata] {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a Blocks {
+    type Item = &'a BlockMetadata;
+    type IntoIter = std::slice::Iter<'a, BlockMetadata>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
 /// Label name -> distinct values, for autocomplete.
 pub type LabelValueMap = BTreeMap<String, BTreeSet<String>>;
 
@@ -50,7 +69,16 @@ pub struct DatasetStats {
 /// Ordering invariant: `blocks` is kept sorted by `start_timestamp_ns` after
 /// every mutation, which [`Self::query`]'s binary search relies on.
 pub struct BlockIndex {
-    pub blocks: Vec<BlockMetadata>,
+    /// The blocks, ordered by start time. [`Blocks`] derefs to a slice and has no
+    /// `DerefMut`, so callers read it as before but every change goes through a
+    /// [`BlockIndex`] method that restores the ordering and `end_prefix_max`. A
+    /// public `Vec` let callers drop k blocks and add k, leaving the prefix stale
+    /// at the same length, which no length check can detect.
+    pub blocks: Blocks,
+    /// `end_prefix_max[i]` is the largest `end_timestamp_ns` among `blocks[..=i]`.
+    /// It never decreases, so [`Self::query`] binary-searches it for the first
+    /// block that can overlap.
+    end_prefix_max: Vec<i64>,
     label_values: LabelValueMap,
     sidecar_path: PathBuf,
     label_values_path: PathBuf,
@@ -60,7 +88,8 @@ impl BlockIndex {
     /// Creates a new [BlockIndex] for the given data directory.
     pub fn new(data_dir: &Path) -> Self {
         Self {
-            blocks: Vec::new(),
+            blocks: Blocks::default(),
+            end_prefix_max: Vec::new(),
             label_values: LabelValueMap::new(),
             sidecar_path: data_dir.join("index.json"),
             label_values_path: data_dir.join("label_values.json"),
@@ -83,7 +112,7 @@ impl BlockIndex {
                 }
             }
         }
-        self.blocks.sort_by_key(|b| b.start_timestamp_ns);
+        self.reindex();
         Ok(())
     }
 
@@ -144,8 +173,28 @@ impl BlockIndex {
         for block in &mut blocks {
             self.absorb_label_values(block);
         }
-        self.blocks = blocks;
+        self.blocks = Blocks(blocks);
+        self.reindex();
         Ok(())
+    }
+
+    /// Keeps the blocks `keep` accepts. **Does not persist.**
+    pub fn retain(&mut self, keep: impl FnMut(&BlockMetadata) -> bool) {
+        self.blocks.0.retain(keep);
+        self.reindex();
+    }
+
+    /// Re-sorts `blocks` by start time and rebuilds the end-time prefix maximum
+    /// [`Self::query`] searches.
+    fn reindex(&mut self) {
+        self.blocks.0.sort_by_key(|b| b.start_timestamp_ns);
+        self.end_prefix_max.clear();
+        self.end_prefix_max.reserve(self.blocks.len());
+        let mut max = i64::MIN;
+        for block in &self.blocks {
+            max = max.max(block.end_timestamp_ns);
+            self.end_prefix_max.push(max);
+        }
     }
 
     /// Moves a block's label values into the shared dictionary. A full field
@@ -178,13 +227,14 @@ impl BlockIndex {
     /// would be marginal here and is left as a follow-up.
     pub fn add(&mut self, mut meta: BlockMetadata) {
         self.absorb_label_values(&mut meta);
-        self.blocks.push(meta);
-        self.blocks.sort_by_key(|b| b.start_timestamp_ns);
+        self.blocks.0.push(meta);
+        self.reindex();
     }
 
     /// Removes a block from the index. **Does not persist.**
     pub fn remove(&mut self, path: &Path) {
-        self.blocks.retain(|b| b.path != path);
+        self.blocks.0.retain(|b| b.path != path);
+        self.reindex();
     }
 
     /// Replaces a set of blocks with `new`, dropping any whose path is in
@@ -192,33 +242,35 @@ impl BlockIndex {
     /// in a single swap instead of many `retain` scans.
     pub fn replace(&mut self, removed_paths: &[PathBuf], new: Option<BlockMetadata>) {
         if !removed_paths.is_empty() {
-            self.blocks.retain(|b| !removed_paths.contains(&b.path));
+            self.blocks.0.retain(|b| !removed_paths.contains(&b.path));
         }
         if let Some(mut meta) = new {
             self.absorb_label_values(&mut meta);
-            self.blocks.push(meta);
+            self.blocks.0.push(meta);
         }
-        self.blocks.sort_by_key(|b| b.start_timestamp_ns);
+        self.reindex();
     }
 
     /// Finds blocks overlapping the inclusive range `[start_ns, end_ns]`,
     /// optionally filtered by metric name.
     ///
-    /// Blocks are ordered by start time only. End times are not monotonic in
-    /// that order (a long block can end after later, shorter ones), so a
-    /// binary search on the end would skip overlapping blocks. The start order
-    /// bounds the candidates instead (`start <= end_ns`), and each candidate's
-    /// end is then checked.
+    /// Blocks are ordered by start time only, and end times are not monotonic in
+    /// that order (a long block can end after later, shorter ones). The start
+    /// order bounds the candidates above (`start <= end_ns`). The prefix maximum
+    /// of the end times, which never decreases, bounds them below: no block before
+    /// the first prefix maximum `>= start_ns` can reach the range. A query for
+    /// the newest hour then visits that hour's blocks, not all of retention.
     pub fn query(
         &self,
         start_ns: i64,
         end_ns: i64,
         metric_name: Option<&str>,
     ) -> Vec<BlockMetadata> {
-        let candidates = self
+        let upper = self
             .blocks
             .partition_point(|b| b.start_timestamp_ns <= end_ns);
-        self.blocks[..candidates]
+        let lower = self.end_prefix_max.partition_point(|&max| max < start_ns);
+        self.blocks[lower.min(upper)..upper]
             .iter()
             .filter(|b| b.end_timestamp_ns >= start_ns)
             .filter(|b| {
@@ -364,7 +416,12 @@ fn is_levelled_metric_block(path: &Path) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    name.starts_with("m_n_") || name.starts_with("m_l1_") || name.starts_with("m_l2_")
+    name.starts_with("m_n_")
+        || name.starts_with("m_l1_")
+        || name.starts_with("m_l2_")
+        || name.starts_with("logs_l1_")
+        || name.starts_with("logs_l2_")
+        || name.starts_with("traces_l1_")
 }
 
 /// Identifies which signal a Parquet file holds, from its schema.
@@ -443,7 +500,10 @@ pub fn reconcile(index: &mut BlockIndex, signal: SignalType) -> Result<Reconcile
     // Compaction provenance makes a renamed output authoritative even if a
     // crash left its source files behind or the sidecar still lists them.
     let mut superseded = std::collections::HashSet::new();
-    if signal == SignalType::Metrics {
+    if matches!(
+        signal,
+        SignalType::Metrics | SignalType::Logs | SignalType::Traces
+    ) {
         for path in on_disk.iter().filter(|path| is_levelled_metric_block(path)) {
             // The file is already on this node's disk (it came from the
             // directory listing), so read it directly: going through the block
@@ -464,9 +524,7 @@ pub fn reconcile(index: &mut BlockIndex, signal: SignalType) -> Result<Reconcile
 
     // Drop entries whose file is gone or was superseded by a complete output.
     let before = index.blocks.len();
-    index
-        .blocks
-        .retain(|b| on_disk.contains(&b.path) && !superseded.contains(&b.path));
+    index.retain(|b| on_disk.contains(&b.path) && !superseded.contains(&b.path));
     stats.dropped = before - index.blocks.len();
 
     // Adopt files the index does not know about.
@@ -487,7 +545,7 @@ pub fn reconcile(index: &mut BlockIndex, signal: SignalType) -> Result<Reconcile
         stats.scanned += 1;
         match read_block_metadata(&path, signal) {
             Ok(Some(meta)) => {
-                index.blocks.push(meta);
+                index.blocks.0.push(meta); // reindexed once after the loop
                 stats.adopted += 1;
             }
             Ok(None) => {}
@@ -496,12 +554,12 @@ pub fn reconcile(index: &mut BlockIndex, signal: SignalType) -> Result<Reconcile
     }
 
     // `query` binary-searches on this ordering, so it must hold afterwards.
-    index.blocks.sort_by_key(|b| b.start_timestamp_ns);
+    index.reindex();
     Ok(stats)
 }
 
 /// Parses `{start}_{end}_{uuid}.parquet` and the `m_l0_`, `m_n_`, `m_l1_`,
-/// `m_l2_`, `logs_` and `traces_` prefixed variants.
+/// `m_l2_`, `logs_` (and `logs_l1_`, `logs_l2_`) and `traces_` prefixed variants.
 ///
 /// A last resort for a block whose timestamp statistics are missing, so a
 /// recovered block is not left claiming a zero-width range.
@@ -518,6 +576,10 @@ fn timestamps_from_filename(path: &Path) -> Option<(i64, i64)> {
         .strip_prefix("logs_")
         .or_else(|| stem.strip_prefix("traces_"))
         .unwrap_or(stem);
+    let stem = stem
+        .strip_prefix("l1_")
+        .or_else(|| stem.strip_prefix("l2_"))
+        .unwrap_or(stem);
     let mut parts = stem.split('_');
     let start = parts.next()?.parse().ok()?;
     let end = parts.next()?.parse().ok()?;
@@ -528,6 +590,7 @@ fn timestamps_from_filename(path: &Path) -> Option<(i64, i64)> {
 fn read_block_metadata(path: &Path, signal: SignalType) -> Result<Option<BlockMetadata>> {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     let file = std::fs::File::open(path)?;
+    let builder_file = file.try_clone()?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)
         .map_err(|e| crate::error::Error::Parquet(e.to_string()))?;
     let md = builder.metadata().clone();
@@ -616,15 +679,14 @@ fn read_block_metadata(path: &Path, signal: SignalType) -> Result<Option<BlockMe
     // `service.name` merged in, so it names the services exactly. Without one
     // (a block written before series tables) the services stay unknown.
     if signal == SignalType::Metrics {
-        let table = md
-            .file_metadata()
-            .key_value_metadata()
-            .and_then(|kv| {
-                kv.iter()
-                    .find(|e| e.key == super::series_index::SERIES_INDEX_FOOTER_KEY)
-                    .and_then(|e| e.value.as_deref())
-            })
-            .and_then(|value| super::series_index::SeriesTable::from_footer_value(value).ok());
+        let table = super::index_text_from(
+            &builder_file,
+            md.file_metadata(),
+            super::series_index::SERIES_INDEX_FOOTER_KEY,
+        )
+        .ok()
+        .flatten()
+        .and_then(|value| super::series_index::SeriesTable::from_footer_value(&value).ok());
         meta.services = table
             .and_then(|table| table.distinct_label_values("service.name"))
             .and_then(|values| {

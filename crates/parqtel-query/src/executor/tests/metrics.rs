@@ -1908,7 +1908,7 @@ async fn metric_kind_survives_a_vanished_first_block() {
         .expect("setup writes a block holding cpu");
     let mut ghost = real.clone();
     ghost.path = PathBuf::from("/nonexistent/compacted-away.parquet");
-    exec.index.write().await.blocks.insert(0, ghost);
+    exec.index.write().await.add(ghost);
 
     let kinds = exec.list_metric_kinds().await.unwrap();
     assert_eq!(

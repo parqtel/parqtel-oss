@@ -178,8 +178,8 @@ while you repair it. See [Object storage](object-storage.md#failure-behaviour).
 **Symptom.** Two compactors, or two nodes sharing a `server.node_id`, run on
 one bucket prefix and blocks or catalog entries intermittently disappear.
 
-**Why.** The shared catalog uses compare-and-swap and writer-owned retirement.
-The `writer_lease` field is recorded but not enforced. Several writers with
+**Why.** The shared catalog uses append-only deltas and writer-owned retirement.
+Nothing fences a writer. Several writers with
 distinct `node_id` values are supported (sharded topology), but a duplicate
 identity or a second compactor can retire blocks another process still serves.
 

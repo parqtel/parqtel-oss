@@ -19,7 +19,7 @@ impl QueryExecutor {
     pub async fn list_metric_kinds(
         &self,
     ) -> parqtel_core::Result<std::collections::HashMap<String, String>> {
-        let blocks = self.index.read().await.blocks.clone();
+        let blocks = self.index.read().await.blocks.to_vec();
         let (kept, dropped) = split_by_new_names(blocks);
         let mut kinds = Scanner::metric_kinds_all(kept).await?;
         // A name whose first block was skipped or had no kind column is still listed by a dropped

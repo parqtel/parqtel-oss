@@ -28,7 +28,7 @@ pub(crate) type DecodedBlocks = (
 );
 
 /// Per-field cap on the label-value dictionary, matching the flush path.
-const MAX_LABEL_VALUES_PER_FIELD: usize = 10_000;
+pub(crate) const MAX_LABEL_VALUES_PER_FIELD: usize = 10_000;
 
 /// Label-value dictionaries of the blocks being merged, unioned.
 ///
@@ -65,8 +65,9 @@ pub(crate) fn union_label_values(blocks: &[BlockMetadata], max_per_field: usize)
     out
 }
 
-/// Background task for small log-block merges and streaming metrics rollups.
-/// Metrics use the bounded L0/L1 path; legacy warm/cold merging remains for logs.
+/// Background task for streaming metric, log and trace merges, using the bounded
+/// level passes in `stream_compactor`. Each pass is a no-op on an index that
+/// holds none of its signal.
 pub struct Compactor;
 
 impl Compactor {
@@ -97,9 +98,13 @@ impl Compactor {
     ) {
         let interval = Duration::from_secs(config.compaction_interval_secs.max(60));
         tracing::debug!(interval_secs = interval.as_secs(), "compactor started");
+        // Bounded so a steady backlog cannot hold the loop with no pause.
+        let rerun_limit = config.compaction_max_merges_per_pass.max(1);
+        let mut reruns = 0usize;
+        let mut wait = interval;
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(interval) => {}
+                _ = tokio::time::sleep(wait) => {}
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         tracing::debug!("compactor stopping");
@@ -109,20 +114,41 @@ impl Compactor {
             }
             tracing::debug!("compaction cycle starting");
             let cycle_start = std::time::Instant::now();
-            if let Err(e) = Self::compact_small_logs_once(&index, &store, &config, &ownership).await
+            let logs_pending = match super::stream_compactor::compact_logs_levels_pass_scoped(
+                &index, &store, &config, &ownership,
+            )
+            .await
             {
-                tracing::error!("Log compaction failed: {}", e);
-            }
-            if let Err(e) =
-                Self::compact_metrics_levels_once_scoped(&index, &store, &config, &ownership).await
+                Ok(pass) => pass.more_pending,
+                Err(e) => {
+                    tracing::error!("Log level compaction failed: {}", e);
+                    false
+                }
+            };
+            let traces_pending = match super::stream_compactor::compact_traces_levels_pass_scoped(
+                &index, &store, &config, &ownership,
+            )
+            .await
             {
-                tracing::error!("Metrics compaction failed: {}", e);
-            }
-            // Legacy bounded compaction remains for logs. Metrics use the
-            // series-streaming leveled path above; traces compact separately.
-            if let Err(e) = Self::compact_tiered(&index, &store, &config, &ownership).await {
-                tracing::error!("Tiered compaction failed: {}", e);
-            }
+                Ok(pass) => pass.more_pending,
+                Err(e) => {
+                    tracing::error!("Trace level compaction failed: {}", e);
+                    false
+                }
+            };
+            let metrics_pending = match super::stream_compactor::compact_metrics_levels_pass_scoped(
+                &index, &store, &config, &ownership,
+            )
+            .await
+            {
+                Ok(pass) => pass.more_pending,
+                Err(e) => {
+                    tracing::error!("Metrics compaction failed: {}", e);
+                    false
+                }
+            };
+            let more_pending = logs_pending || traces_pending || metrics_pending;
+            (wait, reruns) = next_wait(more_pending, reruns, rerun_limit, interval);
             tracing::debug!(
                 duration_ms = cycle_start.elapsed().as_millis(),
                 "compaction cycle complete"
@@ -166,16 +192,7 @@ impl Compactor {
         .await
     }
 
-    async fn compact_small_logs_once(
-        index: &Arc<RwLock<BlockIndex>>,
-        store: &BlockIndexStore,
-        config: &BlockConfig,
-        ownership: &OwnershipRegistry,
-    ) -> Result<()> {
-        Self::compact_small_blocks_once(index, store, config, Some(SignalType::Logs), ownership)
-            .await
-    }
-
+    #[cfg(test)]
     async fn compact_small_blocks_once(
         index: &Arc<RwLock<BlockIndex>>,
         store: &BlockIndexStore,
@@ -282,144 +299,6 @@ impl Compactor {
         Ok(())
     }
 
-    /// Legacy log compaction: merge older adjacent blocks into larger time frames.
-    /// Warm tier (>6h old): target 6h blocks. Cold tier (>24h old): target 24h blocks.
-    async fn compact_tiered(
-        index: &Arc<RwLock<BlockIndex>>,
-        store: &BlockIndexStore,
-        config: &BlockConfig,
-        ownership: &OwnershipRegistry,
-    ) -> Result<()> {
-        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        let six_hours_ns = 6 * 3600 * 1_000_000_000i64;
-        let twenty_four_hours_ns = 24 * 3600 * 1_000_000_000i64;
-        tracing::debug!("tiered compaction cycle starting");
-
-        // Bounded per cycle so one pass cannot monopolise the disk. Previously
-        // this was `break` after the first merge per signal, so a cluster with
-        // many small blocks could never converge: the small-block population
-        // grew faster than one merge per hour removed it.
-        let max_merges = config.compaction_max_merges_per_pass.max(1);
-        let mut merges_done = 0usize;
-
-        // Metrics use the streaming series merge; this path remains for logs.
-        for signal_type in &[SignalType::Logs] {
-            let candidates = {
-                let idx = index.read().await;
-                let mut blocks: Vec<_> = idx
-                    .blocks
-                    .iter()
-                    .filter(|b| b.signal_type == *signal_type)
-                    .filter(|b| now_ns - b.end_timestamp_ns > six_hours_ns)
-                    .filter(|b| b.row_count < 500_000) // don't re-merge already large blocks
-                    .filter(|b| ownership.may_retire(&b.path))
-                    .cloned()
-                    .collect();
-                blocks.sort_by_key(|b| b.start_timestamp_ns);
-                blocks
-            };
-
-            if candidates.len() < 2 {
-                tracing::debug!(
-                    signal = ?signal_type,
-                    candidate_blocks = candidates.len(),
-                    "tiered compaction: not enough candidates, skipping"
-                );
-                continue;
-            }
-
-            // Find adjacent blocks within a 6h window that can be merged
-            let tier_window = if candidates
-                .iter()
-                .any(|b| now_ns - b.end_timestamp_ns > twenty_four_hours_ns)
-            {
-                twenty_four_hours_ns // cold tier: 24h target
-            } else {
-                six_hours_ns // warm tier: 6h target
-            };
-
-            let mut i = 0;
-            while i < candidates.len() {
-                let anchor_start = candidates[i].start_timestamp_ns;
-                let window_end = anchor_start + tier_window;
-                let mut group: Vec<BlockMetadata> = vec![candidates[i].clone()];
-                let mut j = i + 1;
-                while j < candidates.len() && candidates[j].start_timestamp_ns <= window_end {
-                    group.push(candidates[j].clone());
-                    j += 1;
-                }
-                i = j;
-
-                if group.len() < 2 {
-                    continue;
-                }
-                // Bounded by config, and at least 2 or a group can never merge.
-                group.truncate(config.compaction_max_merge_blocks.max(2));
-
-                let paths: Vec<_> = group.iter().map(|b| b.path.clone()).collect();
-
-                if *signal_type == SignalType::Traces {
-                    // read_source_blocks handles only metrics and logs; trace
-                    // compaction reads spans directly.
-                    continue;
-                }
-
-                let config = config.clone();
-                let source_group = group.clone();
-                let merge_paths = paths.clone();
-                let merged =
-                    tokio::task::spawn_blocking(move || -> Result<Option<BlockMetadata>> {
-                        let (all_points, all_logs, all_spans) =
-                            Self::read_source_blocks(&source_group, *signal_type)?;
-                        if all_points.is_empty() && all_logs.is_empty() && all_spans.is_empty() {
-                            return Ok(None);
-                        }
-                        let label_values =
-                            union_label_values(&source_group, MAX_LABEL_VALUES_PER_FIELD);
-                        let mut merged = Self::write_merged(
-                            &config,
-                            *signal_type,
-                            all_points,
-                            all_logs,
-                            all_spans,
-                            label_values,
-                        )?;
-                        merged.services = BlockMetadata::union_services(&source_group);
-                        Ok(Some(merged))
-                    })
-                    .await
-                    .map_err(|e| {
-                        Error::Internal(format!("tiered compaction task panicked: {e}"))
-                    })??;
-
-                {
-                    let mut idx = index.write().await;
-                    idx.replace(&paths, merged.clone());
-                    store.mark_dirty();
-                }
-
-                if merged.is_some() {
-                    // Delete only after the merged block is published in the
-                    // in-memory index: a crash in between leaves redundant
-                    // blocks (harmless) rather than a dangling index entry
-                    // (a query error).
-                    let _ = tokio::task::spawn_blocking(move || {
-                        for path in merge_paths {
-                            let _ = crate::storage::block_store::delete(&path);
-                        }
-                    })
-                    .await;
-                }
-
-                merges_done += 1;
-                if merges_done >= max_merges {
-                    break;
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) fn read_source_blocks(
         blocks: &[BlockMetadata],
         signal_type: SignalType,
@@ -453,24 +332,24 @@ impl Compactor {
             Err(e) => return Err(e),
         };
 
+        let file_for_index = file.try_clone()?;
         let reader_builder = ParquetRecordBatchReaderBuilder::try_new(file)
             .map_err(|e| Error::Parquet(e.to_string()))?;
         let series_table = if signal_type == SignalType::Metrics
             && reader_builder.schema().index_of("labels").is_err()
         {
-            let footer = reader_builder
-                .metadata()
-                .file_metadata()
-                .key_value_metadata()
-                .and_then(|kv| kv.iter().find(|k| k.key == SERIES_INDEX_FOOTER_KEY))
-                .and_then(|kv| kv.value.as_deref())
-                .ok_or_else(|| {
-                    Error::Internal(format!(
-                        "metrics block {:?} has no labels column or series index",
-                        path
-                    ))
-                })?;
-            let table = SeriesTable::from_footer_value(footer)?;
+            let footer = crate::storage::index_text(
+                &file_for_index,
+                reader_builder.metadata(),
+                SERIES_INDEX_FOOTER_KEY,
+            )?
+            .ok_or_else(|| {
+                Error::Internal(format!(
+                    "metrics block {:?} has no labels column or series index",
+                    path
+                ))
+            })?;
+            let table = SeriesTable::from_footer_value(&footer)?;
             let series_count = table.series_count();
             let rows = reader_builder.metadata().file_metadata().num_rows().max(0) as u64;
             let mut next_row = 0u64;
@@ -592,6 +471,7 @@ impl Compactor {
         Ok(Self::read_one_block(path, SignalType::Metrics)?.0)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn write_merged(
         config: &BlockConfig,
@@ -793,5 +673,46 @@ impl Compactor {
             wal_range,
             services: None,
         })
+    }
+}
+
+/// Decides how long the compaction loop sleeps before its next pass.
+///
+/// A pass that left ready work behind reruns at once, up to `limit` times in a
+/// row. Past that limit, or when nothing is pending, the loop waits `interval`
+/// and the rerun count restarts.
+pub(crate) fn next_wait(
+    more_pending: bool,
+    reruns: usize,
+    limit: usize,
+    interval: Duration,
+) -> (Duration, usize) {
+    if more_pending && reruns < limit {
+        (Duration::ZERO, reruns + 1)
+    } else {
+        (interval, 0)
+    }
+}
+
+#[cfg(test)]
+mod next_wait_tests {
+    use super::*;
+
+    const INTERVAL: Duration = Duration::from_secs(300);
+
+    #[test]
+    fn reruns_immediately_while_under_the_limit() {
+        assert_eq!(next_wait(true, 0, 3, INTERVAL), (Duration::ZERO, 1));
+        assert_eq!(next_wait(true, 2, 3, INTERVAL), (Duration::ZERO, 3));
+    }
+
+    #[test]
+    fn falls_back_to_the_interval_once_the_limit_is_reached() {
+        assert_eq!(next_wait(true, 3, 3, INTERVAL), (INTERVAL, 0));
+    }
+
+    #[test]
+    fn resets_when_nothing_is_pending() {
+        assert_eq!(next_wait(false, 2, 3, INTERVAL), (INTERVAL, 0));
     }
 }

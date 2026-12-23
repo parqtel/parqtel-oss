@@ -962,7 +962,7 @@ impl Scanner {
     /// Metric names a block holds, from its series table; `None` for a block
     /// without one (its names are then only in its rows).
     pub fn indexed_metric_names(path: &std::path::Path) -> Result<Option<Vec<String>>> {
-        Ok(open_block(path)?
+        Ok(open_block(path, 0)?
             .and_then(|opened| opened.series)
             .map(|index| index.metric_names().map(str::to_string).collect()))
     }
@@ -1002,7 +1002,7 @@ impl Scanner {
         selector: &SeriesSelector,
         budget: Option<&RowBudget>,
     ) -> Result<MetricScan> {
-        let Some(opened) = open_block(&meta.path)? else {
+        let Some(opened) = open_block(&meta.path, meta.size_bytes)? else {
             return Ok(MetricScan::default());
         };
         let has_labels_column = opened.meta.schema().index_of("labels").is_ok();
@@ -1025,7 +1025,9 @@ impl Scanner {
                 "metrics block without a labels column requires a valid series index".into(),
             ));
         }
-        let OpenedBlock { file, meta, .. } = opened;
+        let OpenedBlock {
+            source: file, meta, ..
+        } = opened;
         let service_name = selector.service.as_deref();
         let filter = selector.filter.clone();
         let reader_builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, meta);
@@ -1240,7 +1242,7 @@ impl Scanner {
         if kept_ids.is_empty() {
             return Ok(MetricScan::default());
         }
-        let Some(opened) = open_block(&plan.meta.path)? else {
+        let Some(opened) = open_block(&plan.meta.path, plan.meta.size_bytes)? else {
             return Err(Error::SourceChanged(format!(
                 "planned block {:?} disappeared before it was read",
                 plan.meta.path
@@ -1273,7 +1275,7 @@ impl Scanner {
         // The paths that read rows without a series table take one selector that
         // accepts what any of them does.
         let selector = &union_selector(selectors);
-        let opened = match open_block(&meta.path) {
+        let opened = match open_block(&meta.path, meta.size_bytes) {
             Ok(Some(opened)) => opened,
             Ok(None) => return Ok(None),
             Err(error) => {
@@ -1374,7 +1376,7 @@ impl Scanner {
         if ids.is_empty() {
             return Ok(TimestampScan::default());
         }
-        let file = opened.file.try_clone().map_err(Error::Io)?;
+        let file = opened.source.clone();
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, opened.meta.clone());
         let (groups, selection) = plan_row_selection(builder.metadata(), &row_ranges(index, ids));
         let mask = ProjectionMask::leaves(
@@ -1470,7 +1472,7 @@ impl Scanner {
         if ids.is_empty() {
             return Ok(MetricScan::default());
         }
-        let file = opened.file.try_clone().map_err(Error::Io)?;
+        let file = opened.source.clone();
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, opened.meta.clone());
         let (groups, selection) = plan_row_selection(builder.metadata(), &row_ranges(index, ids));
         let mask = ProjectionMask::leaves(

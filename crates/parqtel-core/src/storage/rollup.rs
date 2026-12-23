@@ -306,14 +306,11 @@ pub fn read_rollup_metric(
     budget: &RowBudget,
 ) -> Result<Vec<RollupSeries>> {
     let file = crate::storage::block_store::open(path)?;
+    let index_file = file.try_clone()?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(parquet_err)?;
-    let text = builder
-        .metadata()
-        .file_metadata()
-        .key_value_metadata()
-        .and_then(|kv| kv.iter().find(|k| k.key == SERIES_INDEX_FOOTER_KEY))
-        .and_then(|k| k.value.clone())
-        .ok_or_else(|| Error::Internal("rollup block has no series table".into()))?;
+    let text =
+        crate::storage::index_text(&index_file, builder.metadata(), SERIES_INDEX_FOOTER_KEY)?
+            .ok_or_else(|| Error::Internal("rollup block has no series table".into()))?;
     let table = SeriesTable::from_footer_value(&text)?;
     let file_rows = builder.metadata().file_metadata().num_rows().max(0) as u64;
 
@@ -588,7 +585,7 @@ impl BlockBuilder {
             metrics: self.metrics.clone(),
             skipped,
         };
-        self.writer.append_footer(
+        self.writer.append_index(
             SERIES_INDEX_FOOTER_KEY,
             self.table.finish().to_footer_value()?,
         );
@@ -908,7 +905,7 @@ pub struct RollupService {
 /// files go, blocks whose file vanished are dropped, and blocks a crash left
 /// unindexed are adopted from their footers.
 fn reconcile_tier(index: &mut BlockIndex, dir: &Path, tier: Tier) -> Result<()> {
-    index.blocks.retain(|b| b.path.exists());
+    index.retain(|b| b.path.exists());
     let known: HashSet<PathBuf> = index.blocks.iter().map(|b| b.path.clone()).collect();
     for entry in std::fs::read_dir(dir)?.flatten() {
         let path = entry.path();
@@ -933,7 +930,6 @@ fn reconcile_tier(index: &mut BlockIndex, dir: &Path, tier: Tier) -> Result<()> 
             }
         }
     }
-    index.blocks.sort_by_key(|b| b.start_timestamp_ns);
     Ok(())
 }
 

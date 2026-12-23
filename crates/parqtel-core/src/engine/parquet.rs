@@ -324,7 +324,7 @@ impl StorageEngine for ParquetStorageEngine {
         let mut idx = self.metrics_index.write().await;
         let mut deleted = 0u64;
         let mut to_delete = Vec::new();
-        idx.blocks.retain(|b| {
+        idx.retain(|b| {
             if b.end_timestamp_ns < before_ns {
                 to_delete.push(b.path.clone());
                 deleted += 1;
@@ -348,7 +348,7 @@ impl StorageEngine for ParquetStorageEngine {
         let mut idx = self.logs_index.write().await;
         let mut deleted = 0u64;
         let mut to_delete = Vec::new();
-        idx.blocks.retain(|b| {
+        idx.retain(|b| {
             if b.end_timestamp_ns < before_ns {
                 to_delete.push(b.path.clone());
                 deleted += 1;

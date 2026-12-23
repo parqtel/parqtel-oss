@@ -3,6 +3,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 
+/// Log and trace block indexes, in that order.
+pub type SignalIndexes = (Arc<RwLock<BlockIndex>>, Arc<RwLock<BlockIndex>>);
+
 /// Internal metrics for self-observability.
 pub struct ServerMetrics {
     pub ingested_points: AtomicU64,
@@ -21,6 +24,8 @@ pub struct ServerMetrics {
     /// Index sidecar stores for metrics, logs and traces, so `/metrics` can
     /// report sidecar size and block counts without reading the files.
     pub index_stores: [Arc<BlockIndexStore>; 3],
+    /// Log and trace block indexes; the metrics index is passed to `render`.
+    signal_indexes: Option<SignalIndexes>,
     /// Alertmanager routing and notification delivery metrics.
     pub routing_metrics: Arc<parqtel_alert::dispatcher::metrics::RoutingMetrics>,
     /// Process RSS in bytes, sampled by the background tick rather than read
@@ -47,6 +52,7 @@ impl Default for ServerMetrics {
                     "index.json",
                 )))
             }),
+            signal_indexes: None,
             routing_metrics: Arc::new(parqtel_alert::dispatcher::metrics::RoutingMetrics::new()),
             process_rss_bytes: AtomicU64::new(0),
         }
@@ -68,6 +74,12 @@ impl ServerMetrics {
         routing_metrics: Arc<parqtel_alert::dispatcher::metrics::RoutingMetrics>,
     ) -> Self {
         self.routing_metrics = routing_metrics;
+        self
+    }
+
+    /// Attaches the log and trace indexes so block and backlog gauges cover every signal.
+    pub fn with_signal_indexes(mut self, indexes: SignalIndexes) -> Self {
+        self.signal_indexes = Some(indexes);
         self
     }
 
@@ -448,6 +460,139 @@ impl ServerMetrics {
         out.push_str("# TYPE parqtel_storage_bytes gauge\n");
         out.push_str(&format!("parqtel_storage_bytes {}\n", idx.total_bytes()));
 
+        // Per-signal block counts. Logs and traces report 0 until their indexes are attached.
+        let (log_blocks, trace_blocks) = match &self.signal_indexes {
+            Some((logs, traces)) => (
+                logs.read().await.total_blocks(),
+                traces.read().await.total_blocks(),
+            ),
+            None => (0, 0),
+        };
+        out.push_str("# HELP parqtel_block_index_blocks Blocks in the in-memory block index\n");
+        out.push_str("# TYPE parqtel_block_index_blocks gauge\n");
+        for (signal, count) in [
+            ("metrics", idx.total_blocks()),
+            ("logs", log_blocks),
+            ("traces", trace_blocks),
+        ] {
+            out.push_str(&format!(
+                "parqtel_block_index_blocks{{signal=\"{signal}\"}} {count}\n"
+            ));
+        }
+
+        out.push_str("# HELP parqtel_compaction_backlog_blocks Metric blocks by compaction level (l0 = unmerged ingest flush). Logs and traces backlog is not measured\n");
+        out.push_str("# TYPE parqtel_compaction_backlog_blocks gauge\n");
+        // Every metric level prints on every scrape, zero included, so an alert
+        // on `l0 > N` does not see the series vanish when L0 drains.
+        let mut level_counts: std::collections::BTreeMap<&'static str, u64> =
+            parqtel_core::SCAN_BLOCK_LEVELS
+                .iter()
+                .filter(|level| !matches!(**level, "logs" | "traces" | "other"))
+                .map(|level| (*level, 0))
+                .collect();
+        let mut oldest_l0_start_ns: Option<i64> = None;
+        for block in &idx.blocks {
+            let level = parqtel_core::block_level(&block.path);
+            if level == "l0" {
+                oldest_l0_start_ns = Some(match oldest_l0_start_ns {
+                    Some(prev) => prev.min(block.start_timestamp_ns),
+                    None => block.start_timestamp_ns,
+                });
+            }
+            if let Some(count) = level_counts.get_mut(level) {
+                *count += 1;
+            }
+        }
+        for (level, count) in &level_counts {
+            out.push_str(&format!(
+                "parqtel_compaction_backlog_blocks{{signal=\"metrics\",level=\"{level}\"}} {count}\n"
+            ));
+        }
+        out.push_str("# HELP parqtel_compaction_oldest_uncompacted_seconds Age of the oldest unmerged L0 block, 0 when none (metrics only; logs and traces have no compaction levels)\n");
+        out.push_str("# TYPE parqtel_compaction_oldest_uncompacted_seconds gauge\n");
+        let oldest_age = oldest_l0_start_ns.map_or(0, |start| {
+            let now_ns =
+                i64::try_from(now_secs().saturating_mul(1_000_000_000)).unwrap_or(i64::MAX);
+            now_ns.saturating_sub(start).max(0) / 1_000_000_000
+        });
+        out.push_str(&format!(
+            "parqtel_compaction_oldest_uncompacted_seconds{{signal=\"metrics\"}} {oldest_age}\n"
+        ));
+        let io = parqtel_core::storage::object_io::snapshot();
+        out.push_str("# HELP parqtel_object_store_get_requests_total Whole-object GETs issued for block cache fills\n");
+        out.push_str("# TYPE parqtel_object_store_get_requests_total counter\n");
+        out.push_str(&format!(
+            "parqtel_object_store_get_requests_total{{kind=\"block\"}} {}
+parqtel_object_store_get_requests_total{{kind=\"catalog\"}} {}
+",
+            io.get_requests, io.catalog_reads
+        ));
+        out.push_str("# HELP parqtel_object_store_get_bytes_total Bytes read from the object store by cache fills\n");
+        out.push_str("# TYPE parqtel_object_store_get_bytes_total counter\n");
+        out.push_str(&format!(
+            "parqtel_object_store_get_bytes_total {}\n",
+            io.get_bytes
+        ));
+        out.push_str(
+            "# HELP parqtel_object_store_put_requests_total Object PUTs for published blocks\n",
+        );
+        out.push_str("# TYPE parqtel_object_store_put_requests_total counter\n");
+        out.push_str(&format!(
+            "parqtel_object_store_put_requests_total {}\n",
+            io.put_requests
+        ));
+        out.push_str("# HELP parqtel_object_store_put_bytes_total Bytes written to the object store by block publishes\n");
+        out.push_str("# TYPE parqtel_object_store_put_bytes_total counter\n");
+        out.push_str(&format!(
+            "parqtel_object_store_put_bytes_total {}\n",
+            io.put_bytes
+        ));
+        out.push_str("# HELP parqtel_catalog_manifest_bytes Size of the most recently read catalog manifest\n");
+        out.push_str("# TYPE parqtel_catalog_manifest_bytes gauge\n");
+        out.push_str(&format!(
+            "parqtel_catalog_manifest_bytes {}\n",
+            io.catalog_manifest_bytes
+        ));
+        out.push_str("# HELP parqtel_catalog_reads_total Catalog manifest reads\n");
+        out.push_str("# TYPE parqtel_catalog_reads_total counter\n");
+        out.push_str(&format!(
+            "parqtel_catalog_reads_total {}\n",
+            io.catalog_reads
+        ));
+        out.push_str("# HELP parqtel_catalog_not_modified_total Conditional manifest reads answered unchanged, with no body\n");
+        out.push_str("# TYPE parqtel_catalog_not_modified_total counter\n");
+        out.push_str(&format!(
+            "parqtel_catalog_not_modified_total {}\n",
+            io.catalog_not_modified
+        ));
+        out.push_str(
+            "# HELP parqtel_catalog_publish_retries_total Refused conditional creates while appending catalog deltas\n",
+        );
+        out.push_str("# TYPE parqtel_catalog_publish_retries_total counter\n");
+        out.push_str(&format!(
+            "parqtel_catalog_publish_retries_total {}\n",
+            io.catalog_publish_retries
+        ));
+        out.push_str(
+            "# HELP parqtel_catalog_fold_retries_total Catalog snapshot swaps a fold lost to another folder\n",
+        );
+        out.push_str("# TYPE parqtel_catalog_fold_retries_total counter\n");
+        out.push_str(&format!(
+            "parqtel_catalog_fold_retries_total {}\n",
+            io.catalog_fold_retries
+        ));
+        out.push_str("# HELP parqtel_catalog_sync_seconds Seconds spent reading the catalog manifest during sync\n");
+        out.push_str("# TYPE parqtel_catalog_sync_seconds counter\n");
+        out.push_str(&format!(
+            "parqtel_catalog_sync_seconds {:.9}\n",
+            io.catalog_sync_seconds
+        ));
+        out.push_str("# HELP parqtel_catalog_syncs_total Catalog manifest reads during sync\n");
+        out.push_str("# TYPE parqtel_catalog_syncs_total counter\n");
+        out.push_str(&format!(
+            "parqtel_catalog_syncs_total {}\n",
+            io.catalog_syncs
+        ));
         out.push_str("# HELP parqtel_storage_rows Total number of data points stored\n");
         out.push_str("# TYPE parqtel_storage_rows gauge\n");
         out.push_str(&format!("parqtel_storage_rows {}\n", idx.total_rows()));
@@ -519,6 +664,12 @@ impl ServerMetrics {
         out.push_str(&format!(
             "parqtel_scan_footer_cache_bytes {}\n",
             scans.footer_cache_bytes
+        ));
+        out.push_str("# HELP parqtel_scan_index_cache_bytes Estimated bytes held by the parsed block index cache\n");
+        out.push_str("# TYPE parqtel_scan_index_cache_bytes gauge\n");
+        out.push_str(&format!(
+            "parqtel_scan_index_cache_bytes {}\n",
+            scans.index_cache_bytes
         ));
         out.push_str("# HELP parqtel_scan_footer_load_seconds_total Time spent loading block footers and indexes\n");
         out.push_str("# TYPE parqtel_scan_footer_load_seconds_total counter\n");
@@ -785,11 +936,103 @@ mod tests {
         assert!(output.contains("parqtel_scan_slots_in_use"));
         assert!(output.contains("parqtel_scan_footer_cache_misses_total"));
         assert!(output.contains("parqtel_scan_footer_cache_bytes"));
+        assert!(output.contains("parqtel_scan_index_cache_bytes"));
         assert!(output.contains("parqtel_scan_index_estimated_bytes_total"));
         assert!(output.contains("parqtel_ingest_rate_per_sec{signal=\"metrics\"}"));
         assert!(output.contains("parqtel_ingest_gap_secs{signal=\"traces\"}"));
         assert!(output.contains("parqtel_ingested_items_total{signal=\"logs\"}"));
         assert!(output.contains("parqtel_build_info{replica=\"\"} 1"));
+    }
+
+    #[tokio::test]
+    async fn test_render_reports_log_and_trace_block_counts() {
+        let dir = tempdir().unwrap();
+        let block = |name: &str, signal_type: SignalType| parqtel_core::BlockMetadata {
+            path: dir.path().join(name),
+            start_timestamp_ns: 0,
+            end_timestamp_ns: 1,
+            row_count: 0,
+            size_bytes: 0,
+            metric_names: Default::default(),
+            label_names: Default::default(),
+            label_values: Default::default(),
+            signal_type,
+            wal_range: None,
+            services: None,
+        };
+        let mut logs = BlockIndex::new(dir.path());
+        logs.add(block("logs_a.parquet", SignalType::Logs));
+        logs.add(block("logs_b.parquet", SignalType::Logs));
+        let mut traces = BlockIndex::new(dir.path());
+        traces.add(block("traces_a.parquet", SignalType::Traces));
+        let metrics = ServerMetrics::default()
+            .with_signal_indexes((Arc::new(RwLock::new(logs)), Arc::new(RwLock::new(traces))));
+        let index = Arc::new(RwLock::new(BlockIndex::new(dir.path())));
+        let output = metrics.render(&index).await;
+
+        assert!(output.contains("parqtel_block_index_blocks{signal=\"logs\"} 2"));
+        assert!(output.contains("parqtel_block_index_blocks{signal=\"traces\"} 1"));
+        assert!(output.contains("parqtel_block_index_blocks{signal=\"metrics\"} 0"));
+        // Logs and traces have no compaction levels, so no backlog series.
+        assert!(!output.contains("parqtel_compaction_backlog_blocks{signal=\"logs\""));
+        assert!(!output.contains("parqtel_compaction_backlog_blocks{signal=\"traces\""));
+        assert!(output.contains("parqtel_object_store_get_requests_total{kind=\"block\"}"));
+    }
+
+    #[tokio::test]
+    async fn test_render_reports_compaction_levels_including_zero_counts() {
+        let dir = tempdir().unwrap();
+        let mut idx = BlockIndex::new(dir.path());
+        let block = |name: &str, start_ns: i64| parqtel_core::BlockMetadata {
+            path: dir.path().join(name),
+            start_timestamp_ns: start_ns,
+            end_timestamp_ns: start_ns + 1,
+            row_count: 0,
+            size_bytes: 0,
+            metric_names: Default::default(),
+            label_names: Default::default(),
+            label_values: Default::default(),
+            signal_type: SignalType::Metrics,
+            wal_range: None,
+            services: None,
+        };
+        // Start one hour ago so the age is clearly non-zero.
+        let one_hour_ago_ns =
+            i64::try_from(now_secs().saturating_sub(3600)).unwrap() * 1_000_000_000;
+        idx.add(block("m_l0_a.parquet", one_hour_ago_ns));
+        idx.add(block("m_l1_b.parquet", one_hour_ago_ns));
+        let index = Arc::new(RwLock::new(idx));
+        let metrics = ServerMetrics::default();
+        let output = metrics.render(&index).await;
+
+        assert!(
+            output.contains("parqtel_compaction_backlog_blocks{signal=\"metrics\",level=\"l0\"} 1")
+        );
+        assert!(
+            output.contains("parqtel_compaction_backlog_blocks{signal=\"metrics\",level=\"l1\"} 1")
+        );
+        // Levels with no blocks still print, as zero, so alerts do not lose the series.
+        assert!(
+            output.contains("parqtel_compaction_backlog_blocks{signal=\"metrics\",level=\"l2\"} 0")
+        );
+        assert!(output.contains(
+            "parqtel_compaction_backlog_blocks{signal=\"metrics\",level=\"normalized\"} 0"
+        ));
+        assert!(!output
+            .contains("parqtel_compaction_backlog_blocks{signal=\"metrics\",level=\"logs\"}"));
+        assert!(!output
+            .contains("parqtel_compaction_backlog_blocks{signal=\"metrics\",level=\"traces\"}"));
+        let age_line = output
+            .lines()
+            .find(|l| {
+                l.starts_with("parqtel_compaction_oldest_uncompacted_seconds{signal=\"metrics\"} ")
+            })
+            .expect("age gauge present");
+        let age: u64 = age_line.rsplit(' ').next().unwrap().parse().unwrap();
+        assert!(
+            age >= 3500,
+            "oldest L0 age should be about one hour, got {age}"
+        );
     }
 
     #[tokio::test]

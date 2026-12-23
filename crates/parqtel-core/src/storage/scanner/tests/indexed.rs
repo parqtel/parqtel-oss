@@ -1,7 +1,7 @@
 //! Reading blocks through their series table or log skip index.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-use super::super::block::footer_cached;
+use super::super::block::{evict_indexes_for_test, footer_cached};
 use super::*;
 use crate::models::storage::{MetricRun, SignalType};
 use crate::storage::block_file::write_block_file;
@@ -131,8 +131,8 @@ fn footer_cache_counters_are_recorded_by_block_level() {
         .unwrap();
     let before = Scanner::scan_metrics_snapshot();
     super::super::record_scan_block(&indexed.path);
-    assert!(open_block(&indexed.path).unwrap().is_some());
-    assert!(open_block(&indexed.path).unwrap().is_some());
+    assert!(open_block(&indexed.path, 0).unwrap().is_some());
+    assert!(open_block(&indexed.path, 0).unwrap().is_some());
     let after = Scanner::scan_metrics_snapshot();
 
     assert!(after.blocks_by_level[level] > before.blocks_by_level[level]);
@@ -299,8 +299,16 @@ fn selectors() -> Vec<(&'static str, SeriesSelector)> {
 fn indexed_scan_equals_unindexed_scan() {
     let dir = tempfile::tempdir().unwrap();
     let (plain, indexed) = pair(dir.path());
-    assert!(open_block(&indexed.path).unwrap().unwrap().series.is_some());
-    assert!(open_block(&plain.path).unwrap().unwrap().series.is_none());
+    assert!(open_block(&indexed.path, 0)
+        .unwrap()
+        .unwrap()
+        .series
+        .is_some());
+    assert!(open_block(&plain.path, 0)
+        .unwrap()
+        .unwrap()
+        .series
+        .is_none());
 
     for (label, selector) in selectors() {
         for (start, end) in [
@@ -466,7 +474,7 @@ fn a_damaged_series_table_falls_back_to_a_full_scan() {
             .points,
     );
     for bad in [garbage, wrong] {
-        assert!(open_block(&bad.path).unwrap().unwrap().series.is_none());
+        assert!(open_block(&bad.path, 0).unwrap().unwrap().series.is_none());
         let got = Scanner::scan_block_filtered(bad, "scan.cpu", 0, i64::MAX, &selector).unwrap();
         assert_eq!(canonical(got.points), want);
     }
@@ -521,7 +529,7 @@ fn a_damaged_log_index_is_ignored() {
             .unwrap();
         w.write(&chunk).unwrap();
         w.close().unwrap();
-        let opened = open_block(&path).unwrap().unwrap();
+        let opened = open_block(&path, 0).unwrap().unwrap();
         assert!(opened.log_index.is_none(), "{name}");
         let meta = BlockMetadata {
             path,
@@ -548,7 +556,7 @@ fn a_damaged_log_index_is_ignored() {
 fn row_selection_maps_file_rows_onto_the_groups_it_touches() {
     let dir = tempfile::tempdir().unwrap();
     let (_, indexed) = pair(dir.path());
-    let opened = open_block(&indexed.path).unwrap().unwrap();
+    let opened = open_block(&indexed.path, 0).unwrap().unwrap();
     let md = opened.meta.metadata();
     let groups = md.num_row_groups();
     assert!(groups > 5);
@@ -1023,4 +1031,165 @@ async fn a_series_in_two_blocks_keeps_every_selector_that_matched_it() {
         "h2 is in both blocks and both selectors"
     );
     assert_eq!(together.total_series, 3);
+}
+
+/// The index sits after the last row group as raw bytes, the footer holds only a
+/// pointer, and the block scans identically to one carrying the text.
+#[test]
+fn an_index_region_replaces_the_footer_text_and_scans_the_same() {
+    use crate::storage::index_region::RegionPointer;
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, indexed) = pair(dir.path());
+
+    let file = File::open(&indexed.path).unwrap();
+    let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+        file.try_clone().unwrap(),
+    )
+    .unwrap();
+    let value = builder
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .and_then(|kv| kv.iter().find(|k| k.key == SERIES_INDEX_FOOTER_KEY))
+        .and_then(|k| k.value.clone())
+        .expect("footer carries the pointer");
+    let pointer = RegionPointer::from_footer_value(&value)
+        .unwrap()
+        .expect("footer value is a pointer");
+    assert!(
+        value.len() < 200,
+        "the footer holds a pointer, not the table ({} bytes)",
+        value.len()
+    );
+    // The region starts after the last row group's data and ends before the footer.
+    let last_group_end = builder
+        .metadata()
+        .row_groups()
+        .iter()
+        .flat_map(|rg| rg.columns())
+        .map(|c| {
+            let (start, len) = c.byte_range();
+            start + len
+        })
+        .max()
+        .unwrap();
+    assert!(
+        pointer.offset >= last_group_end,
+        "region at {} overlaps row group data ending {last_group_end}",
+        pointer.offset
+    );
+    // The region holds raw zstd (format 2); the shared reader decodes it back to
+    // the table's text.
+    assert_eq!(pointer.v, crate::storage::index_region::REGION_ZSTD_VERSION);
+    let text = crate::storage::index_text(&file, builder.metadata(), SERIES_INDEX_FOOTER_KEY)
+        .unwrap()
+        .expect("block carries a series index");
+    assert!(crate::storage::SeriesTable::from_footer_value(&text).is_ok());
+
+    let selector = SeriesSelector::all();
+    let want = canonical(
+        Scanner::scan_block_filtered(plain, "scan.cpu", 0, i64::MAX, &selector)
+            .unwrap()
+            .points,
+    );
+    assert!(open_block(&indexed.path, 0)
+        .unwrap()
+        .unwrap()
+        .series
+        .is_some());
+    let got = Scanner::scan_block_filtered(indexed, "scan.cpu", 0, i64::MAX, &selector).unwrap();
+    assert_eq!(canonical(got.points), want);
+}
+
+/// A region whose bytes were damaged fails its checksum, and the block is then
+/// scanned without the index rather than read through a wrong one.
+#[test]
+fn a_damaged_index_region_falls_back_to_a_full_scan() {
+    use crate::storage::index_region::RegionPointer;
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, indexed) = pair(dir.path());
+
+    let file = File::open(&indexed.path).unwrap();
+    let builder =
+        parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+    let value = builder
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .and_then(|kv| kv.iter().find(|k| k.key == SERIES_INDEX_FOOTER_KEY))
+        .and_then(|k| k.value.clone())
+        .unwrap();
+    let pointer = RegionPointer::from_footer_value(&value).unwrap().unwrap();
+    drop(builder);
+
+    let mut bytes = std::fs::read(&indexed.path).unwrap();
+    bytes[pointer.offset as usize + 3] ^= 0xff;
+    std::fs::write(&indexed.path, bytes).unwrap();
+
+    assert!(open_block(&indexed.path, 0)
+        .unwrap()
+        .unwrap()
+        .series
+        .is_none());
+    let selector = SeriesSelector::all();
+    let want = canonical(
+        Scanner::scan_block_filtered(plain, "scan.cpu", 0, i64::MAX, &selector)
+            .unwrap()
+            .points,
+    );
+    let got = Scanner::scan_block_filtered(indexed, "scan.cpu", 0, i64::MAX, &selector);
+    // A block with no usable index still scans, or is refused for needing one;
+    // either way it never returns rows chosen through damaged bytes.
+    if let Ok(got) = got {
+        assert_eq!(canonical(got.points), want);
+    }
+}
+
+/// A pointer that reaches outside the file is an error, not an allocation.
+#[test]
+fn an_index_pointer_outside_the_file_is_refused() {
+    use crate::storage::index_region::RegionPointer;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f.bin");
+    std::fs::write(&path, [0u8; 64]).unwrap();
+    let file = File::open(&path).unwrap();
+    let past_end = RegionPointer {
+        v: 1,
+        offset: 60,
+        length: 100,
+        crc32: 0,
+    };
+    assert!(past_end.read(&file, 64).is_err());
+    let overflow = RegionPointer {
+        v: 1,
+        offset: u64::MAX - 1,
+        length: 10,
+        crc32: 0,
+    };
+    assert!(overflow.read(&file, 64).is_err());
+    let huge = RegionPointer {
+        v: 1,
+        offset: 0,
+        length: 4 << 30,
+        crc32: 0,
+    };
+    assert!(huge.read(&file, 64).is_err());
+}
+
+/// An evicted index is rebuilt from the file; the footer, which lives in its own
+/// cache, stays put, and the rebuilt index is the same one.
+#[test]
+fn evicted_index_is_rebuilt_without_losing_the_footer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_plain, indexed) = pair(dir.path());
+    let first = open_block(&indexed.path, 0).unwrap().unwrap();
+    let rows = first.series.as_ref().unwrap().total_rows();
+    assert!(footer_cached(&indexed.path));
+
+    evict_indexes_for_test(&indexed.path);
+    assert!(footer_cached(&indexed.path), "the footer must survive");
+
+    let again = open_block(&indexed.path, 0).unwrap().unwrap();
+    assert_eq!(again.series.as_ref().unwrap().total_rows(), rows);
+    assert!(footer_cached(&indexed.path));
 }

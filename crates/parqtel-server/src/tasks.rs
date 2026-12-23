@@ -139,18 +139,38 @@ pub(crate) fn spawn_catalog_sync_task(
         // the compactor retired while we were down is never republished.
         let mut published_keys: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        // `refresh` keeps the last view inside the catalog handle: an unchanged
+        // snapshot answers a conditional read with no body and delta bodies are
+        // fetched once, so a tick costs what changed.
         loop {
             ticker.tick().await;
-            // Read the manifest before publishing so a block the catalog
-            // already assigns to another writer is never retagged as ours.
-            let remote = match catalog.read().await {
-                Ok(Some((manifest, _))) => Some(manifest),
-                Ok(None) => None,
+            // Read the catalog before publishing so a block it already assigns
+            // to another writer is never retagged as ours.
+            let read_started = std::time::Instant::now();
+            let read = catalog.refresh().await;
+            parqtel_core::storage::object_io::record_catalog_sync(read_started.elapsed());
+            let remote = match read {
+                Ok(view) => view.map(|view| view.manifest),
                 Err(e) => {
                     tracing::warn!(error = %e, "catalog read failed");
                     continue;
                 }
             };
+            // Folding happens here and never on the flush path, which only
+            // appends. The compactor folds once a few deltas wait or the oldest is
+            // a minute old (a fold makes every reader re-download the snapshot, so
+            // not every tick); any other publisher folds once a larger backlog builds, so a deployment without a compactor still
+            // bounds what a new reader lists. A reader never folds.
+            let folded = if ownership.is_compactor() {
+                catalog.fold_as_compactor().await
+            } else if publish_local {
+                catalog.fold_if_needed().await
+            } else {
+                Ok(0)
+            };
+            if let Err(e) = folded {
+                tracing::warn!(error = %e, "catalog fold failed");
+            }
             let manifest_known = remote.is_some();
             // Blocks past their writer's published commit are not retirable by
             // anyone, whichever node reads the manifest.
@@ -160,7 +180,7 @@ pub(crate) fn spawn_catalog_sync_task(
             ownership.set_unsettled(
                 remote
                     .as_ref()
-                    .map(parqtel_core::storage::unsettled_keys)
+                    .map(|manifest| parqtel_core::storage::unsettled_keys(manifest))
                     .unwrap_or_default(),
             );
             // This writer's real WAL checkpoint, published only after it moved.
@@ -193,7 +213,7 @@ pub(crate) fn spawn_catalog_sync_task(
                         .filter(|block| block.writer.is_some() && block.writer != node_id)
                         .map(|block| block.key.clone())
                         .collect::<std::collections::HashSet<_>>();
-                    (manifest.blocks, keys, foreign)
+                    (manifest.blocks.clone(), keys, foreign)
                 }
                 None => (
                     Vec::new(),
@@ -351,7 +371,7 @@ pub(crate) fn spawn_catalog_sync_task(
             // A reader must not claim blocks: a publish names its node as the
             // writer, and a publisher withdraws only entries tagged with its own
             // name. A block's liveness is its `writer` tag and that writer's
-            // committed WAL position, not the manifest's `writer_lease`.
+            // committed WAL position, not a lease.
             if publish_local && (!plan.publish.is_empty() || !plan.retire.is_empty()) {
                 let blocks: Vec<parqtel_core::storage::CatalogBlock> = plan
                     .publish
@@ -470,10 +490,7 @@ pub(crate) fn spawn_index_task(
             let listed = match (&saved, &catalog, catalog_entry) {
                 (Ok(_), Some(sink), Some(mut entry)) => {
                     entry.writer = Some(sink.node_id.clone());
-                    sink.catalog
-                        .add_blocks(vec![entry], Some(sink.node_id.clone()))
-                        .await
-                        .map(|_| ())
+                    sink.catalog.add_blocks(vec![entry]).await.map(|_| ())
                 }
                 _ => Ok(()),
             };
@@ -1143,7 +1160,7 @@ mod receipt_tests {
                 "{receipt:?}"
             );
             // Checked the moment the receipt arrives: no waiting for a tick.
-            let (manifest, _) = catalog.read().await.unwrap().unwrap();
+            let manifest = catalog.manifest().await.unwrap().unwrap();
             assert!(
                 manifest.blocks.iter().any(|b| b.key == name),
                 "block {name} must be listed before it is acknowledged"
@@ -1151,7 +1168,7 @@ mod receipt_tests {
             keys.push(name);
         }
         // Additive: the second block's listing did not withdraw the first.
-        let (manifest, _) = catalog.read().await.unwrap().unwrap();
+        let manifest = catalog.manifest().await.unwrap().unwrap();
         let listed: std::collections::HashSet<_> =
             manifest.blocks.iter().map(|b| b.key.clone()).collect();
         assert_eq!(listed, keys.into_iter().collect());

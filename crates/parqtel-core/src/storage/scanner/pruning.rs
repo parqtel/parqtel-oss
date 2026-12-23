@@ -3,8 +3,8 @@
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
+use parquet::file::reader::ChunkReader;
 use parquet::file::statistics::Statistics;
-use std::fs::File;
 
 /// Leaf indices of `columns` that the file's schema actually has.
 ///
@@ -64,8 +64,8 @@ pub fn project_present(
 /// so the *row-group statistics* on `service_name` prune on service exactly and
 /// for free — strictly better than a bloom filter, which can only be
 /// probabilistic.
-pub fn row_groups_matching_metric(
-    reader: &ParquetRecordBatchReaderBuilder<File>,
+pub fn row_groups_matching_metric<R: ChunkReader + 'static>(
+    reader: &ParquetRecordBatchReaderBuilder<R>,
     candidates: &[usize],
     metric_column: &str,
     metric_name: &str,
@@ -76,8 +76,8 @@ pub fn row_groups_matching_metric(
 /// Narrows `candidates` to the row groups that may contain `value` in
 /// `column`. See [`row_groups_matching_metric`] for why statistics come first
 /// and what the guarantees are.
-pub fn row_groups_matching_value(
-    reader: &ParquetRecordBatchReaderBuilder<File>,
+pub fn row_groups_matching_value<R: ChunkReader + 'static>(
+    reader: &ParquetRecordBatchReaderBuilder<R>,
     candidates: &[usize],
     column: &str,
     value: &str,
@@ -149,6 +149,62 @@ pub fn row_groups_matching_value(
                     error = %e,
                     "bloom filter unreadable; keeping row group"
                 );
+            }
+        }
+        kept.push(rg);
+    }
+    kept
+}
+
+/// Narrows `candidates` to the row groups that may hold `trace_id`, by min/max
+/// statistics and then the column's bloom filter. A false positive keeps a
+/// group; a group is dropped only when the id is provably absent. Blocks
+/// written before the filter existed have none, and keep every candidate.
+pub fn row_groups_matching_trace_id<R: ChunkReader + 'static>(
+    reader: &ParquetRecordBatchReaderBuilder<R>,
+    candidates: &[usize],
+    column: &str,
+    trace_id: &[u8; 16],
+) -> Vec<usize> {
+    row_groups_matching_trace_ids(reader, candidates, column, std::slice::from_ref(trace_id))
+}
+
+/// As [`row_groups_matching_trace_id`] for a set of ids: a group is kept when any
+/// id in the set may be in it, and dropped only when every id is provably absent.
+/// The bloom filter of a kept-by-statistics group is read once and checked for
+/// each id still in play.
+pub fn row_groups_matching_trace_ids<R: ChunkReader + 'static>(
+    reader: &ParquetRecordBatchReaderBuilder<R>,
+    candidates: &[usize],
+    column: &str,
+    trace_ids: &[[u8; 16]],
+) -> Vec<usize> {
+    let columns = reader.metadata().file_metadata().schema_descr().columns();
+    let Some(col_idx) = columns.iter().position(|c| c.name() == column) else {
+        return candidates.to_vec();
+    };
+    let mut kept = Vec::with_capacity(candidates.len());
+    for &rg in candidates {
+        let col_md = reader.metadata().row_group(rg).column(col_idx);
+        let in_range: Vec<&[u8; 16]> = match col_md.statistics() {
+            Some(Statistics::FixedLenByteArray(s)) => match (s.min_opt(), s.max_opt()) {
+                (Some(min), Some(max)) => trace_ids
+                    .iter()
+                    .filter(|id| {
+                        let needle: &[u8] = id.as_slice();
+                        !(min.data() > needle || max.data() < needle)
+                    })
+                    .collect(),
+                _ => trace_ids.iter().collect(),
+            },
+            _ => trace_ids.iter().collect(),
+        };
+        if in_range.is_empty() {
+            continue;
+        }
+        if let Ok(Some(filter)) = reader.get_row_group_column_bloom_filter(rg, col_idx) {
+            if !in_range.iter().any(|id| filter.check(id.as_slice())) {
+                continue;
             }
         }
         kept.push(rg);

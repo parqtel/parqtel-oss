@@ -380,3 +380,164 @@ async fn reconcile_recovers_services_from_the_series_table() {
     assert_eq!(index.blocks[0].services, None);
     assert_eq!(index.dataset_stats("api"), Err(1));
 }
+
+fn span_block(name: &str, start: i64, end: i64) -> BlockMetadata {
+    BlockMetadata {
+        path: std::path::PathBuf::from(name),
+        start_timestamp_ns: start,
+        end_timestamp_ns: end,
+        row_count: 1,
+        size_bytes: 1,
+        metric_names: HashSet::new(),
+        label_names: HashSet::new(),
+        label_values: Default::default(),
+        signal_type: SignalType::Metrics,
+        wal_range: None,
+        services: None,
+    }
+}
+
+/// `query` must return exactly what a linear scan returns, through every kind of
+/// change to the index: adds, removals, retains and replaces that keep the block
+/// count the same. A wide old block among narrow later ones is the case that
+/// makes end times non-monotonic, and the one a stale lower bound would drop.
+#[test]
+fn query_matches_a_linear_scan_through_same_length_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut index = BlockIndex::new(dir.path());
+    let linear = |index: &BlockIndex, start: i64, end: i64| -> Vec<std::path::PathBuf> {
+        index
+            .blocks
+            .iter()
+            .filter(|b| b.start_timestamp_ns <= end && b.end_timestamp_ns >= start)
+            .map(|b| b.path.clone())
+            .collect()
+    };
+    let queried = |index: &BlockIndex, start: i64, end: i64| -> Vec<std::path::PathBuf> {
+        index
+            .query(start, end, None)
+            .into_iter()
+            .map(|b| b.path)
+            .collect()
+    };
+    let windows = [(0, 50), (95, 105), (150, 160), (400, 410), (0, i64::MAX)];
+    let check = |index: &BlockIndex| {
+        for (s, e) in windows {
+            assert_eq!(queried(index, s, e), linear(index, s, e), "window {s}..{e}");
+        }
+    };
+
+    for i in 0..10 {
+        index.add(span_block(&format!("n{i}"), i * 100, i * 100 + 10));
+    }
+    check(&index);
+
+    // Drop three narrow blocks, then add three: the same length with different
+    // contents. One added block is wide and old, so it overlaps late windows.
+    index.retain(|b| !["n2", "n4", "n6"].contains(&b.path.to_str().unwrap()));
+    assert_eq!(index.blocks.len(), 7);
+    index.add(span_block("wide", 5, 1_000_000));
+    index.add(span_block("a", 1_500, 1_510));
+    index.add(span_block("b", 1_600, 1_610));
+    assert_eq!(index.blocks.len(), 10);
+    check(&index);
+    assert!(
+        queried(&index, 400, 410).contains(&std::path::PathBuf::from("wide")),
+        "the wide block reaches a window far past its start"
+    );
+
+    // A replace that swaps one block for another of the same length.
+    index.replace(
+        &[std::path::PathBuf::from("wide")],
+        Some(span_block("narrow", 5, 20)),
+    );
+    check(&index);
+    assert!(!queried(&index, 400, 410).contains(&std::path::PathBuf::from("narrow")));
+
+    index.remove(std::path::Path::new("n0"));
+    check(&index);
+}
+
+/// Randomised version of the equivalence check: many interleaved adds, removals,
+/// retains and replaces (including a very wide old block), and windows whose edges
+/// sit exactly on a block's start or end, which is where a `<` against `<=` slip in
+/// the end-time bound would drop a block. Deterministic, so a failure reproduces.
+#[test]
+fn query_matches_a_linear_scan_over_random_edits_and_edge_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut index = BlockIndex::new(dir.path());
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |bound: i64| -> i64 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as i64
+    };
+    let mut serial = 0u32;
+    for round in 0..300 {
+        match next(5) {
+            0 | 1 => {
+                let start = next(10_000);
+                // Mostly narrow, sometimes very wide, so end times are not monotonic.
+                let width = if next(20) == 0 {
+                    next(1_000_000)
+                } else {
+                    next(300)
+                };
+                serial += 1;
+                index.add(span_block(&format!("b{serial}"), start, start + width));
+            }
+            2 => {
+                let cut = next(10_000);
+                index.retain(|b| b.start_timestamp_ns >= cut || b.end_timestamp_ns > cut + 500);
+            }
+            3 => {
+                if let Some(victim) = index
+                    .blocks
+                    .get(next(index.blocks.len().max(1) as i64) as usize)
+                {
+                    let victim = victim.path.clone();
+                    let start = next(10_000);
+                    serial += 1;
+                    index.replace(
+                        &[victim],
+                        Some(span_block(&format!("r{serial}"), start, start + next(300))),
+                    );
+                }
+            }
+            _ => {
+                if let Some(victim) = index
+                    .blocks
+                    .get(next(index.blocks.len().max(1) as i64) as usize)
+                {
+                    let victim = victim.path.clone();
+                    index.remove(&victim);
+                }
+            }
+        }
+        // Windows on random points and on the exact edges of existing blocks.
+        let mut windows = vec![(next(11_000), 0i64)];
+        windows[0].1 = windows[0].0 + next(2_000);
+        for b in index.blocks.iter().take(8) {
+            windows.push((b.end_timestamp_ns, b.end_timestamp_ns));
+            windows.push((b.start_timestamp_ns, b.start_timestamp_ns));
+            windows.push((b.end_timestamp_ns + 1, b.end_timestamp_ns + 5));
+            windows.push((b.start_timestamp_ns - 5, b.start_timestamp_ns - 1));
+        }
+        for (s, e) in windows {
+            let want: Vec<_> = index
+                .blocks
+                .iter()
+                .filter(|b| b.start_timestamp_ns <= e && b.end_timestamp_ns >= s)
+                .map(|b| b.path.clone())
+                .collect();
+            let got: Vec<_> = index
+                .query(s, e, None)
+                .into_iter()
+                .map(|b| b.path)
+                .collect();
+            assert_eq!(got, want, "round {round}, window {s}..{e}");
+        }
+    }
+    assert!(serial > 100, "the run exercised many blocks");
+}

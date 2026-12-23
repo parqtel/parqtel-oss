@@ -24,6 +24,7 @@ hex = { workspace = true }
 parqtel-core = { workspace = true, features = ["test-hooks"] }
 tempfile = "3"
 tracing-subscriber = { workspace = true }
+object_store = { workspace = true }
 
 [lints]
 workspace = true

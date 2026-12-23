@@ -284,6 +284,83 @@ async fn leading_filter_keeps_fetch_traces_under_the_row_budget() {
     }
 }
 
+/// `correlate traces` scans only spans the rows can use: a window full of other
+/// services' spans does not count against the row budget, and the matching
+/// spans still enrich their rows.
+#[tokio::test]
+async fn correlate_traces_leaves_unrelated_spans_out_of_the_row_budget() {
+    let (exec, _dir) = with_logs(vec![log(1_000, "a", "web")]).await;
+    let mut spans: Vec<_> = (1..=40)
+        .map(|i| trace_span(2_000 + i, 9, "noise"))
+        .collect();
+    spans.push(trace_span(1_500, 7, "web"));
+    exec.memory_buffer().push_spans(&spans).await;
+    // 41 spans in range, but one of them belongs to the row's service.
+    let exec = exec.with_max_pipeline_rows(10);
+
+    let p =
+        parse_pipeline("fetch logs | correlate traces window=5s | filter correlated.span_count>=1")
+            .unwrap();
+    match exec.execute_pipeline(&p, 0, i64::MAX).await.unwrap() {
+        PipelineResult::Rows(rows) => {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].fields["correlated.span_count"].as_i64(), Some(1));
+        }
+        other => panic!("expected rows, got {other:?}"),
+    }
+}
+
+/// A row joins its trace by id; a row whose id has no spans, or no id at all,
+/// falls back to its service within the window. The push-down must give the same
+/// enrichment as scanning every span.
+#[tokio::test]
+async fn correlate_traces_enriches_by_id_then_by_service_fallback() {
+    let with_trace = |ts: i64, service: &str, trace: u8| {
+        let mut record = log(ts, "x", service);
+        record.trace_id = [trace; 16];
+        record
+    };
+    let (exec, _dir) = with_logs(vec![
+        // Matches trace 7 by id, though its service differs from the span's.
+        with_trace(1_000, "other", 7),
+        // Id with no spans: falls back to service "web" within the window.
+        with_trace(2_000, "web", 8),
+        // No trace id: falls back to service "api".
+        log(3_000, "x", "api"),
+        // Id with no spans and a service with no spans: stays unenriched.
+        with_trace(4_000, "ghost", 9),
+    ])
+    .await;
+    exec.memory_buffer()
+        .push_spans(&[
+            trace_span(1_500, 7, "web"),
+            trace_span(2_500, 5, "web"),
+            trace_span(3_500, 6, "api"),
+            trace_span(4_500, 4, "noise"),
+        ])
+        .await;
+
+    let p = parse_pipeline("fetch logs | correlate traces window=5s").unwrap();
+    let PipelineResult::Rows(rows) = exec.execute_pipeline(&p, 0, i64::MAX).await.unwrap() else {
+        panic!("expected rows");
+    };
+    let span_count = |service: &str| {
+        rows.iter()
+            .find(|r| r.fields["service"].as_str() == Some(service))
+            .and_then(|r| r.fields.get("correlated.span_count"))
+            .and_then(|v| v.as_i64())
+    };
+    assert_eq!(span_count("other"), Some(1), "joined by trace id");
+    // Both "web" spans fall inside the 5 s window of the row's timestamp.
+    assert_eq!(
+        span_count("web"),
+        Some(2),
+        "id has no spans: service fallback"
+    );
+    assert_eq!(span_count("api"), Some(1), "no id: service fallback");
+    assert_eq!(span_count("ghost"), None, "nothing to join");
+}
+
 /// `fetch metrics` reads points before any filter can drop them, so they are
 /// charged to `query.max_raw_samples` and an over-budget pipeline fails.
 #[tokio::test]

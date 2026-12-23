@@ -1,28 +1,38 @@
 # Compaction
 
-## Trace blocks now merge at all
+## Trace blocks merge into one-hour L1 blocks
 
-`compact_tiered` carried an explicit skip:
+Traces were never compacted in production. The server ran retention on the
+trace index and no compaction, so trace blocks accumulated until retention
+deleted them, and every trace query paid the per-block open, footer and decode
+cost across all of them.
 
-```rust
-if *signal_type == SignalType::Traces {
-    // For traces, skip read_source_blocks (which only handles metrics/logs)
-    continue;
-}
-```
+The compactor loop now runs a trace pass on the trace index (roles `all` and
+`compactor`). It merges the `traces_` blocks of each completed one-hour window
+into one `traces_l1_` block. The output is sorted by
+`(service.name, trace_id, start_time_ns)`, so every span of a trace is one
+contiguous run and `trace_id` row-group statistics and bloom filters can skip
+whole row groups.
 
-so trace blocks never merged. They accumulated monotonically until retention
-deleted them, and every trace query paid the per-block open/footer/decode cost
-across all of them.
+The merged block is not in time order, which the flushed blocks are. A scan with
+a result limit and no trace id used to stop at the first `limit` in-window rows
+in file order, which is only the oldest rows on a time-ordered block. For a
+`traces_l1_` block the scan now reads every in-window row's timestamp and keeps
+the oldest `limit`. Time pruning on `start_time_ns` page statistics is weaker
+inside a compacted block.
 
-`read_source_blocks` now decodes spans as a third arm
-(`StorageModel::row_to_span`), `write_merged` encodes them with
-`StorageModel::traces_to_chunk` sorted by `start_time_ns` so the merged block
-keeps the time-ordered layout row-group pruning depends on, and both passes
-handle all three signals uniformly.
+The merge decodes and sorts its group in memory, so each group is trimmed to 2
+million rows (`TRACE_MERGE_MAX_ROWS`). A window that does not fit merges in
+several batches, and a large L1 block stays out of later merges. A lone L0 block
+beside such an L1 absorbs the smallest one, so the window still converges. The
+output records its sources in the footer, so a crash mid-merge is reconciled like
+the other signals, and sources are deleted after the same five-minute grace
+period. There is no trace L2 level.
 
-Verified by `test_compactor_merges_trace_blocks`: three small trace blocks
-become one, all nine spans survive, and the merged block still decodes.
+Verified by `trace_compaction_keeps_every_span_and_groups_traces`,
+`trace_compaction_group_never_exceeds_the_row_cap`,
+`limited_trace_scan_on_compacted_block_matches_the_sources` and
+`failing_trace_group_reports_no_pending_work`.
 
 ## Compaction no longer destroys the label-value index
 
@@ -40,11 +50,47 @@ key`).
 
 ## Merge limits are configuration, and a cycle can converge
 
-- `compaction_max_merge_blocks` (default 12) replaces the literals 8 and 12. The streaming metric path clamps it to 2..=8 (`MAX_MERGE_FAN_IN` in `stream_compactor.rs`), so metrics merge at most 8 sources per group; the setting's full range applies to the classic log/trace merge.
+- `compaction_max_merge_blocks` (default 12) replaces the literals 8 and 12. The streaming metric path clamps it to 2..=8 (`MAX_MERGE_FAN_IN` in `stream_compactor.rs`), so metrics merge at most 8 sources per group. Log groups use the setting unclamped. Trace blocks still use the classic small-block merge.
 - `compaction_max_merges_per_pass` (default 8) replaces `break`ing after the
   first merge per signal. One merge per signal per hour cannot keep up with a
   cluster whose small blocks arrive faster than that; the cycle is now bounded
-  but does real work.
+  but does real work. It also caps how many times the loop reruns a metrics
+  pass at once while work is pending (see below).
+- `compaction_max_level_one_merges_per_pass` (default 2) caps L0 to L1 metric
+  merges per pass. It is separate from `compaction_max_merges_per_pass`, so
+  raising the general cap does not change how many L0 windows one pass merges.
+- `compaction_max_tier_two_merges_per_pass` (default 2) caps L1 to L2 metric
+  merges per pass.
+- `compaction_max_rows_per_pass` (default 16,000,000) bounds the rows one pass
+  rewrites across both merge loops. A group that would exceed the remaining
+  budget waits for a later pass.
+
+**Backlog drain.** A metrics pass that completes at least one merge and stops
+on a merge cap or the row budget reports pending work. The run loop then
+reruns it immediately, up to `compaction_max_merges_per_pass` times in a row,
+instead of waiting `compaction_interval_secs`. A pass whose groups all fail
+does not rerun, because those groups fail again and an immediate retry would
+spin on them. Each rerun still reserves the compaction scan budget, so it
+defers when queries hold the budget.
+
+## Logs use the same streaming levels
+
+Log blocks merge through the same level machinery as metrics, with longer
+windows: L0 (`logs_<start>_<end>_<uuid>`) to L1 (`logs_l1_...`) in completed
+30-minute windows, then L1 to L2 (`logs_l2_...`) in completed 6-hour windows.
+The merge is a time-ordered k-way merge that holds one Arrow batch per source,
+so memory no longer grows with the merged block. The output's
+`parqtel.log_index` skip index is rebuilt from the rows as they are written,
+per 4,096-row granule, and the footer records the sources it replaces
+(`parqtel.compacted_sources`) so a crash cannot leave both generations live.
+The same limits apply: `compaction_max_level_one_merges_per_pass`,
+`compaction_max_tier_two_merges_per_pass` and `compaction_max_rows_per_pass`
+bound a pass, a first group is always admitted, and an L1 block at half the row
+budget is not rewritten with later L0 blocks.
+
+The earlier 6-hour and 24-hour tiered log merge and the small-block log merge
+(under 10,000 rows) are removed. A block already on disk under the old naming
+is an L0 source and merges normally.
 
 ## Metrics now roll up into 5-minute L1 blocks
 

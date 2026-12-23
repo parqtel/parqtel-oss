@@ -43,7 +43,7 @@ use std::sync::{Arc, OnceLock};
 pub const SERIES_INDEX_FOOTER_KEY: &str = "parqtel.series_index";
 
 const FORMAT_VERSION: u32 = 1;
-const COMPRESSED_FOOTER_PREFIX: &str = "zstd+base64:v1:";
+pub(crate) const COMPRESSED_FOOTER_PREFIX: &str = "zstd+base64:v1:";
 const MAX_DECOMPRESSED_FOOTER_BYTES: u64 = 512 * 1024 * 1024;
 
 /// The serialised series table, as it appears in the Parquet footer.

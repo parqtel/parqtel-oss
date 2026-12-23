@@ -207,10 +207,7 @@ async fn two_remote_only_writer_blocks_compact_with_exact_results() {
         block.writer = Some("writer".into());
         sources.push(block);
     }
-    catalog
-        .add_blocks(sources, Some("writer".into()))
-        .await
-        .unwrap();
+    catalog.add_blocks(sources).await.unwrap();
     let mut merged_entry = parqtel_core::storage::CatalogBlock::from_metadata(&out).unwrap();
     merged_entry.writer = Some("compactor".into());
     let merged_key = merged_entry.key.clone();

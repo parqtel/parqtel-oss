@@ -10,9 +10,15 @@ use parqtel_core::{DataPoint, LabelSet, MetricKind, MetricValue, Scanner};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-/// Open file descriptors of this process, from /proc.
+/// Open file descriptors of this process: `/proc/self/fd` on Linux, `/dev/fd`
+/// elsewhere (macOS lists them there).
 fn open_fds() -> usize {
-    std::fs::read_dir("/proc/self/fd").unwrap().count()
+    let dir = if std::path::Path::new("/proc/self/fd").exists() {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    std::fs::read_dir(dir).unwrap().count()
 }
 
 fn block(dir: &std::path::Path, n: usize) -> BlockMetadata {

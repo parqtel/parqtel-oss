@@ -13,6 +13,11 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod delta;
+pub use delta::{
+    CatalogDelta, CatalogView, COMPACTOR_FOLD_THRESHOLD, FOLD_MAX_AGE, FOLD_THRESHOLD,
+};
+
 /// CAS attempts a publisher makes before giving up. Sixteen writers can race
 /// on the same manifest, so eight attempts starve under load.
 const DEFAULT_PUBLISH_RETRIES: usize = 16;
@@ -148,20 +153,33 @@ pub struct CatalogManifest {
     /// manifest, which only makes blocks look unsettled and so safer.
     #[serde(default)]
     pub writer_commits: BTreeMap<String, BTreeMap<String, u64>>,
+    /// Bumped by every fold. Which writer owns a block is each block's `writer`,
+    /// and how far a writer has committed is `writer_commits`.
     pub generation: u64,
-    /// The writer whose publish last changed the block list. Informational: it is
-    /// not a lease and nothing fences on it (see ADR 0001). Which writer owns a
-    /// block is each block's `writer`, and how far a writer has committed is
-    /// `writer_commits`. A publish that changes nothing does not rewrite it.
-    #[serde(default)]
-    pub writer_lease: Option<String>,
     pub blocks: Vec<CatalogBlock>,
+    /// Keys retired by the deltas the last fold applied. They filter a stale
+    /// `add` that arrives after that fold's listing; the next fold replaces them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub tombstones: BTreeSet<String>,
+}
+
+/// What a conditional manifest read found.
+#[derive(Debug)]
+pub(crate) enum CatalogRead {
+    /// The manifest is the one the caller already holds.
+    Unchanged,
+    /// A new version of the manifest.
+    Changed(CatalogManifest, UpdateVersion),
+    /// No manifest has been published.
+    Absent,
 }
 
 pub struct ObjectCatalog {
     store: Arc<dyn ObjectStore>,
     key: object_store::path::Path,
     retries: usize,
+    /// The view the last [`Self::refresh`] returned.
+    view: std::sync::Mutex<Option<CatalogView>>,
 }
 
 impl std::fmt::Debug for ObjectCatalog {
@@ -181,6 +199,7 @@ impl ObjectCatalog {
             store,
             key,
             retries: DEFAULT_PUBLISH_RETRIES,
+            view: std::sync::Mutex::new(None),
         }
     }
 
@@ -245,8 +264,17 @@ impl ObjectCatalog {
         deleted.map_err(io)
     }
 
-    /// Reads the current manifest and its CAS version.
-    pub async fn read(&self) -> Result<Option<(CatalogManifest, UpdateVersion)>> {
+    /// The merged catalog: the snapshot with every delta applied. `None` when
+    /// nothing has been published.
+    pub async fn manifest(&self) -> Result<Option<CatalogManifest>> {
+        Ok(self
+            .refresh()
+            .await?
+            .map(|view| view.manifest.as_ref().clone()))
+    }
+
+    /// Reads the snapshot and its CAS version. Deltas are not applied.
+    async fn read_snapshot(&self) -> Result<Option<(CatalogManifest, UpdateVersion)>> {
         let result = match self.store.get(&self.key).await {
             Ok(result) => result,
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
@@ -260,53 +288,89 @@ impl ObjectCatalog {
             .bytes()
             .await
             .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+        super::object_io::record_catalog_read(bytes.len() as u64);
         let manifest = serde_json::from_slice(&bytes).map_err(Error::Serde)?;
         Ok(Some((manifest, version)))
     }
 
-    /// Merges `blocks` into the current manifest with a CAS retry loop.
-    /// Returns the manifest that won.
+    /// Reads the snapshot only if it changed since `last`, the version of an
+    /// earlier read.
+    ///
+    /// The request carries `If-None-Match`, so an unchanged snapshot costs a
+    /// 304 with no body to download or parse. A store that cannot answer
+    /// conditionally just returns the whole snapshot, so this is never wrong,
+    /// only no cheaper.
+    async fn read_snapshot_if_changed(&self, last: Option<&UpdateVersion>) -> Result<CatalogRead> {
+        let Some(etag) = last.and_then(|v| v.e_tag.clone()) else {
+            return Ok(match self.read_snapshot().await? {
+                Some((manifest, version)) => CatalogRead::Changed(manifest, version),
+                None => CatalogRead::Absent,
+            });
+        };
+        let options = object_store::GetOptions::new().with_if_none_match(Some(etag));
+        let result = match self.store.get_opts(&self.key, options).await {
+            Ok(result) => result,
+            Err(object_store::Error::NotModified { .. }) => {
+                super::object_io::record_catalog_not_modified();
+                return Ok(CatalogRead::Unchanged);
+            }
+            Err(object_store::Error::NotFound { .. }) => return Ok(CatalogRead::Absent),
+            Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
+        };
+        let version = UpdateVersion {
+            e_tag: result.meta.e_tag.clone(),
+            version: result.meta.version.clone(),
+        };
+        let bytes = result
+            .bytes()
+            .await
+            .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+        super::object_io::record_catalog_read(bytes.len() as u64);
+        let manifest = serde_json::from_slice(&bytes).map_err(Error::Serde)?;
+        Ok(CatalogRead::Changed(manifest, version))
+    }
+
+    /// Merges `blocks` into the catalog: this writer's other blocks that the
+    /// list omits are withdrawn. Returns the catalog as it is after the write.
     pub async fn publish(
         &self,
         blocks: Vec<CatalogBlock>,
-        writer_lease: Option<String>,
-    ) -> Result<CatalogManifest> {
-        self.publish_with_retirements(blocks, writer_lease, &HashSet::new())
+        writer: Option<String>,
+    ) -> Result<Arc<CatalogManifest>> {
+        self.publish_with_retirements(blocks, writer, &HashSet::new())
             .await
     }
 
-    /// As [`Self::publish`], but also removes every manifest key in `retired`
-    /// in the same CAS update.
+    /// As [`Self::publish`], but also removes every key in `retired`.
     ///
-    /// A compactor retires the source blocks it merged: leaving them in the
-    /// manifest lets a writer resurrect its stale staged copy on the next
-    /// tick. A key that also appears in `blocks` is never dropped — the new
-    /// block is authoritative.
+    /// A compactor retires the source blocks it merged: leaving them listed
+    /// lets a writer resurrect its stale staged copy on the next tick. A key
+    /// that also appears in `blocks` is never dropped: the new block is
+    /// authoritative.
     pub async fn publish_with_retirements(
         &self,
         blocks: Vec<CatalogBlock>,
-        writer_lease: Option<String>,
+        writer: Option<String>,
         retired: &HashSet<String>,
-    ) -> Result<CatalogManifest> {
-        self.update(blocks, writer_lease, retired, true).await
+    ) -> Result<Arc<CatalogManifest>> {
+        self.update(blocks, writer, retired, true).await
     }
 
     /// Adds `blocks` and removes nothing: every other entry, this writer's
     /// included, stays as it is.
     ///
-    /// This is the publish a flush makes when its block becomes durable. It must
-    /// not use [`Self::publish`], which treats the list as this writer's whole
-    /// set and would withdraw its other blocks. The caller owns the keys: a
-    /// block that was just written has never been in the manifest, so no
-    /// compactor can have retired it, and adding it cannot resurrect a retired
-    /// key. Do not use this to re-add a key that may have left the manifest.
-    pub async fn add_blocks(
-        &self,
-        blocks: Vec<CatalogBlock>,
-        writer_lease: Option<String>,
-    ) -> Result<CatalogManifest> {
-        self.update(blocks, writer_lease, &HashSet::new(), false)
-            .await
+    /// This is the publish a flush makes when its block becomes durable. It is
+    /// one delta object, so it never reads the catalog or contends with another
+    /// writer. It must not be used to re-add a key that may have been retired.
+    pub async fn add_blocks(&self, blocks: Vec<CatalogBlock>) -> Result<()> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        self.append_delta(&CatalogDelta {
+            add: blocks,
+            ..Default::default()
+        })
+        .await
     }
 
     /// Records `commits` (signal name to committed WAL position) for `writer`.
@@ -319,130 +383,66 @@ impl ObjectCatalog {
         writer: &str,
         commits: &BTreeMap<String, u64>,
     ) -> Result<()> {
-        for attempt in 0..self.retries {
-            let (mut manifest, mode) = match self.read().await? {
-                Some((manifest, version)) => (manifest, PutMode::Update(version)),
-                None => (CatalogManifest::default(), PutMode::Create),
-            };
-            let entry = manifest
-                .writer_commits
-                .entry(writer.to_string())
-                .or_default();
-            let mut changed = false;
-            for (signal, &position) in commits {
-                let slot = entry.entry(signal.clone()).or_insert(0);
-                if position > *slot {
-                    *slot = position;
-                    changed = true;
-                }
-            }
-            if !changed && !matches!(mode, PutMode::Create) {
-                return Ok(());
-            }
-            manifest.generation = manifest.generation.saturating_add(1);
-            let body = serde_json::to_vec(&manifest).map_err(Error::Serde)?;
-            let options = PutOptions {
-                mode,
-                ..Default::default()
-            };
-            match self.store.put_opts(&self.key, body.into(), options).await {
-                Ok(_) => return Ok(()),
-                Err(object_store::Error::Precondition { .. })
-                | Err(object_store::Error::AlreadyExists { .. }) => {
-                    if attempt + 1 < self.retries {
-                        tokio::time::sleep(backoff_delay(attempt)).await;
-                    }
-                }
-                Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
-            }
+        if commits.is_empty() {
+            return Ok(());
         }
-        Err(Error::Validation(format!(
-            "catalog update lost {} CAS races",
-            self.retries
-        )))
+        self.append_delta(&CatalogDelta {
+            writer: Some(writer.to_string()),
+            commits: commits.clone(),
+            ..Default::default()
+        })
+        .await
     }
 
     async fn update(
         &self,
         blocks: Vec<CatalogBlock>,
-        writer_lease: Option<String>,
+        writer: Option<String>,
         retired: &HashSet<String>,
         withdraw_missing: bool,
-    ) -> Result<CatalogManifest> {
-        for attempt in 0..self.retries {
-            let current = self.read().await?;
-            let (mut manifest, mode) = match current {
-                Some((manifest, version)) => (manifest, PutMode::Update(version)),
-                None => (CatalogManifest::default(), PutMode::Create),
-            };
-            let local_keys: HashSet<&str> = blocks.iter().map(|block| block.key.as_str()).collect();
-            let manifest_unsettled = unsettled_keys(&manifest);
-            let mut by_key: BTreeMap<String, CatalogBlock> = manifest
-                .blocks
-                .iter()
-                .filter(|block| {
-                    // A retired source stays out even if the writer is still
-                    // publishing it; the replacement block in `blocks` wins.
-                    if retired.contains(&block.key) && !local_keys.contains(block.key.as_str()) {
-                        return false;
-                    }
-                    // A writer retires only its own missing blocks; another
-                    // node's blocks stay until that node says so. An additive
-                    // update withdraws nothing.
-                    !withdraw_missing
-                        || block.writer.as_deref() != writer_lease.as_deref()
-                        || local_keys.contains(block.key.as_str())
-                        // Past the writer's published checkpoint: a flush
-                        // this tick's snapshot may not have seen, which cannot
-                        // have left legitimately yet.
-                        || manifest_unsettled.contains(block.key.as_str())
-                })
-                .map(|block| (block.key.clone(), block.clone()))
-                .collect();
-            for block in &blocks {
-                by_key.insert(block.key.clone(), block.clone());
+    ) -> Result<Arc<CatalogManifest>> {
+        let view = self.refresh().await?;
+        let exists = view.is_some();
+        let current: Arc<CatalogManifest> = view.map(|v| v.manifest).unwrap_or_default();
+        let local_keys: HashSet<&str> = blocks.iter().map(|block| block.key.as_str()).collect();
+        let unsettled = unsettled_keys(&current);
+        let mut delta = CatalogDelta::default();
+        // A retired source stays out even if its writer is still publishing it,
+        // unless the replacement is listed in `blocks`. A writer withdraws only
+        // its own missing blocks: another node's stay until that node says so.
+        // A block past its writer's published commit stays too: it may be a
+        // flush this snapshot has not seen, which cannot have left legitimately.
+        for existing in &current.blocks {
+            if local_keys.contains(existing.key.as_str()) {
+                continue;
             }
-            let mut desired: Vec<_> = by_key.into_values().collect();
-            desired.sort_by(|a, b| {
-                (a.start_timestamp_ns, &a.key).cmp(&(b.start_timestamp_ns, &b.key))
-            });
-            // Nothing to change: the manifest this call just read already lists
-            // exactly these blocks. The lease is not part of that comparison: it
-            // records which writer published last, nothing reads it, and with
-            // several writers on one manifest each publish would otherwise flip
-            // it and make every idle writer's next tick write again. A skipped
-            // call leaves whichever lease is stored. Writing it again would only
-            // bump the generation, serialise the whole manifest and spend a PUT
-            // that every other node's CAS can then lose to. Every entry a peer
-            // holds is in `desired` (the filter above removes only what this call
-            // retires or withdraws), so skipping loses no peer's entry. A missing
-            // manifest is always created.
-            if matches!(mode, PutMode::Update(_)) && desired == manifest.blocks {
-                return Ok(manifest);
-            }
-            manifest.generation = manifest.generation.saturating_add(1);
-            manifest.writer_lease = writer_lease.clone();
-            manifest.blocks = desired;
-            let body = serde_json::to_vec(&manifest).map_err(Error::Serde)?;
-            let options = PutOptions {
-                mode,
-                ..Default::default()
-            };
-            match self.store.put_opts(&self.key, body.into(), options).await {
-                Ok(_) => return Ok(manifest),
-                Err(object_store::Error::Precondition { .. })
-                | Err(object_store::Error::AlreadyExists { .. }) => {
-                    if attempt + 1 < self.retries {
-                        tokio::time::sleep(backoff_delay(attempt)).await;
-                    }
-                }
-                Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
+            let withdrawn = withdraw_missing
+                && existing.writer.as_deref() == writer.as_deref()
+                && !unsettled.contains(existing.key.as_str());
+            if retired.contains(&existing.key) || withdrawn {
+                delta.retire.push(existing.key.clone());
             }
         }
-        Err(Error::Validation(format!(
-            "catalog update lost {} CAS races",
-            self.retries
-        )))
+        let by_key: std::collections::HashMap<&str, &CatalogBlock> = current
+            .blocks
+            .iter()
+            .map(|block| (block.key.as_str(), block))
+            .collect();
+        for block in &blocks {
+            if by_key.get(block.key.as_str()) != Some(&block) {
+                delta.add.push(block.clone());
+            }
+        }
+        // Nothing to change: the catalog already lists exactly these blocks, so
+        // an idle writer's tick costs reads and no write. A catalog that does
+        // not exist yet is always created, even by an empty publish: an absent
+        // catalog means "unknown" to recovery and the sync task, and the first
+        // delta turns that into "known".
+        if delta.add.is_empty() && delta.retire.is_empty() && exists {
+            return Ok(current);
+        }
+        self.append_delta(&delta).await?;
+        Ok(Arc::new(delta::apply(&current, [&delta], false)))
     }
 }
 
@@ -486,9 +486,8 @@ mod tests {
         );
         let ra = ra.unwrap();
         let rb = rb.unwrap();
-        let (manifest, _) = a.read().await.unwrap().unwrap();
+        let manifest = a.manifest().await.unwrap().unwrap();
         assert_eq!(manifest.blocks.len(), 2);
-        assert!(manifest.generation >= 2);
         // Both writers observed a complete manifest after their own publish.
         assert!(ra.blocks.len() <= 2 && rb.blocks.len() <= 2);
     }
@@ -496,6 +495,52 @@ mod tests {
     /// A flush adds its block without disturbing the writer's other entries.
     /// `publish` would treat the one-block list as the writer's whole set and
     /// withdraw the rest.
+    /// An unchanged snapshot answers a conditional read with no body, a changed
+    /// one returns the new snapshot and version, and an absent one is reported.
+    /// `InMemory` implements `If-None-Match`, so this exercises the real path.
+    #[tokio::test]
+    async fn conditional_read_skips_an_unchanged_manifest() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let catalog = ObjectCatalog::new(store, "p");
+        assert!(matches!(
+            catalog.read_snapshot_if_changed(None).await.unwrap(),
+            CatalogRead::Absent
+        ));
+
+        catalog.publish(vec![block("k1", 1)], None).await.unwrap();
+        catalog.fold_deltas().await.unwrap();
+        let read = catalog.read_snapshot_if_changed(None).await.unwrap();
+        let (first, version) = match read {
+            CatalogRead::Changed(manifest, version) => (manifest, version),
+            other => unreachable!("a first read must return the snapshot, got {other:?}"),
+        };
+        assert_eq!(first.blocks.len(), 1);
+
+        let before = super::super::object_io::snapshot();
+        assert!(matches!(
+            catalog
+                .read_snapshot_if_changed(Some(&version))
+                .await
+                .unwrap(),
+            CatalogRead::Unchanged
+        ));
+        let after = super::super::object_io::snapshot();
+        assert!(after.catalog_not_modified > before.catalog_not_modified);
+
+        catalog.add_blocks(vec![block("k2", 2)]).await.unwrap();
+        catalog.fold_deltas().await.unwrap();
+        let read = catalog
+            .read_snapshot_if_changed(Some(&version))
+            .await
+            .unwrap();
+        let (second, new_version) = match read {
+            CatalogRead::Changed(manifest, version) => (manifest, version),
+            other => unreachable!("a changed snapshot must be returned, got {other:?}"),
+        };
+        assert_eq!(second.blocks.len(), 2);
+        assert_ne!(new_version.e_tag, version.e_tag);
+    }
+
     #[tokio::test]
     async fn add_blocks_keeps_the_writers_other_entries() {
         let store = Arc::new(object_store::memory::InMemory::new());
@@ -508,10 +553,8 @@ mod tests {
             .publish(vec![first], Some("node-a".into()))
             .await
             .unwrap();
-        let manifest = catalog
-            .add_blocks(vec![second], Some("node-a".into()))
-            .await
-            .unwrap();
+        catalog.add_blocks(vec![second]).await.unwrap();
+        let manifest = catalog.manifest().await.unwrap().unwrap();
         let keys: HashSet<&str> = manifest.blocks.iter().map(|b| b.key.as_str()).collect();
         assert_eq!(keys, HashSet::from(["a.parquet", "b.parquet"]));
 
@@ -541,18 +584,15 @@ mod tests {
         let mut legacy = block("legacy.parquet", 0);
         legacy.writer = Some("node-a".into());
         catalog
-            .add_blocks(
-                vec![
-                    ranged("a.parquet", "node-a", (0, 10)),
-                    ranged("b.parquet", "node-a", (10, 20)),
-                    ranged("other.parquet", "node-b", (0, 5)),
-                    legacy,
-                ],
-                Some("node-a".into()),
-            )
+            .add_blocks(vec![
+                ranged("a.parquet", "node-a", (0, 10)),
+                ranged("b.parquet", "node-a", (10, 20)),
+                ranged("other.parquet", "node-b", (0, 5)),
+                legacy,
+            ])
             .await
             .unwrap();
-        let (manifest, _) = catalog.read().await.unwrap().unwrap();
+        let manifest = catalog.manifest().await.unwrap().unwrap();
         let unsettled = unsettled_keys(&manifest);
         assert_eq!(
             unsettled,
@@ -568,7 +608,7 @@ mod tests {
             .record_commits("node-a", &BTreeMap::from([("metrics".to_string(), 10)]))
             .await
             .unwrap();
-        let (manifest, _) = catalog.read().await.unwrap().unwrap();
+        let manifest = catalog.manifest().await.unwrap().unwrap();
         assert_eq!(
             unsettled_keys(&manifest),
             HashSet::from(["b.parquet".to_string(), "other.parquet".to_string()]),
@@ -580,7 +620,7 @@ mod tests {
             .record_commits("node-a", &BTreeMap::from([("metrics".to_string(), 3)]))
             .await
             .unwrap();
-        let (manifest, _) = catalog.read().await.unwrap().unwrap();
+        let manifest = catalog.manifest().await.unwrap().unwrap();
         assert_eq!(manifest.writer_commits["node-a"]["metrics"], 10);
     }
 
@@ -591,13 +631,10 @@ mod tests {
         let store = Arc::new(object_store::memory::InMemory::new());
         let catalog = ObjectCatalog::new(store, "p");
         catalog
-            .add_blocks(
-                vec![
-                    ranged("old.parquet", "node-a", (0, 10)),
-                    ranged("new.parquet", "node-a", (10, 20)),
-                ],
-                Some("node-a".into()),
-            )
+            .add_blocks(vec![
+                ranged("old.parquet", "node-a", (0, 10)),
+                ranged("new.parquet", "node-a", (10, 20)),
+            ])
             .await
             .unwrap();
         catalog
@@ -625,19 +662,16 @@ mod tests {
         let catalog = ObjectCatalog::new(store.clone(), "p");
         catalog.check_publish("node-a").await.unwrap();
         assert!(
-            catalog.read().await.unwrap().is_none(),
+            catalog.manifest().await.unwrap().is_none(),
             "an absent manifest stays absent"
         );
 
         let mut kept = block("a.parquet", 1);
         kept.writer = Some("node-a".into());
-        catalog
-            .add_blocks(vec![kept], Some("node-a".into()))
-            .await
-            .unwrap();
-        let (before, _) = catalog.read().await.unwrap().unwrap();
+        catalog.add_blocks(vec![kept]).await.unwrap();
+        let before = catalog.manifest().await.unwrap().unwrap();
         catalog.check_publish("node-a").await.unwrap();
-        let (after, _) = catalog.read().await.unwrap().unwrap();
+        let after = catalog.manifest().await.unwrap().unwrap();
         assert_eq!(
             after, before,
             "an existing manifest is byte-for-byte unchanged"
@@ -702,7 +736,7 @@ mod tests {
         while let Some(result) = tasks.join_next().await {
             result.unwrap().unwrap();
         }
-        let (manifest, _) = catalog.read().await.unwrap().unwrap();
+        let manifest = catalog.manifest().await.unwrap().unwrap();
         assert_eq!(manifest.blocks.len(), 16);
         let keys: HashSet<&str> = manifest.blocks.iter().map(|b| b.key.as_str()).collect();
         for i in 0..16u32 {
@@ -745,7 +779,7 @@ mod tests {
             .publish(vec![unrelated], Some("node-w0".into()))
             .await
             .unwrap();
-        let (manifest, _) = catalog.read().await.unwrap().unwrap();
+        let manifest = catalog.manifest().await.unwrap().unwrap();
         let keys: HashSet<&str> = manifest.blocks.iter().map(|b| b.key.as_str()).collect();
         assert_eq!(keys.len(), 2);
         assert!(keys.contains("m_l1_merged.parquet"));
@@ -921,7 +955,7 @@ mod tests {
         let set = || vec![block("a", 1), block("b", 2)];
         catalog.publish(set(), Some("n".into())).await.unwrap();
         let (_, first_puts) = store.counts();
-        let generation = catalog.read().await.unwrap().unwrap().0.generation;
+        let generation = catalog.manifest().await.unwrap().unwrap().generation;
 
         let (gets_before, puts_before) = store.counts();
         for _ in 0..10 {
@@ -935,7 +969,7 @@ mod tests {
             "each tick still reads the manifest once"
         );
         assert_eq!(first_puts, 1);
-        let after = catalog.read().await.unwrap().unwrap().0;
+        let after = catalog.manifest().await.unwrap().unwrap();
         assert_eq!(after.generation, generation, "the generation did not move");
     }
 
@@ -973,17 +1007,14 @@ mod tests {
             .unwrap();
         assert_eq!(puts() - before, 1, "an existing entry changed");
 
-        // Only the lease differs: the blocks are exactly what the manifest holds.
-        // The lease is informational, so this writes nothing and keeps the stored one.
-        let current = catalog.read().await.unwrap().unwrap().0;
+        // Another writer name over the same blocks changes nothing, so it writes nothing.
+        let current = catalog.manifest().await.unwrap().unwrap();
         let before = puts();
         catalog
             .publish(current.blocks.clone(), Some("other".into()))
             .await
             .unwrap();
-        assert_eq!(puts() - before, 0, "a lease alone is not a change");
-        let kept = catalog.read().await.unwrap().unwrap().0.writer_lease;
-        assert_eq!(kept, current.writer_lease, "the stored lease is untouched");
+        assert_eq!(puts() - before, 0, "the same blocks are not a change");
 
         let before = puts();
         let retired: HashSet<String> = ["c".to_string()].into_iter().collect();
@@ -993,11 +1024,10 @@ mod tests {
             .unwrap();
         assert_eq!(puts() - before, 1, "a retirement");
         let keys: Vec<String> = catalog
-            .read()
+            .manifest()
             .await
             .unwrap()
             .unwrap()
-            .0
             .blocks
             .into_iter()
             .map(|b| b.key)
@@ -1042,11 +1072,10 @@ mod tests {
         // Round one writes a, then b (b's block is new). After that, nothing.
         assert_eq!(writes_per_round, vec![2, 0, 0, 0]);
         let keys: Vec<String> = catalog
-            .read()
+            .manifest()
             .await
             .unwrap()
             .unwrap()
-            .0
             .blocks
             .into_iter()
             .map(|b| b.key)
@@ -1055,26 +1084,27 @@ mod tests {
     }
 
     /// What one idle tick costs the shared bucket, counted the way the sync task
-    /// makes it: it reads the manifest to learn which blocks peers own, then
-    /// publishes. With nothing to change the publish writes nothing, so the tick is
-    /// two manifest reads and no write. The second read is `update`'s own, taken
-    /// for the CAS version; folding the two into one is possible but would change
-    /// `update`'s signature for every caller, so it is left as a measured cost.
+    /// makes it: refresh the catalog, then publish. The first tick downloads the
+    /// delta; after that the catalog answers from what it holds, so an idle tick
+    /// downloads no object body and writes nothing.
     #[tokio::test]
-    async fn an_idle_sync_tick_costs_two_reads_and_no_write() {
+    async fn an_idle_sync_tick_downloads_no_body_and_writes_nothing() {
         let store = CountingStore::new();
         let catalog = ObjectCatalog::new(store.clone(), "p");
         let set = || vec![block("a", 1), block("b", 2)];
         catalog.publish(set(), Some("n".into())).await.unwrap();
+        catalog.manifest().await.unwrap();
 
         let (gets_before, puts_before) = store.counts();
         for _ in 0..10 {
-            let _seen = catalog.read().await.unwrap();
+            let _seen = catalog.manifest().await.unwrap();
             catalog.publish(set(), Some("n".into())).await.unwrap();
         }
         let (gets, puts) = store.counts();
-        assert_eq!(puts - puts_before, 0, "no manifest write on an idle tick");
-        assert_eq!(gets - gets_before, 20, "two reads per tick");
+        assert_eq!(puts - puts_before, 0, "no write on an idle tick");
+        // Each refresh probes for the snapshot, which is absent here, so it is
+        // one GET that finds nothing. The delta body is never fetched again.
+        assert_eq!(gets - gets_before, 20, "one probe per refresh, no bodies");
     }
 
     /// A block adopted from the catalog keeps the services it was published with,
@@ -1090,7 +1120,7 @@ mod tests {
             .await
             .unwrap();
 
-        let manifest = catalog.read().await.unwrap().unwrap().0;
+        let manifest = catalog.manifest().await.unwrap().unwrap();
         let dir = std::path::Path::new("/data");
         let adopted: Vec<_> = manifest
             .blocks
@@ -1119,7 +1149,7 @@ mod tests {
         let catalog = ObjectCatalog::new(store.clone(), "p");
         catalog.publish(Vec::new(), None).await.unwrap();
         assert_eq!(store.counts().1, 1, "the first publish creates the object");
-        assert!(catalog.read().await.unwrap().is_some());
+        assert!(catalog.manifest().await.unwrap().is_some());
         catalog.publish(Vec::new(), None).await.unwrap();
         assert_eq!(
             store.counts().1,
@@ -1162,27 +1192,20 @@ mod tests {
                 for i in 0..10 {
                     let mut extra = block(&format!("peer-{i}"), 10 + i);
                     extra.writer = Some("b".into());
-                    catalog
-                        .add_blocks(vec![extra], Some("b".into()))
-                        .await
-                        .unwrap();
+                    catalog.add_blocks(vec![extra]).await.unwrap();
                     tokio::task::yield_now().await;
                 }
-                catalog
-                    .add_blocks(vec![theirs], Some("b".into()))
-                    .await
-                    .unwrap();
+                catalog.add_blocks(vec![theirs]).await.unwrap();
             })
         };
         idle.await.unwrap();
         peer.await.unwrap();
 
         let keys: HashSet<String> = catalog
-            .read()
+            .manifest()
             .await
             .unwrap()
             .unwrap()
-            .0
             .blocks
             .into_iter()
             .map(|b| b.key)

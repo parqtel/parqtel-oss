@@ -196,7 +196,7 @@ impl RetentionPolicy {
         let removed: Vec<std::path::PathBuf> = {
             let mut idx = index.write().await;
             let mut removed = Vec::new();
-            idx.blocks.retain(|b| {
+            idx.retain(|b| {
                 if doomed.contains(&b.path) {
                     removed.push(b.path.clone());
                     false
