@@ -12,6 +12,11 @@ build cannot reach a registry or the release page.
 ## [Unreleased]
 
 <!-- changelog:auto-start -->
+_No unreleased changes._
+<!-- changelog:auto-end -->
+
+## [0.6.2] - 2026-12-24
+
 #### Features
 
 - durable forward ledger for enterprise block forwarding
@@ -31,7 +36,6 @@ build cannot reach a registry or the release page.
 - refuse forward.enabled with the WAL off
 - bump golang.org/x/net to 0.64.0 for CVE-2026-97044
 - fix compose dev image build for the current workspace
-<!-- changelog:auto-end -->
 
 ## [0.6.1] - 2026-12-13
 
@@ -1043,8 +1047,8 @@ each. They are recorded deliberately rather than left to be discovered.
 
 - Initial internal release.
 
-[Unreleased]: https://github.com/parqtel/parqtel-oss/compare/v0.6.1...HEAD
-[0.6.1]: https://github.com/parqtel/parqtel-oss/compare/v0.6.1...v0.6.1
+[Unreleased]: https://github.com/parqtel/parqtel-oss/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/parqtel/parqtel-oss/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/parqtel/parqtel-oss/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/parqtel/parqtel-oss/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/parqtel/parqtel-oss/compare/v0.5.0...v0.5.1
