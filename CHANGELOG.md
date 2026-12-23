@@ -18,6 +18,8 @@ build cannot reach a registry or the release page.
 - register committed metric blocks in the forward ledger
 - hold forward-pending L0 blocks against retention and compaction
 - public read_metric_block for whole L0 block files
+- durable L0 ledger and retention hold for enterprise forwarding (#135)
+- scale object-store reads, catalog and compaction
 
 #### Bug Fixes
 
