@@ -297,6 +297,8 @@ jobs:
         run: helm lint deploy/helm/parqtel -f deploy/helm/parqtel/ci/full-values.yaml
       - name: Lint chart (sharded topology)
         run: helm lint deploy/helm/parqtel -f deploy/helm/parqtel/ci/sharded-values.yaml
+      - name: Lint chart (production example)
+        run: helm lint deploy/helm/parqtel -f deploy/helm/parqtel/ci/production-values.yaml
       - name: Render sharded topology
         run: |
           helm template parqtel deploy/helm/parqtel -f deploy/helm/parqtel/ci/sharded-values.yaml > /tmp/sharded.yaml

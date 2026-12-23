@@ -126,7 +126,7 @@ needed):
 
 ```bash
 helm install parqtel oci://ghcr.io/parqtel/charts/parqtel \
-  --version 0.5.0 \
+  --version 0.6.1 \
   --namespace parqtel \
   --create-namespace \
   -f deploy/k8s/overlays/production/values.yaml

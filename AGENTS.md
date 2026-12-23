@@ -120,6 +120,12 @@ Layered via Figment (priority: CLI > env > TOML > defaults):
 - **Grafana SimpleJSON**: `/search`, `/query`, `/annotations`, `/tag-keys`, `/tag-values`
 - **Ops**: `/health`, `/ready`, `/metrics`, `/oas`, `/ui`, `/debug/pprof/{profile,summary,memory}`, `/api/v1/stats` (storage/buffer/config snapshot), `/api/v1/ingest_rates` (live per-signal rates: current + 60s/5m/15m averages, gap_secs spike/gap detection, per-second sparkline history via `history_secs` param — default 180s, max 900s in-memory wheel)
 
+## Git and Pull Requests
+
+- Always land changes through a pull request, opened from a branch. Never push to `main` directly.
+- Merge pull requests with a merge commit (`gh pr merge --merge`), not squash or rebase, so each branch's commits stay visible on `main`.
+- Every commit an agent makes ends with `Co-authored-by: Claude <noreply@anthropic.com>`.
+
 ## CI Pipeline
 
 - **Lint**: fmt + clippy with `-D warnings`

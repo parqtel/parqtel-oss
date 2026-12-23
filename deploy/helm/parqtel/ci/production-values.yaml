@@ -1,0 +1,35 @@
+# Example values for one parqtel pod at about 1k metric points per second with
+# 120 s blocks. Sizing: docs/operations/performance-sizing.md section 2, row
+# "1 k pts/s, 120 s": rss_peak 2.0 GiB, recommended limit 3 GiB.
+# Use with `-f`. Chart defaults are unchanged, so existing installs do not move.
+# Single pod: no PodDisruptionBudget, because minAvailable: 1 on one replica
+# blocks node drains. Set storageClassName for your cluster.
+replicaCount: 1
+
+parqtel:
+  storage:
+    blockDurationSecs: 120
+  logs:
+    blockDurationSecs: 120
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 2Gi
+  limits:
+    cpu: "2"
+    memory: 3Gi
+
+storage:
+  enabled: true
+  size: 50Gi
+
+networkPolicy:
+  enabled: true
+  monitoringNamespace: monitoring
+
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+    interval: "30s"
