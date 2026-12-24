@@ -17,6 +17,7 @@ build cannot reach a registry or the release page.
 - put histogram suffixes on the metric name in /metrics
 - serve long ranges from raw when no rollup holds expired history
 - point the MCP image workspace at crates/
+- valid histogram output in /metrics and long-range queries over rollups (#138)
 <!-- changelog:auto-end -->
 
 ## [0.6.2] - 2026-12-24
