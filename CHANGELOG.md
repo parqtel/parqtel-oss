@@ -12,7 +12,11 @@ build cannot reach a registry or the release page.
 ## [Unreleased]
 
 <!-- changelog:auto-start -->
-_No unreleased changes._
+#### Bug Fixes
+
+- put histogram suffixes on the metric name in /metrics
+- serve long ranges from raw when no rollup holds expired history
+- point the MCP image workspace at crates/
 <!-- changelog:auto-end -->
 
 ## [0.6.2] - 2026-12-24
