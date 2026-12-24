@@ -126,6 +126,15 @@ Layered via Figment (priority: CLI > env > TOML > defaults):
 - Merge pull requests with a merge commit (`gh pr merge --merge`), not squash or rebase, so each branch's commits stay visible on `main`.
 - Every commit an agent makes ends with `Co-authored-by: Claude <noreply@anthropic.com>`.
 
+## Before Pushing to a PR Branch
+
+- **Run the lint CI runs, on the newest stable toolchain.** CI installs `stable`, which is newer than the MSRV, and new clippy lints appear there first. Run `cargo +stable fmt --all --check` and `cargo +stable clippy --workspace --all-targets --locked -- -D warnings`. A local pass on an older toolchain does not prove CI passes. `rustup toolchain install stable -c clippy -c rustfmt` if it is missing.
+- **Keep test modules last.** Put `#[cfg(test)] mod tests` at the end of the file. Items after a test module trip `items_after_test_module`, which is denied by `-D warnings`.
+- **Check each commit, not only the branch tip.** Build and test each commit on its own when the branch is split into several, so a commit never depends on a later fixup to compile.
+- **Regenerate the changelog block when commit types change.** Run `make changelog` on the branch and commit the result. A stale block fails CI.
+- **Scope the test run to what changed, then run the whole crate.** Run the tests of every crate touched and its callers. Run `cargo test --workspace` before a PR is marked ready.
+- **Keep unrelated working-tree changes out of the commit.** Stage only the files for the change. Stash or leave untracked files alone; do not revert them.
+
 ## CI Pipeline
 
 - **Lint**: fmt + clippy with `-D warnings`
