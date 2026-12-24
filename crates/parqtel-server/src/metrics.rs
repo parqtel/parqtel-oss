@@ -449,7 +449,7 @@ impl ServerMetrics {
         out.push_str("# HELP parqtel_query_duration_ms Query duration in milliseconds\n");
         out.push_str("# TYPE parqtel_query_duration_ms histogram\n");
         if let Ok(guard) = self.query_duration_ms.lock() {
-            out.push_str(&guard.render("parqtel_query_duration_ms"));
+            out.push_str(&guard.render("parqtel_query_duration_ms", ""));
         }
 
         out.push_str("# HELP parqtel_storage_blocks Total number of data blocks on disk\n");
@@ -906,7 +906,7 @@ mod tests {
     #[test]
     fn test_histogram_new() {
         let h = Histogram::new(vec![1.0, 5.0, 10.0]);
-        let rendered = h.render("test");
+        let rendered = h.render("test", "");
         assert!(rendered.contains("test_bucket{le=\"1\"} 0"));
         assert!(rendered.contains("test_bucket{le=\"+Inf\"} 0"));
         assert!(rendered.contains("test_sum 0"));
@@ -1143,11 +1143,11 @@ mod tests {
         ]);
 
         let output = metrics.render(&index).await;
-        assert!(output.contains("parqtel_ingest_lock_wait_seconds{signal=\"metrics\"}_count 1"));
-        assert!(output.contains("parqtel_flush_duration_seconds{signal=\"metrics\"}_count 1"));
+        assert!(output.contains("parqtel_ingest_lock_wait_seconds_count{signal=\"metrics\"} 1"));
+        assert!(output.contains("parqtel_flush_duration_seconds_count{signal=\"metrics\"} 1"));
         // Every signal must be present from boot so dashboards do not have to
         // handle series appearing and disappearing.
-        assert!(output.contains("parqtel_ingest_lock_wait_seconds{signal=\"logs\"}_count 0"));
+        assert!(output.contains("parqtel_ingest_lock_wait_seconds_count{signal=\"logs\"} 0"));
         assert!(output.contains("parqtel_flush_inflight{signal=\"traces\"} 0"));
         assert!(output.contains("parqtel_index_lock_wait_seconds_count 0"));
 

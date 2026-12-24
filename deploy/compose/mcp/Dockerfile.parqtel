@@ -25,7 +25,7 @@ COPY Cargo.lock ./
 # including dev-dependencies, or cargo cannot resolve them.
 RUN cat > Cargo.toml << 'EOF'
 [workspace]
-members = ["parqtel-mcp-core", "parqtel-mcp-parqtel"]
+members = ["crates/parqtel-mcp-core", "crates/parqtel-mcp-parqtel"]
 resolver = "2"
 
 [workspace.package]
@@ -62,7 +62,7 @@ async-trait = "0.1"
 futures = "0.3"
 schemars = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-parqtel-mcp-core = { path = "parqtel-mcp-core" }
+parqtel-mcp-core = { path = "crates/parqtel-mcp-core" }
 
 [profile.release]
 lto = "fat"

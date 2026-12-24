@@ -107,25 +107,34 @@ impl Histogram {
     /// Renders the histogram in Prometheus text format. Bucket counts are
     /// cumulative, as the format requires.
     ///
-    /// `series_prefix` carries the label set for the metric family, e.g.
-    /// `parqtel_flush_duration_seconds{signal="metrics"}`, so the emitted
-    /// bucket/sum/count lines are correctly labelled series rather than a
-    /// single unlabelled family.
-    pub fn render(&self, series_prefix: &str) -> String {
+    /// `labels` is the label body without braces, e.g. `signal="metrics"` (empty
+    /// for an unlabelled family). The suffixes go on the metric name, and the
+    /// `le` label joins the family labels inside one brace set:
+    /// `name_bucket{signal="metrics",le="1"}`.
+    pub fn render(&self, metric: &str, labels: &str) -> String {
+        let braces = |extra: &str| match (labels.is_empty(), extra.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => format!("{{{labels}}}"),
+            (true, false) => format!("{{{extra}}}"),
+            (false, false) => format!("{{{labels},{extra}}}"),
+        };
+        let plain = braces("");
         let mut out = String::new();
         let mut cumulative = 0;
         for (i, &b) in self.buckets.iter().enumerate() {
             cumulative += self.counts[i];
             out.push_str(&format!(
-                "{series_prefix}_bucket{{le=\"{b}\"}} {cumulative}\n"
+                "{metric}_bucket{} {cumulative}\n",
+                braces(&format!("le=\"{b}\""))
             ));
         }
         cumulative += self.counts.last().copied().unwrap_or(0);
         out.push_str(&format!(
-            "{series_prefix}_bucket{{le=\"+Inf\"}} {cumulative}\n"
+            "{metric}_bucket{} {cumulative}\n",
+            braces("le=\"+Inf\"")
         ));
-        out.push_str(&format!("{series_prefix}_sum {}\n", self.sum));
-        out.push_str(&format!("{series_prefix}_count {}\n", self.count));
+        out.push_str(&format!("{metric}_sum{plain} {}\n", self.sum));
+        out.push_str(&format!("{metric}_count{plain} {}\n", self.count));
         out
     }
 }
@@ -153,7 +162,7 @@ where
 {
     render_header(out, metric, help, "histogram");
     for signal in SignalType::ALL {
-        out.push_str(&f(signal).render(&series(metric, signal)));
+        out.push_str(&f(signal).render(metric, &format!("signal=\"{}\"", signal.as_str())));
     }
 }
 
@@ -346,7 +355,7 @@ impl ContentionMetrics {
             "histogram",
         );
         if let Ok(h) = self.index_lock_wait.lock() {
-            out.push_str(&h.render("parqtel_index_lock_wait_seconds"));
+            out.push_str(&h.render("parqtel_index_lock_wait_seconds", ""));
         }
 
         out

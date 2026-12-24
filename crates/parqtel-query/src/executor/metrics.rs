@@ -303,20 +303,28 @@ impl QueryExecutor {
                     }
                     numeric.sort_by_key(|(l, _)| l.fingerprint());
                     let mut aligned = Vec::with_capacity(numeric.len());
-                    for (labels, points) in &numeric {
+                    for (labels, points) in numeric.iter_mut() {
                         let series_buckets =
                             by_fp.remove(&labels.fingerprint()).unwrap_or_default();
-                        for &(ts, _) in points.iter().take_while(|(ts, _)| *ts < plan.seam) {
+                        let in_bucket = |ts: i64| {
                             let i = series_buckets.partition_point(|b| b.bucket.ts <= ts);
-                            if i > 0 {
-                                let b = &series_buckets[i - 1];
-                                if ts < b.bucket.ts.saturating_add(b.width_ns) {
-                                    return Err(parqtel_core::Error::Validation(format!(
-                                        "{name}: raw samples overlap a rollup bucket; cannot combine them without risking lost or duplicated samples"
-                                    )));
-                                }
-                            }
+                            i > 0
+                                && ts
+                                    < series_buckets[i - 1].bucket.ts
+                                        + series_buckets[i - 1].width_ns
+                        };
+                        // Raw samples from the frontier up to the seam are duplicates of a
+                        // rollup bucket built from the same data: drop them. Earlier samples
+                        // inside a bucket are late arrivals the bucket cannot hold: reject.
+                        if points
+                            .iter()
+                            .any(|(ts, _)| *ts < plan.frontier && in_bucket(*ts))
+                        {
+                            return Err(parqtel_core::Error::Validation(format!(
+                                "{name}: raw samples overlap a rollup bucket; cannot combine them without risking lost or duplicated samples"
+                            )));
                         }
+                        points.retain(|(ts, _)| *ts < plan.frontier || !in_bucket(*ts));
                         aligned.push(series_buckets);
                     }
                     buckets = Some((plan.seam, aligned));

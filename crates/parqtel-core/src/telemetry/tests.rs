@@ -20,7 +20,7 @@ fn histogram_records_into_correct_bucket() {
     h.record(3.0);
     h.record(7.0);
     h.record(100.0); // overflow slot
-    let rendered = h.render("test");
+    let rendered = h.render("test", "");
     assert!(rendered.contains("test_bucket{le=\"1\"} 1"));
     assert!(rendered.contains("test_bucket{le=\"5\"} 2"));
     assert!(rendered.contains("test_bucket{le=\"10\"} 3"));
@@ -35,7 +35,7 @@ fn histogram_bucket_bounds_are_ascending() {
     let h = Histogram::seconds();
     // Rendering walks buckets in order and emits cumulative counts, so a
     // descending bound list would produce nonsense series.
-    let rendered = h.render("x");
+    let rendered = h.render("x", "");
     let mut prev = f64::NEG_INFINITY;
     for line in rendered.lines().filter(|l| l.contains("_bucket{")) {
         let le = line
@@ -108,7 +108,7 @@ fn renders_every_signal_even_when_idle() {
         assert!(out.contains(metric), "missing metric {metric}");
     }
     assert!(out.contains("parqtel_flush_rows_total{signal=\"metrics\"} 0"));
-    assert!(out.contains("parqtel_ingest_lock_wait_seconds{signal=\"traces\"}_count 0"));
+    assert!(out.contains("parqtel_ingest_lock_wait_seconds_count{signal=\"traces\"} 0"));
 }
 
 #[test]
@@ -125,6 +125,17 @@ fn lock_wait_counters_are_per_signal() {
     assert!(m
         .render()
         .contains("parqtel_index_lock_wait_seconds_count 1"));
+}
+
+#[test]
+fn labelled_histogram_bucket_lines_put_le_inside_the_family_braces() {
+    let mut h = Histogram::new(vec![1.0]);
+    h.record(0.5);
+    let rendered = h.render("fam", "signal=\"metrics\"");
+    assert!(rendered.contains("fam_bucket{signal=\"metrics\",le=\"1\"} 1\n"));
+    assert!(rendered.contains("fam_bucket{signal=\"metrics\",le=\"+Inf\"} 1\n"));
+    assert!(rendered.contains("fam_sum{signal=\"metrics\"} 0.5\n"));
+    assert!(rendered.contains("fam_count{signal=\"metrics\"} 1\n"));
 }
 
 /// Regression guard for a malformed-output bug: an earlier version
@@ -163,6 +174,11 @@ fn rendered_output_is_well_formed_prometheus_text() {
             if series.contains("_bucket{") { 1 } else { 0 },
             "line mixes two series: {line:?}"
         );
+        // A suffix belongs on the metric name, never after a label set.
+        assert!(
+            !series.contains("}_"),
+            "suffix placed after a label set: {line:?}"
+        );
         assert!(
             value.parse::<f64>().is_ok(),
             "value must be numeric, got {value:?} in {line:?}"
@@ -175,7 +191,7 @@ fn rendered_output_is_well_formed_prometheus_text() {
     // and only the le label may be duplicated.
     let bucket_line = out
         .lines()
-        .find(|l| l.starts_with("parqtel_flush_duration_seconds{signal=\"traces\"}_bucket"))
+        .find(|l| l.starts_with("parqtel_flush_duration_seconds_bucket{signal=\"traces\""))
         .expect("traces flush bucket series must exist");
     assert!(bucket_line.contains("le=\""));
     assert!(bucket_line.contains("signal=\"traces\""));

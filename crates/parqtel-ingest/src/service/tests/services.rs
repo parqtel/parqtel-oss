@@ -172,9 +172,9 @@ async fn test_ingest_records_lock_wait_per_signal() {
 
     // The rendered body must be scrapeable and carry all three signals.
     let rendered = contention.render();
-    assert!(rendered.contains("parqtel_ingest_lock_wait_seconds{signal=\"metrics\"}_count 2"));
-    assert!(rendered.contains("parqtel_ingest_lock_wait_seconds{signal=\"logs\"}_count 1"));
-    assert!(rendered.contains("parqtel_ingest_lock_wait_seconds{signal=\"traces\"}_count 1"));
+    assert!(rendered.contains("parqtel_ingest_lock_wait_seconds_count{signal=\"metrics\"} 2"));
+    assert!(rendered.contains("parqtel_ingest_lock_wait_seconds_count{signal=\"logs\"} 1"));
+    assert!(rendered.contains("parqtel_ingest_lock_wait_seconds_count{signal=\"traces\"} 1"));
 }
 
 /// Concurrent requests must each record a lock wait and none may be lost —
