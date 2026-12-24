@@ -44,6 +44,15 @@ fn secs(ns: i64) -> String {
     format!("{}s", ns / 1_000_000_000)
 }
 
+/// True when some rolled bucket holds data before `frontier` that raw no longer
+/// has. A bucket that straddles the frontier was built from data raw still
+/// holds, so it does not count: only history raw has expired is real rollup history.
+fn holds_expired_history(series: &[(LabelSet, Vec<RolledBucket>)], frontier: i64) -> bool {
+    series
+        .iter()
+        .any(|(_, buckets)| buckets.iter().any(|b| b.bucket.first_ts < frontier))
+}
+
 impl QueryExecutor {
     /// `Ok(None)` when raw data reaches back to `scan_start` (the common case)
     /// or no tier has anything older.
@@ -123,24 +132,6 @@ impl QueryExecutor {
         let mut tiers = Vec::new();
         for (tier, start, end) in segments {
             let width = tier.bucket_ns();
-            if usage.raw_only {
-                return Err(Error::Validation(format!(
-                    "{name}: raw samples before {} have expired and this expression cannot be \
-                     answered from the {} rollup (only instant selectors and sum, count, avg, min, \
-                     max, last, present_over_time, rate, increase and delta over a selector can)",
-                    secs(frontier),
-                    tier.name()
-                )));
-            }
-            if usage.min_range_ns > 0 && width > usage.min_range_ns {
-                return Err(Error::Validation(format!(
-                    "{name}: history before {} exists only at {} resolution; use range windows of \
-                     at least {}",
-                    secs(frontier),
-                    tier.name(),
-                    secs(width)
-                )));
-            }
             tiers.push(tier.name());
             max_width_ns = max_width_ns.max(width);
             let tier_index = if tier == Tier::FiveMin { five } else { hour };
@@ -189,13 +180,36 @@ impl QueryExecutor {
                     }));
             }
         }
-        let series = by_series
+        let series: Vec<(LabelSet, Vec<RolledBucket>)> = by_series
             .into_values()
             .map(|(labels, mut buckets)| {
                 buckets.sort_by_key(|b| b.bucket.ts);
                 (labels, buckets)
             })
             .collect();
+        // Without expired history the rollup adds nothing raw does not hold, so raw alone
+        // answers the query and the resolution limits do not apply.
+        if !holds_expired_history(&series, frontier) {
+            return Ok(None);
+        }
+        if usage.raw_only {
+            return Err(Error::Validation(format!(
+                "{name}: raw samples before {} have expired and this expression cannot be \
+                 answered from the {} rollup (only instant selectors and sum, count, avg, min, \
+                 max, last, present_over_time, rate, increase and delta over a selector can)",
+                secs(frontier),
+                tiers.join("+")
+            )));
+        }
+        if usage.min_range_ns > 0 && max_width_ns > usage.min_range_ns {
+            return Err(Error::Validation(format!(
+                "{name}: history before {} exists only at {} resolution; use range windows of \
+                 at least {}",
+                secs(frontier),
+                tiers.join("+"),
+                secs(max_width_ns)
+            )));
+        }
         Ok(Some(RolledMetric {
             seam,
             frontier,

@@ -967,6 +967,24 @@ fn counter_points(from: i64, hours: i64) -> Vec<parqtel_core::DataPoint> {
 /// drops the first two days. Returns the executor that sees only the last day
 /// plus rollups, one that still sees everything, and the base time.
 async fn rollup_pair() -> (QueryExecutor, QueryExecutor, i64, tempfile::TempDir) {
+    rollup_pair_with(false).await
+}
+
+/// `mid_bucket` adds a raw block that starts 20 minutes before the first recent
+/// block. The oldest raw sample then falls inside an hour bucket, so the seam
+/// lies in the middle of data that both raw and rollup hold.
+async fn rollup_pair_with(
+    mid_bucket: bool,
+) -> (QueryExecutor, QueryExecutor, i64, tempfile::TempDir) {
+    rollup_pair_inner(mid_bucket, false).await
+}
+
+/// `post_frontier_only` rolls up and answers from the post-frontier blocks alone,
+/// so no rollup bucket holds data that raw has expired.
+async fn rollup_pair_inner(
+    mid_bucket: bool,
+    post_frontier_only: bool,
+) -> (QueryExecutor, QueryExecutor, i64, tempfile::TempDir) {
     let dir = tempdir().unwrap();
     let day = 24 * HOUR_NS;
     let base = chrono::Utc::now()
@@ -997,7 +1015,39 @@ async fn rollup_pair() -> (QueryExecutor, QueryExecutor, i64, tempfile::TempDir)
             recent.add(block.clone());
         }
     }
-    let full = Arc::new(RwLock::new(full));
+    if mid_bucket {
+        let from = base + 2 * day - 20 * 60 * NS;
+        let points: Vec<_> = counter_points(base, 72)
+            .into_iter()
+            .filter(|p| p.timestamp_ns >= from && p.timestamp_ns < base + 2 * day)
+            .collect();
+        let block = write_q4_block(dir.path(), "q4-mid.parquet", points, true);
+        recent.add(block);
+    }
+    let full = if post_frontier_only {
+        let mut post = BlockIndex::new(dir.path());
+        for block in &all_blocks {
+            if block.start_timestamp_ns >= base + 2 * day {
+                post.add(block.clone());
+            }
+        }
+        if mid_bucket {
+            let from = base + 2 * day - 20 * 60 * NS;
+            let points: Vec<_> = counter_points(base, 72)
+                .into_iter()
+                .filter(|p| p.timestamp_ns >= from && p.timestamp_ns < base + 2 * day)
+                .collect();
+            post.add(write_q4_block(
+                dir.path(),
+                "q4-mid-post.parquet",
+                points,
+                true,
+            ));
+        }
+        Arc::new(RwLock::new(post))
+    } else {
+        Arc::new(RwLock::new(full))
+    };
     let service = parqtel_core::RollupService::open(
         dir.path(),
         full.clone(),
@@ -1089,7 +1139,7 @@ async fn overlapping_selectors_over_rollup_history_match_the_raw_answer() {
             .execute_ast(&expr, start, end, Some(HOUR_NS))
             .await
             .unwrap();
-        assert!(
+    assert!(
             got.warnings.iter().any(|w| w.contains("1h+5m rollups")),
             "{query}: {:?}",
             got.warnings
@@ -1222,6 +1272,87 @@ async fn rollup_seam_keeps_disjoint_late_samples_and_rejects_overlaps() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn rollup_seam_range_functions_match_raw_truth_without_double_counting() {
+    let (rolled, truth, base, _dir) = rollup_pair_with(true).await;
+    let at = base + 2 * 24 * HOUR_NS + 30 * 60 * NS;
+    for expr_src in [
+        "count_over_time(q4_metric{host=\"a\"}[1h])",
+        "increase(q4_metric{host=\"a\"}[1h])",
+    ] {
+        let expr = crate::parser::parse_expr(expr_src).unwrap();
+        let got = rolled
+            .execute_ast(&expr, at, at + 1, Some(HOUR_NS))
+            .await
+            .unwrap();
+        let raw = truth
+            .execute_ast(&expr, at, at + 1, Some(HOUR_NS))
+            .await
+            .unwrap();
+        assert_eq!(
+            got.series[0].samples[0].value, raw.series[0].samples[0].value,
+            "{expr_src} double counted or dropped samples at the seam"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rollup_min_range_still_errors_when_history_has_expired() {
+    // Raw history before the frontier is expired here, so a 5m range is refused.
+    let (rolled, _truth, base, _dir) = rollup_pair_with(true).await;
+    let frontier = base + 2 * 24 * HOUR_NS;
+    let expr = crate::parser::parse_expr("count_over_time(q4_metric{host=\"a\"}[1m])").unwrap();
+    let got = rolled
+        .execute_ast(&expr, frontier - HOUR_NS, frontier + HOUR_NS, Some(60 * NS))
+        .await;
+    assert!(
+        matches!(got, Err(parqtel_core::Error::Validation(msg)) if msg.contains("exists only at")),
+        "expired history must keep the min-range error"
+    );
+}
+
+#[tokio::test]
+async fn rollup_without_expired_history_answers_from_raw_and_matches_truth() {
+    let (rolled, truth, base, _dir) = rollup_pair_inner(true, true).await;
+    let frontier = base + 2 * 24 * HOUR_NS;
+    let expr = crate::parser::parse_expr("count_over_time(q4_metric{host=\"a\"}[3m])").unwrap();
+    let (start, end) = (frontier - 30 * 60 * NS, frontier + 30 * 60 * NS);
+    let got = rolled
+        .execute_ast(&expr, start, end, Some(60 * NS))
+        .await
+        .expect("raw-only answer when no history has expired");
+    let want = truth
+        .execute_ast(&expr, start, end, Some(60 * NS))
+        .await
+        .unwrap();
+    assert_same(&got, &want);
+}
+
+#[tokio::test]
+async fn rollup_hole_over_expired_history_errors_instead_of_dropping_samples() {
+    let (rolled, _truth, base, _dir) = rollup_pair().await;
+    let (five, _hour) = rolled.rollups.clone().expect("rollup tiers");
+    let frontier = base + 2 * 24 * HOUR_NS;
+    // The 5m block for the hour before the frontier holds history raw no longer has.
+    let target = {
+        let idx = five.read().await;
+        idx.blocks
+            .iter()
+            .find(|b| b.start_timestamp_ns == frontier - HOUR_NS)
+            .map(|b| b.path.clone())
+    };
+    let path = target.expect("5m block for the hour before the frontier");
+    five.write().await.remove(&path);
+    let expr = crate::parser::parse_expr("count_over_time(q4_metric{host=\"a\"}[1h])").unwrap();
+    let got = rolled
+        .execute_ast(&expr, frontier, frontier + 1, Some(HOUR_NS))
+        .await;
+    assert!(
+        matches!(got, Err(parqtel_core::Error::Internal(msg)) if msg.contains("no block for the window")),
+        "a hole over expired history must fail the query"
+    );
 }
 
 #[tokio::test]
