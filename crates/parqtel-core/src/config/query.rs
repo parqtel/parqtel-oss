@@ -279,6 +279,19 @@ pub enum QueryLanguageSetting {
     Promql,
 }
 
+/// Configuration for the embedded UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UIConfig {
+    /// Whether to serve the embedded dashboard at /ui.
+    pub enabled: bool,
+}
+
+impl Default for UIConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -377,18 +390,5 @@ mod tests {
             let result = serde_json::from_str::<QueryConfig>(body);
             assert!(result.is_err(), "{body} must be rejected");
         }
-    }
-}
-
-/// Configuration for the embedded UI.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UIConfig {
-    /// Whether to serve the embedded dashboard at /ui.
-    pub enabled: bool,
-}
-
-impl Default for UIConfig {
-    fn default() -> Self {
-        Self { enabled: true }
     }
 }
