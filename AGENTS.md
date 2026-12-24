@@ -38,7 +38,7 @@ Parqtel is an ultra-lightweight SRE observability engine written in Rust. It ing
 make build          # Debug build
 make release        # Optimized release build (LTO, stripped)
 make test           # cargo test --workspace
-make lint           # cargo fmt --check && cargo clippy --workspace -- -D warnings
+make lint           # cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings (CI's exact command)
 make run            # Start server locally (cargo run --bin parqtel -- serve)
 make local-up       # Docker compose stack: Parqtel(9090) + Grafana(3000) + Prometheus(9091) + load-generator
 make local-rebuild  # Rebuild images from current source and restart (REQUIRED after source changes)
@@ -128,11 +128,11 @@ Layered via Figment (priority: CLI > env > TOML > defaults):
 
 ## Before Pushing to a PR Branch
 
-- **Run the lint CI runs, on the newest stable toolchain.** CI installs `stable`, which is newer than the MSRV, and new clippy lints appear there first. Run `cargo +stable fmt --all --check` and `cargo +stable clippy --workspace --all-targets --locked -- -D warnings`. A local pass on an older toolchain does not prove CI passes. `rustup toolchain install stable -c clippy -c rustfmt` if it is missing.
+- **Run `make lint` on the newest stable toolchain before every push.** CI's Lint job installs floating `stable`, which is newer than the MSRV, and new clippy lints appear there first. `make lint` runs CI's exact command, so one target is the source of truth. Run it as `rustup run stable make lint` (or with `cargo +stable`), and fix every error it reports before pushing. A pass on an older toolchain does not prove CI passes.
 - **Keep test modules last.** Put `#[cfg(test)] mod tests` at the end of the file. Items after a test module trip `items_after_test_module`, which is denied by `-D warnings`.
 - **Check each commit, not only the branch tip.** Build and test each commit on its own when the branch is split into several, so a commit never depends on a later fixup to compile.
-- **Regenerate the changelog block when commit types change.** Run `make changelog` on the branch and commit the result. A stale block fails CI.
-- **Scope the test run to what changed, then run the whole crate.** Run the tests of every crate touched and its callers. Run `cargo test --workspace` before a PR is marked ready.
+- **Regenerate the changelog block after a user-visible commit lands on `main`.** The block goes stale whenever `main` gains a `feat`, `fix`, `perf`, `refactor` or `build` commit, including a merge commit. Run `make changelog` on a branch fresh from `main`, and open a `docs(changelog)` PR for it.
+- **Test the crates you touched and their callers, then the whole workspace.** Run the tests of every changed crate and the crates that depend on it. Run `cargo test --workspace` before marking a PR ready.
 - **Keep unrelated working-tree changes out of the commit.** Stage only the files for the change. Stash or leave untracked files alone; do not revert them.
 
 ## CI Pipeline

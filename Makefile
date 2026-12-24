@@ -94,7 +94,7 @@ test: | tools ## Run all workspace tests
 
 lint: | tools ## rustfmt check + clippy
 	cargo fmt --check
-	cargo clippy --workspace -- -D warnings
+	cargo clippy --workspace --all-targets --locked -- -D warnings
 
 bench: | tools ## Run benchmarks
 	cargo bench

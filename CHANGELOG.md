@@ -18,6 +18,7 @@ build cannot reach a registry or the release page.
 - serve long ranges from raw when no rollup holds expired history
 - point the MCP image workspace at crates/
 - valid histogram output in /metrics and long-range queries over rollups (#138)
+- move UIConfig above the test module in query.rs
 <!-- changelog:auto-end -->
 
 ## [0.6.2] - 2026-12-24
