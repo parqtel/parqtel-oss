@@ -1,6 +1,6 @@
 # Parqtel Query Language (PQL) — End-User Guide
 
-**Version:** 0.6.2 · **Applies to:** Parqtel 0.6.2
+**Version:** 0.6.3 · **Applies to:** Parqtel 0.6.3
 
 PQL is the umbrella name for Parqtel's three query surfaces:
 
