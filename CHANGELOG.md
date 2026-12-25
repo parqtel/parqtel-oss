@@ -12,6 +12,10 @@ build cannot reach a registry or the release page.
 ## [Unreleased]
 
 <!-- changelog:auto-start -->
+#### Features
+
+- add opt-in SQL over metrics, logs and traces
+
 #### Bug Fixes
 
 - put histogram suffixes on the metric name in /metrics

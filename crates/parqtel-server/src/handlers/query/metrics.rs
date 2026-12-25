@@ -54,7 +54,7 @@ fn prom_value(v: f64) -> String {
         return "-Inf".to_string();
     }
     let abs = v.abs();
-    if abs != 0.0 && (abs < 1e-6 || abs >= 1e21) {
+    if abs != 0.0 && !(1e-6..1e21).contains(&abs) {
         // Go 'e' with shortest digits: Rust's `{:e}` is `1e21` / `1.5e-7`; Go writes a sign and at
         // least two exponent digits (`1e+21`, `1.5e-07`).
         let s = format!("{v:e}");
