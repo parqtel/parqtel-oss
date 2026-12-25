@@ -124,7 +124,7 @@ Layered via Figment (priority: CLI > env > TOML > defaults):
 
 - Always land changes through a pull request, opened from a branch. Never push to `main` directly.
 - Merge pull requests with a merge commit (`gh pr merge --merge`), not squash or rebase, so each branch's commits stay visible on `main`.
-- Every commit an agent makes ends with `Co-authored-by: Claude <noreply@anthropic.com>`.
+- Every commit an agent makes ends with `Co-authored-by: parqtel[bot] <373598310+parqtel[bot]@users.noreply.github.com>`.
 
 ## Before Pushing to a PR Branch
 

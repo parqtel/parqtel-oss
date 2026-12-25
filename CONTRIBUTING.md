@@ -75,8 +75,12 @@ Run `make` with no target for the annotated list.
 4. **Develop**: Make your changes. Ensure you follow the [Developer Guide](docs/development/developer-guide.md).
 5. **Test**: Run `make test` (`cargo test --workspace`) to ensure no regressions. CI adds `--locked` and runs doc tests (`cargo test --workspace --doc --locked`).
 6. **Lint**: Run `make lint` (`cargo fmt --check` + `cargo clippy --workspace -- -D warnings`). CI is stricter: it adds `--all-targets --locked`, so also run `cargo clippy --workspace --all-targets --locked -- -D warnings` before pushing. `unsafe` code is forbidden workspace-wide.
-7. **Commit**: Use [Conventional Commits](https://www.conventionalcommits.org/) (e.g., `feat: add support for S3 storage`).
-8. **Submit**: Open a Pull Request against the `main` branch using the [PR template](.github/PULL_REQUEST_TEMPLATE.md).
+7. **Commit**: Use [Conventional Commits](https://www.conventionalcommits.org/) (e.g., `feat: add support for S3 storage`) and include `Co-authored-by: parqtel[bot] <373598310+parqtel[bot]@users.noreply.github.com>`. To enable the repository's commit message template and hook automatically:
+   ```bash
+   git config core.hooksPath .githooks
+   git config commit.template .gitmessage
+   ```
+8. **Submit**: Open a Pull Request against the `main` branch using the [default PR template](.github/PULL_REQUEST_TEMPLATE.md) or a specialized template in [.github/PULL_REQUEST_TEMPLATE/](.github/PULL_REQUEST_TEMPLATE/) (`feature.md`, `bug_fix.md`, `docs.md`, `chore.md`).
 
 ### Performance changes
 
