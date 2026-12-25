@@ -59,6 +59,9 @@ rdkafka = { workspace = true }
 reqwest = { workspace = true }
 urlencoding = "2"
 
+[features]
+sql = ["parqtel-query/sql"]
+
 [dev-dependencies]
 object_store = { workspace = true }
 tempfile = "3"

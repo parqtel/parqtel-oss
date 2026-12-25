@@ -457,3 +457,54 @@ async fn head_eviction_keeps_order_through_wraparound_and_retirement() {
     assert_eq!(drained, ["s37", "r39", "s39", "r40"]);
     assert_eq!(buf.stats().await.1, 0);
 }
+
+/// Bounded scans return every match up to `max` and refuse one past it.
+#[tokio::test]
+async fn bounded_scans_refuse_more_than_max() {
+    use crate::models::metrics::{DataPoint, MetricValue};
+    let buf = MemoryBuffer::new();
+    buf.push_logs(&[test_log(10, "a"), test_log(20, "b"), test_log(30, "c")])
+        .await;
+    buf.push_spans(&[
+        test_span(1, 10, 11),
+        test_span(2, 20, 21),
+        test_span(3, 30, 31),
+        test_span(4, 5, 60),
+    ])
+    .await;
+    let labels = LabelSet::try_from_iter(vec![("host", "a")]).unwrap();
+    let points: Vec<DataPoint> = [10, 20, 30]
+        .into_iter()
+        .map(|ts| DataPoint::new(ts, MetricValue::Double(1.0), labels.clone()).unwrap())
+        .collect();
+    buf.push_metrics("m", &points).await;
+
+    assert_eq!(buf.scan_logs_bounded(0, 100, 3).await.unwrap().len(), 3);
+    assert!(buf.scan_logs_bounded(0, 100, 2).await.is_none());
+    // Four spans start in range, so a bound of three refuses and four is served.
+    assert!(buf.scan_spans_started_bounded(0, 100, 3).await.is_none());
+    assert_eq!(
+        buf.scan_spans_started_bounded(0, 100, 4)
+            .await
+            .unwrap()
+            .len(),
+        4
+    );
+    // A span that started before the window is not returned.
+    let started: Vec<_> = buf
+        .scan_spans_started_bounded(6, 100, 10)
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.trace_id[0])
+        .collect();
+    assert_eq!(started, vec![1, 2, 3]);
+    assert_eq!(
+        buf.scan_metrics_bounded("m", 0, 100, 3)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(buf.scan_metrics_bounded("m", 0, 100, 2).await.is_none());
+}

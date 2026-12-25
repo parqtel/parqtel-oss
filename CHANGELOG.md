@@ -12,6 +12,15 @@ build cannot reach a registry or the release page.
 ## [Unreleased]
 
 <!-- changelog:auto-start -->
+_No unreleased changes._
+<!-- changelog:auto-end -->
+
+## [0.6.3] - 2026-12-25
+
+#### Features
+
+- add opt-in SQL over metrics, logs and traces
+
 #### Bug Fixes
 
 - put histogram suffixes on the metric name in /metrics
@@ -19,7 +28,7 @@ build cannot reach a registry or the release page.
 - point the MCP image workspace at crates/
 - valid histogram output in /metrics and long-range queries over rollups (#138)
 - move UIConfig above the test module in query.rs
-<!-- changelog:auto-end -->
+- clippy range check, audit ignore for chrono-tz, changelog block
 
 ## [0.6.2] - 2026-12-24
 
@@ -1053,7 +1062,8 @@ each. They are recorded deliberately rather than left to be discovered.
 
 - Initial internal release.
 
-[Unreleased]: https://github.com/parqtel/parqtel-oss/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/parqtel/parqtel-oss/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/parqtel/parqtel-oss/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/parqtel/parqtel-oss/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/parqtel/parqtel-oss/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/parqtel/parqtel-oss/compare/v0.5.1...v0.6.0

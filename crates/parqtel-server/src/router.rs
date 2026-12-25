@@ -35,6 +35,7 @@ pub(crate) fn is_query_path(path: &str) -> bool {
         || path == "/v1/traces/search"
         || path == "/v1/correlate"
         || path == "/v1/search"
+        || path == "/api/v1/sql"
         // Grafana SimpleJSON queries scan the same blocks.
         || path == "/query"
         || path == "/search"
@@ -292,6 +293,18 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/v1/pipelines/:name",
                 delete(handlers::pipeline::delete_pipeline),
             );
+        // SQL reads only this node's blocks and buffer, so it is served only by
+        // the `all` role. A reader would return a partial table for unflushed
+        // writer rows.
+        #[cfg(feature = "sql")]
+        if role == parqtel_core::config::NodeRole::All {
+            routes = routes.route(
+                "/api/v1/sql",
+                post(handlers::query::run_sql).layer(axum::extract::DefaultBodyLimit::max(
+                    handlers::query::SQL_BODY_LIMIT,
+                )),
+            );
+        }
     }
 
     // Writers serve the reader tier's buffer fan-out. The handler itself
@@ -446,6 +459,7 @@ mod tests {
             "/v1/traces/search",
             "/v1/correlate",
             "/v1/search",
+            "/api/v1/sql",
         ] {
             assert!(is_query_path(path), "{path} should be timed");
         }

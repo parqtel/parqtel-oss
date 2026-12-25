@@ -446,6 +446,11 @@ fn record_scan_output(rows_considered: u64, rows_returned: usize) {
 pub struct Scanner;
 
 impl Scanner {
+    /// Blocks one query may scan (`query.max_scan_blocks`).
+    pub fn scan_block_limit() -> usize {
+        max_scan_blocks()
+    }
+
     /// Installs the process-wide footer cache budget before the first scan.
     pub fn configure_footer_cache_budget(bytes: usize) -> std::result::Result<(), &'static str> {
         block::configure_footer_cache_budget(bytes)
