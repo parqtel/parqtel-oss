@@ -32,9 +32,13 @@ pub async fn status_buildinfo() -> Response {
 /// Handler for GET /api/v1/features (web/api/v1/api.go:2490). Parqtel has no feature registry, so the
 /// reported feature set is empty rather than a copy of Prometheus's flags.
 pub async fn features() -> Response {
+    #[cfg(feature = "sql")]
+    let data = json!({"parqtel_sql": true});
+    #[cfg(not(feature = "sql"))]
+    let data = json!({});
     (
         StatusCode::OK,
-        Json(json!({"status": "success", "data": {}})),
+        Json(json!({"status": "success", "data": data})),
     )
         .into_response()
 }

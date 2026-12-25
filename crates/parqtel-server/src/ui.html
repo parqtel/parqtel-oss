@@ -421,6 +421,39 @@ header{height:48px;flex-shrink:0;background:var(--bg-void);border-bottom:1px sol
 .af-chip[data-st="RESOLVED"]{border-color:var(--text-muted);color:var(--text-muted);}
 .af-chip[data-st="SUPPRESSED"]{border-color:var(--debug);color:var(--debug);}
 #alert-search{background:var(--bg-surface);border:1px solid var(--border-default);border-radius:4px;color:var(--text-primary);font-size:11px;padding:3px 8px;font-family:var(--mono);width:160px;margin-left:auto;}
+.sql-lang{display:flex;gap:10px;align-items:center;border:1px solid var(--border-default);border-radius:6px;padding:2px 8px;margin-left:8px;font-size:11px;color:var(--text-secondary);}
+.sql-lang legend{font-size:10px;color:var(--text-muted);padding:0 4px;}
+.sql-lang label{cursor:pointer;display:flex;gap:4px;align-items:center;}
+.sql-unavail{font-size:11px;color:var(--warn);margin-left:8px;}
+.sql-lang[hidden],.sql-unavail[hidden],.sql-chart[hidden]{display:none;}
+#sql-ws{flex:1;min-height:0;display:none;flex-direction:column;gap:8px;padding:12px 16px;overflow:auto;}
+body.sql-on #sql-ws{display:flex;}
+body.sql-on #search-wrap,body.sql-on #metrics-ctrls,body.sql-on #btn-build,body.sql-on #builder-bar,body.sql-on #severity-bar,body.sql-on #workspace{display:none!important;}
+.sql-top{display:flex;gap:12px;flex-wrap:wrap;align-items:flex-start;flex:0 0 auto;}
+.sql-editor{flex:1 1 360px;display:flex;flex-direction:column;gap:4px;}
+.sql-side{flex:0 1 260px;display:flex;flex-direction:column;gap:6px;}
+.sql-lab,.sql-range-hint,.sql-hint{font-size:11px;color:var(--text-muted);}
+.sql-input{min-height:110px;font-family:var(--mono);font-size:12px;background:var(--bg-surface);color:var(--text-primary);border:1px solid var(--border-default);border-radius:6px;padding:8px;resize:vertical;}
+.sql-input:focus{outline:2px solid var(--border-focus);outline-offset:2px;}
+.sql-schema{font-size:11px;font-family:var(--mono);color:var(--text-secondary);}
+.sql-schema ul{list-style:none;padding-left:8px;}
+.sql-tname{color:var(--text-primary);margin-top:4px;}
+.sql-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:11px;flex-shrink:0;}
+.sql-status{color:var(--text-secondary);font-family:var(--mono);}
+#sql-results{flex:1;min-height:0;overflow:auto;}
+.sql-chart{margin-bottom:8px;}
+.sql-chart-lab{font-size:11px;color:var(--text-secondary);margin-bottom:4px;}
+.sql-plot{height:200px;position:relative;}
+.sql-err{color:var(--err);font-family:var(--mono);white-space:pre-wrap;}
+.sql-trunc{color:var(--warn);font-size:11px;}
+.sql-empty{color:var(--text-muted);font-size:12px;}
+.sql-tbl{border-collapse:collapse;font-family:var(--mono);font-size:11px;width:max-content;max-width:100%;}
+.sql-tbl caption{text-align:left;color:var(--text-muted);padding:4px 0;}
+.sql-tbl th,.sql-tbl td{border-bottom:1px solid var(--border-subtle);padding:4px 8px;text-align:left;vertical-align:top;white-space:pre-wrap;overflow-wrap:anywhere;max-width:420px;}
+.sql-tbl th{color:var(--text-secondary);}
+.sql-null{color:var(--text-muted);font-style:italic;}
+.sql-pager{display:flex;gap:8px;align-items:center;font-size:11px;padding:6px 0;}
+@media(max-width:768px){.sql-top{flex-direction:column;}.sql-side{flex:1 1 auto;}}
 </style>
 </head>
 <body>
@@ -449,6 +482,11 @@ header{height:48px;flex-shrink:0;background:var(--bg-void);border-bottom:1px sol
     <div id="search-box"><span id="search-sig" class="metrics">MTR</span><input type="text" id="search-input" autocomplete="off" spellcheck="false" placeholder="metric_name{} or service=&quot;name&quot;"><button id="search-clear" title="Clear search (Esc)" aria-label="Clear search">✕</button></div>
     <div id="ac-drop"></div>
   </div>
+  <fieldset id="sql-lang" class="sql-lang" hidden><legend>Query language</legend>
+    <label><input type="radio" name="sql-lang" id="sql-r-native" value="native"> Native</label>
+    <label><input type="radio" name="sql-lang" id="sql-r-sql" value="sql"> SQL</label>
+  </fieldset>
+  <span id="sql-unavail" class="sql-unavail" hidden>SQL is not available on this server <button id="sql-native" class="corr-btn" type="button">Use native search</button></span>
   <nav class="nav-tabs" id="signal-tabs" role="tablist" aria-label="Signal type">
     <button class="nav-tab active" data-sig="overview" role="tab" aria-selected="true" aria-controls="view-overview"><svg class="tab-ic"><use href="#i-zoom-out"/></svg> Overview</button>
     <button class="nav-tab" data-sig="metrics" role="tab" aria-selected="false" aria-controls="view-metrics"><svg class="tab-ic"><use href="#i-activity"/></svg> Metrics</button>
@@ -488,6 +526,21 @@ header{height:48px;flex-shrink:0;background:var(--bg-void);border-bottom:1px sol
   <button id="btn-build" class="preset-btn" aria-pressed="false" title="Toggle guided builder (metrics only)" style="display:none;">Builder</button>
   <button id="btn-run">RUN_QUERY</button>
 </div>
+<section id="sql-ws" aria-label="SQL query workspace">
+  <div class="sql-top">
+    <div class="sql-editor">
+      <label for="sql-input" class="sql-lab">SQL query</label>
+      <textarea id="sql-input" class="sql-input" spellcheck="false" rows="5" aria-describedby="sql-hint sql-range-hint" placeholder="SELECT … FROM metrics, logs or traces"></textarea>
+      <p id="sql-range-hint" class="sql-range-hint">The selected time range applies to every table.</p>
+    </div>
+    <div class="sql-side">
+      <details class="sql-schema"><summary>Tables &amp; columns</summary><div id="sql-schema-body"></div></details>
+      <details class="sql-schema"><summary>Starred SQL</summary><div id="sql-star-body"></div></details>
+    </div>
+  </div>
+  <div class="sql-bar"><button id="sql-ex" class="corr-btn" type="button">Insert example</button><span id="sql-hint" class="sql-hint"></span><span id="sql-status" class="sql-status" aria-live="polite"></span></div>
+  <section id="sql-results" aria-busy="false" aria-label="SQL results"><div id="sql-chart" class="sql-chart" hidden></div><div id="sql-out"></div></section>
+</section>
 <div id="builder-bar" aria-label="Guided query builder">
   <div class="bld-row" style="flex:1;">
     <span class="blab">Function</span>
@@ -701,7 +754,7 @@ $('corr-exit').onclick=exitCorrelation;
 $('corr-widen').onclick=()=>{if(ST.correlation){ST.correlation.windowMs*=2;$('corr-window').textContent=`±${ST.correlation.windowMs/1000}s from ${new Date(ST.correlation.anchorTs).toLocaleTimeString()}`;}};
 /* API */
 async function apiFetch(url){if(abortCtrl)abortCtrl.abort();abortCtrl=new AbortController();const r=await fetch(url,{signal:abortCtrl.signal});if(r.status===401&&!location.pathname.startsWith('/auth/')){location.href='/auth/login?redirect='+encodeURIComponent(location.pathname+location.search);throw new Error('authentication required');}if(!r.ok){let m=`HTTP ${r.status}`;try{const j=await r.json();m=j.error||j.message||m;}catch{}throw new Error(m);}return r.json();}
-async function apiPost(url,body){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});if(!r.ok){let m=`HTTP ${r.status}`;try{const j=await r.json();m=j.error||j.message||m;}catch{}throw new Error(m);}return r.json();}
+async function apiPost(url,body,signal){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{}),signal});if(!r.ok){let m=`HTTP ${r.status}`;try{const j=await r.json();m=j.error||j.message||m;}catch{}throw new Error(m);}return r.json();}
 /* One in-flight GET per URL plus a short-lived result, so the overview refresh, the
    alert poller and prefetch share one request when a single event wakes them all.
    A failed GET is never kept. force=true skips both: use it after a write, when a
@@ -726,18 +779,19 @@ function clearPreset(){document.querySelectorAll('#quick-ranges .preset-btn').fo
 /* URL ROUTER */
 function urlState(){
   const p=new URLSearchParams(location.hash.slice(1)||'');
-  return{sig:p.get('sig')||'',q:p.get('q')||'',start:p.get('start')?+p.get('start'):0,end:p.get('end')?+p.get('end'):0,preset:p.get('preset')?+p.get('preset'):0,sub:p.get('sub')||''};
+  return{sig:p.get('sig')||'',q:p.get('q')||'',lang:p.get('lang')||'',start:p.get('start')?+p.get('start'):0,end:p.get('end')?+p.get('end'):0,preset:p.get('preset')?+p.get('preset'):0,sub:p.get('sub')||''};
 }
 function updateUrl(){
   const p=new URLSearchParams();
   p.set('sig',ST.sig);
-  const q=(E.qIn.value||'').trim();if(q)p.set('q',q);
+  if(sqlMode()){p.set('lang','sql');const sq=(SQL.draft[ST.sig]||'').trim();if(sq)p.set('q',sq);}
+  else{const q=(E.qIn.value||'').trim();if(q)p.set('q',q);}
   if(ST.range.presetMin)p.set('preset',ST.range.presetMin);
   else{if(ST.range.startNs)p.set('start',Math.round(ST.range.startNs/1e9));if(ST.range.endNs)p.set('end',Math.round(ST.range.endNs/1e9));}
   if(ST.sig==='alerts'&&ST.alerts.subView)p.set('sub',ST.alerts.subView);
   history.replaceState(null,'','#'+p.toString());
 }
-window.addEventListener('hashchange',()=>{const u=urlState();if(u.sig&&u.sig!==ST.sig){switchSig(u.sig,true);}});
+window.addEventListener('hashchange',()=>{const u=urlState();if(!u.sig)return;const prev=ST.sig;applyUrlState();if(ST.sig!==prev){switchSig(ST.sig,true);}else{syncSql();if(!sqlMode())runQuery();}if(sqlMode()){if(SQL.cap===true)runSql();else SQL.pending=true;}});
 
 /* ═══ GUIDED QUERY BUILDER (metrics) ═══ */
 let _bld={filters:[],fn:'',metric:'',fargs:{},grouping:null};
@@ -1195,7 +1249,8 @@ $('facets-close').onclick=()=>toggleFacets(false);
 function applyUrlState(){
   const u=urlState();
   if(u.sig&&['overview','metrics','logs','traces','alerts'].includes(u.sig))ST.sig=u.sig;
-  if(u.q){E.qIn.value=u.q;updateSearchClear();}
+  if(SQL_SIGS.includes(ST.sig)){SQL.mode[ST.sig]=u.lang==='sql'?'sql':'native';if(u.lang==='sql'){SQL.draft[ST.sig]=u.q;SQL.seeded[ST.sig]=1;SQL.pending=!!u.q.trim();}else if(u.q){E.qIn.value=u.q;updateSearchClear();}}
+  else if(u.q){E.qIn.value=u.q;updateSearchClear();}
   if(u.preset){ST.range.presetMin=u.preset;const now=new Date(),from=new Date(now.getTime()-u.preset*60000);E.tTo.value=toISO(now);E.tFrom.value=toISO(from);ST.range.endNs=now.getTime()*1e6;ST.range.startNs=from.getTime()*1e6;document.querySelectorAll('#quick-ranges .preset-btn').forEach(b=>b.classList.toggle('active',parseInt(b.dataset.min)===u.preset));}
   else if(u.start&&u.end){ST.range.presetMin=0;ST.range.startNs=u.start*1e6;ST.range.endNs=u.end*1e6;E.tFrom.value=toISO(new Date(u.start*1000));E.tTo.value=toISO(new Date(u.end*1000));document.querySelectorAll('#quick-ranges .preset-btn').forEach(b=>b.classList.remove('active'));}
   if(u.sub&&ST.sig==='alerts')ST.alerts.subView=u.sub;
@@ -1207,7 +1262,7 @@ function showWarn(msg){tx(E.bannerTxt,msg);E.banner.classList.add('visible');E.b
 function showError(msg){tx(E.bannerTxt,msg);E.banner.classList.add('visible');E.banner.style.cssText='display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid rgba(248,113,113,.3);background:rgba(248,113,113,.07);padding:5px 16px;font-size:11px;font-family:var(--mono);color:var(--err);';setStatus(false);}
 
 /* QUERY */
-async function runQuery(){if(ST.sig==='alerts'||ST.sig==='overview')return;E.lb.classList.add('on');closeBanner();showSkeleton(ST.sig);updateUrl();if(E.tFrom.value&&E.tTo.value){ST.range.startNs=new Date(E.tFrom.value).getTime()*1e6;ST.range.endNs=new Date(E.tTo.value).getTime()*1e6;}if(!ST.range.startNs||!ST.range.endNs||ST.range.startNs>=ST.range.endNs)setRange(ST.range.presetMin||360,false);const step=computeStep();const raw=(E.qIn.value||'').trim();try{if(ST.sig==='metrics')await queryMetrics(raw,step);else if(ST.sig==='logs')await queryLogs(raw);else if(ST.sig==='traces')await queryTraces(raw);renderHistogram();}catch(e){if(e.name==='AbortError')return;if(!raw){setStatus(true);renderMetrics();return;}showError(e.message);}finally{E.lb.classList.remove('on');}}
+async function runQuery(){if(sqlMode()&&SQL.cap!==false)return;if(ST.sig==='alerts'||ST.sig==='overview')return;E.lb.classList.add('on');closeBanner();showSkeleton(ST.sig);updateUrl();if(E.tFrom.value&&E.tTo.value){ST.range.startNs=new Date(E.tFrom.value).getTime()*1e6;ST.range.endNs=new Date(E.tTo.value).getTime()*1e6;}if(!ST.range.startNs||!ST.range.endNs||ST.range.startNs>=ST.range.endNs)setRange(ST.range.presetMin||360,false);const step=computeStep();const raw=(E.qIn.value||'').trim();try{if(ST.sig==='metrics')await queryMetrics(raw,step);else if(ST.sig==='logs')await queryLogs(raw);else if(ST.sig==='traces')await queryTraces(raw);renderHistogram();}catch(e){if(e.name==='AbortError')return;if(!raw){setStatus(true);renderMetrics();return;}showError(e.message);}finally{E.lb.classList.remove('on');}}
 function showSkeleton(sig){if(sig==='metrics'){E.chartArea.innerHTML='<div class="skel skel-chart"></div>';E.legend.innerHTML='';E.tblCanvas.innerHTML='';}else if(sig==='logs'){E.logsScroll.innerHTML='<div style="padding:12px"><div class="skel skel-row"></div><div class="skel skel-row" style="width:92%"></div><div class="skel skel-row" style="width:97%"></div><div class="skel skel-row" style="width:88%"></div><div class="skel skel-row" style="width:95%"></div><div class="skel skel-row" style="width:90%"></div><div class="skel skel-row" style="width:93%"></div></div>';}else if(sig==='traces'){$('trace-chart').innerHTML='<div style="padding:12px"><div class="skel skel-row"></div><div class="skel skel-row" style="width:85%"></div><div class="skel skel-row" style="width:95%"></div><div class="skel skel-row" style="width:80%"></div><div class="skel skel-row" style="width:90%"></div></div>';}}
 async function queryMetrics(raw,step){const start=ST.range.startNs/1e9,end=ST.range.endNs/1e9;let q=raw;if(q&&!q.includes('{')&&!q.includes('(')&&q!=='{}')q=q+'{}';if(!q||q==='{}'){if(ST.server.names.length>0){q=ST.server.names[0];if(!raw)E.qIn.value=q;}else{await prefetch();if(ST.server.names.length>0){q=ST.server.names[0];if(!raw)E.qIn.value=q;}else{ST.metrics.result=[];renderMetrics();return;}}}const url=`/api/v1/query_range?query=${encodeURIComponent(q)}&start=${start}&end=${end}&step=${Math.max(1,Math.floor(step))}s`;const res=await apiFetch(url);if(res.status!=='success'){throw new Error(res.error||'Query failed');}const data=res.data||{};ST.metrics.result=data.result||[];ST.metrics.total=data.totalSeriesCount||ST.metrics.result.length;ST.metrics.volSummary=data.volumeSummary||null;setStatus(true);renderMetrics();}
 async function queryLogs(raw){const start=ST.range.startNs/1e9,end=ST.range.endNs/1e9;const q=(raw||'{}').trim();let url=`/api/v1/logs?query=${encodeURIComponent(q)}&start=${start}&end=${end}&limit=2000&order=desc`;
@@ -2103,6 +2158,7 @@ function switchSig(sig,fromUrl=false){
   if(!fromUrl)updateUrl();
   if(sig==='alerts')switchAlertView(ST.alerts.subView,true);
   if(sig==='overview'){startOverview();startRates();}else{stopRates();stopOverview();}
+  syncSql();
   if(sig==='metrics'||sig==='logs'||sig==='traces')runQuery();
 }
 $('signal-tabs').addEventListener('click',e=>{const t=e.target.closest('[data-sig]');if(t)switchSig(t.dataset.sig);});
@@ -2159,9 +2215,10 @@ $('alert-search').addEventListener('input',e=>{ST.alerts.searchQ=e.target.value;
 
 /* KEYBOARD SHORTCUTS */
 document.addEventListener('keydown',e=>{
+  // Ctrl/Cmd+K works from any field, including the SQL editor and search box.
+  if((e.ctrlKey||e.metaKey)&&e.key==='k'){e.preventDefault();if(sqlWs()){$('sql-input').focus();return;}E.qIn.focus();E.qIn.select();return;}
   if(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA'||e.target.tagName==='SELECT')return;
-  if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();runQuery();return;}
-  if((e.ctrlKey||e.metaKey)&&e.key==='k'){e.preventDefault();E.qIn.focus();E.qIn.select();return;}
+  if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();if(sqlOn())runSql();else runQuery();return;}
   if(e.key==='Escape'){if($('help-modal').classList.contains('open')){$('help-modal').classList.remove('open');return;}if(abortCtrl)abortCtrl.abort();closeAC();closeInspector();ST.metrics.selIdx=-1;if(ST.sig==='alerts'){closeAlertDetail();}return;}
   if(e.key==='?'){$('help-modal').classList.add('open');return;}
   if(ST.sig!=='alerts')return;
@@ -2184,7 +2241,7 @@ E.selStep.addEventListener('change',computeStep);
 /* SETTINGS */
 $('btn-settings').onclick=()=>$('settings-panel').classList.toggle('open');
 $('settings-close').onclick=()=>$('settings-panel').classList.remove('open');
-window.resetAll=function(){E.qIn.value='';ST.metrics.result=[];ST.logs.result=[];ST.metrics.selIdx=-1;ST.logs.openIdx=-1;ST.logs.heights={};closeInspector();renderMetrics();renderLogs();$('settings-panel').classList.remove('open');};
+window.resetAll=function(){E.qIn.value='';if(sqlMode()){SQL.draft[ST.sig]='';$('sql-input').value='';sqlInvalidate();}ST.metrics.result=[];ST.logs.result=[];ST.metrics.selIdx=-1;ST.logs.openIdx=-1;ST.logs.heights={};closeInspector();renderMetrics();renderLogs();$('settings-panel').classList.remove('open');};
 
 /* TIME NAV — zoom out doubles range around center */
 let _rangeHistory=[];
@@ -2195,17 +2252,21 @@ function savedViews(){try{return JSON.parse(localStorage.getItem('parqtel-views'
 function saveSavedViews(v){try{localStorage.setItem('parqtel-views',JSON.stringify(v));}catch{}}
 function starCurrentView(){
   const sig=ST.sig;if(!['metrics','logs','traces'].includes(sig)){toast('Star a view from Metrics, Logs, or Traces','error');return;}
-  const q=(E.qIn.value||'').trim();if(!q){toast('Enter a query first, then star it','error');return;}
+  const q=((sqlMode()?SQL.draft[sig]:E.qIn.value)||'').trim();if(!q){toast('Enter a query first, then star it','error');return;}
   const name=prompt('Name this view:');if(!name)return;
   const v=savedViews();v[sig]=v[sig]||[];
-  v[sig].push({name,q,preset:ST.range.presetMin||0,start:ST.range.presetMin?0:Math.round(ST.range.startNs/1e9),end:ST.range.presetMin?0:Math.round(ST.range.endNs/1e9)});
+  v[sig].push({name,q,lang:sqlMode()?'sql':'native',preset:ST.range.presetMin||0,start:ST.range.presetMin?0:Math.round(ST.range.startNs/1e9),end:ST.range.presetMin?0:Math.round(ST.range.endNs/1e9)});
   saveSavedViews(v);toast(`Saved "${name}" — find it in the search dropdown`);
 }
 function openSavedView(sig,view){
-  switchSig(sig,true);E.qIn.value=view.q;updateSearchClear();
+  const sql=view.lang==='sql';
+  if(sql){SQL.mode[sig]='sql';SQL.draft[sig]=view.q;SQL.seeded[sig]=1;}
+  switchSig(sig,true);
+  if(!sql){E.qIn.value=view.q;updateSearchClear();}
+  else $('sql-input').value=view.q;
   if(view.preset)setRange(view.preset);
   else if(view.start&&view.end){ST.range.presetMin=0;ST.range.startNs=view.start*1e6;ST.range.endNs=view.end*1e6;E.tFrom.value=toISO(new Date(view.start*1000));E.tTo.value=toISO(new Date(view.end*1000));}
-  runQuery();
+  if(sql){if(SQL.cap===true)runSql();else SQL.pending=true;}else runQuery();
 }
 
 $('btn-star').onclick=starCurrentView;
@@ -2213,9 +2274,149 @@ $('btn-star').onclick=starCurrentView;
 $('help-close').onclick=()=>$('help-modal').classList.remove('open');
 $('help-modal').addEventListener('click',e=>{if(e.target.id==='help-modal')$('help-modal').classList.remove('open');});
 
+/* ═══ SQL WORKSPACE ═══ */
+const SQL_SIGS=['metrics','logs','traces'];
+const SQL_PAGE=50;
+const SQL_EX={metrics:'SELECT timestamp_ns, metric_name, value_float, value_int FROM metrics ORDER BY timestamp_ns DESC LIMIT 100',logs:'SELECT timestamp_ns, severity_text, service_name, body FROM logs ORDER BY timestamp_ns DESC LIMIT 100',traces:'SELECT start_time_ns, span_name, service_name, duration_ns, trace_id FROM traces ORDER BY start_time_ns DESC LIMIT 100'};
+const SQL_SCHEMA={metrics:'timestamp_ns timestamp, metric_name text, service_name text?, value_float float?, value_int int?, labels text',logs:'timestamp_ns timestamp, severity_number int, severity_text text, service_name text?, body text, trace_id text?, span_id text?, attributes text, resource_attributes text',traces:'start_time_ns timestamp, end_time_ns timestamp, duration_ns bigint, trace_id text, span_id text, parent_span_id text?, span_name text, service_name text?, status_code int, attributes text'};
+const SQL={cap:null,mode:{metrics:'native',logs:'native',traces:'native'},draft:{metrics:'',logs:'',traces:''},ndraft:{metrics:'',logs:'',traces:''},seeded:{},key:'',pending:false,ctl:null,gen:0,res:null,chart:null,page:0};
+function sqlMode(){return SQL_SIGS.includes(ST.sig)&&SQL.mode[ST.sig]==='sql';}
+function sqlWs(){return sqlMode()&&SQL.cap!==false;}
+function sqlOn(){return sqlMode()&&SQL.cap===true;}
+function sqlStatus(msg){tx($('sql-status'),msg);}
+function abortSql(){if(SQL.ctl){SQL.ctl.abort();SQL.ctl=null;}SQL.gen++;E.lb.classList.remove('on');$('sql-results').setAttribute('aria-busy','false');}
+function sqlInvalidate(){if(!sqlMode())return;abortSql();SQL.res=null;SQL.chart=null;SQL.page=0;sqlStatus('');sqlRender();}
+function sqlStars(){const sb=$('sql-star-body');sb.textContent='';(savedViews()[ST.sig]||[]).filter(v=>v.lang==='sql').forEach(v=>{const b=document.createElement('button');b.type='button';b.className='corr-btn';b.textContent=v.name;b.onclick=()=>openSavedView(ST.sig,v);sb.appendChild(b);});}
+function syncSql(){
+  const sig=ST.sig,ws=sqlWs(),ta=$('sql-input'),key=sig+(sqlMode()?':sql':':native');
+  if(SQL.key!==key){
+    SQL.key=key;abortSql();SQL.res=null;SQL.chart=null;SQL.page=0;sqlStatus('');
+    if(sqlMode()){if(!SQL.seeded[sig]){SQL.seeded[sig]=1;if(!SQL.draft[sig])SQL.draft[sig]=SQL_EX[sig];}ta.value=SQL.draft[sig];}
+  }
+  document.body.classList.toggle('sql-on',ws);
+  $('sql-lang').hidden=!(SQL_SIGS.includes(sig)&&SQL.cap===true);
+  $('sql-r-sql').checked=sqlMode();$('sql-r-native').checked=!sqlMode();
+  $('sql-unavail').hidden=!(sqlMode()&&SQL.cap===false);
+  const blank=!ta.value.trim();
+  $('btn-run').textContent=ws?'Run SQL':'RUN_QUERY';
+  $('btn-run').disabled=ws&&blank;
+  tx($('sql-hint'),ws&&blank?'Enter a SQL query to run.':'');
+  document.querySelectorAll('#signal-tabs [data-sig]').forEach(t=>{const s=t.dataset.sig;if(SQL_SIGS.includes(s))t.setAttribute('aria-controls',ws&&s===sig?'sql-ws':'view-'+s);});
+  sqlStars();
+  sqlRender();
+}
+function sqlTable(r){
+  const t=document.createElement('table');t.className='sql-tbl';
+  const cap=document.createElement('caption');cap.textContent='SQL result';t.appendChild(cap);
+  const hr=document.createElement('tr');
+  r.columns.forEach(c=>{const h=document.createElement('th');h.scope='col';h.textContent=`${c.name} (${c.type})`;hr.appendChild(h);});
+  const thead=document.createElement('thead');thead.appendChild(hr);t.appendChild(thead);
+  const tb=document.createElement('tbody'),from=SQL.page*SQL_PAGE;
+  r.rows.slice(from,from+SQL_PAGE).forEach(row=>{const tr=document.createElement('tr');row.forEach(v=>{const td=document.createElement('td');if(v===null){td.textContent='NULL';td.className='sql-null';}else td.textContent=String(v);tr.appendChild(td);});tb.appendChild(tr);});
+  t.appendChild(tb);return t;
+}
+/* Finite numeric columns after the leading timestamp column, sorted by time with stable ties. Nulls stay null so the line breaks. */
+function sqlChart(r){
+  const cols=r.columns;
+  if(!cols.length||cols[0].type!=='timestamp')return null;
+  const xs=r.rows.map(row=>typeof row[0]==='string'?Date.parse(row[0].replace(/(\.\d{3})\d+/,'$1')):NaN);
+  const order=xs.map((x,i)=>i).filter(i=>Number.isFinite(xs[i])).sort((a,b)=>xs[a]-xs[b]||a-b);
+  if(new Set(order.map(i=>xs[i])).size<2)return null;
+  const num=[];for(let c=1;c<cols.length;c++)if(cols[c].type==='number'||cols[c].type==='integer')num.push(c);
+  const picked=num.slice(0,6).map((c,k)=>({name:cols[c].name,color:COLORS[k%COLORS.length],ys:order.map(i=>{const v=r.rows[i][c];if(typeof v==='number')return cols[c].type==='integer'&&!Number.isSafeInteger(v)?null:(Number.isFinite(v)?v:null);if(cols[c].type==='integer'&&typeof v==='string'&&/^-?\d+$/.test(v)&&Number.isSafeInteger(Number(v)))return Number(v);return null;})})).filter(s=>s.ys.some(y=>y!==null));
+  if(!picked.length)return null;
+  return{xs:order.map(i=>xs[i]),series:picked,names:picked.map(s=>s.name),omitted:num.length-Math.min(num.length,6)};
+}
+/* Canvas line plot shared by SQL results. series: [{color,ys}] aligned to xs (ms); hidden: Set of series indexes. */
+function drawLineChart(area,xs,series,hidden){
+  const W=area.clientWidth||800,H=area.clientHeight||200,pad={t:12,r:12,b:26,l:56};
+  const cW=W-pad.l-pad.r,cH=H-pad.t-pad.b;
+  const canvas=document.createElement('canvas');canvas.width=W*2;canvas.height=H*2;canvas.style.cssText=`width:${W}px;height:${H}px;display:block;`;canvas.setAttribute('aria-hidden','true');
+  const ctx=canvas.getContext('2d');ctx.scale(2,2);ctx.font='10px monospace';
+  const xMin=xs[0],xRange=(xs[xs.length-1]-xMin)||1;
+  let yMin=Infinity,yMax=-Infinity;
+  series.forEach((s,i)=>{if(hidden.has(i))return;s.ys.forEach(y=>{if(y!==null){yMin=Math.min(yMin,y);yMax=Math.max(yMax,y);}});});
+  if(!isFinite(yMin)){yMin=0;yMax=1;}
+  const yPad=(yMax-yMin)*0.1||1;yMin-=yPad;yMax+=yPad;const yRange=yMax-yMin;
+  const toX=t=>pad.l+(t-xMin)/xRange*cW,toY=v=>pad.t+(1-(v-yMin)/yRange)*cH;
+  ctx.strokeStyle='rgba(255,255,255,.06)';ctx.lineWidth=0.5;ctx.fillStyle='#94A3B8';ctx.textAlign='right';
+  for(let i=0;i<=4;i++){const y=pad.t+cH*i/4;ctx.beginPath();ctx.moveTo(pad.l,y);ctx.lineTo(pad.l+cW,y);ctx.stroke();ctx.fillText((yMax-yRange*i/4).toPrecision(4),pad.l-6,y+3);}
+  ctx.textAlign='center';const step=Math.max(1,Math.floor(xs.length/Math.min(xs.length,6)));
+  for(let i=0;i<xs.length;i+=step)ctx.fillText(new Date(xs[i]).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'}),toX(xs[i]),H-6);
+  series.forEach((s,i)=>{if(hidden.has(i))return;ctx.strokeStyle=s.color;ctx.lineWidth=2;ctx.lineJoin='round';ctx.beginPath();let pen=false;s.ys.forEach((y,j)=>{if(y===null){pen=false;return;}const x=toX(xs[j]),py=toY(y);if(pen)ctx.lineTo(x,py);else ctx.moveTo(x,py);pen=true;});ctx.stroke();});
+  area.appendChild(canvas);
+  return{pad,xMin,xRange,yMin,yRange,cW,cH,series,xs};
+}
+function sqlChartRender(){
+  const box=$('sql-chart'),c=SQL.chart;box.textContent='';box.hidden=!(c&&sqlOn());if(box.hidden)return;
+  const lab=document.createElement('div');lab.className='sql-chart-lab';
+  lab.textContent=`Line chart plots ${c.names.join(', ')}${c.omitted?`; ${c.omitted} more numeric column(s) not plotted`:''}. The table below is the accessible alternative.`;
+  const plot=document.createElement('div');plot.className='sql-plot';box.append(lab,plot);
+  drawLineChart(plot,c.xs,c.series,new Set());
+}
+function sqlRender(){
+  const out=$('sql-out');out.textContent='';sqlChartRender();const r=SQL.res;
+  if(!r){out.textContent=sqlOn()?'Run a SQL query to see results':'';return;}
+  if(r.error){const d=document.createElement('div');d.className='sql-err';d.textContent=r.error;out.appendChild(d);return;}
+  const n=r.rows.length,from=SQL.page*SQL_PAGE;
+  if(r.truncated){const w=document.createElement('div');w.className='sql-trunc';w.textContent='Result preview truncated';out.appendChild(w);}
+  if(!n){const e=document.createElement('div');e.className='sql-empty';e.textContent='No rows in this time range';out.appendChild(e);}
+  out.appendChild(sqlTable(r));
+  if(n>SQL_PAGE){
+    const pg=document.createElement('div');pg.className='sql-pager';
+    const prev=document.createElement('button');prev.type='button';prev.className='corr-btn';prev.textContent='Previous';prev.disabled=SQL.page===0;prev.onclick=()=>{SQL.page--;sqlRender();};
+    const next=document.createElement('button');next.type='button';next.className='corr-btn';next.textContent='Next';next.disabled=from+SQL_PAGE>=n;next.onclick=()=>{SQL.page++;sqlRender();};
+    const cnt=document.createElement('span');cnt.textContent=`Rows ${from+1}–${Math.min(from+SQL_PAGE,n)} of ${n}`;
+    pg.append(prev,cnt,next);out.appendChild(pg);
+  }
+}
+async function runSql(){
+  const sig=ST.sig,ta=$('sql-input'),q=(ta.value||'').trim();
+  SQL.draft[sig]=ta.value;
+  if(!q){syncSql();return;}
+  if(E.tFrom.value&&E.tTo.value){ST.range.startNs=new Date(E.tFrom.value).getTime()*1e6;ST.range.endNs=new Date(E.tTo.value).getTime()*1e6;}
+  if(!ST.range.startNs||!ST.range.endNs||ST.range.startNs>=ST.range.endNs)setRange(ST.range.presetMin||360,false);
+  abortSql();const gen=SQL.gen,ctl=new AbortController();SQL.ctl=ctl;
+  SQL.res=null;SQL.chart=null;sqlRender();sqlStatus('Running SQL…');$('sql-results').setAttribute('aria-busy','true');E.lb.classList.add('on');updateUrl();
+  try{
+    const r=await apiPost('/api/v1/sql',{query:q,start:Math.round(ST.range.startNs/1e9),end:Math.round(ST.range.endNs/1e9)},ctl.signal);
+    if(gen!==SQL.gen)return;
+    SQL.res=r.data;SQL.page=0;SQL.chart=sqlChart(r.data);sqlStatus(`${r.data.rows.length} row(s)${r.data.truncated?', preview truncated':''}`);
+  }catch(e){if(gen!==SQL.gen||e.name==='AbortError')return;SQL.res={error:e.message};sqlStatus('');}
+  finally{if(gen===SQL.gen){SQL.ctl=null;$('sql-results').setAttribute('aria-busy','false');E.lb.classList.remove('on');sqlRender();}}
+}
+function setSqlLang(lang){
+  const sig=ST.sig;if(!SQL_SIGS.includes(sig))return;
+  if(lang==='sql')SQL.ndraft[sig]=E.qIn.value;
+  else{E.qIn.value=SQL.ndraft[sig]||'';updateSearchClear();}
+  SQL.mode[sig]=lang;abortSql();SQL.res=null;SQL.chart=null;
+  syncSql();updateUrl();
+  if(lang==='native')runQuery();
+}
+function loadSqlCap(){
+  fetch('/api/v1/features').then(r=>r.ok?r.json():null).catch(()=>null).then(j=>{
+    SQL.cap=!!(j&&j.data&&j.data.parqtel_sql===true);
+    syncSql();
+    if(SQL.pending){SQL.pending=false;if(sqlOn())runSql();}
+  });
+}
+function sqlInit(){
+  const ta=$('sql-input');
+  ta.addEventListener('input',()=>{SQL.draft[ST.sig]=ta.value;sqlInvalidate();syncSql();});
+  ta.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&!e.isComposing){e.preventDefault();if(sqlOn())runSql();}});
+  $('sql-ex').addEventListener('click',()=>{if(ta.value.trim()&&!confirm('Replace the SQL draft with the example?'))return;ta.value=SQL_EX[ST.sig];SQL.draft[ST.sig]=ta.value;sqlInvalidate();syncSql();});
+  $('sql-lang').addEventListener('change',e=>{if(e.target.name==='sql-lang')setSqlLang(e.target.value);});
+  $('sql-native').addEventListener('click',()=>setSqlLang('native'));
+  E.tFrom.addEventListener('change',sqlInvalidate);E.tTo.addEventListener('change',sqlInvalidate);
+  $('quick-ranges').addEventListener('click',sqlInvalidate);$('btn-zoom-out').addEventListener('click',sqlInvalidate);$('btn-now').addEventListener('click',sqlInvalidate);
+  const body=$('sql-schema-body');
+  SQL_SIGS.forEach(s=>{const h=document.createElement('div');h.className='sql-tname';h.textContent=s;body.appendChild(h);const ul=document.createElement('ul');SQL_SCHEMA[s].split(', ').forEach(c=>{const li=document.createElement('li');li.textContent=c;ul.appendChild(li);});body.appendChild(ul);});
+  new ResizeObserver(()=>{if(sqlOn()&&SQL.chart)sqlChartRender();}).observe($('sql-chart'));
+  loadSqlCap();
+}
 /* INIT */
 function init(){
-  $('btn-run').addEventListener('click',runQuery);
+  $('btn-run').addEventListener('click',()=>{if(sqlOn())runSql();else runQuery();});
   $('quick-ranges').addEventListener('click',e=>{const b=e.target.closest('[data-min]');if(b)setRange(+b.dataset.min);});
   $('btn-now').addEventListener('click',()=>{E.tTo.value=toISO(new Date());ST.range.endNs=Date.now()*1e6;});
   E.tFrom.addEventListener('change',clearPreset);
@@ -2223,6 +2424,7 @@ function init(){
   prefetch().then(()=>setStatus(true)).catch(()=>setStatus(false));
   setInterval(()=>{if(!document.hidden)prefetch().then(()=>setStatus(true)).catch(()=>setStatus(false));},30000);
   setupRefresh();
+  sqlInit();
   applyUrlState();
   if(!ST.range.startNs||!ST.range.endNs)setRange(ST.range.presetMin||360,false);
   switchSig(ST.sig,true);

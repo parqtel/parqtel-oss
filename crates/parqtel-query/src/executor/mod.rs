@@ -14,6 +14,8 @@ mod metrics;
 mod pipeline;
 mod rollup_plan;
 pub(crate) mod series;
+#[cfg(feature = "sql")]
+mod sql;
 mod traces;
 
 /// The 5-minute and 1-hour rollup tier indexes.
@@ -44,6 +46,9 @@ pub struct QueryExecutor {
     remote: Option<Arc<dyn crate::remote::RemoteBuffer>>,
     /// Indexes of the 5-minute and 1-hour rollup tiers, when rollups run.
     rollups: Option<RollupIndexes>,
+    /// Admission for SQL requests: each holds a permit for its whole run.
+    #[cfg(feature = "sql")]
+    sql_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// Snapshot of per-signal storage stats for ops surfaces (UI overview,
@@ -146,6 +151,8 @@ impl QueryExecutor {
             max_correlate_work: Self::DEFAULT_MAX_CORRELATE_WORK,
             remote: None,
             rollups: None,
+            #[cfg(feature = "sql")]
+            sql_slots: Arc::new(tokio::sync::Semaphore::new(sql::SQL_CONCURRENCY)),
         }
     }
 

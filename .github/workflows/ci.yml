@@ -175,6 +175,28 @@ jobs:
       - name: Check MSRV
         run: cargo check --workspace --locked
 
+  # ── SQL feature ──────────────────────────────────────────────────────────
+  sql:
+    name: SQL feature (Rust 1.95)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: changes
+    # Always run on pull_request so the required check is never skipped.
+    if: needs.changes.outputs.rust == 'true' || github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: "1.95"
+          components: clippy
+          cache-key: sql
+      - name: Clippy (sql feature)
+        run: cargo clippy -p parqtel-query -p parqtel-server --features parqtel-server/sql --all-targets --locked -- -D warnings
+      - name: SQL tests
+        run: |
+          cargo test --locked -p parqtel-query --features sql sql_
+          cargo test --locked -p parqtel-server --features sql --bin parqtel -- sql_ status_buildinfo_and_features
+
   # ── Security ─────────────────────────────────────────────────────────────
   security:
     name: Security Audit

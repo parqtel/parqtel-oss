@@ -15,6 +15,8 @@ mod logs;
 mod metrics;
 mod pipeline_search;
 mod searches;
+#[cfg(feature = "sql")]
+mod sql;
 mod status;
 mod stream;
 mod traces;
@@ -29,6 +31,8 @@ pub use metrics::{
 };
 pub use pipeline_search::run_pipeline_search;
 pub use searches::{create_saved_search, delete_saved_search, list_saved_searches};
+#[cfg(feature = "sql")]
+pub use sql::{run_sql, SQL_BODY_LIMIT};
 pub use status::{features, status_buildinfo};
 pub use stream::stream_logs;
 pub use traces::{correlate, search_traces};

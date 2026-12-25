@@ -489,6 +489,28 @@ impl Scanner {
         .await
     }
 
+    /// Scans like [`Self::scan_filtered`], but charges every decoded row to
+    /// `budget` before materializing it, failing once the budget is exhausted.
+    pub async fn scan_filtered_budgeted(
+        blocks: Vec<BlockMetadata>,
+        metric_name: String,
+        start_ns: i64,
+        end_ns: i64,
+        selector: SeriesSelector,
+        budget: Option<Arc<RowBudget>>,
+    ) -> Result<MetricScan> {
+        Self::scan_filtered_with_limit(
+            blocks,
+            metric_name,
+            start_ns,
+            end_ns,
+            selector,
+            max_scan_blocks(),
+            budget,
+        )
+        .await
+    }
+
     /// [`Self::scan_filtered`] with an explicit block limit, so the truncation
     /// path is testable without reconfiguring the process-wide limits.
     pub(super) async fn scan_filtered_with_limit(

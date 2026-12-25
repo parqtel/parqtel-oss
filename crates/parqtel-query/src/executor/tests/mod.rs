@@ -17,6 +17,8 @@ mod metrics;
 mod pipeline;
 mod remote;
 mod series;
+#[cfg(feature = "sql")]
+mod sql;
 mod traces;
 
 /// Persists one of the storage engine's in-memory indexes to its sidecar.

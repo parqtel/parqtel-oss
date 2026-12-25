@@ -24,7 +24,7 @@ pub use models::*;
 pub use storage::{
     block_level, rollup_metrics_snapshot, start_maintenance, start_maintenance_owned,
     start_rollups, BlockIndex, BlockIndexStore, MaintenanceHandle, OwnershipRegistry,
-    RetentionHold, RetentionPolicy, RollupHandle, RollupMetricsSnapshot, RollupService,
-    ScanMetricsSnapshot, Scanner, SCAN_BLOCK_LEVELS,
+    RetentionHold, RetentionPolicy, RollupHandle, RollupMetricsSnapshot, RollupService, RowBudget,
+    ScanMetricsSnapshot, Scanner, SeriesSelector, SCAN_BLOCK_LEVELS,
 };
 pub use telemetry::{ContentionMetrics, FlushGuard, Histogram};

@@ -768,6 +768,77 @@ impl MemoryBuffer {
             .collect()
     }
 
+    /// As [`Self::scan_logs`], but refuses (`None`) once more than `max` rows match.
+    /// Clones only the first `max` matches, so a large window cannot exhaust memory.
+    pub async fn scan_logs_bounded(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        max: usize,
+    ) -> Option<Vec<LogRecord>> {
+        let buf = self.logs.read().await;
+        let mut out = Vec::new();
+        for l in buf
+            .rows
+            .iter()
+            .filter(|l| l.timestamp_ns >= start_ns && l.timestamp_ns <= end_ns)
+        {
+            if out.len() == max {
+                return None;
+            }
+            out.push(l.clone());
+        }
+        Some(out)
+    }
+
+    /// Spans whose start lies in `[start_ns, end_ns]`, refusing (`None`) past `max`.
+    pub async fn scan_spans_started_bounded(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        max: usize,
+    ) -> Option<Vec<Span>> {
+        let buf = self.spans.read().await;
+        let mut out = Vec::new();
+        for s in buf
+            .rows
+            .iter()
+            .filter(|s| s.start_time_ns >= start_ns && s.start_time_ns <= end_ns)
+        {
+            if out.len() == max {
+                return None;
+            }
+            out.push(s.clone());
+        }
+        Some(out)
+    }
+
+    /// Points of one metric in `[start_ns, end_ns]`, refusing (`None`) past `max`.
+    pub async fn scan_metrics_bounded(
+        &self,
+        metric_name: &str,
+        start_ns: i64,
+        end_ns: i64,
+        max: usize,
+    ) -> Option<Vec<DataPoint>> {
+        let map = self.metrics[map_shard(metric_name)].read().await;
+        let Some(slot) = map.get(metric_name) else {
+            return Some(Vec::new());
+        };
+        let mut out = Vec::new();
+        for dp in slot
+            .points
+            .iter()
+            .filter(|dp| dp.timestamp_ns >= start_ns && dp.timestamp_ns <= end_ns)
+        {
+            if out.len() == max {
+                return None;
+            }
+            out.push(dp.clone());
+        }
+        Some(out)
+    }
+
     /// As [`Self::scan_logs`], but only rows meeting `keep` are cloned out, so a
     /// selective query does not copy the whole buffer to discard most of it.
     pub async fn scan_logs_filtered<F>(&self, start_ns: i64, end_ns: i64, keep: F) -> Vec<LogRecord>

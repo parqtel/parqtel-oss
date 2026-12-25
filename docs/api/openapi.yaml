@@ -1882,10 +1882,10 @@ paths:
       tags: [Query]
       summary: Supported feature flags
       operationId: features
-      description: Returns an empty `data` object. Parqtel advertises no optional Prometheus features.
+      description: "Returns data.parqtel_sql true when the server was built with the sql Cargo feature, and an empty object otherwise. The SQL endpoint is mounted only in that build."
       responses:
         "200":
-          description: Feature map (always empty)
+          description: Feature map
           content:
             application/json:
               schema:
@@ -1896,7 +1896,73 @@ paths:
                     enum: [success]
                   data:
                     type: object
-                    additionalProperties: false
+                    properties:
+                      parqtel_sql:
+                        type: boolean
+
+  /api/v1/sql:
+    post:
+      tags: [Query]
+      summary: Run read-only SQL over metrics, logs and traces
+      operationId: runSql
+      description: |
+        Available only in builds with the `sql` Cargo feature, and only on the `all` role; `writer`, `reader` and `compactor` answer 404. The request is read-only and runs against a fresh per-request session with three views: `metrics`, `logs` and `traces`. Every view is limited to `[start, end)`. Results are capped at 1000 rows and a `truncated` flag marks a capped response. Two SQL requests run at a time per process; source reads are capped at `min(query.max_pipeline_rows, query.max_raw_samples, 250000)` rows, `query.max_scan_blocks` blocks and 64 MiB of input, and execution at 128 MiB.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [query, start, end]
+              properties:
+                query:
+                  type: string
+                  maxLength: 32768
+                start:
+                  type: integer
+                  description: Range start, Unix seconds, inclusive.
+                end:
+                  type: integer
+                  description: Range end, Unix seconds, exclusive. Must be greater than start.
+      responses:
+        "200":
+          description: Result table
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [success]
+                  data:
+                    type: object
+                    properties:
+                      columns:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            name:
+                              type: string
+                            type:
+                              type: string
+                              enum: [timestamp, number, integer, decimal, boolean, text, other]
+                      rows:
+                        type: array
+                        items:
+                          type: array
+                          items: {}
+                      truncated:
+                        type: boolean
+        "400":
+          description: Invalid SQL, range, or a result or source limit was exceeded
+        "413":
+          description: Request body over 64 KiB
+        "429":
+          description: Two SQL requests already running; retry after the Retry-After delay
+        "503":
+          description: A source block changed during the scan; retry the query
 
   /api/v1/format_query:
     get:

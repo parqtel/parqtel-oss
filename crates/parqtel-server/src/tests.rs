@@ -3281,7 +3281,74 @@ async fn status_buildinfo_and_features_return_the_prometheus_envelope() {
     let (status, body) = range_json(&app, "/api/v1/features").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "success", "{body}");
+    #[cfg(not(feature = "sql"))]
     assert!(body["data"].as_object().unwrap().is_empty(), "{body}");
+    #[cfg(feature = "sql")]
+    assert_eq!(body["data"]["parqtel_sql"], true, "{body}");
+}
+
+/// Posts `body` as JSON to `/api/v1/sql` and returns the status and parsed body.
+async fn post_sql(app: &axum::Router, body: String) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/sql")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[cfg(not(feature = "sql"))]
+#[tokio::test]
+async fn sql_disabled_route_is_not_mounted() {
+    let app = setup_test_app().await;
+    let (status, _) = post_sql(
+        &app,
+        r#"{"query":"SELECT 1 AS one","start":0,"end":60}"#.into(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn sql_route_is_mounted_only_on_the_all_role() {
+    use parqtel_core::config::NodeRole;
+    let body = r#"{"query":"SELECT 1 AS one","start":0,"end":60}"#;
+    for role in [NodeRole::Reader, NodeRole::Writer] {
+        let app = build_router(setup_test_state_with_role(role).await);
+        let (status, _) = post_sql(&app, body.into()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{role:?}");
+    }
+    let app = setup_test_app().await;
+    let (status, body) = post_sql(&app, body.into()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["rows"], serde_json::json!([[1]]), "{body}");
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn sql_rejects_bad_bodies() {
+    let app = setup_test_app().await;
+    let huge = format!(r#"{{"query":"{}","start":0,"end":60}}"#, "x".repeat(70_000));
+    let (status, _) = post_sql(&app, huge).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let (status, _) = post_sql(&app, "{".into()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = post_sql(&app, r#"{"query":"SELECT 1","start":5,"end":5}"#.into()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = post_sql(
+        &app,
+        r#"{"query":"DROP TABLE logs","start":0,"end":60}"#.into(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 /// One `match[]` regex that matches two metrics returns each series with its own `__name__`, and a
