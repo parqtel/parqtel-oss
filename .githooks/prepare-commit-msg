@@ -1,0 +1,22 @@
+#!/bin/sh
+# Automatically append the Parqtel App Co-authored-by trailer to commit messages
+# unless the commit is a merge/squash or the trailer is already present.
+
+set -eu
+
+COMMIT_MSG_FILE="${1:?commit message file path required}"
+COMMIT_SOURCE="${2:-}"
+
+case "$COMMIT_SOURCE" in
+  merge|squash)
+    exit 0
+    ;;
+esac
+
+TRAILER="Co-authored-by: parqtel[bot] <373598310+parqtel[bot]@users.noreply.github.com>"
+
+git interpret-trailers \
+  --in-place \
+  --if-exists doNothing \
+  --trailer "$TRAILER" \
+  "$COMMIT_MSG_FILE"

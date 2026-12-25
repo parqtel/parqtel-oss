@@ -1,0 +1,8 @@
+# <type>(<scope>): <short summary>
+#
+# Types: feat | fix | perf | refactor | docs | test | build | ci | chore
+# Scopes (optional): core | ingest | query | alert | pipeline | server | mcp | helm | ci | docs
+#
+# Body: explain what changed and why (wrap at 72 chars).
+
+Co-authored-by: parqtel[bot] <373598310+parqtel[bot]@users.noreply.github.com>
