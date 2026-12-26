@@ -1,8 +1,8 @@
 # ADR 0002: SQL surface — measure DataFusion before hand-rolling
 
 Status: accepted (2026-12-25). The spike has run and the amended gate passes (see "Gate result"). The `sql` Cargo
-feature (off by default) adds `POST /api/v1/sql` on the `all` role, backed by DataFusion 56; the default
-build contains no DataFusion code. Building with the feature needs Rust ≥ 1.95. The query languages
+feature (on by default) adds `POST /api/v1/sql` on the `all` role, backed by DataFusion 56. Building
+without it (`--no-default-features`) drops DataFusion. The workspace MSRV is Rust 1.95. The query languages
 are PromQL, ParqtelQL and PQL pipelines, plus SQL behind the feature.
 
 ## Context

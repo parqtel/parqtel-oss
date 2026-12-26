@@ -19,7 +19,7 @@ docker build -t parqtel:local .
 ```
 
 The Dockerfile uses a multi-stage cargo-chef build:
-- **Builder**: `rust:1.88-slim` (chef → planner → builder) with pkg-config, cmake, make, g++, protobuf-compiler, and libcurl4-openssl-dev (librdkafka OAuthbearer builds need `<curl/curl.h>`)
+- **Builder**: `rust:1.95-slim` (chef → planner → builder) with pkg-config, cmake, make, g++, protobuf-compiler, and libcurl4-openssl-dev (librdkafka OAuthbearer builds need `<curl/curl.h>`)
 - **Probe**: a std-only Rust `healthcheck` binary used by the image `HEALTHCHECK`
 - **Runtime**: a `runtime-libs` stage collects only the glibc/libgcc and CA bundle the binary needs, then `FROM scratch` ships that minimal rootfs (no shell; current image is roughly 60 MB)
 

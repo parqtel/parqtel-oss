@@ -502,7 +502,7 @@ impl ObjectBlockStore {
         let size = fs::metadata(cached).map(|m| m.len()).unwrap_or(0);
         if fs::remove_file(cached).is_ok() {
             // Compare-exchange loop: `fetch_update` is deprecated on current
-            // toolchains and `try_update` needs Rust 1.95, above the 1.88 MSRV.
+            // toolchains.
             let mut current = self.cached_bytes.load(Ordering::Relaxed);
             while let Err(seen) = self.cached_bytes.compare_exchange_weak(
                 current,

@@ -1,7 +1,7 @@
 # Development Dockerfile for parqtel
-# Keep in sync with the workspace MSRV (Cargo.toml rust-version = 1.88) and the
-# production Dockerfile ARG RUST_VERSION=1.88.
-FROM rust:1.88-slim AS builder
+# Keep in sync with the production Dockerfile ARG RUST_VERSION. The default
+# build enables the `sql` feature (DataFusion), which needs Rust 1.95.
+FROM rust:1.95-slim AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler pkg-config cmake make g++ libcurl4-openssl-dev && rm -rf /var/lib/apt/lists/*
 
@@ -26,7 +26,7 @@ COPY rules/presets/ rules/presets/
 
 RUN cargo build --release --package parqtel-server
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y curl jq && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /var/lib/parqtel
