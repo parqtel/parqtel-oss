@@ -25,6 +25,9 @@ readers and a compactor over one bucket; its header says how to run it.
 `scripts/checks/crash_recovery.py --bin …` kills one node with `kill -9` while
 it ingests and checks that every acknowledged log, span and point comes back
 once; it finds the restart data loss in 0.6.3.
+`scripts/checks/collector_roundtrip.py --bin …` sends every metric type, logs
+and spans through an OpenTelemetry Collector (Docker) over gzipped OTLP/gRPC
+and OTLP/HTTP, and compares what reads back.
 
 `scripts/demo/correlation_workflows.py` runs two cross-signal investigations
 over data with a known answer: error logs to slow spans to service rate, and a

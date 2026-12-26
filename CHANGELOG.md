@@ -28,6 +28,9 @@ build cannot reach a registry or the release page.
 
 #### Upgrade notes
 
+- Summary metrics are stored as `name{quantile}`, `name_sum` and `name_count`,
+  as in Prometheus. Querying `name` returned the sum before; data already
+  stored keeps that form.
 - Metric queries no longer count blocks with no matching series against
   `query.max_scan_blocks`, so selective queries over long ranges truncate less.
 - `/api/v1/logs` accepts `order=score` for BM25-ranked search.

@@ -321,6 +321,7 @@ impl IngestionService {
     }
 
     async fn process_metrics(&self, metrics: Vec<Metric>) -> Result<u64> {
+        let metrics = crate::decode::expand_summaries(metrics);
         let metrics = if self.classic_histogram_series {
             crate::decode::with_classic_series(metrics)
         } else {

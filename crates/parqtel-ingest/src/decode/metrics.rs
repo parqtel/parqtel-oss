@@ -130,6 +130,54 @@ pub(crate) fn le_label(bound: f64) -> String {
     }
 }
 
+/// A summary becomes `<name>{quantile}`, `<name>_sum` and `<name>_count`, which replace it: as
+/// in Prometheus, its own name has to mean the quantiles.
+pub(crate) fn expand_summaries(mut metrics: Vec<Metric>) -> Vec<Metric> {
+    let mut extra = Vec::new();
+    for m in &mut metrics {
+        let (mut quantiles, mut sums, mut counts) = (Vec::new(), Vec::new(), Vec::new());
+        m.data_points.retain(|dp| {
+            let MetricValue::Summary(s) = &dp.value else {
+                return true;
+            };
+            let number = |value: f64, labels| DataPoint {
+                timestamp_ns: dp.timestamp_ns,
+                value: MetricValue::Double(value),
+                labels,
+            };
+            for &(q, value) in &s.quantiles {
+                quantiles.push(number(value, dp.labels.with("quantile", &q.to_string())));
+            }
+            sums.push(number(s.sum, dp.labels.clone()));
+            counts.push(number(s.count as f64, dp.labels.clone()));
+            false
+        });
+        for (suffix, kind, data_points) in [
+            ("", MetricKind::Gauge, quantiles),
+            ("_sum", MetricKind::Sum, sums),
+            ("_count", MetricKind::Sum, counts),
+        ] {
+            if !data_points.is_empty() {
+                extra.push(derived(m, suffix, kind, data_points));
+            }
+        }
+    }
+    metrics.retain(|m| !m.data_points.is_empty());
+    metrics.append(&mut extra);
+    metrics
+}
+
+fn derived(source: &Metric, suffix: &str, kind: MetricKind, data_points: Vec<DataPoint>) -> Metric {
+    Metric {
+        name: format!("{}{suffix}", source.name),
+        description: source.description.clone(),
+        unit: String::new(),
+        kind,
+        resource_attributes: source.resource_attributes.clone(),
+        data_points,
+    }
+}
+
 /// Appends the classic `<name>_bucket{le}` (cumulative), `<name>_sum` and `<name>_count` series for every
 /// explicit-bucket histogram, so PromQL selectors on those names (`rate(x_bucket[5m])`, regex `.*_bucket`)
 /// find data as they do against Prometheus. The histogram itself stays stored under its own name.
@@ -172,14 +220,7 @@ pub(crate) fn with_classic_series(mut metrics: Vec<Metric>) -> Vec<Metric> {
         }
         for (suffix, data_points) in [("_bucket", buckets), ("_sum", sums), ("_count", counts)] {
             if !data_points.is_empty() {
-                extra.push(Metric {
-                    name: format!("{}{suffix}", m.name),
-                    description: m.description.clone(),
-                    unit: String::new(),
-                    kind: MetricKind::Sum,
-                    resource_attributes: m.resource_attributes.clone(),
-                    data_points,
-                });
+                extra.push(derived(m, suffix, MetricKind::Sum, data_points));
             }
         }
     }
