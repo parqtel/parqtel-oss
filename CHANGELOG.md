@@ -19,6 +19,10 @@ build cannot reach a registry or the release page.
 #### Bug Fixes
 
 - run the SQL-off build instead of repeating the default SQL build
+
+#### Reverts
+
+- drop the PR template trailer comments
 <!-- changelog:auto-end -->
 
 ## [0.6.3] - 2026-12-25
