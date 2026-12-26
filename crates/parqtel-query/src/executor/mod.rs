@@ -12,6 +12,7 @@ mod labels;
 mod logs;
 mod metrics;
 mod pipeline;
+mod rank;
 mod rollup_plan;
 pub(crate) mod series;
 #[cfg(feature = "sql")]

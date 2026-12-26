@@ -1100,6 +1100,64 @@ async fn count_false_matches_selectors_like_a_counted_query() {
 }
 
 #[tokio::test]
+async fn order_score_ranks_by_term_weight() {
+    let state = AppState::default_for_tests().await;
+    let records: Vec<_> = [
+        "timeout in a long line with many other words about the request and its caller",
+        "pool exhausted",
+        "timeout timeout upstream",
+        "timeout upstream",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, body)| {
+        serde_json::json!({"timeUnixNano": ((i as u64 + 1) * 1_000_000_000).to_string(),
+            "body": {"stringValue": body}})
+    })
+    .collect();
+    let payload = serde_json::json!({"resourceLogs": [{"scopeLogs": [{"logRecords": records}]}]});
+    state
+        .inner
+        .log_ingestion_service
+        .ingest_json(bytes::Bytes::from(payload.to_string()))
+        .await
+        .unwrap();
+    let app = build_router(state);
+    let get = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            )
+        }
+    };
+
+    let (status, body) =
+        get("/api/v1/logs?query=timeout&start=0&end=100&order=score&limit=2").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let bodies: Vec<&str> = body["data"]["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["body"].as_str().unwrap())
+        .collect();
+    assert_eq!(bodies, ["timeout timeout upstream", "timeout upstream"]);
+    assert_eq!(body["data"]["total_matched"], 3);
+    assert!(body["data"]["scores"][0].as_f64() > body["data"]["scores"][1].as_f64());
+
+    let (status, _) =
+        get("/api/v1/logs?query=severity%3E%3DERROR&start=0&end=100&order=score").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn test_search_traces() {
     let app = setup_test_app().await;
     let req = Request::builder()

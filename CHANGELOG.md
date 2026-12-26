@@ -28,6 +28,7 @@ build cannot reach a registry or the release page.
 
 #### Upgrade notes
 
+- `/api/v1/logs` accepts `order=score` for BM25-ranked search.
 - With object storage, a second process using a writer's `server.node_id`, or a
   second compactor, now refuses to start. After an unclean shutdown, startup
   waits three `catalog_interval_secs` (15 s by default).

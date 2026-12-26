@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
 /// Matching unflushed log rows, local buffer and remote writers together.
-struct LiveLogs {
+pub(super) struct LiveLogs {
     /// The first `limit` matches of each source in the requested order.
     logs: Vec<parqtel_core::LogRecord>,
     /// Every match, returned or not.
@@ -77,7 +77,7 @@ fn matcher_prefilter(
 }
 
 impl QueryExecutor {
-    async fn live_logs(
+    pub(super) async fn live_logs(
         &self,
         start_ns: i64,
         end_ns: i64,

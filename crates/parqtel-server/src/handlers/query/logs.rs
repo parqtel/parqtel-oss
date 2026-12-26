@@ -96,6 +96,14 @@ pub async fn query_logs(
     let selector_shape = q_trim.starts_with('{')
         || (q_trim.contains("=\"") && !q_trim.contains(' '))
         || q_trim.is_empty();
+    if params.order.as_deref() == Some("score") {
+        if selector_shape || params.severity_min.is_some() || params.search.is_some() {
+            return map_error(parqtel_core::Error::Validation(
+                "order=score takes a ParqtelQL search in query".into(),
+            ));
+        }
+        return ranked(&state, &params, start_ns, end_ns, limit).await;
+    }
     if params.count == Some(false) {
         if params.severity_min.is_some() || params.search.is_some() {
             return map_error(parqtel_core::Error::Validation(
@@ -240,6 +248,47 @@ pub async fn query_logs(
                         "total_matched": result.total_logs_count,
                         "truncated": result.total_logs_count > limit,
                         "volume_summary": result.volume_summary,
+                    }
+                })),
+            )
+                .into_response();
+            with_truncation_header(response, truncated)
+        }
+        Err(e) => map_error(e),
+    }
+}
+
+/// GET /api/v1/logs with `order=score`.
+async fn ranked(
+    state: &AppState,
+    params: &LogQuery,
+    start_ns: i64,
+    end_ns: i64,
+    limit: usize,
+) -> Response {
+    let result = state
+        .inner
+        .query_executor
+        .ranked_logs(start_ns, end_ns, &params.query, limit)
+        .await;
+    match result {
+        Ok((result, scores)) => {
+            let warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
+            let explain = params.explain.then(|| explain(&result));
+            let truncated = result.truncated_blocks;
+            let response = (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "success",
+                    "warnings": warnings,
+                    "data": {
+                        "explain": explain,
+                        "logs": result.logs,
+                        "scores": scores,
+                        "total_matched": result.total_logs_count,
+                        "truncated": result.total_logs_count > limit,
+                        "volume_summary": null,
+                        "language": "parqtelql",
                     }
                 })),
             )
