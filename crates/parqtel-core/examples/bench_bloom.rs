@@ -105,6 +105,7 @@ fn metadata(path: &std::path::Path, rows: usize) -> BlockMetadata {
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     }
 }
 

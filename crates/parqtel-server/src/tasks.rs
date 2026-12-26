@@ -1121,6 +1121,7 @@ mod receipt_tests {
             signal_type: Default::default(),
             wal_range: Some(range),
             services: None,
+            log_counts: None,
         }
     }
 

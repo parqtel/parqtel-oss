@@ -39,6 +39,8 @@ build cannot reach a registry or the release page.
   and the previous version can be mixed during a rolling upgrade.
 - A query over more than `query.max_scan_blocks` blocks now drops the oldest
   blocks instead of the newest.
+- Counts by severity and service come from the block index for new log blocks
+  that fall inside one histogram bucket, without opening them.
 - `/api/v1/logs?count=false` returns the latest matches without counting and
   stops reading once they are settled.
 - `/api/v1/logs?explain=true` reports the rows, blocks and time a search used.

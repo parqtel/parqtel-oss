@@ -47,6 +47,7 @@ fn projection_does_not_change_decoded_points() {
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     };
 
     let projected =

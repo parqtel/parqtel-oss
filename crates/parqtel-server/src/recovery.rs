@@ -2803,6 +2803,7 @@ mod tests {
             signal_type: Default::default(),
             wal_range,
             services: None,
+            log_counts: None,
         }
     }
 

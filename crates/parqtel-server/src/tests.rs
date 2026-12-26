@@ -454,6 +454,7 @@ async fn internal_buffer_endpoint_requires_the_token_and_returns_late_rows() {
             signal_type: parqtel_core::models::storage::SignalType::Metrics,
             wal_range: None,
             services: None,
+            log_counts: None,
         });
     let app = build_router(state);
 
@@ -537,6 +538,7 @@ fn write_cpu_block(
         signal_type: parqtel_core::SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     }
 }
 
@@ -828,6 +830,7 @@ async fn trace_index_is_persisted_like_every_other_signal() {
         signal_type: parqtel_core::SignalType::Traces,
         wal_range: None,
         services: None,
+        log_counts: None,
     });
 
     // persist_blocking does filesystem I/O, so it belongs off the runtime thread.
@@ -3118,6 +3121,7 @@ fn dataset_block(
         signal_type: parqtel_core::models::storage::SignalType::Metrics,
         wal_range: None,
         services: services.map(|s| s.iter().map(|v| v.to_string()).collect()),
+        log_counts: None,
     }
 }
 

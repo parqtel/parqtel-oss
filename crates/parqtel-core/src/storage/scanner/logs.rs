@@ -22,6 +22,9 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
+/// Most rows for which a query takes its counts from the block index.
+const MAX_SUMMARY_KEEP: usize = 10_000;
+
 /// Smallest share of a block worth a scan slot of its own. Small under test, so
 /// the scan tests run split into parts.
 const PART_ROWS: usize = if cfg!(test) {
@@ -129,6 +132,8 @@ pub struct LogScanCost {
     pub parts: u64,
     /// Parts answered by the column path, which decodes only the returned rows.
     pub column_path_parts: u64,
+    /// Blocks counted from the block index without being opened.
+    pub summarised_blocks: u64,
     /// Time spent waiting for a scan slot.
     pub slot_wait_us: u64,
 }
@@ -141,6 +146,7 @@ impl LogScanCost {
         self.parts += other.parts;
         self.column_path_parts += other.column_path_parts;
         self.slot_wait_us += other.slot_wait_us;
+        self.summarised_blocks += other.summarised_blocks;
     }
 }
 
@@ -449,6 +455,33 @@ impl Scanner {
         prefilter: Option<LogColumnPrefilter>,
     ) -> Result<(Vec<LogRecord>, LogScanStats)> {
         let window_ns = (end_ns - start_ns) / 60;
+        // Severity and service alone can be counted from the block index.
+        let summarisable = prefilter.as_ref().is_some_and(|p| {
+            p.exact && p.body_contains_lower.is_empty() && keep <= MAX_SUMMARY_KEEP
+        });
+        if summarisable {
+            let covered = |b: &BlockMetadata| {
+                b.log_counts.is_some()
+                    && b.start_timestamp_ns >= start_ns
+                    && b.end_timestamp_ns <= end_ns
+                    && (window_ns <= 0
+                        || (b.start_timestamp_ns - start_ns) / window_ns
+                            == (b.end_timestamp_ns - start_ns) / window_ns)
+            };
+            if blocks.iter().any(covered) {
+                return Self::scan_logs_summarised(
+                    blocks,
+                    covered,
+                    start_ns,
+                    end_ns,
+                    keep,
+                    keep_newest,
+                    filter,
+                    prefilter,
+                )
+                .await;
+            }
+        }
         let requested_blocks = blocks.len();
         let limit = max_scan_blocks();
         let blocks = keep_newest_blocks(blocks, limit);
@@ -523,6 +556,70 @@ impl Scanner {
         Ok((all_logs, stats))
     }
 
+    /// A counted scan that takes the counts of `covered` blocks from the block
+    /// index. Only the other blocks are opened to count, and only as many as the
+    /// returned rows need are opened for those.
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_logs_summarised(
+        blocks: Vec<BlockMetadata>,
+        covered: impl Fn(&BlockMetadata) -> bool,
+        start_ns: i64,
+        end_ns: i64,
+        keep: usize,
+        keep_newest: bool,
+        filter: Option<LogRowFilter>,
+        prefilter: Option<LogColumnPrefilter>,
+    ) -> Result<(Vec<LogRecord>, LogScanStats)> {
+        let (logs, rows) = Self::scan_logs_latest(
+            blocks.clone(),
+            start_ns,
+            end_ns,
+            keep,
+            keep_newest,
+            filter.clone(),
+            prefilter.clone(),
+        )
+        .await?;
+        let (summarised, others): (Vec<_>, Vec<_>) = blocks.into_iter().partition(|b| covered(b));
+        let (_, mut stats) = Box::pin(Self::scan_logs_counted_prefiltered(
+            others,
+            start_ns,
+            end_ns,
+            0,
+            keep_newest,
+            filter,
+            prefilter.clone(),
+        ))
+        .await?;
+        let window_ns = (end_ns - start_ns) / 60;
+        let pre = prefilter.unwrap_or_default();
+        for block in &summarised {
+            let matched: u64 = block
+                .log_counts
+                .iter()
+                .flatten()
+                .filter(|c| {
+                    pre.min_severity.is_none_or(|m| c.severity >= m)
+                        && pre
+                            .service_equals
+                            .iter()
+                            .all(|s| c.service.as_deref() == Some(s.as_str()))
+                })
+                .map(|c| c.rows)
+                .sum();
+            stats.total_matched += matched as usize;
+            if window_ns > 0 {
+                let bucket = ((block.start_timestamp_ns - start_ns) / window_ns).clamp(0, 59);
+                stats.volume_buckets[bucket as usize] += matched;
+            }
+        }
+        stats.scanned_blocks += rows.scanned_blocks;
+        stats.truncated_blocks += rows.truncated_blocks;
+        stats.cost.add(rows.cost);
+        stats.cost.summarised_blocks = summarised.len() as u64;
+        Ok((logs, stats))
+    }
+
     /// The `keep` newest (or oldest) matching rows, without counting matches.
     ///
     /// Blocks are read from the wanted end, a scan slot's worth at a time, and
@@ -540,7 +637,10 @@ impl Scanner {
         filter: Option<LogRowFilter>,
         prefilter: Option<LogColumnPrefilter>,
     ) -> Result<(Vec<LogRecord>, LogScanStats)> {
-        let mut stats = LogScanStats::default();
+        let mut stats = LogScanStats {
+            volume_buckets: vec![0; 60],
+            ..Default::default()
+        };
         if keep == 0 {
             return Ok((Vec::new(), stats));
         }

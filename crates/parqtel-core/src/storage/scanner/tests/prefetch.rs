@@ -49,6 +49,7 @@ fn log_block(path: std::path::PathBuf, start_ns: i64, end_ns: i64, rows: i64) ->
         signal_type: SignalType::Logs,
         wal_range: None,
         services: None,
+        log_counts: None,
     }
 }
 

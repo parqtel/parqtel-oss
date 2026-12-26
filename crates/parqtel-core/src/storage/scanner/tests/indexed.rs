@@ -66,6 +66,7 @@ fn block_meta(path: std::path::PathBuf) -> BlockMetadata {
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     }
 }
 
@@ -543,6 +544,7 @@ fn a_damaged_log_index_is_ignored() {
             signal_type: SignalType::Logs,
             wal_range: None,
             services: None,
+            log_counts: None,
         };
         let (got, stats, _) = Scanner::scan_log_block_filtered(
             meta,

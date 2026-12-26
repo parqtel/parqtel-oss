@@ -455,6 +455,7 @@ mod tests {
             wal_range: None,
             writer: None,
             services: None,
+            log_counts: None,
         }
     }
 

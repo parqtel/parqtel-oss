@@ -614,6 +614,7 @@ fn block_meta(path: &Path, info: &RollupInfo, rows: usize) -> BlockMetadata {
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     }
 }
 

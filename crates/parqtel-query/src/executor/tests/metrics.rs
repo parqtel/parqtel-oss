@@ -575,6 +575,7 @@ fn write_q4_block(
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     }
 }
 
@@ -1528,6 +1529,7 @@ fn cpu_block(path: &Path, hosts: &[&str]) -> BlockMetadata {
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     }
 }
 

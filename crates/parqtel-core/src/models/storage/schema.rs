@@ -37,6 +37,47 @@ pub struct BlockMetadata {
     /// block each service is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<BTreeSet<String>>,
+    /// Rows of a log block per `service.name` and severity, so a count over
+    /// those need not open it. `None` means unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_counts: Option<Vec<LogCount>>,
+}
+
+/// How many rows of a log block share a service and severity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogCount {
+    pub service: Option<String>,
+    pub severity: i32,
+    pub rows: u64,
+}
+
+/// Distinct (service, severity) pairs above which a block records no counts.
+// shortcut: kept in the JSON block index, which is rewritten whole; move them to
+// a per-block sidecar if that file's size starts to show in flush latency.
+const MAX_LOG_COUNTS: usize = 256;
+
+impl BlockMetadata {
+    /// The [`Self::log_counts`] of a block holding `logs`.
+    pub fn count_logs(logs: &[crate::models::logs::LogRecord]) -> Option<Vec<LogCount>> {
+        let mut counts = std::collections::BTreeMap::new();
+        for log in logs {
+            let service = log.resource_attributes.get("service.name");
+            *counts.entry((service, log.severity_number)).or_insert(0u64) += 1;
+            if counts.len() > MAX_LOG_COUNTS {
+                return None;
+            }
+        }
+        Some(
+            counts
+                .into_iter()
+                .map(|((service, severity), rows)| LogCount {
+                    service: service.map(str::to_string),
+                    severity,
+                    rows,
+                })
+                .collect(),
+        )
+    }
 }
 
 /// Per-field cap on distinct label values recorded for one block. A block whose

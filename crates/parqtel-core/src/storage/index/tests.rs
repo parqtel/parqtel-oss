@@ -18,6 +18,7 @@ fn meta(path: PathBuf, start: i64, end: i64, signal: SignalType) -> BlockMetadat
         signal_type: signal,
         wal_range: None,
         services: None,
+        log_counts: None,
     }
 }
 

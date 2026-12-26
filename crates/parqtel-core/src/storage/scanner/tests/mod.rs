@@ -89,6 +89,7 @@ async fn over_limit_scan_reports_truncated_blocks() {
         signal_type: crate::models::storage::SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     };
     let blocks = vec![meta("a.parquet"), meta("b.parquet"), meta("c.parquet")];
     let scan = Scanner::scan_filtered_with_limit(

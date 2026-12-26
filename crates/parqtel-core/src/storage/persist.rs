@@ -180,6 +180,7 @@ mod tests {
             signal_type: SignalType::Metrics,
             wal_range: None,
             services: None,
+            log_counts: None,
         }
     }
 

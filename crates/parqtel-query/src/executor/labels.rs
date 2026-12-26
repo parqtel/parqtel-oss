@@ -214,6 +214,7 @@ mod tests {
             signal_type: Default::default(),
             wal_range: None,
             services: None::<BTreeSet<String>>,
+            log_counts: None,
         }
     }
 

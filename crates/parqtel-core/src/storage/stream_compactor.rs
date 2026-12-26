@@ -1025,6 +1025,7 @@ fn compact_metric_blocks(
         signal_type: SignalType::Metrics,
         wal_range,
         services: plan.services,
+        log_counts: None,
     })
 }
 
@@ -2112,6 +2113,7 @@ fn compact_log_blocks(
         signal_type: SignalType::Logs,
         wal_range,
         services: BlockMetadata::union_services(&owned),
+        log_counts: None,
     })
 }
 
@@ -2316,6 +2318,7 @@ fn compact_trace_blocks(
         signal_type: SignalType::Traces,
         wal_range,
         services: BlockMetadata::union_services(blocks),
+        log_counts: None,
     })
 }
 
@@ -2418,6 +2421,7 @@ mod tests {
             signal_type: SignalType::Metrics,
             wal_range: Some(wal_range),
             services: None,
+            log_counts: None,
         }
     }
 
@@ -2606,6 +2610,7 @@ mod tests {
             signal_type: SignalType::Metrics,
             wal_range,
             services: None,
+            log_counts: None,
         };
 
         let error = compact_metric_blocks(
@@ -2673,6 +2678,7 @@ mod tests {
             signal_type: SignalType::Metrics,
             wal_range: None,
             services: None,
+            log_counts: None,
         };
 
         let error = normalize_legacy_metric_block(&block, &config).unwrap_err();
