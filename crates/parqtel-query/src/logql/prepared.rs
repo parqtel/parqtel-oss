@@ -215,10 +215,16 @@ fn indexed_pair_name(field: &str, bare_ok: bool) -> Option<String> {
 
 /// Clauses [`PrefilterBuilder::add_clause`] captures completely.
 pub(super) fn prefilter_clause_is_exact(clause: &PreparedClause) -> bool {
-    matches!(
-        clause,
-        PreparedClause::SeverityMin(_) | PreparedClause::BodyContains { negate: false, .. }
-    )
+    match clause {
+        PreparedClause::SeverityMin(_) | PreparedClause::BodyContains { negate: false, .. } => true,
+        PreparedClause::Eq { field, .. } => is_service_field(field),
+        _ => false,
+    }
+}
+
+/// The names [`LogRow`] resolves to the `service.name` resource attribute.
+fn is_service_field(field: &str) -> bool {
+    matches!(field, "service" | "service.name")
 }
 
 /// Terms [`PrefilterBuilder::add_term`] captures completely.
@@ -243,6 +249,9 @@ impl PrefilterBuilder for ColumnPrefilter {
             } => self.body_contains_lower.push(needle_lower.clone()),
             // An equality can only hold if the record carries that exact pair.
             PreparedClause::Eq { field, value } => {
+                if is_service_field(field) {
+                    self.service_equals.push(value.clone());
+                }
                 if let Some(name) = indexed_pair_name(field, bare_ok) {
                     self.attr_equals.push((name, value.clone()));
                 }

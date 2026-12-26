@@ -40,6 +40,7 @@ fn pre(needles: &[&str], pairs: &[(&str, &str)], sev: Option<i32>) -> LogColumnP
     LogColumnPrefilter {
         min_severity: sev,
         body_contains_lower: needles.iter().map(|s| s.to_string()).collect(),
+        service_equals: Vec::new(),
         attr_equals: pairs
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))

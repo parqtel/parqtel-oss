@@ -555,14 +555,16 @@ fn column_prefilter_takes_only_conjuncts() {
     assert!(prefilter_of("-nope").is_empty());
     assert!(prefilter_of("NOT alpha").is_empty());
 
-    // A field equality never decides a row by itself: it only names a pair
-    // the record must carry, and the predicate stays the judge.
+    // The service has a column of its own, so it decides a row alone.
     let pre = prefilter_of("service=api");
+    assert_eq!(pre.service_equals, vec!["api".to_string()]);
     assert_eq!(
         pre.attr_equals,
         vec![("service.name".to_string(), "api".to_string())]
     );
-    assert!(!pre.exact);
+    assert!(pre.exact);
+    // Any other field equality only names a pair the record must carry.
+    assert!(!prefilter_of("service=api attr.zone=z").exact);
     assert!(pre.body_contains_lower.is_empty() && pre.min_severity.is_none());
     // A bare name could be a pipeline-enriched field, so it is left out
     // unless the caller says there are none.

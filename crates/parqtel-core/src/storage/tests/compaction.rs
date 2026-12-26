@@ -1045,6 +1045,7 @@ async fn log_compaction_merges_in_time_order_and_keeps_scans_equal() {
     let prefilter = LogColumnPrefilter {
         min_severity: None,
         body_contains_lower: vec!["needle-xyz".into()],
+        service_equals: Vec::new(),
         attr_equals: vec![("pod".into(), "p1".into())],
         exact: false,
     };

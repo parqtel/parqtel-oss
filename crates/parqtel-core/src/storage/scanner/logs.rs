@@ -24,7 +24,7 @@ use std::sync::Arc;
 pub type LogRowFilter = Arc<dyn Fn(&LogRecord) -> bool + Send + Sync>;
 
 /// Conditions on log columns that every matching row must satisfy, so a block
-/// scan can reject rows from three columns before decoding the other sixteen.
+/// scan can reject rows from a few columns before decoding the other sixteen.
 ///
 /// This is a *necessary* condition only: the row predicate still decides every
 /// row that passes. Whoever builds one must derive it from conjuncts of that
@@ -35,12 +35,15 @@ pub struct LogColumnPrefilter {
     pub min_severity: Option<i32>,
     /// Lowercase needles; the body must contain every one, ASCII-case-insensitively.
     pub body_contains_lower: Vec<String>,
+    /// The `service.name` resource attribute must equal every one of these, as
+    /// stored in the `service_name` column.
+    pub service_equals: Vec<String>,
     /// `name = value` pairs that the row's attributes or resource attributes must
     /// contain. Used only to skip granules; they never decide a row.
     pub attr_equals: Vec<(String, String)>,
     /// The row predicate is *equivalent* to the conditions above, not merely
     /// implied by them. The scan may then count, bucket and rank matching rows
-    /// from the timestamp, severity and body columns alone, and decode the other
+    /// from the prefilter columns alone, and decode the other
     /// columns only for the rows it returns. Set it only when nothing else
     /// constrains a row.
     pub exact: bool,
@@ -51,7 +54,17 @@ impl LogColumnPrefilter {
     pub fn is_empty(&self) -> bool {
         self.min_severity.is_none()
             && self.body_contains_lower.is_empty()
+            && self.service_equals.is_empty()
             && self.attr_equals.is_empty()
+    }
+
+    /// The columns a row is judged on before the rest are decoded.
+    fn columns(&self) -> &'static [&'static str] {
+        if self.service_equals.is_empty() {
+            &["timestamp_ns", "severity_number", "body"]
+        } else {
+            &["timestamp_ns", "severity_number", "body", "service_name"]
+        }
     }
 }
 
@@ -175,8 +188,8 @@ impl LogResultMerger {
     }
 }
 
-/// Row mask for a [`LogColumnPrefilter`] over a batch holding exactly
-/// `timestamp_ns`, `severity_number` and `body` (in file order).
+/// Row mask for a [`LogColumnPrefilter`] over a batch holding
+/// [`LogColumnPrefilter::columns`].
 fn log_prefilter_mask(
     batch: &arrow_array::RecordBatch,
     pre: &LogColumnPrefilter,
@@ -209,12 +222,39 @@ fn log_prefilter_mask(
         .iter()
         .map(|n| crate::text::CiNeedle::new(n))
         .collect();
+    // Each dictionary value is judged once; rows then compare a key.
+    let service = if pre.service_equals.is_empty() {
+        None
+    } else {
+        let dict = col("service_name")?
+            .as_any()
+            .downcast_ref::<arrow_array::DictionaryArray<arrow_array::types::Int32Type>>()
+            .ok_or_else(|| bad("service_name type"))?;
+        let values = dict
+            .values()
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .ok_or_else(|| bad("service_name values"))?;
+        let wanted: Vec<bool> = values
+            .iter()
+            .map(|v| v.is_some_and(|v| pre.service_equals.iter().all(|s| s == v)))
+            .collect();
+        Some((dict.keys(), wanted))
+    };
+    let service_matches = |i: usize| {
+        service.as_ref().is_none_or(|(keys, wanted)| {
+            !keys.is_null(i)
+                && usize::try_from(keys.value(i))
+                    .is_ok_and(|k| wanted.get(k).copied().unwrap_or(false))
+        })
+    };
     Ok((0..batch.num_rows())
         .map(|i| {
             let t = ts.value(i);
             t >= start_ns
                 && t <= end_ns
                 && pre.min_severity.is_none_or(|m| sev.value(i) >= m)
+                && service_matches(i)
                 && needles.iter().all(|n| n.is_in(body.value(i)))
         })
         .collect())
@@ -306,7 +346,7 @@ impl Scanner {
     }
 
     /// As [`Self::scan_logs_counted_filtered`], also rejecting rows on
-    /// `prefilter` from the time, severity and body columns alone, so only rows
+    /// `prefilter` from the time, severity, body and service columns alone, so only rows
     /// that can match are fully decoded. `filter` still has the last word.
     #[allow(clippy::too_many_arguments)]
     pub async fn scan_logs_counted_prefiltered(
@@ -408,14 +448,14 @@ impl Scanner {
             ParquetRecordBatchReaderBuilder::new_with_metadata(opened.source, opened.meta);
         let reader_builder = restrict_to_ranges(reader_builder, &ranges);
 
-        // Late materialisation: decide from timestamp, severity and body alone,
+        // Late materialisation: decide from the prefilter columns alone,
         // and let the reader decode the other columns only for the rows (and
         // pages) that pass.
         let reader_builder = match prefilter.filter(|p| !p.is_empty()) {
             Some(pre) => {
                 let schema = reader_builder.parquet_schema();
-                let cols = project_present(schema, &["timestamp_ns", "severity_number", "body"]);
-                if cols.len() == 3 {
+                let cols = project_present(schema, pre.columns());
+                if cols.len() == pre.columns().len() {
                     let mask = ProjectionMask::leaves(schema, cols);
                     let predicate = ArrowPredicateFn::new(mask, move |batch| {
                         log_prefilter_mask(&batch, &pre, start_ns, end_ns)
@@ -481,7 +521,7 @@ impl Scanner {
 
     /// Two-phase scan for a predicate that the column prefilter fully decides.
     ///
-    /// Phase one reads only timestamp, severity and body, and from them counts
+    /// Phase one reads only the prefilter columns, and from them counts
     /// every match, buckets it for the volume histogram and remembers the rows
     /// that will be returned. Phase two reads all columns for just those rows.
     /// A search that matches a fifth of a block used to materialise a fifth of
@@ -507,11 +547,8 @@ impl Scanner {
             opened.source.clone(),
             opened.meta.clone(),
         );
-        let cols = project_present(
-            builder.parquet_schema(),
-            &["timestamp_ns", "severity_number", "body"],
-        );
-        if cols.len() != 3 {
+        let cols = project_present(builder.parquet_schema(), pre.columns());
+        if cols.len() != pre.columns().len() {
             return Ok(None);
         }
         let mask = ProjectionMask::leaves(builder.parquet_schema(), cols);

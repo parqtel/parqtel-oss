@@ -76,6 +76,7 @@ async fn test_log_prefilter_does_not_change_scan_results() {
     let pre = scanner::LogColumnPrefilter {
         min_severity: Some(13),
         body_contains_lower: vec!["timeout".into()],
+        service_equals: Vec::new(),
         exact: false,
         ..Default::default()
     };
@@ -139,7 +140,12 @@ async fn test_exact_log_prefilter_matches_row_by_row_scan() {
                     if i % 7 == 0 { "TIMEOUT upstream" } else { "ok" }
                 ),
                 LabelSet::try_from_iter(vec![("pod", format!("p{}", i % 11))]).unwrap(),
-                LabelSet::try_from_iter(vec![("service.name", "api")]).unwrap(),
+                // Some rows have no service at all: a null in the column.
+                match i % 3 {
+                    0 => LabelSet::try_from_iter(vec![("service.name", "api")]).unwrap(),
+                    1 => LabelSet::try_from_iter(vec![("service.name", "web")]).unwrap(),
+                    _ => LabelSet::default(),
+                },
                 [0u8; 16],
                 [0u8; 8],
                 0,
@@ -175,16 +181,33 @@ async fn test_exact_log_prefilter_matches_row_by_row_scan() {
         wal_range: None,
         services: None,
     };
-    let filter: LogRowFilter = Arc::new(|l: &LogRecord| {
+    let severe: LogRowFilter = Arc::new(|l: &LogRecord| {
         l.severity_number >= 13 && l.body.to_ascii_lowercase().contains("timeout")
     });
-    let exact = scanner::LogColumnPrefilter {
-        min_severity: Some(13),
-        body_contains_lower: vec!["timeout".into()],
-        exact: true,
-        ..Default::default()
-    };
-    for (start, end, keep, newest) in [
+    let of_web: LogRowFilter = Arc::new(|l: &LogRecord| {
+        l.severity_number >= 13 && l.resource_attributes.get("service.name") == Some("web")
+    });
+    let cases = [
+        (
+            severe,
+            scanner::LogColumnPrefilter {
+                min_severity: Some(13),
+                body_contains_lower: vec!["timeout".into()],
+                exact: true,
+                ..Default::default()
+            },
+        ),
+        (
+            of_web,
+            scanner::LogColumnPrefilter {
+                min_severity: Some(13),
+                service_equals: vec!["web".into()],
+                exact: true,
+                ..Default::default()
+            },
+        ),
+    ];
+    let windows = [
         (0, i64::MAX, usize::MAX, false),
         (0, i64::MAX, 100, true),
         (0, i64::MAX, 100, false),
@@ -193,7 +216,11 @@ async fn test_exact_log_prefilter_matches_row_by_row_scan() {
         (29_990, 40_000, 5, true),
         (50_000, 60_000, 5, true),
         (1, 30_000, 0, true),
-    ] {
+    ];
+    for ((filter, exact), (start, end, keep, newest)) in cases
+        .iter()
+        .flat_map(|c| windows.iter().map(move |w| (c, *w)))
+    {
         let (plain, plain_stats) = Scanner::scan_logs_counted_filtered(
             vec![meta.clone()],
             start,
@@ -312,6 +339,7 @@ async fn test_log_skip_index_does_not_change_scan_results() {
             Arc::new(|l: &LogRecord| l.body.to_ascii_lowercase().contains("needle-xyz")),
             scanner::LogColumnPrefilter {
                 body_contains_lower: vec!["needle-xyz".into()],
+                service_equals: Vec::new(),
                 exact: true,
                 ..Default::default()
             },
@@ -324,6 +352,7 @@ async fn test_log_skip_index_does_not_change_scan_results() {
             scanner::LogColumnPrefilter {
                 min_severity: Some(13),
                 body_contains_lower: vec!["timeout".into()],
+                service_equals: Vec::new(),
                 exact: true,
                 ..Default::default()
             },
@@ -333,6 +362,7 @@ async fn test_log_skip_index_does_not_change_scan_results() {
             Arc::new(|l: &LogRecord| l.body.contains("never-there")),
             scanner::LogColumnPrefilter {
                 body_contains_lower: vec!["never-there".into()],
+                service_equals: Vec::new(),
                 exact: true,
                 ..Default::default()
             },
@@ -353,6 +383,7 @@ async fn test_log_skip_index_does_not_change_scan_results() {
             }),
             scanner::LogColumnPrefilter {
                 body_contains_lower: vec!["request 2".into()],
+                service_equals: Vec::new(),
                 attr_equals: vec![("service.name".into(), "api".into())],
                 ..Default::default()
             },
@@ -373,6 +404,7 @@ async fn test_log_skip_index_does_not_change_scan_results() {
             }),
             scanner::LogColumnPrefilter {
                 body_contains_lower: vec!["needle-xyz".into()],
+                service_equals: Vec::new(),
                 attr_equals: vec![("zone".into(), "z-special".into())],
                 ..Default::default()
             },

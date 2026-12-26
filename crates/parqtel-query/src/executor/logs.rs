@@ -132,6 +132,9 @@ impl QueryExecutor {
                 .as_ref()
                 .map(|s| vec![s.to_lowercase()])
                 .unwrap_or_default(),
+            // A label matcher also sees record attributes, which may override
+            // the resource's service, so it cannot use the column.
+            service_equals: Vec::new(),
             // Equalities narrow which granules are read; the matcher still
             // judges every row that is.
             attr_equals: matchers
