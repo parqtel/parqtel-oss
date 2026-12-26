@@ -652,6 +652,9 @@ impl Compactor {
         fs::rename(&tmp_path, &final_path)?;
         sync_parent_dir(&final_path)?;
         crate::storage::block_store::store().publish(&final_path)?;
+        if let Some(index) = &log_index {
+            crate::storage::block_filter::write(&final_path, &index.block_filter);
+        }
         let size_bytes = fs::metadata(&final_path)?.len();
         tracing::debug!(
             signal = ?signal_type,

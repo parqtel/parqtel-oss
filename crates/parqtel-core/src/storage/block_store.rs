@@ -124,6 +124,7 @@ impl BlockStore for LocalBlockStore {
     }
 
     fn delete(&self, key: &Path) -> Result<bool> {
+        let _ = fs::remove_file(crate::storage::block_filter::path_of(key));
         match fs::remove_file(key) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -134,6 +135,7 @@ impl BlockStore for LocalBlockStore {
     fn discard_local(&self, key: &Path) -> Result<()> {
         // Local mode has no bucket: the file is the only copy, and a caller
         // only discards a block it already dropped from its index.
+        let _ = fs::remove_file(crate::storage::block_filter::path_of(key));
         match fs::remove_file(key) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -763,6 +765,7 @@ impl BlockStore for ObjectBlockStore {
         // Leaving it behind lets startup reconciliation adopt a block that was
         // compacted or expired, resurrecting an index entry with no object.
         let _ = fs::remove_file(key);
+        let _ = fs::remove_file(crate::storage::block_filter::path_of(key));
         // A node that lost its lease may not have committed the retirement of
         // this object, so the catalog decides when it may go.
         if let (Some(pending), Some(name)) = (
@@ -815,6 +818,7 @@ impl BlockStore for ObjectBlockStore {
     fn discard_local(&self, key: &Path) -> Result<()> {
         self.forget_length(key);
         self.remove_cached(&self.cache_path(key));
+        let _ = fs::remove_file(crate::storage::block_filter::path_of(key));
         match fs::remove_file(key) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

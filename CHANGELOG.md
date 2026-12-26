@@ -28,6 +28,8 @@ build cannot reach a registry or the release page.
 
 #### Upgrade notes
 
+- Log blocks gain a `.parquet.filter` file of about 2 bytes per record, used to
+  skip blocks without opening them. Blocks without one still read as before.
 - A query that could not find an indexed block now says so in the
   `x-parqtel-missing-blocks` header instead of returning less without a sign.
 - `/api/v1/query` and `query_range` accept `explain=true`.

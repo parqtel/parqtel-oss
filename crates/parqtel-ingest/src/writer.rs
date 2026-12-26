@@ -459,6 +459,7 @@ impl LogWriter {
         )?;
         fs::rename(&tmp_path, &final_path)?;
         publish_or_discard(&final_path)?;
+        parqtel_core::storage::block_filter::write(&final_path, &skip_index.block_filter);
         let size_bytes = fs::metadata(&final_path)?.len();
         let log_counts = BlockMetadata::count_logs(&self.buffer);
         self.buffer.clear();

@@ -92,6 +92,19 @@ took 135 ms (after a restart) to 344 ms (right after ingest) the first time and
 43 ms after; a single record took about 50 ms, opening 121 blocks the filters
 could not rule out. 10 B rows would be about 50,000 blocks.
 
+Each log block now has a `.parquet.filter` file, checked before any footer is
+read. On 1.5 M logs in 1,499 blocks (3 MB of filters), p50 with and without:
+
+| Query | With | Without |
+|---|---:|---:|
+| term no block holds | 26 ms | 54 ms |
+| one record by text | 29 ms | 55 ms |
+| logs of one trace | 27 ms | 58 ms |
+
+With a 64 KB footer cache the two are closer: 48 to 51 ms against 59 to 60 ms
+for the first two. The filters are kept on the node that wrote the block; with
+object storage, other nodes do not have them yet.
+
 The per-block counts also grow the log block index: each block adds one entry per
 (service, severity) pair, up to 256.
 

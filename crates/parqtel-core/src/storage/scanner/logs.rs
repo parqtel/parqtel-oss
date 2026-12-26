@@ -41,11 +41,27 @@ async fn prune_blocks(
     let Some(pre) = prefilter.filter(|_| selective && blocks.len() > limit) else {
         return Ok((blocks, 0));
     };
+    // The filter files first: a few bytes each, where a footer is a parse.
+    let total = blocks.len();
     let pre = pre.clone();
-    probe_blocks(blocks, limit, move |opened| {
-        log_row_ranges(opened, (0, u64::MAX), start_ns, end_ns, Some(&pre)).is_empty()
+    let permit = acquire_scan_slot().await?;
+    let (blocks, pre) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut blocks = blocks;
+        blocks.retain(|b| !crate::storage::block_filter::rules_out(&b.path, &pre));
+        (blocks, pre)
     })
     .await
+    .map_err(|e| Error::Internal(e.to_string()))?;
+    let filtered = total - blocks.len();
+    if blocks.len() <= limit {
+        return Ok((blocks, filtered));
+    }
+    let (blocks, probed) = probe_blocks(blocks, limit, move |opened| {
+        log_row_ranges(opened, (0, u64::MAX), start_ns, end_ns, Some(&pre)).is_empty()
+    })
+    .await?;
+    Ok((blocks, filtered + probed))
 }
 
 /// Most rows for which a query takes its counts from the block index.

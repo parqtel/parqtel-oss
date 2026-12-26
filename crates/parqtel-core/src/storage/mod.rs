@@ -1,4 +1,5 @@
 pub mod block_file;
+pub mod block_filter;
 pub mod block_source;
 pub mod block_store;
 pub mod compactor;

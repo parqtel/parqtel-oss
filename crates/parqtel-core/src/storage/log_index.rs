@@ -62,6 +62,9 @@ pub struct LogIndexTable {
     bits_log2: Vec<u8>,
     /// The granules' filters, concatenated, base64.
     bloom: String,
+    /// Contents of the block's [`super::block_filter`] file.
+    #[serde(skip)]
+    pub block_filter: Vec<u8>,
 }
 
 impl LogIndexTable {
@@ -145,7 +148,7 @@ fn hex_lower<'a>(bytes: &[u8], out: &'a mut [u8]) -> &'a str {
 }
 
 /// The bit positions a term sets in a filter of `1 << bits_log2` bits.
-fn probes(hash: u64, bits_log2: u8) -> [usize; HASHES as usize] {
+pub(super) fn probes(hash: u64, bits_log2: u8) -> [usize; HASHES as usize] {
     let mask = (1usize << bits_log2) - 1;
     let (h1, h2) = (hash as u32 as usize, ((hash >> 32) as u32 | 1) as usize);
     let mut out = [0usize; HASHES as usize];
@@ -153,6 +156,27 @@ fn probes(hash: u64, bits_log2: u8) -> [usize; HASHES as usize] {
         *slot = h1.wrapping_add(i.wrapping_mul(h2)) & mask;
     }
     out
+}
+
+/// Terms every row meeting `pre` has, hashed. `spans` includes span ids.
+pub(super) fn necessary_terms(pre: &LogColumnPrefilter, spans: bool) -> Vec<u64> {
+    let mut terms: Vec<u64> = Vec::new();
+    for needle in &pre.body_contains_lower {
+        let b = needle.as_bytes();
+        // Only ASCII windows: the index folds ASCII case alone, while a
+        // non-ASCII letter may match its other case.
+        for w in b.windows(3).filter(|w| w.is_ascii()) {
+            terms.push(trigram_hash(w));
+        }
+    }
+    for (name, value) in &pre.attr_equals {
+        if name.len() + value.len() <= MAX_PAIR_BYTES && (spans || name != "span_id") {
+            terms.push(pair_hash(name, value));
+        }
+    }
+    terms.sort_unstable();
+    terms.dedup();
+    terms
 }
 
 /// Accumulates a [`LogIndexTable`] while a block's rows are laid out in order.
@@ -174,6 +198,10 @@ pub struct LogIndexBuilder {
     last_resource: Option<LabelSet>,
     /// Pair terms already added for the granule, by hash.
     seen_pairs: ahash::AHashSet<u64>,
+    /// Span id terms of the granule, which the block filter leaves out.
+    span_terms: Vec<u64>,
+    /// Distinct terms of the whole block, for its filter file.
+    block_terms: ahash::AHashSet<u64>,
 }
 
 impl Default for LogIndexBuilder {
@@ -201,6 +229,8 @@ impl LogIndexBuilder {
             last_attrs: None,
             last_resource: None,
             seen_pairs: ahash::AHashSet::new(),
+            span_terms: Vec::new(),
+            block_terms: ahash::AHashSet::new(),
         }
     }
 
@@ -296,7 +326,7 @@ impl LogIndexBuilder {
                 let mut buf = [0u8; 16];
                 let h = pair_hash("span_id", hex_lower(span_id, &mut buf));
                 if self.seen_pairs.insert(h) {
-                    self.terms.push(h);
+                    self.span_terms.push(h);
                 }
             }
         }
@@ -323,6 +353,8 @@ impl LogIndexBuilder {
         if self.in_granule == 0 {
             return;
         }
+        self.block_terms.extend(self.terms.iter().copied());
+        self.terms.append(&mut self.span_terms);
         let want = (self.terms.len().max(1) * BITS_PER_TERM)
             .next_power_of_two()
             .trailing_zeros() as u8;
@@ -357,6 +389,7 @@ impl LogIndexBuilder {
 
     pub fn finish(mut self) -> LogIndexTable {
         self.close_granule();
+        self.table.block_filter = super::block_filter::encode(self.block_terms.iter());
         self.table.bloom = base64::engine::general_purpose::STANDARD.encode(&self.bloom);
         self.table
     }
@@ -440,25 +473,7 @@ impl LogSkipIndex {
         end_ns: i64,
         pre: Option<&LogColumnPrefilter>,
     ) -> Vec<(u64, u64)> {
-        // Necessary terms of the query, hashed once.
-        let mut terms: Vec<u64> = Vec::new();
-        if let Some(pre) = pre {
-            for needle in &pre.body_contains_lower {
-                let b = needle.as_bytes();
-                // Only ASCII windows: the index folds ASCII case alone, while a
-                // non-ASCII letter may match its other case.
-                for w in b.windows(3).filter(|w| w.is_ascii()) {
-                    terms.push(trigram_hash(w));
-                }
-            }
-            for (name, value) in &pre.attr_equals {
-                if name.len() + value.len() <= MAX_PAIR_BYTES {
-                    terms.push(pair_hash(name, value));
-                }
-            }
-            terms.sort_unstable();
-            terms.dedup();
-        }
+        let terms = pre.map(|p| necessary_terms(p, true)).unwrap_or_default();
         let min_severity = pre.and_then(|p| p.min_severity);
 
         let mut out: Vec<(u64, u64)> = Vec::new();

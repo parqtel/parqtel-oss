@@ -2078,10 +2078,8 @@ fn compact_log_blocks(
     }
     let mut writer =
         writer.ok_or_else(|| Error::Internal("log compaction produced no rows".into()))?;
-    writer.append_index(
-        LOG_INDEX_FOOTER_KEY,
-        index_builder.finish().to_footer_value()?,
-    );
+    let index = index_builder.finish();
+    writer.append_index(LOG_INDEX_FOOTER_KEY, index.to_footer_value()?);
     writer.close_and_sync()?;
 
     let final_path =
@@ -2095,6 +2093,7 @@ fn compact_log_blocks(
     fs::rename(&temp_path, &final_path)?;
     sync_parent_dir(&final_path)?;
     crate::storage::block_store::store().publish(&final_path)?;
+    crate::storage::block_filter::write(&final_path, &index.block_filter);
     let size_bytes = fs::metadata(&final_path)?.len();
     let owned: Vec<BlockMetadata> = blocks.to_vec();
     Ok(BlockMetadata {
