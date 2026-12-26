@@ -94,6 +94,82 @@ async fn span_overlap_matches_interval_not_point() {
 }
 
 #[tokio::test]
+async fn scan_logs_top_orders_bounds_and_counts_every_match() {
+    let buf = MemoryBuffer::new();
+    let log = |ts: i64, body: &str| {
+        LogRecord::new(
+            ts,
+            ts,
+            9,
+            "INFO".into(),
+            body.into(),
+            Default::default(),
+            Default::default(),
+            [0; 16],
+            [0; 8],
+            0,
+            String::new(),
+            String::new(),
+        )
+    };
+    buf.push_logs(&[
+        log(10, "a"),
+        log(30, "b"),
+        log(20, "c"),
+        log(30, "d"),
+        log(30, "skip"),
+        log(99, "out of window"),
+    ])
+    .await;
+
+    for (newest, want, expected) in [
+        (true, 3, vec!["b", "d", "c"]),
+        (false, 2, vec!["a", "c"]),
+        (true, 0, vec![]),
+        (true, 10, vec!["b", "d", "c", "a"]),
+    ] {
+        let mut seen = Vec::new();
+        let rows = buf
+            .scan_logs_top(
+                0,
+                50,
+                want,
+                newest,
+                |l| l.body != "skip",
+                |ts| seen.push(ts),
+            )
+            .await;
+        let bodies: Vec<&str> = rows.iter().map(|l| l.body.as_str()).collect();
+        assert_eq!(bodies, expected, "newest={newest} want={want}");
+        assert_eq!(seen, vec![10, 30, 20, 30], "newest={newest} want={want}");
+    }
+}
+
+#[tokio::test]
+async fn scan_newest_spans_skips_known_and_repeated_ids() {
+    let buf = MemoryBuffer::new();
+    buf.push_spans(&[
+        test_span(1, 100, 101),
+        test_span(2, 300, 301),
+        test_span(2, 300, 301),
+        test_span(3, 200, 201),
+        test_span(4, 400, 401),
+    ])
+    .await;
+    let on_disk = test_span(4, 400, 401);
+    let mut seen = std::collections::HashSet::from([(on_disk.trace_id, on_disk.span_id)]);
+
+    let (spans, matched) = buf
+        .scan_newest_spans(0, 1_000, 2, &mut seen, |_| true)
+        .await;
+
+    let names: Vec<&str> = spans.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["op-2", "op-3"]);
+    assert_eq!(matched, 3);
+    assert_eq!(seen.len(), 4);
+}
+
+#[tokio::test]
 async fn take_spans_empties_buffer() {
     let buf = MemoryBuffer::new();
     buf.push_spans(&[test_span(1, 1_000, 2_000)]).await;

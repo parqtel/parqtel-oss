@@ -7,7 +7,52 @@ use parqtel_core::{Result, Scanner};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
+/// Matching unflushed log rows, local buffer and remote writers together.
+struct LiveLogs {
+    /// The first `limit` matches of each source in the requested order.
+    logs: Vec<parqtel_core::LogRecord>,
+    /// Every match, returned or not.
+    matched: usize,
+    /// The 60 volume buckets over the query window.
+    buckets: Vec<u64>,
+}
+
 impl QueryExecutor {
+    async fn live_logs(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        limit: usize,
+        order_desc: bool,
+        keep: impl Fn(&parqtel_core::LogRecord) -> bool,
+    ) -> LiveLogs {
+        let window_ns = (end_ns - start_ns) / 60;
+        let mut matched = 0usize;
+        let mut buckets = vec![0u64; 60];
+        let mut count = |timestamp_ns: i64| {
+            matched += 1;
+            if window_ns > 0 {
+                buckets[((timestamp_ns - start_ns) / window_ns).clamp(0, 59) as usize] += 1;
+            }
+        };
+        let mut logs = self
+            .buffer
+            .scan_logs_top(start_ns, end_ns, limit, order_desc, &keep, &mut count)
+            .await;
+        // Reader tier: the writers still hold the unflushed seconds.
+        for log in self.remote_logs(start_ns, end_ns).await {
+            if keep(&log) {
+                count(log.timestamp_ns);
+                logs.push(log);
+            }
+        }
+        LiveLogs {
+            logs,
+            matched,
+            buckets,
+        }
+    }
+
     /// Executes a log query and returns matching [`parqtel_core::LogRecord`]s.
     #[allow(clippy::too_many_arguments)]
     pub async fn query_logs(
@@ -61,22 +106,18 @@ impl QueryExecutor {
                 })
             };
 
-        // Unflushed logs: only the rows that match are copied out of the buffer.
-        let mut buffered_logs = {
+        // Unflushed logs: only the rows that can be returned are copied out.
+        let live = {
             let keep = make_filter(matchers.clone(), severity_min, search.clone());
-            self.buffer
-                .scan_logs_filtered(start_ns, end_ns, |l| keep(l))
+            self.live_logs(start_ns, end_ns, limit, order_desc, |l| keep(l))
                 .await
         };
-        // Reader tier: the writers still hold the unflushed seconds. The row
-        // predicate below re-checks every remote row.
-        buffered_logs.extend(self.remote_logs(start_ns, end_ns).await);
-        if blocks.is_empty() && buffered_logs.is_empty() {
+        if blocks.is_empty() && live.matched == 0 {
             return Ok(LogQueryResult {
                 logs: Vec::new(),
                 execution_time: start_time.elapsed(),
                 total_logs_count: 0,
-                volume_summary: vec![0; 60],
+                volume_summary: live.buckets,
                 scanned_blocks: 0,
                 truncated_blocks: 0,
             });
@@ -107,38 +148,13 @@ impl QueryExecutor {
             exact: matchers.is_empty(),
         };
 
-        let window_ns = (end_ns - start_ns) / 60;
-        let mut total_logs_count = 0usize;
-        let mut volume_summary = vec![0u64; 60];
+        let mut total_logs_count = live.matched;
+        let mut volume_summary = live.buckets;
         let mut scanned_blocks = 0usize;
         let mut truncated_blocks = 0usize;
 
-        // Filter the buffered (unflushed) rows in place with the same
-        // predicate — small, and never part of the disk scan.
-        let mut buffered_matching = buffered_logs;
-        if !buffered_matching.is_empty() {
-            let filter = make_filter(matchers.clone(), severity_min, search.clone());
-            let mut buckets = vec![0u64; 60];
-            let mut kept = Vec::with_capacity(buffered_matching.len());
-            for log in buffered_matching {
-                if filter(&log) {
-                    if window_ns > 0 {
-                        let bucket =
-                            ((log.timestamp_ns - start_ns) / window_ns).clamp(0, 59) as usize;
-                        buckets[bucket] += 1;
-                    }
-                    kept.push(log);
-                }
-            }
-            total_logs_count += kept.len();
-            for (acc, b) in volume_summary.iter_mut().zip(buckets) {
-                *acc += b;
-            }
-            buffered_matching = kept;
-        }
-
         let mut filtered = if blocks.is_empty() {
-            buffered_matching
+            live.logs
         } else {
             let filter = make_filter(matchers, severity_min, search);
             // keep_newest follows the ordering contract: `desc` (the UI's
@@ -161,7 +177,7 @@ impl QueryExecutor {
                 *acc += b;
             }
             let mut logs = disk_logs;
-            logs.extend(buffered_matching);
+            logs.extend(live.logs);
             logs
         };
 
@@ -203,7 +219,6 @@ impl QueryExecutor {
             idx.query(start_ns, end_ns, None)
         };
 
-        let window_ns = (end_ns - start_ns) / 60;
         let extra = std::collections::HashMap::new();
         // Predicate pushed down into the scan (see query_logs): only
         // matching rows materialize, bounded by `limit`; totals and volume
@@ -226,32 +241,16 @@ impl QueryExecutor {
             move |log: &parqtel_core::LogRecord| prepared_pred.matches(log, &extra)
         };
 
-        let mut buffered_logs = self
-            .buffer
-            .scan_logs_filtered(start_ns, end_ns, &apply_pred)
+        let live = self
+            .live_logs(start_ns, end_ns, limit, order_desc, &apply_pred)
             .await;
-        buffered_logs.extend(self.remote_logs(start_ns, end_ns).await);
-        let mut total_logs_count = 0usize;
-        let mut volume_summary = vec![0u64; 60];
+        let mut total_logs_count = live.matched;
+        let mut volume_summary = live.buckets;
         let mut scanned_blocks = 0usize;
         let mut truncated_blocks = 0usize;
-        let mut buffered_matching: Vec<parqtel_core::LogRecord> = Vec::new();
-        if !buffered_logs.is_empty() {
-            for log in buffered_logs {
-                if apply_pred(&log) {
-                    if window_ns > 0 {
-                        let bucket =
-                            ((log.timestamp_ns - start_ns) / window_ns).clamp(0, 59) as usize;
-                        volume_summary[bucket] += 1;
-                    }
-                    total_logs_count += 1;
-                    buffered_matching.push(log);
-                }
-            }
-        }
 
         let mut filtered = if blocks.is_empty() {
-            buffered_matching
+            live.logs
         } else {
             let (disk, stats) = Scanner::scan_logs_counted_prefiltered(
                 blocks,
@@ -270,7 +269,7 @@ impl QueryExecutor {
                 *acc += b;
             }
             let mut all = disk;
-            all.extend(buffered_matching);
+            all.extend(live.logs);
             all
         };
         if order_desc {
@@ -303,7 +302,6 @@ impl QueryExecutor {
             idx.query(start_ns, end_ns, None)
         };
 
-        let window_ns = (end_ns - start_ns) / 60;
         let extra = std::collections::HashMap::new();
         // Search pushed down into the scan (see query_logs).
         // Prepared once for the same reason as the predicate path above.
@@ -321,43 +319,27 @@ impl QueryExecutor {
             move |log: &parqtel_core::LogRecord| prepared_search.matches(log, &extra)
         };
 
-        let mut buffered_logs = self
-            .buffer
-            .scan_logs_filtered(start_ns, end_ns, &apply_search)
+        let live = self
+            .live_logs(start_ns, end_ns, limit, order_desc, &apply_search)
             .await;
-        buffered_logs.extend(self.remote_logs(start_ns, end_ns).await);
-        if blocks.is_empty() && buffered_logs.is_empty() {
+        if blocks.is_empty() && live.matched == 0 {
             return Ok(LogQueryResult {
                 logs: Vec::new(),
                 execution_time: start_time.elapsed(),
                 total_logs_count: 0,
-                volume_summary: vec![0; 60],
+                volume_summary: live.buckets,
                 scanned_blocks: 0,
                 truncated_blocks: 0,
             });
         }
 
-        let mut total_logs_count = 0usize;
-        let mut volume_summary = vec![0u64; 60];
+        let mut total_logs_count = live.matched;
+        let mut volume_summary = live.buckets;
         let mut scanned_blocks = 0usize;
         let mut truncated_blocks = 0usize;
-        let mut buffered_matching: Vec<parqtel_core::LogRecord> = Vec::new();
-        if !buffered_logs.is_empty() {
-            for log in buffered_logs {
-                if apply_search(&log) {
-                    if window_ns > 0 {
-                        let bucket =
-                            ((log.timestamp_ns - start_ns) / window_ns).clamp(0, 59) as usize;
-                        volume_summary[bucket] += 1;
-                    }
-                    total_logs_count += 1;
-                    buffered_matching.push(log);
-                }
-            }
-        }
 
         let mut filtered = if blocks.is_empty() {
-            buffered_matching
+            live.logs
         } else {
             let (disk, stats) = Scanner::scan_logs_counted_prefiltered(
                 blocks,
@@ -376,7 +358,7 @@ impl QueryExecutor {
                 *acc += b;
             }
             let mut all = disk;
-            all.extend(buffered_matching);
+            all.extend(live.logs);
             all
         };
 

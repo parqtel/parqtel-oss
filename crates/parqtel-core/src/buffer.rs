@@ -8,7 +8,7 @@ use crate::models::logs::LogRecord;
 use crate::models::metrics::DataPoint;
 use crate::models::storage::SignalType;
 use crate::models::traces::Span;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -18,6 +18,17 @@ use tokio::sync::RwLock;
 /// Pushes arrive from every ingest shard at once, and queries read concurrently;
 /// one lock over one map made all of them queue behind each other.
 const METRIC_MAP_SHARDS: usize = 16;
+
+/// Keeps the first `n` of `items` in `cmp` order, sorted. `cmp` must be total.
+fn first_n<T>(items: &mut Vec<T>, n: usize, cmp: impl Fn(&T, &T) -> std::cmp::Ordering) {
+    if items.len() > n {
+        if n > 0 {
+            items.select_nth_unstable_by(n - 1, &cmp);
+        }
+        items.truncate(n);
+    }
+    items.sort_unstable_by(cmp);
+}
 
 /// Marks the writer shard of points that were buffered without epoch tracking.
 const UNTRACKED: u16 = u16::MAX;
@@ -839,18 +850,73 @@ impl MemoryBuffer {
         Some(out)
     }
 
-    /// As [`Self::scan_logs`], but only rows meeting `keep` are cloned out, so a
-    /// selective query does not copy the whole buffer to discard most of it.
-    pub async fn scan_logs_filtered<F>(&self, start_ns: i64, end_ns: i64, keep: F) -> Vec<LogRecord>
+    /// The first `want` rows meeting `keep`, newest first when `newest`, else
+    /// oldest first; equal timestamps stay in arrival order. Only those rows are
+    /// cloned. `on_match` sees the timestamp of every matching row, so a caller
+    /// can count and bucket matches it never materialises.
+    pub async fn scan_logs_top<F, M>(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        want: usize,
+        newest: bool,
+        keep: F,
+        mut on_match: M,
+    ) -> Vec<LogRecord>
     where
         F: Fn(&LogRecord) -> bool,
+        M: FnMut(i64),
     {
         let buf = self.logs.read().await;
-        buf.rows
+        let matches = buf
+            .rows
             .iter()
-            .filter(|l| l.timestamp_ns >= start_ns && l.timestamp_ns <= end_ns && keep(l))
-            .cloned()
-            .collect()
+            .enumerate()
+            .filter(|(_, l)| l.timestamp_ns >= start_ns && l.timestamp_ns <= end_ns && keep(l))
+            .inspect(|(_, l)| on_match(l.timestamp_ns));
+        if want == 0 {
+            matches.for_each(drop);
+            return Vec::new();
+        }
+        let mut hits: Vec<(usize, &LogRecord)> = matches.collect();
+        first_n(&mut hits, want, |a, b| {
+            let time = a.1.timestamp_ns.cmp(&b.1.timestamp_ns);
+            let time = if newest { time.reverse() } else { time };
+            time.then(a.0.cmp(&b.0))
+        });
+        hits.into_iter().map(|(_, l)| l.clone()).collect()
+    }
+
+    /// The newest `want` spans overlapping the window that meet `keep` (ties by
+    /// trace then span id), and how many matched. A `(trace, span)` already in
+    /// `seen` is skipped, and every match is added to it, so retried exports are
+    /// counted once. Only the returned spans are cloned.
+    pub async fn scan_newest_spans<F>(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        want: usize,
+        seen: &mut HashSet<([u8; 16], [u8; 8])>,
+        keep: F,
+    ) -> (Vec<Span>, usize)
+    where
+        F: Fn(&Span) -> bool,
+    {
+        let buf = self.spans.read().await;
+        let mut hits: Vec<&Span> = buf
+            .rows
+            .iter()
+            .filter(|s| s.start_time_ns <= end_ns && s.end_time_ns >= start_ns && keep(s))
+            .filter(|s| seen.insert((s.trace_id, s.span_id)))
+            .collect();
+        let matched = hits.len();
+        first_n(&mut hits, want, |a, b| {
+            b.start_time_ns
+                .cmp(&a.start_time_ns)
+                .then_with(|| a.trace_id.cmp(&b.trace_id))
+                .then_with(|| a.span_id.cmp(&b.span_id))
+        });
+        (hits.into_iter().cloned().collect(), matched)
     }
 
     /// O(1) — get metric names directly from HashMap keys.

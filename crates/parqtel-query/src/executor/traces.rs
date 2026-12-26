@@ -207,22 +207,20 @@ impl QueryExecutor {
         // writer, from a retried export, is one span.
         let mut seen: std::collections::HashSet<_> =
             spans.iter().map(|s| (s.trace_id, s.span_id)).collect();
-        let mut live_matched = 0usize;
-        for span in self
-            .buffer
-            .scan_spans(start_ns, end_ns)
-            .await
-            .into_iter()
-            .chain(self.remote_spans(start_ns, end_ns).await)
-        {
-            if id_set
+        let wanted = |span: &parqtel_core::Span| {
+            id_set
                 .as_ref()
-                .is_some_and(|ids| !ids.contains(&span.trace_id))
-                || !keep(&span)
-            {
-                continue;
-            }
-            if seen.insert((span.trace_id, span.span_id)) {
+                .is_none_or(|ids| ids.contains(&span.trace_id))
+                && keep(span)
+        };
+        // Only the newest `want` buffered matches are copied out.
+        let (buffered, mut live_matched) = self
+            .buffer
+            .scan_newest_spans(start_ns, end_ns, want, &mut seen, wanted)
+            .await;
+        spans.extend(buffered);
+        for span in self.remote_spans(start_ns, end_ns).await {
+            if wanted(&span) && seen.insert((span.trace_id, span.span_id)) {
                 live_matched += 1;
                 spans.push(span);
             }
