@@ -97,35 +97,19 @@ pub trait BlockStore: Send + Sync + std::fmt::Debug {
     }
 }
 
-/// Local filesystem store. Absolute keys are used as-is; relative keys resolve
-/// against `root`.
-#[derive(Debug, Clone)]
-pub struct LocalBlockStore {
-    root: PathBuf,
-}
-
-impl LocalBlockStore {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
-    }
-
-    fn resolve(&self, key: &Path) -> PathBuf {
-        if key.is_absolute() || self.root.as_os_str().is_empty() {
-            key.to_path_buf()
-        } else {
-            self.root.join(key)
-        }
-    }
-}
+/// Local filesystem store. A key is the block's path as the index records it,
+/// already including the data directory, so it is used as-is: a relative key
+/// resolves against the working directory, like the write that created it.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalBlockStore;
 
 impl BlockStore for LocalBlockStore {
     fn open(&self, key: &Path) -> Result<File> {
-        File::open(self.resolve(key)).map_err(Error::Io)
+        File::open(key).map_err(Error::Io)
     }
 
     fn delete(&self, key: &Path) -> Result<bool> {
-        let path = self.resolve(key);
-        match fs::remove_file(path) {
+        match fs::remove_file(key) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(Error::Io(e)),
@@ -135,7 +119,7 @@ impl BlockStore for LocalBlockStore {
     fn discard_local(&self, key: &Path) -> Result<()> {
         // Local mode has no bucket: the file is the only copy, and a caller
         // only discards a block it already dropped from its index.
-        match fs::remove_file(self.resolve(key)) {
+        match fs::remove_file(key) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(Error::Io(e)),
@@ -143,8 +127,7 @@ impl BlockStore for LocalBlockStore {
     }
 
     fn head(&self, key: &Path) -> Result<Option<BlockObject>> {
-        let path = self.resolve(key);
-        match fs::metadata(path) {
+        match fs::metadata(key) {
             Ok(meta) if meta.is_file() => Ok(Some(BlockObject {
                 key: key.to_path_buf(),
                 size_bytes: meta.len(),
@@ -155,8 +138,7 @@ impl BlockStore for LocalBlockStore {
         }
     }
     fn list(&self, prefix: &Path) -> Result<Vec<BlockObject>> {
-        let dir = self.resolve(prefix);
-        let entries = match fs::read_dir(dir) {
+        let entries = match fs::read_dir(prefix) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(Error::Io(e)),
@@ -186,8 +168,7 @@ impl BlockStore for LocalBlockStore {
 static BLOCK_STORE: OnceLock<Arc<dyn BlockStore>> = OnceLock::new();
 
 /// Installs the process-wide store. Called once by the server; tests that do
-/// not install one use [`LocalBlockStore`] rooted at `/`, so absolute paths
-/// behave exactly as before.
+/// not install one use [`LocalBlockStore`].
 pub fn install(store: Arc<dyn BlockStore>) -> Result<()> {
     BLOCK_STORE
         .set(store)
@@ -196,7 +177,7 @@ pub fn install(store: Arc<dyn BlockStore>) -> Result<()> {
 
 /// The process-wide store.
 pub fn store() -> &'static Arc<dyn BlockStore> {
-    BLOCK_STORE.get_or_init(|| Arc::new(LocalBlockStore::new(Path::new("/"))))
+    BLOCK_STORE.get_or_init(|| Arc::new(LocalBlockStore))
 }
 
 /// Opens a block through the configured store.
@@ -224,7 +205,7 @@ mod tests {
     #[test]
     fn local_store_roundtrip_and_parity() {
         let dir = tempfile::tempdir().unwrap();
-        let store = LocalBlockStore::new(dir.path());
+        let store = LocalBlockStore;
         let key = dir.path().join("block.parquet");
         let mut file = File::create(&key).unwrap();
         file.write_all(b"parquet").unwrap();
@@ -240,14 +221,16 @@ mod tests {
         assert!(store.head(&key).unwrap().is_none());
     }
 
+    /// The default data dir is relative, so indexed paths are too.
     #[test]
-    fn relative_keys_resolve_against_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = LocalBlockStore::new(dir.path());
-        let key = Path::new("relative.parquet");
-        File::create(dir.path().join(key)).unwrap();
-        assert!(store.head(key).unwrap().is_some());
-        assert!(store.open(key).is_ok());
+    fn relative_keys_are_not_rebased() {
+        let cwd = std::env::current_dir().unwrap();
+        let dir = tempfile::tempdir_in(&cwd).unwrap();
+        let key = dir.path().strip_prefix(&cwd).unwrap().join("block.parquet");
+        File::create(&key).unwrap();
+        assert!(LocalBlockStore.open(&key).is_ok());
+        assert!(LocalBlockStore.head(&key).unwrap().is_some());
+        assert!(LocalBlockStore.delete(&key).unwrap());
     }
 }
 

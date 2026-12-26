@@ -89,7 +89,7 @@ pub(crate) fn resolve_block_store(
         object_catalog = Some(Arc::new(catalog));
         Arc::new(store)
     } else {
-        Arc::new(parqtel_core::storage::LocalBlockStore::new(data_dir))
+        Arc::new(parqtel_core::storage::LocalBlockStore)
     };
     // One atomic install. A remote store must be the installed one, so any
     // failure is fatal. A local store only resolves local paths, so when a

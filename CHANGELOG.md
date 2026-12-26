@@ -28,6 +28,9 @@ build cannot reach a registry or the release page.
 
 #### Upgrade notes
 
+- Fixed: with a relative data directory (the default, `data`), blocks could not
+  be read back after a restart, so flushed data was missing from queries. The
+  files were not deleted and are readable again after upgrading.
 - Log and trace search now ignore case for non-ASCII letters, so such terms can
   match more records than before.
 - `/v1/correlate` changed: it matches OTLP trace ids and dotted resource names,
