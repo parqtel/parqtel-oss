@@ -11,6 +11,14 @@ python3 scripts/bench/harness.py --bin target/release/parqtel --scale regression
 python3 scripts/bench/harness.py --bin target/release/parqtel --scale full         # 10 M logs
 ```
 
+`--from-bin <older binary>` checks an upgrade and a rollback: the older server
+ingests, `--bin` takes over its data directory after `kill -9`, then the older one
+takes it back.
+
+Checked at 1 M records from 0.6.3: every answer matched after the upgrade. After
+rolling back, every answer matched except the non-ASCII term, which 0.6.3 cannot
+find (0 of 1004); that is the bug fixed here, and the data is intact.
+
 `--url` points it at a server that is already running (it writes data there), and
 `--out` saves a JSON report. `scripts/checks/scale_cycle.py` covers writers,
 readers and a compactor over one bucket; its header says how to run it.

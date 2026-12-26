@@ -379,16 +379,23 @@ def main():
     parser.add_argument("--concurrency", type=int, default=8)
     parser.add_argument("--workers", type=int, default=4, help="ingest connections")
     parser.add_argument("--out", help="write the JSON report here")
+    parser.add_argument(
+        "--from-bin",
+        help="older server that ingests; --bin then takes over its data directory "
+        "(upgrade), and the older one takes it back (rollback)",
+    )
     args = parser.parse_args()
     count = args.count or SCALES[args.scale]
     token = os.environ.get("PARQTEL_TOKEN")
+    if args.from_bin and not args.bin:
+        parser.error("--from-bin needs --bin")
 
     data_dir = server = None
     url = args.url
     if args.bin:
         data_dir = tempfile.mkdtemp(prefix="parqtel-harness-")
         port = free_port()
-        server = start_server(args.bin, data_dir, port)
+        server = start_server(args.from_bin or args.bin, data_dir, port)
         url = f"http://127.0.0.1:{port}"
     try:
         client = Client(url, token)
@@ -396,12 +403,18 @@ def main():
         expected = Expected(args.seed, count, base_ns)
         ingested, ticks = ingest(client, args.seed, count, base_ns, expected, args.workers)
         run_list = checks(client, expected, base_ns, ticks)
-        phases = {"live": measure(run_list, args.requests, args.concurrency)}
-        if server:
+        stages = [("after_kill_9", args.bin)]
+        if args.from_bin:
+            # The older binary's own answers are not what is under test here.
+            stages = [("upgraded", args.bin), ("rolled_back", args.from_bin)]
+            phases = {}
+        else:
+            phases = {"live": measure(run_list, args.requests, args.concurrency)}
+        for phase, binary in stages if server else []:
             server.send_signal(signal.SIGKILL)
             server.wait()
-            server = start_server(args.bin, data_dir, port)
-            phases["after_kill_9"] = measure(run_list, args.requests, args.concurrency)
+            server = start_server(binary, data_dir, port)
+            phases[phase] = measure(run_list, args.requests, args.concurrency)
     finally:
         if server:
             server.terminate()
@@ -410,6 +423,7 @@ def main():
     report = {
         "git_sha": git_sha(),
         "binary": args.bin,
+        "from_binary": args.from_bin,
         "host": f"{platform.system()} {platform.machine()} cpus={os.cpu_count()}",
         "seed": args.seed,
         "count": count,
