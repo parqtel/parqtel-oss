@@ -1214,6 +1214,37 @@ async fn metric_queries_explain_their_work_on_request() {
 }
 
 #[tokio::test]
+async fn a_missing_block_marks_the_response() {
+    let state = AppState::default_for_tests().await;
+    state
+        .inner
+        .index
+        .write()
+        .await
+        .add(parqtel_core::models::storage::BlockMetadata {
+            path: "/nonexistent/m_l0_gone.parquet".into(),
+            start_timestamp_ns: 1,
+            end_timestamp_ns: 2,
+            row_count: 1,
+            size_bytes: 1,
+            metric_names: std::collections::HashSet::from(["gone".to_string()]),
+            label_names: Default::default(),
+            label_values: Default::default(),
+            signal_type: parqtel_core::models::storage::SignalType::Metrics,
+            wal_range: None,
+            services: None,
+            log_counts: None,
+        });
+    let req = Request::builder()
+        .uri("/api/v1/query_range?query=gone&start=0&end=60&step=15s")
+        .body(Body::empty())
+        .unwrap();
+    let res = build_router(state).oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-parqtel-missing-blocks"], "true");
+}
+
+#[tokio::test]
 async fn test_search_traces() {
     let app = setup_test_app().await;
     let req = Request::builder()

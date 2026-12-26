@@ -449,6 +449,19 @@ fn duration_ns(duration: Duration) -> u64 {
     duration.as_nanos().min(u64::MAX as u128) as u64
 }
 
+static MISSING_BLOCK_READS: AtomicU64 = AtomicU64::new(0);
+
+/// Reads of an indexed block whose file or object was not there. A scan skips
+/// such a block, so a result produced while this rose may be incomplete.
+pub fn missing_block_reads() -> u64 {
+    MISSING_BLOCK_READS.load(Ordering::Relaxed)
+}
+
+fn record_missing_block(path: &std::path::Path) {
+    MISSING_BLOCK_READS.fetch_add(1, Ordering::Relaxed);
+    tracing::warn!("Block file not found, skipping: {:?}", path);
+}
+
 fn record_scan_block(path: &std::path::Path) {
     let metrics = scan_metrics();
     metrics.blocks.fetch_add(1, Ordering::Relaxed);

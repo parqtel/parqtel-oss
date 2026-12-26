@@ -130,7 +130,7 @@ impl Scanner {
         let file = match crate::storage::block_store::open_source(&meta.path, meta.size_bytes) {
             Ok(f) => f,
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                tracing::warn!("Trace block file not found, skipping: {:?}", meta.path);
+                super::record_missing_block(&meta.path);
                 return Ok(None);
             }
             Err(e) => return Err(e),

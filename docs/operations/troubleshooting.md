@@ -50,6 +50,11 @@ Block scans share a process-wide budget of `query.max_concurrent_scans` slots
 wider than `query.max_scan_blocks` (default 1024) is truncated and says so in
 `warnings` and the `x-parqtel-truncated: true` response header.
 
+`x-parqtel-missing-blocks: true` means an indexed block was not on disk or in the
+bucket while the query ran, so the result may be incomplete.
+`parqtel_scan_missing_blocks_total` counts those reads; alert when it rises. A
+block retired just before the query read it can raise it once.
+
 | Metric | What it tells you |
 |--------|-------------------|
 | `parqtel_scan_slots_in_use` | Slots currently held by scans |
