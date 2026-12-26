@@ -29,8 +29,9 @@ once; it finds the restart data loss in 0.6.3.
 and spans through an OpenTelemetry Collector (Docker) over gzipped OTLP/gRPC
 and OTLP/HTTP, and compares what reads back.
 
-`scripts/demo/correlation_workflows.py` runs two cross-signal investigations
-over data with a known answer: error logs to slow spans to service rate, and a
+`scripts/demo/correlation_workflows.py` runs three cross-signal investigations
+over data with a known answer: error logs to slow spans to service rate, a metric
+exemplar to its trace to error logs, and a
 slow service to nearby errors with no ids.
 
 ## Results at 1 M logs and 1 M spans
@@ -85,6 +86,11 @@ A term that many blocks may hold is still truncated. Over 10 B rows the footer
 probe itself is about 50,000 footer reads for one query, which has not been
 measured and is unlikely to meet 1 s when cold: that needs a block-level index
 kept outside the footers.
+
+On local disk, 3 M logs in 3,000 blocks of 1,000 rows: a term no block holds
+took 135 ms (after a restart) to 344 ms (right after ingest) the first time and
+43 ms after; a single record took about 50 ms, opening 121 blocks the filters
+could not rule out. 10 B rows would be about 50,000 blocks.
 
 The per-block counts also grow the log block index: each block adds one entry per
 (service, severity) pair, up to 256.
