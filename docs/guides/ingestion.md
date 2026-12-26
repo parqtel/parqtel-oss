@@ -39,6 +39,14 @@ OTLP JSON attributes are arrays of `{key, value}` objects, not plain maps.
 Request bodies may be gzip-compressed; `ingest.max_body_size` applies to the
 decompressed size.
 
+### Temporality
+
+Send cumulative sums and histograms. Aggregation temporality and start time are
+not stored, so points from a delta exporter are read as cumulative values and
+`rate()` and `increase()` over them are wrong. Set
+`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative` in the SDK, or
+use the Collector's `deltatocumulative` processor.
+
 ## Generic JSON logs
 
 `POST /api/v1/ingest` accepts an object or an array. The service name comes from
