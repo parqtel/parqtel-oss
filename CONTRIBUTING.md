@@ -15,7 +15,7 @@ Thank you for your interest in contributing to Parqtel! We welcome contributions
 
 ## 3. Building and Running from Source
 
-Prerequisites: Rust **1.88** (MSRV) and `protoc` for the OTLP schema
+Prerequisites: Rust **1.95** (MSRV) and `protoc` for the OTLP schema
 (`make build`/`make test` auto-fetch a pinned `protoc` into `.tools/`, or install
 `protobuf-compiler` from your package manager).
 
@@ -71,7 +71,7 @@ Run `make` with no target for the annotated list.
 ## 4. Pull Request Process
 1. **Fork and Clone**: Create your own fork and clone it locally.
 2. **Branch**: Create a feature branch (`git checkout -b feat/my-awesome-feature`).
-3. **Prerequisites**: Rust **1.88** (MSRV — the workspace `Cargo.toml`, `Dockerfile`, and `ci.yml` move together) and `protoc` for the OTLP schema (`make build`/`make test` auto-fetch it, or `sudo apt-get install protobuf-compiler`).
+3. **Prerequisites**: Rust **1.95** (MSRV — the workspace `Cargo.toml`, `Dockerfile`, and `ci.yml` move together) and `protoc` for the OTLP schema (`make build`/`make test` auto-fetch it, or `sudo apt-get install protobuf-compiler`).
 4. **Develop**: Make your changes. Ensure you follow the [Developer Guide](docs/development/developer-guide.md).
 5. **Test**: Run `make test` (`cargo test --workspace`) to ensure no regressions. CI adds `--locked` and runs doc tests (`cargo test --workspace --doc --locked`).
 6. **Lint**: Run `make lint` (`cargo fmt --check` + `cargo clippy --workspace -- -D warnings`). CI is stricter: it adds `--all-targets --locked`, so also run `cargo clippy --workspace --all-targets --locked -- -D warnings` before pushing. `unsafe` code is forbidden workspace-wide.

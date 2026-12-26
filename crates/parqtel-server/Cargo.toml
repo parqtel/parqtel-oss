@@ -60,6 +60,7 @@ reqwest = { workspace = true }
 urlencoding = "2"
 
 [features]
+default = ["sql"]
 sql = ["parqtel-query/sql"]
 
 [dev-dependencies]

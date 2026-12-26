@@ -12,7 +12,17 @@ build cannot reach a registry or the release page.
 ## [Unreleased]
 
 <!-- changelog:auto-start -->
-_No unreleased changes._
+#### Features
+
+- enable SQL by default and move MSRV to 1.95
+
+#### Bug Fixes
+
+- run the SQL-off build instead of repeating the default SQL build
+
+#### Reverts
+
+- drop the PR template trailer comments
 <!-- changelog:auto-end -->
 
 ## [0.6.3] - 2026-12-25

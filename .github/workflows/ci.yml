@@ -18,7 +18,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  MSRV: "1.88" # arrow 60.2.0 requires Rust 1.88; matches Cargo.toml rust-version and Dockerfile RUST_VERSION
+  MSRV: "1.95" # default build enables the sql feature (DataFusion), which requires Rust 1.95; matches Cargo.toml rust-version and Dockerfile RUST_VERSION
 
 # Global timeout for every job; guards against hung tests or a stuck buildx
 # daemon from burning minutes. Individual jobs can override with timeout-minutes.
@@ -165,7 +165,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        msrv: ["1.88"]
+        msrv: ["1.95"]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-rust
@@ -177,7 +177,7 @@ jobs:
 
   # ── SQL feature ──────────────────────────────────────────────────────────
   sql:
-    name: SQL feature (Rust 1.95)
+    name: SQL off (Rust 1.95)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: changes
@@ -190,12 +190,10 @@ jobs:
           toolchain: "1.95"
           components: clippy
           cache-key: sql
-      - name: Clippy (sql feature)
-        run: cargo clippy -p parqtel-query -p parqtel-server --features parqtel-server/sql --all-targets --locked -- -D warnings
-      - name: SQL tests
-        run: |
-          cargo test --locked -p parqtel-query --features sql sql_
-          cargo test --locked -p parqtel-server --features sql --bin parqtel -- sql_ status_buildinfo_and_features
+      - name: Clippy (no-default-features, SQL off)
+        run: cargo clippy -p parqtel-server --no-default-features --all-targets --locked -- -D warnings
+      - name: Feature flag tests (SQL off)
+        run: cargo test --locked -p parqtel-server --no-default-features --bin parqtel -- status_buildinfo_and_features
 
   # ── Security ─────────────────────────────────────────────────────────────
   security:
