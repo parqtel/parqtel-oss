@@ -20,6 +20,9 @@ pub struct LogQuery {
     pub order: Option<String>,
     pub severity_min: Option<i32>,
     pub search: Option<String>,
+    /// Adds `data.explain`: the work the query did.
+    #[serde(default)]
+    pub explain: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,6 +52,15 @@ pub struct LogCountResponse {
     /// Truncation warnings; omitted when the whole range was scanned.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// The `data.explain` object: counts and timings, never query or log values.
+fn explain(result: &parqtel_query::LogQueryResult) -> serde_json::Value {
+    let mut out = json!(result.cost);
+    out["scanned_blocks"] = json!(result.scanned_blocks);
+    out["truncated_blocks"] = json!(result.truncated_blocks);
+    out["execution_us"] = json!(result.execution_time.as_micros() as u64);
+    out
 }
 
 /// Handler for GET /api/v1/logs.
@@ -102,12 +114,14 @@ pub async fn query_logs(
                         let warnings =
                             truncation_warnings(result.scanned_blocks, result.truncated_blocks);
                         let truncated = result.truncated_blocks;
+                        let explain = params.explain.then(|| explain(&result));
                         let response = (
                             StatusCode::OK,
                             Json(json!({
                                 "status": "success",
                                 "warnings": warnings,
                                 "data": {
+                                    "explain": explain,
                                     "logs": result.logs,
                                     "total_matched": result.total_logs_count,
                                     "truncated": result.total_logs_count > limit,
@@ -147,13 +161,15 @@ pub async fn query_logs(
             Ok(result) => {
                 let warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
                 let truncated = result.truncated_blocks;
+                let explain = params.explain.then(|| explain(&result));
                 let response = (
                     StatusCode::OK,
                     Json(json!({
                         "status": "success",
                         "warnings": warnings,
                         "data": {
-                            "logs": result.logs,
+                            "explain": explain,
+                                    "logs": result.logs,
                             "total_matched": result.total_logs_count,
                             "truncated": result.total_logs_count > limit,
                             "volume_summary": result.volume_summary,
@@ -190,13 +206,15 @@ pub async fn query_logs(
         Ok(result) => {
             let warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
             let truncated = result.truncated_blocks;
+            let explain = params.explain.then(|| explain(&result));
             let response = (
                 StatusCode::OK,
                 Json(json!({
                     "status": "success",
                     "warnings": warnings,
                     "data": {
-                        "logs": result.logs,
+                        "explain": explain,
+                                    "logs": result.logs,
                         "total_matched": result.total_logs_count,
                         "truncated": result.total_logs_count > limit,
                         "volume_summary": result.volume_summary,

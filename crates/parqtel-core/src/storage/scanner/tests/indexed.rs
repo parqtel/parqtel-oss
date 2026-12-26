@@ -554,6 +554,7 @@ fn a_damaged_log_index_is_ignored() {
             None,
             None,
             0,
+            &mut Default::default(),
         )
         .unwrap();
         assert_eq!(got.len(), 10, "{name}");

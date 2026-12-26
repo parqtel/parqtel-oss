@@ -14,7 +14,7 @@ mod traces;
 
 use crate::error::{Error, Result};
 use crate::models::storage::BlockMetadata;
-pub use logs::{LogColumnPrefilter, LogRowFilter, LogScanStats};
+pub use logs::{LogColumnPrefilter, LogRowFilter, LogScanCost, LogScanStats};
 pub use metrics::{
     metric_scan_indices, LimitedMetricScan, MetricScan, RowBudget, SelectorSeries, SeriesFilter,
     MAX_SCAN_SELECTORS, METRIC_SCAN_COLUMNS,

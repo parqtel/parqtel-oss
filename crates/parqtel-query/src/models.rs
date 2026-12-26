@@ -75,6 +75,9 @@ pub struct LogQueryResult {
     /// Blocks dropped by the scan limit. Nonzero means the result is incomplete.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub truncated_blocks: usize,
+    /// Work the block scan did; reported by `explain=true`.
+    #[serde(skip)]
+    pub cost: parqtel_core::storage::LogScanCost,
 }
 
 /// The result of a trace search.
@@ -190,6 +193,7 @@ mod tests {
     #[test]
     fn test_log_query_result_serialization() {
         let lqr = LogQueryResult {
+            cost: Default::default(),
             logs: vec![],
             execution_time: Duration::from_millis(10),
             total_logs_count: 0,

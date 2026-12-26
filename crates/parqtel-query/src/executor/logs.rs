@@ -120,6 +120,7 @@ impl QueryExecutor {
                 volume_summary: live.buckets,
                 scanned_blocks: 0,
                 truncated_blocks: 0,
+                cost: Default::default(),
             });
         }
 
@@ -155,6 +156,7 @@ impl QueryExecutor {
         let mut volume_summary = live.buckets;
         let mut scanned_blocks = 0usize;
         let mut truncated_blocks = 0usize;
+        let mut cost = parqtel_core::storage::LogScanCost::default();
 
         let mut filtered = if blocks.is_empty() {
             live.logs
@@ -176,6 +178,7 @@ impl QueryExecutor {
             total_logs_count += stats.total_matched;
             scanned_blocks += stats.scanned_blocks;
             truncated_blocks += stats.truncated_blocks;
+            cost = stats.cost;
             for (acc, b) in volume_summary.iter_mut().zip(stats.volume_buckets) {
                 *acc += b;
             }
@@ -199,6 +202,7 @@ impl QueryExecutor {
             volume_summary,
             scanned_blocks,
             truncated_blocks,
+            cost,
         })
     }
 
@@ -245,6 +249,7 @@ impl QueryExecutor {
             volume_summary: Vec::new(),
             scanned_blocks: stats.scanned_blocks,
             truncated_blocks: stats.truncated_blocks,
+            cost: stats.cost,
         })
     }
 
@@ -297,6 +302,7 @@ impl QueryExecutor {
         let mut volume_summary = live.buckets;
         let mut scanned_blocks = 0usize;
         let mut truncated_blocks = 0usize;
+        let mut cost = parqtel_core::storage::LogScanCost::default();
 
         let mut filtered = if blocks.is_empty() {
             live.logs
@@ -314,6 +320,7 @@ impl QueryExecutor {
             total_logs_count += stats.total_matched;
             scanned_blocks += stats.scanned_blocks;
             truncated_blocks += stats.truncated_blocks;
+            cost = stats.cost;
             for (acc, b) in volume_summary.iter_mut().zip(stats.volume_buckets) {
                 *acc += b;
             }
@@ -334,6 +341,7 @@ impl QueryExecutor {
             volume_summary,
             scanned_blocks,
             truncated_blocks,
+            cost,
         })
     }
 
@@ -379,6 +387,7 @@ impl QueryExecutor {
                 volume_summary: live.buckets,
                 scanned_blocks: 0,
                 truncated_blocks: 0,
+                cost: Default::default(),
             });
         }
 
@@ -386,6 +395,7 @@ impl QueryExecutor {
         let mut volume_summary = live.buckets;
         let mut scanned_blocks = 0usize;
         let mut truncated_blocks = 0usize;
+        let mut cost = parqtel_core::storage::LogScanCost::default();
 
         let mut filtered = if blocks.is_empty() {
             live.logs
@@ -403,6 +413,7 @@ impl QueryExecutor {
             total_logs_count += stats.total_matched;
             scanned_blocks += stats.scanned_blocks;
             truncated_blocks += stats.truncated_blocks;
+            cost = stats.cost;
             for (acc, b) in volume_summary.iter_mut().zip(stats.volume_buckets) {
                 *acc += b;
             }
@@ -425,6 +436,7 @@ impl QueryExecutor {
             volume_summary,
             scanned_blocks,
             truncated_blocks,
+            cost,
         })
     }
 

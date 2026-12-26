@@ -2475,6 +2475,16 @@ paths:
           schema:
             type: string
           description: Full-text search in log body
+        - name: explain
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: >-
+            Adds `data.explain`: `block_rows`, `candidate_rows` (left after time
+            statistics and the skip index), `decoded_rows`, `parts`,
+            `column_path_parts`, `scanned_blocks`, `truncated_blocks`,
+            `slot_wait_us` and `execution_us`. `data.explain` is null otherwise.
       responses:
         "200":
           description: Log query result

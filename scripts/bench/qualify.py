@@ -150,6 +150,14 @@ def log_gates(data, counts, newest):
         got, ms, warn = logs(client, f'"request {i} handled"', 100)
         return got["total_matched"] == 1 and not warn, ms
 
+    def pruning(client):
+        """Work one selective search did, to show the index cut decoding."""
+        got, _, _ = client.get(
+            "/api/v1/logs",
+            {"query": f'"request {data.logs // 2} handled"', "explain": "true", **window},
+        )
+        return got["data"]["explain"]
+
     def indexed_count(client, r):
         s = r.choice(h.SERVICES)
         got, ms, warn = logs(client, f"service:{s} severity>=ERROR", 0)
@@ -163,13 +171,14 @@ def log_gates(data, counts, newest):
         ok = ids == want == {s["span_id"] for s in spans["data"]["spans"]}
         return ok and not warn, first_ms + ms
 
-    return {
+    checks = {
         "trace_lookup": trace_lookup,
         "newest_100_filtered": newest_filtered,
         "selective_text": selective_text,
         "indexed_count": indexed_count,
         "trace_to_logs": trace_to_logs,
     }
+    return checks, pruning
 
 
 def metric_gates(data):
@@ -379,9 +388,10 @@ def main():
     try:
         data = Dataset(manifest["seed"], args.logs, args.points, args.series, time.time_ns())
         counts, newest, rates = ingest(url, data, args.workers)
-        checks = {}
+        checks, pruning = {}, None
         if args.logs:
-            checks.update(log_gates(data, counts, newest))
+            gates_for_logs, pruning = log_gates(data, counts, newest)
+            checks.update(gates_for_logs)
         if args.points:
             checks.update(metric_gates(data))
         results = {}
@@ -402,6 +412,7 @@ def main():
                     )
                     for name, check in checks.items()
                 }
+        work = pruning(h.Client(url, os.environ.get("PARQTEL_TOKEN"))) if pruning else None
         results["ingest"] = {"searchable_delay": searchable_delay(url, data)}
     finally:
         if server:
@@ -444,6 +455,7 @@ def main():
         "dataset": {"logs": args.logs, "points": data.ticks * data.series, "series": args.series},
         "ingest": rates,
         "results": results,
+        "selective_search_work": work,
     }
     with open(args.out, "w") as out:
         json.dump(report, out, indent=2)

@@ -113,6 +113,35 @@ pub struct LogScanStats {
     /// Blocks the query asked for but the scan limit dropped. Nonzero means
     /// the result is incomplete and the query layer must warn.
     pub truncated_blocks: usize,
+    pub cost: LogScanCost,
+}
+
+/// The work a log scan did, for query diagnostics. Counts only: no values.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct LogScanCost {
+    /// Rows the scanned blocks hold, as the block index records them.
+    pub block_rows: u64,
+    /// Rows left after time statistics and the skip index ruled ranges out.
+    pub candidate_rows: u64,
+    /// Rows decoded with every column.
+    pub decoded_rows: u64,
+    /// Block parts scanned.
+    pub parts: u64,
+    /// Parts answered by the column path, which decodes only the returned rows.
+    pub column_path_parts: u64,
+    /// Time spent waiting for a scan slot.
+    pub slot_wait_us: u64,
+}
+
+impl LogScanCost {
+    pub fn add(&mut self, other: LogScanCost) {
+        self.block_rows += other.block_rows;
+        self.candidate_rows += other.candidate_rows;
+        self.decoded_rows += other.decoded_rows;
+        self.parts += other.parts;
+        self.column_path_parts += other.column_path_parts;
+        self.slot_wait_us += other.slot_wait_us;
+    }
 }
 
 #[derive(Debug)]
@@ -164,6 +193,7 @@ impl LogResultMerger {
                 volume_buckets: vec![0; 60],
                 scanned_blocks: 0,
                 truncated_blocks: 0,
+                cost: LogScanCost::default(),
             },
         }
     }
@@ -428,6 +458,7 @@ impl Scanner {
         prefetch_block_footers(&blocks).await;
         // Each part returns up to `keep` rows, so only as many are in flight as
         // there are scan slots, and each is merged as soon as its turn comes.
+        let block_rows: u64 = blocks.iter().map(|b| b.row_count as u64).sum();
         let parts = blocks.into_iter().flat_map(|block| {
             record_scan_block(&block.path);
             row_windows(block.row_count, scan_slot_limit()).map(move |w| (block.clone(), w))
@@ -442,6 +473,7 @@ impl Scanner {
                     let waited = waiting.elapsed();
                     let found = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
+                        let mut cost = LogScanCost::default();
                         Self::scan_log_block_filtered(
                             block,
                             window,
@@ -452,7 +484,9 @@ impl Scanner {
                             filter,
                             prefilter,
                             window_ns,
+                            &mut cost,
                         )
+                        .map(|found| (found, cost))
                     })
                     .await
                     .map_err(|e| Error::Internal(e.to_string()))??;
@@ -462,22 +496,28 @@ impl Scanner {
             .buffered(scan_slot_limit());
         tokio::pin!(tasks);
 
-        let mut admission_wait = std::time::Duration::ZERO;
+        let mut cost = LogScanCost {
+            block_rows,
+            ..Default::default()
+        };
         let mut results = LogResultMerger::new(keep, keep_newest);
         while let Some(task) = tasks.next().await {
-            let ((logs, matched, buckets), waited) = task?;
-            admission_wait += waited;
+            let (((logs, matched, buckets), part), waited) = task?;
+            cost.add(part);
+            cost.parts += 1;
+            cost.slot_wait_us += waited.as_micros() as u64;
             results.add(logs, matched, buckets);
         }
         let (all_logs, mut stats) = results.finish();
         stats.scanned_blocks = blocks_scheduled;
         stats.truncated_blocks = requested_blocks.saturating_sub(limit);
+        stats.cost = cost;
         record_scan_output(0, all_logs.len());
         tracing::debug!(
             blocks = blocks_scheduled,
             matched = stats.total_matched,
             retained = all_logs.len(),
-            admission_wait_ms = admission_wait.as_millis(),
+            slot_wait_us = cost.slot_wait_us,
             "log scan complete"
         );
         Ok((all_logs, stats))
@@ -494,6 +534,7 @@ impl Scanner {
         filter: Option<LogRowFilter>,
         prefilter: Option<LogColumnPrefilter>,
         window_ns: i64,
+        cost: &mut LogScanCost,
     ) -> Result<(Vec<LogRecord>, usize, Vec<u64>)> {
         // The cached footer carries the page index, which is what lets the row
         // filter below skip pages rather than decode them.
@@ -510,11 +551,14 @@ impl Scanner {
                 keep,
                 keep_newest,
                 window_ns,
+                cost,
             )? {
+                cost.column_path_parts += 1;
                 return Ok(found);
             }
         }
         let ranges = log_row_ranges(&opened, window, start_ns, end_ns, prefilter.as_ref());
+        cost.candidate_rows += ranges.iter().map(|(a, b)| b - a).sum::<u64>();
         if ranges.is_empty() {
             return Ok((Vec::new(), 0, vec![0; 60]));
         }
@@ -564,6 +608,8 @@ impl Scanner {
                 .as_any()
                 .downcast_ref::<TimestampNanosecondArray>()
                 .ok_or_else(|| Error::Arrow("Invalid timestamp column".into()))?;
+            // Rows the row filter rejected never arrive here.
+            cost.decoded_rows += record_batch.num_rows() as u64;
             for row in 0..record_batch.num_rows() {
                 let timestamp_ns = ts_arr.value(row);
                 if timestamp_ns < start_ns || timestamp_ns > end_ns {
@@ -614,8 +660,10 @@ impl Scanner {
         keep: usize,
         keep_newest: bool,
         window_ns: i64,
+        cost: &mut LogScanCost,
     ) -> Result<Option<(Vec<LogRecord>, usize, Vec<u64>)>> {
         let ranges = log_row_ranges(opened, window, start_ns, end_ns, Some(pre));
+        let candidates: u64 = ranges.iter().map(|(a, b)| b - a).sum();
         if ranges.is_empty() {
             return Ok(Some((Vec::new(), 0, vec![0; 60])));
         }
@@ -628,6 +676,7 @@ impl Scanner {
         if cols.len() != names.len() {
             return Ok(None);
         }
+        cost.candidate_rows += candidates;
         let mask = ProjectionMask::leaves(builder.parquet_schema(), cols);
 
         // Where each range starts in the stream the reader will produce, to turn
@@ -713,6 +762,7 @@ impl Scanner {
             return Ok(Some((Vec::new(), matched, buckets)));
         }
         rows.sort_unstable();
+        cost.decoded_rows += rows.len() as u64;
 
         // Phase two: every column, for the rows being returned.
         let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -794,6 +844,7 @@ mod tests {
             volume_buckets: vec![0; 60],
             scanned_blocks: 0,
             truncated_blocks: 0,
+            cost: LogScanCost::default(),
         };
         for (block_logs, matched, buckets) in blocks {
             logs.extend(block_logs.iter().cloned());
