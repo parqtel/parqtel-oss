@@ -1268,6 +1268,10 @@
             "enabled": {
               "type": "boolean"
             },
+            "provider": {
+              "type": "string",
+              "enum": ["s3", "azure", "gcs"]
+            },
             "bucket": {
               "type": "string"
             },
