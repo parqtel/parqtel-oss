@@ -64,6 +64,19 @@ A smaller `--logs`/`--points` run checks the runner and reports
 `reduced scale: not a qualification`. Each full run covers one signal, so read the
 two reports together. The manifest lists the gates the runner does not cover.
 
+## Why the 10 B log gates cannot pass yet
+
+A query scans at most `query.max_scan_blocks` blocks (default 1024) and reports
+`scan truncated` beyond that. With 200 K rows per log block that is about 205 M
+rows before compaction, so exact counts and text lookups over 10 B rows would be
+incomplete however large the machine. Reproduced at small scale: 200 K logs in
+20 K-row blocks with `PARQTEL__QUERY__MAX_SCAN_BLOCKS=4` returns about half of
+every count, with the warning.
+
+Raising the limit makes the answer complete but opens every block. Meeting the
+gates needs blocks ruled out, and counts answered, from the block index without
+opening them. Neither exists yet.
+
 ## What has not been measured
 
 No run at 10 M, 100 M, 1 B or 10 B records exists. The development machine has
