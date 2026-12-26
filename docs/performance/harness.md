@@ -83,6 +83,20 @@ kept outside the footers.
 The per-block counts also grow the log block index: each block adds one entry per
 (service, severity) pair, up to 256.
 
+## Ranked search
+
+`order=score` reads the whole range twice and has no index of its own. On
+200,000 logs on the development machine (Apple silicon, local disk, warm, seven
+runs each, limit 50), the p50 was:
+
+| Word found in | Ten 20,000-row blocks | Still in the memory buffer | Newest first, ten blocks |
+|---|---:|---:|---:|
+| every record | 354 ms | 90 ms | 5 ms |
+| 201 records | 131 ms | 34 ms | 6 ms |
+
+Totals and scores were identical in the two layouts. The cost grows with the
+range, so ranked search over billions of records needs a positional index.
+
 ## What has not been measured
 
 No run at 10 M, 100 M, 1 B or 10 B records exists. The development machine has
