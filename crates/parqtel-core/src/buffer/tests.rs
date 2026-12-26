@@ -157,7 +157,7 @@ async fn scan_newest_spans_skips_known_and_repeated_ids() {
     ])
     .await;
     let on_disk = test_span(4, 400, 401);
-    let mut seen = std::collections::HashSet::from([(on_disk.trace_id, on_disk.span_id)]);
+    let mut seen: SeenSpans = [(on_disk.trace_id, on_disk.span_id)].into_iter().collect();
 
     let (spans, matched) = buf
         .scan_newest_spans(0, 1_000, 2, &mut seen, |_| true)

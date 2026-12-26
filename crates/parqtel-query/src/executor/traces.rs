@@ -205,7 +205,7 @@ impl QueryExecutor {
         // Live spans are de-duplicated against each other and the disk result by
         // (trace, span) before they are counted: a span on this node and on a
         // writer, from a retried export, is one span.
-        let mut seen: std::collections::HashSet<_> =
+        let mut seen: parqtel_core::buffer::SeenSpans =
             spans.iter().map(|s| (s.trace_id, s.span_id)).collect();
         let wanted = |span: &parqtel_core::Span| {
             id_set

@@ -19,6 +19,9 @@ use tokio::sync::RwLock;
 /// one lock over one map made all of them queue behind each other.
 const METRIC_MAP_SHARDS: usize = 16;
 
+/// `(trace id, span id)` pairs already counted by a span search.
+pub type SeenSpans = HashSet<([u8; 16], [u8; 8]), ahash::RandomState>;
+
 /// Keeps the first `n` of `items` in `cmp` order, sorted. `cmp` must be total.
 fn first_n<T>(items: &mut Vec<T>, n: usize, cmp: impl Fn(&T, &T) -> std::cmp::Ordering) {
     if items.len() > n {
@@ -896,7 +899,7 @@ impl MemoryBuffer {
         start_ns: i64,
         end_ns: i64,
         want: usize,
-        seen: &mut HashSet<([u8; 16], [u8; 8])>,
+        seen: &mut SeenSpans,
         keep: F,
     ) -> (Vec<Span>, usize)
     where
