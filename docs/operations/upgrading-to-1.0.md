@@ -1,0 +1,47 @@
+# Upgrading from 0.6.3
+
+Each change is listed in the upgrade notes of the
+[changelog](../../CHANGELOG.md). This page covers the order of work and the way
+back.
+
+## Before upgrading
+
+- Copy the data directory or bucket prefix.
+- **0.6.3 with a relative `data_dir`** (the default, and the container image):
+  queries lose flushed data after a restart. The files are still on disk and
+  this version reads them again.
+- **Delta temporality**: sums and explicit-bucket histograms sent as deltas are
+  now added up. Points already stored stay as they were, so `rate()` across the
+  upgrade is wrong for those series.
+- **Summaries**: update rules and dashboards that read a summary by its bare
+  name. That name now returns quantiles; use `_sum` and `_count`.
+- **OTLP senders**: server-side failures are now retryable.
+
+## Single node
+
+Stop 0.6.3, start the new version on the same data directory. Nothing is
+rewritten and there is no migration step.
+
+## Sharded, with object storage
+
+1. Give every writer a stable, unique `server.node_id` and run one compactor. A
+   duplicate now refuses to start.
+2. Upgrade readers, then writers, then the compactor. Keep the mixed period
+   short: a 0.6.3 node does not know the lease, and may briefly see a catalog
+   change that was never committed.
+
+## Rolling back
+
+Stop the new version and start 0.6.3 on the same data.
+
+- Set `PARQTEL_DATA_DIR` to an **absolute** path first, or 0.6.3 will not find
+  the blocks after its restart. This was checked: with a relative directory it
+  returns nothing, with an absolute one all rows, and upgrading again returns
+  all rows.
+- 0.6.3 cannot find non-ASCII terms written in a different case; the records
+  are intact.
+- Summary series stored by the new version keep their `_sum` and `_count`
+  names.
+- With object storage, stop every new node before starting 0.6.3 nodes.
+  Objects under `_catalog/leases/` are ignored by 0.6.3 and can be removed.
+  Rollback of a sharded deployment has not been tested.

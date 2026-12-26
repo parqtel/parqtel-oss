@@ -39,6 +39,7 @@ Documentation for Parqtel, an open-source SRE telemetry store.
 | [High availability](operations/high-availability.md) | Independent two-replica mode, collector fan-out, alert dedupe and rollback |
 | [Edge mode](operations/edge-mode.md) | Single-node topology, sizing and deliberate non-goals |
 | [Performance and sizing](operations/performance-sizing.md) | Memory and disk for your ingest rate |
+| [Upgrading from 0.6.3](operations/upgrading-to-1.0.md) | Order of work, behaviour changes and rollback |
 | [Head-to-head benchmark](performance/comparison.md) | Reproducible query comparison harness |
 | [Troubleshooting](operations/troubleshooting.md) | Symptoms, metrics to check, fixes |
 | [Known issues](operations/known-issues.md) | Caveats worth knowing before you deploy |
