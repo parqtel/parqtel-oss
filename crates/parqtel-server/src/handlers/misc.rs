@@ -29,6 +29,18 @@ pub async fn health() -> impl IntoResponse {
 /// index lock, so a process that cannot reach its own storage reports
 /// unready rather than claiming health.
 pub async fn ready(State(state): State<AppState>) -> Response {
+    if state
+        .inner
+        .object_catalog
+        .as_ref()
+        .is_some_and(|c| c.is_fenced())
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"status": "not ready", "error": "writer lease lost"})),
+        )
+            .into_response();
+    }
     match state.inner.query_executor.storage_stats().await {
         Ok(_) => Json(serde_json::json!({"status": "ready"})).into_response(),
         Err(e) => {

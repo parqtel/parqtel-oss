@@ -85,6 +85,7 @@ pub(crate) async fn run_server(
     telemetry_guard: telemetry::TelemetryGuard,
     object_catalog: Option<Arc<parqtel_core::storage::ObjectCatalog>>,
 ) -> anyhow::Result<()> {
+    let object_catalog_at_exit = object_catalog.clone();
     let role = config.server.role;
     let node_id = config.server.resolved_node_id();
     // In a sharded deployment this node shares the catalog with other writers:
@@ -846,6 +847,10 @@ pub(crate) async fn run_server(
     // write is now a backstop rather than the only chance.
     let _ = trace_persist_shutdown_tx.send(true);
     let _ = tokio::time::timeout(stop_timeout, trace_persist_task).await;
+
+    if let Some(catalog) = &object_catalog_at_exit {
+        catalog.release_lease().await;
+    }
 
     // Flush any buffered OTLP spans/metrics before the process exits so the
     // final self-telemetry batch is not silently dropped.

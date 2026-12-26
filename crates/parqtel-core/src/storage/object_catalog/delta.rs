@@ -176,6 +176,7 @@ impl ObjectCatalog {
     /// or a store that reports a lost race as a failed precondition) retries
     /// under a new name.
     pub async fn append_delta(&self, delta: &CatalogDelta) -> Result<()> {
+        self.check_fenced()?;
         let body = serde_json::to_vec(delta).map_err(Error::Serde)?;
         for attempt in 0..self.retries {
             let path = self
@@ -385,6 +386,7 @@ impl ObjectCatalog {
     /// be tens of megabytes only to lose to the next folder, and with many
     /// publishers folding at once it never converges.
     pub async fn fold_deltas(&self) -> Result<usize> {
+        self.check_fenced()?;
         let names = self.list_deltas().await?;
         if names.is_empty() {
             return Ok(0);

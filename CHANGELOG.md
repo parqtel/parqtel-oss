@@ -28,6 +28,9 @@ build cannot reach a registry or the release page.
 
 #### Upgrade notes
 
+- With object storage, a second process using a writer's `server.node_id`, or a
+  second compactor, now refuses to start. After an unclean shutdown, startup
+  waits three `catalog_interval_secs` (15 s by default).
 - Fixed: with a relative data directory (the default, `data`), blocks could not
   be read back after a restart, so flushed data was missing from queries. The
   files were not deleted and are readable again after upgrading.

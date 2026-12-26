@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod delta;
+mod lease;
 pub use delta::{
     CatalogDelta, CatalogView, COMPACTOR_FOLD_THRESHOLD, FOLD_MAX_AGE, FOLD_THRESHOLD,
 };
@@ -184,6 +185,9 @@ pub struct ObjectCatalog {
     retries: usize,
     /// The view the last [`Self::refresh`] returned.
     view: std::sync::Mutex<Option<CatalogView>>,
+    lease: std::sync::Mutex<Option<lease::Lease>>,
+    /// Set when another process took the lease; nothing is written after.
+    fenced: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for ObjectCatalog {
@@ -204,6 +208,8 @@ impl ObjectCatalog {
             key,
             retries: DEFAULT_PUBLISH_RETRIES,
             view: std::sync::Mutex::new(None),
+            lease: Default::default(),
+            fenced: Default::default(),
         }
     }
 
