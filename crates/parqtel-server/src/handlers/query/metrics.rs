@@ -27,6 +27,9 @@ pub struct InstantQuery {
     pub lookback_delta: Option<String>,
     /// `promql` or `parql`. Absent uses the header, route prefix, then server default.
     pub lang: Option<String>,
+    /// Adds `data.explain`: the work the query did.
+    #[serde(default)]
+    pub explain: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -37,6 +40,9 @@ pub struct RangeQuery {
     pub step: String,
     /// `promql` or `parql`. Absent uses the header, route prefix, then server default.
     pub lang: Option<String>,
+    /// Adds `data.explain`: the work the query did.
+    #[serde(default)]
+    pub explain: bool,
 }
 
 /// `scalar()` and `time()` return a scalar, not an instant vector.
@@ -100,8 +106,20 @@ fn render_scalar_result(result: parqtel_query::QueryResult) -> Response {
     with_truncation_header(response, truncated)
 }
 
+/// The `data.explain` object: counts and timings, never query or label values.
+fn explain_of(result: &parqtel_query::QueryResult) -> serde_json::Value {
+    json!({
+        "scanned_blocks": result.scanned_blocks,
+        "truncated_blocks": result.truncated_blocks,
+        "points_scanned": result.points_scanned,
+        "series": result.total_series_count,
+        "execution_us": result.execution_time.as_micros() as u64,
+    })
+}
+
 /// Renders a QueryResult as a Prometheus instant-vector response.
-fn render_vector_result(result: parqtel_query::QueryResult) -> Response {
+fn render_vector_result(result: parqtel_query::QueryResult, explain: bool) -> Response {
+    let explain = explain.then(|| explain_of(&result));
     let warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
     let truncated = result.truncated_blocks;
     let mut res = Vec::new();
@@ -130,6 +148,7 @@ fn render_vector_result(result: parqtel_query::QueryResult) -> Response {
                 result: res,
                 total_series_count: Some(result.total_series_count),
                 volume_summary: result.volume_summary,
+                explain,
             },
             warnings,
         }),
@@ -142,7 +161,9 @@ fn render_vector_result(result: parqtel_query::QueryResult) -> Response {
 fn render_range_result(
     result: parqtel_query::QueryResult,
     step_warning: Option<String>,
+    explain: bool,
 ) -> Response {
+    let explain = explain.then(|| explain_of(&result));
     let mut warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
     warnings.extend(step_warning);
     warnings.extend(result.warnings);
@@ -169,6 +190,7 @@ fn render_range_result(
                 result: res,
                 total_series_count: Some(result.total_series_count),
                 volume_summary: result.volume_summary,
+                explain,
             },
             warnings,
         }),
@@ -297,7 +319,7 @@ async fn instant_query(state: AppState, lang: QueryLanguage, params: InstantQuer
             Ok(result) if lang == QueryLanguage::PromQl && is_scalar_expr(&expr) => {
                 return render_scalar_result(result)
             }
-            Ok(result) => return render_vector_result(result),
+            Ok(result) => return render_vector_result(result, params.explain),
             Err(e) => {
                 state
                     .inner
@@ -373,6 +395,7 @@ async fn instant_query(state: AppState, lang: QueryLanguage, params: InstantQuer
         Ok(result) => {
             let warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
             let truncated = result.truncated_blocks;
+            let explain = params.explain.then(|| explain_of(&result));
             let mut res = Vec::new();
             for ts in result.series {
                 let values: Vec<(f64, String)> = ts
@@ -397,6 +420,7 @@ async fn instant_query(state: AppState, lang: QueryLanguage, params: InstantQuer
                         result: res,
                         total_series_count: Some(result.total_series_count),
                         volume_summary: result.volume_summary,
+                        explain,
                     },
                     warnings,
                 }),
@@ -574,7 +598,7 @@ async fn range_query(state: AppState, lang: QueryLanguage, params: RangeQuery) -
             hist.record(query_start.elapsed().as_millis() as f64);
         }
         match result {
-            Ok(result) => return render_range_result(result, step_warning),
+            Ok(result) => return render_range_result(result, step_warning, params.explain),
             Err(e) => {
                 state
                     .inner
@@ -636,7 +660,7 @@ async fn range_query(state: AppState, lang: QueryLanguage, params: RangeQuery) -
         hist.record(query_start.elapsed().as_millis() as f64);
     }
     match result {
-        Ok(result) => render_range_result(result, step_warning),
+        Ok(result) => render_range_result(result, step_warning, params.explain),
         Err(e) => {
             state
                 .inner

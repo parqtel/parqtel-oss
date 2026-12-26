@@ -1643,6 +1643,14 @@ paths:
       summary: Instant query
       operationId: queryInstant
       parameters:
+        - name: explain
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: >-
+            Adds `data.explain`: blocks scanned and truncated, points read,
+            matching series and execution time.
         - name: query
           in: query
           required: true
@@ -1727,6 +1735,14 @@ paths:
       summary: Range query
       operationId: queryRange
       parameters:
+        - name: explain
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: >-
+            Adds `data.explain`: blocks scanned and truncated, points read,
+            matching series and execution time.
         - name: query
           in: query
           required: true

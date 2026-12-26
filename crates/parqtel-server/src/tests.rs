@@ -1185,6 +1185,35 @@ async fn delta_sums_are_queried_as_cumulative() {
 }
 
 #[tokio::test]
+async fn metric_queries_explain_their_work_on_request() {
+    let app = setup_test_app().await;
+    for (uri, explained) in [
+        ("/api/v1/query?query=m&time=10", false),
+        ("/api/v1/query?query=m&time=10&explain=true", true),
+        (
+            "/api/v1/query?query=sum(rate(m%5B1m%5D))&time=10&explain=true",
+            true,
+        ),
+        (
+            "/api/v1/query_range?query=m&start=0&end=60&step=15s&explain=true",
+            true,
+        ),
+    ] {
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["data"]["explain"]["scanned_blocks"].is_u64(),
+            explained,
+            "{uri}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_search_traces() {
     let app = setup_test_app().await;
     let req = Request::builder()
