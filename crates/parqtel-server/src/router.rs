@@ -176,6 +176,10 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/v1/query", get(handlers::query::query_instant))
             .route("/api/v1/query_range", get(handlers::query::query_range))
             .route(
+                "/api/v1/query_exemplars",
+                get(handlers::query::query_exemplars),
+            )
+            .route(
                 "/promql/api/v1/query",
                 get(handlers::query::query_instant_promql),
             )

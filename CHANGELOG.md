@@ -39,6 +39,8 @@ build cannot reach a registry or the release page.
   and the previous version can be mixed during a rolling upgrade.
 - A query over more than `query.max_scan_blocks` blocks now drops the oldest
   blocks instead of the newest.
+- Metric exemplars are kept (`ingest.max_exemplars`, newest 100 000 per ingest
+  node) and served by `/api/v1/query_exemplars`.
 - `object_store.provider` selects `s3` (default), `azure` or `gcs`.
 
 ## [0.6.3] - 2026-12-25

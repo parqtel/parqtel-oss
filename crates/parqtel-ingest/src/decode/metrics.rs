@@ -13,7 +13,7 @@ use parqtel_core::{
 /// time. There is no stale marker to store, so the point is left out.
 const NO_RECORDED_VALUE: u32 = 1;
 
-fn recorded(flags: u32) -> bool {
+pub(crate) fn recorded(flags: u32) -> bool {
     flags & NO_RECORDED_VALUE == 0
 }
 
@@ -122,7 +122,7 @@ pub(crate) fn decode_metrics_json(json: serde_json::Value) -> Result<Vec<Metric>
 }
 
 /// Prometheus's `le` label text: `+Inf` for infinity, otherwise the shortest float form.
-fn le_label(bound: f64) -> String {
+pub(crate) fn le_label(bound: f64) -> String {
     if bound == f64::INFINITY {
         "+Inf".into()
     } else {

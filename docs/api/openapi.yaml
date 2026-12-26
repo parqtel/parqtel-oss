@@ -1677,6 +1677,50 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/query_exemplars:
+    get:
+      tags: [Query]
+      summary: Exemplars of the series a query selects
+      description: >-
+        Returns the trace-linked sample values OTLP senders attached to matching
+        series. An explicit-bucket histogram's exemplars are filed under its
+        `_bucket` series. Each ingest node answers from the newest
+        `ingest.max_exemplars` it received; readers keep none.
+      operationId: queryExemplars
+      parameters:
+        - name: query
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: start
+          in: query
+          required: true
+          schema:
+            type: number
+          description: Unix seconds
+        - name: end
+          in: query
+          required: true
+          schema:
+            type: number
+          description: Unix seconds
+      responses:
+        "200":
+          description: Series with their exemplars
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                  data:
+                    type: array
+                    items:
+                      type: object
+        "400":
+          description: Invalid query
   /api/v1/query_range:
     get:
       tags: [Query]

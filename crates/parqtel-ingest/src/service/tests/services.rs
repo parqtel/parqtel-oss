@@ -597,3 +597,30 @@ async fn classic_histogram_series_follow_the_setting() {
         assert_eq!(names, expected, "classic_histogram_series = {enabled}");
     }
 }
+
+#[tokio::test]
+async fn a_malformed_exemplar_does_not_reject_the_points() {
+    let dir = tempfile::tempdir().unwrap();
+    let store =
+        std::sync::Arc::new(crate::ExemplarStore::open(dir.path().join("exemplars"), 10).unwrap());
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let config = parqtel_core::BlockConfig {
+        data_dir: dir.path().into(),
+        ..Default::default()
+    };
+    let service = crate::IngestionService::new(config, tx).with_exemplars(store.clone());
+    let body = serde_json::json!({ "resourceMetrics": [{ "scopeMetrics": [{ "metrics": [{
+        "name": "m",
+        "gauge": { "dataPoints": [{
+            "timeUnixNano": 1000,
+            "asDouble": 1.0,
+            "exemplars": [{ "timeUnixNano": 1000, "asDouble": 1.0, "traceId": "not-hex" }]
+        }] }
+    }] }] }] });
+    let accepted = service
+        .ingest_json(serde_json::to_vec(&body).unwrap().into())
+        .await
+        .unwrap();
+    assert_eq!(accepted, 1);
+    assert!(store.select(|_| true).is_empty());
+}

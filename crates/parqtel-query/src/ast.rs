@@ -33,6 +33,29 @@ pub enum Expr {
     Unary(UnaryOp, Box<Expr>),
 }
 
+impl Expr {
+    /// Every metric selector in the expression.
+    pub fn selectors(&self) -> Vec<&SelectorExpr> {
+        let mut out = Vec::new();
+        let mut pending = vec![self];
+        while let Some(e) = pending.pop() {
+            match e {
+                Expr::Selector(s) => out.push(s),
+                Expr::Call(c) => pending.extend(&c.args),
+                Expr::Aggregation(a) => {
+                    pending.push(&a.expr);
+                    pending.extend(a.param.as_deref());
+                }
+                Expr::Range(r) => pending.push(&r.expr),
+                Expr::Binary(b) => pending.extend([b.lhs.as_ref(), b.rhs.as_ref()]),
+                Expr::Paren(x) | Expr::Unary(_, x) => pending.push(x),
+                Expr::Number(_) | Expr::Str(_) => {}
+            }
+        }
+        out
+    }
+}
+
 /// Prefix operator of [`Expr::Unary`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {

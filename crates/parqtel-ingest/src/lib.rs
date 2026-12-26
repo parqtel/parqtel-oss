@@ -77,6 +77,8 @@ pub mod otel {
     }
 }
 
+pub mod exemplars;
+pub use exemplars::{Exemplar, ExemplarStore};
 pub use service::{IngestionService, LogIngestionService, RedBatch, TraceIngestionService};
 pub use writer::{BlockMetadata, BlockWriter, LogWriter, TraceWriter};
 

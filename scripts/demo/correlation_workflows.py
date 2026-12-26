@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Two cross-signal investigations over data with a known answer.
+"""Three cross-signal investigations over data with a known answer.
 
 A. error logs -> their traces -> the slow spans -> that service's request rate
+C. a latency spike -> its exemplar -> that trace -> its error logs
 B. a slow service -> errors nearby in time and resource, with no ids to join on
 
 Run against a throwaway server; it writes to it:
@@ -121,6 +122,33 @@ def main():
         time.sleep(0.2)
     check("requests in 120 s, both environments", total, 20.0)
     print(f"      rate over the interval: {total / 120:.3f}/s")
+
+    print("C. metric exemplar -> trace -> error logs")
+    histogram = f"checkout_seconds_{service.replace('-', '_')}"
+    exemplar = {"timeUnixNano": str(now - 10 * NS), "asDouble": 0.9, "traceId": traces[0], "spanId": f"{1:016x}"}
+    point = {
+        "timeUnixNano": str(now),
+        "count": "1",
+        "sum": 0.9,
+        "bucketCounts": ["0", "1"],
+        "explicitBounds": [0.5],
+        "exemplars": [exemplar],
+    }
+    metric = {"name": histogram, "histogram": {"aggregationTemporality": 2, "dataPoints": [point]}}
+    client.post(
+        "/v1/metrics",
+        {"resourceMetrics": [{"resource": resource(service, "prod"), "scopeMetrics": [{"metrics": [metric]}]}]},
+    )
+    found, _, _ = client.get(
+        "/api/v1/query_exemplars",
+        {"query": f'{histogram}_bucket{{le="+Inf"}}', **window},
+    )
+    linked = [e["labels"]["trace_id"] for s in found["data"] for e in s["exemplars"]]
+    check("trace named by the slow bucket", linked, traces[:1])
+    spans, _, _ = client.get("/v1/traces/search", {"trace_id": linked[0], **window})
+    check("its slow span", [s["span_id"] for s in spans["data"]["spans"]], [f"{1:016x}"])
+    body, _, _ = client.get("/api/v1/logs", {"query": f"trace_id:{linked[0]} severity>=ERROR", **window})
+    check("its error lines", len(body["data"]["logs"]), 2)
 
     print("B. slow service -> neighbouring errors without ids")
     params = {

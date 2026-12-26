@@ -15,7 +15,7 @@
     "searchable_delay": { "signal": "ingest", "p95_ms": 2000 }
   },
   "not_covered_here": {
-    "exemplar_to_trace": "exemplars are dropped at ingest, so this drill-down cannot run",
+    "exemplar_to_trace": "covered for correctness by scripts/demo/correlation_workflows.py; not timed",
     "elasticity": "scripts/checks/scale_cycle.py (no leases or writer fencing)",
     "migration": "scripts/bench/harness.py --from-bin",
     "storage_contracts": "cargo test -p parqtel-core --test object_store_contract",

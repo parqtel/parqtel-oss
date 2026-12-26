@@ -6,6 +6,7 @@ use super::common::{
 };
 use super::rotator::BlockRotator;
 use crate::decode::OtlpDecoder;
+use crate::exemplars::{self, ExemplarStore};
 use crate::otel::collector::metrics::v1::ExportMetricsServiceRequest;
 use crate::series_limit::SeriesLimiter;
 use bytes::Bytes;
@@ -27,10 +28,32 @@ pub struct IngestionService {
     series_limiter: Arc<SeriesLimiter>,
     /// Whether explicit-bucket histograms also get classic `_bucket`/`_sum`/`_count` series.
     classic_histogram_series: bool,
+    exemplars: Option<Arc<ExemplarStore>>,
     /// Block layout and index channel for startup recovery; the same values the
     /// rotator was built with, kept here so recovery never reaches into it.
     recovery_config: BlockConfig,
     recovery_index_tx: mpsc::UnboundedSender<PendingIndex>,
+}
+
+/// A malformed exemplar costs the request its exemplars, never its points.
+fn or_none(found: Result<Vec<exemplars::Exemplar>>) -> Vec<exemplars::Exemplar> {
+    found.unwrap_or_else(|e| {
+        tracing::warn!("exemplars ignored: {e}");
+        Vec::new()
+    })
+}
+
+fn decode_request(
+    request: ExportMetricsServiceRequest,
+    keep_exemplars: bool,
+    classic: bool,
+) -> Result<(Vec<Metric>, Vec<exemplars::Exemplar>)> {
+    let found = if keep_exemplars {
+        or_none(exemplars::from_proto(&request, classic))
+    } else {
+        Vec::new()
+    };
+    Ok((OtlpDecoder::decode_metrics(request)?, found))
 }
 
 /// The points of `metric` as the memory buffer should hold them: each carrying
@@ -102,6 +125,7 @@ impl IngestionService {
             contention: None,
             series_limiter: Arc::new(SeriesLimiter::new(0)),
             classic_histogram_series: true,
+            exemplars: None,
             recovery_config,
             recovery_index_tx,
         }
@@ -176,6 +200,28 @@ impl IngestionService {
         self
     }
 
+    /// Keeps the exemplars of OTLP requests in `store`.
+    pub fn with_exemplars(mut self, store: Arc<ExemplarStore>) -> Self {
+        self.exemplars = Some(store);
+        self
+    }
+
+    pub fn exemplars(&self) -> Option<&ExemplarStore> {
+        self.exemplars.as_deref()
+    }
+
+    /// Stores what an accepted request linked. The points are already in, so a
+    /// failure here is logged rather than making the sender repeat them.
+    fn keep_exemplars(&self, found: Vec<exemplars::Exemplar>) {
+        if let Some(store) = &self.exemplars {
+            if !found.is_empty() {
+                if let Err(e) = store.add(found) {
+                    tracing::warn!("exemplars not stored: {e}");
+                }
+            }
+        }
+    }
+
     /// Prometheus text for per-metric series rejections.
     pub fn render_series_metrics(&self) -> String {
         self.series_limiter.render_metrics()
@@ -200,28 +246,35 @@ impl IngestionService {
 
     pub async fn ingest_proto(&self, body: Bytes) -> Result<u64> {
         self.stats.total_batches.fetch_add(1, Ordering::Relaxed);
-        let metrics = decode_offloading(move || {
+        let (keep, classic) = (self.exemplars.is_some(), self.classic_histogram_series);
+        let decoded = decode_offloading(move || {
             let req = ExportMetricsServiceRequest::decode(body)
                 .map_err(|e| Error::Validation(format!("Protobuf decode error: {e}")))?;
-            OtlpDecoder::decode_metrics(req)
+            decode_request(req, keep, classic)
         })
-        .await
-        .inspect_err(|_| {
-            self.stats.failed_batches.fetch_add(1, Ordering::Relaxed);
-        })?;
-        self.process_metrics(metrics).await
+        .await;
+        self.accept(decoded).await
     }
 
     /// Ingests a request a transport has already decoded (gRPC), skipping the
     /// encode and decode a byte-oriented entry point would need.
     pub async fn ingest_request(&self, request: ExportMetricsServiceRequest) -> Result<u64> {
         self.stats.total_batches.fetch_add(1, Ordering::Relaxed);
-        let metrics = decode_offloading(move || OtlpDecoder::decode_metrics(request))
-            .await
-            .inspect_err(|_| {
-                self.stats.failed_batches.fetch_add(1, Ordering::Relaxed);
-            })?;
-        self.process_metrics(metrics).await
+        let (keep, classic) = (self.exemplars.is_some(), self.classic_histogram_series);
+        let decoded = decode_offloading(move || decode_request(request, keep, classic)).await;
+        self.accept(decoded).await
+    }
+
+    async fn accept(
+        &self,
+        decoded: Result<(Vec<Metric>, Vec<exemplars::Exemplar>)>,
+    ) -> Result<u64> {
+        let (metrics, found) = decoded.inspect_err(|_| {
+            self.stats.failed_batches.fetch_add(1, Ordering::Relaxed);
+        })?;
+        let count = self.process_metrics(metrics).await?;
+        self.keep_exemplars(found);
+        Ok(count)
     }
 
     /// Ingest already-decoded metrics directly (used by the span-metrics
@@ -251,17 +304,20 @@ impl IngestionService {
 
     pub async fn ingest_json(&self, body: Bytes) -> Result<u64> {
         self.stats.total_batches.fetch_add(1, Ordering::Relaxed);
-        let metrics = decode_offloading(move || {
+        let (keep, classic) = (self.exemplars.is_some(), self.classic_histogram_series);
+        let decoded = decode_offloading(move || {
             check_json_body_size(&body)?;
             let json: serde_json::Value = serde_json::from_slice(&body)
                 .map_err(|e| Error::Validation(format!("JSON parse error: {e}")))?;
-            OtlpDecoder::decode_metrics_json(json)
+            let found = if keep {
+                or_none(exemplars::from_json(&json, classic))
+            } else {
+                Vec::new()
+            };
+            Ok((OtlpDecoder::decode_metrics_json(json)?, found))
         })
-        .await
-        .inspect_err(|_| {
-            self.stats.failed_batches.fetch_add(1, Ordering::Relaxed);
-        })?;
-        self.process_metrics(metrics).await
+        .await;
+        self.accept(decoded).await
     }
 
     async fn process_metrics(&self, metrics: Vec<Metric>) -> Result<u64> {

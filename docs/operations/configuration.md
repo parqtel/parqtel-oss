@@ -90,6 +90,7 @@ json_timestamp_field = "timestamp"
 json_body_field = "message"
 json_severity_field = "level"
 series_limit_per_metric = 1000000  # 0 disables
+max_exemplars = 100000             # newest exemplars kept for query_exemplars; 0 disables
 classic_histogram_series = true    # also store explicit-bucket histograms as _bucket{le}, _sum, _count
 
 [ingest.tail_sampling]
@@ -439,6 +440,7 @@ unchanged, so raise them too when a compactor has spare cores.
 | `json_severity_field` | String | `"level"` | Generic JSON severity field. |
 | `series_limit_per_metric` | Integer | `1000000` | New-series cap per metric; existing series continue. `0` disables. |
 | `classic_histogram_series` | Boolean | `true` | Also store each OTLP explicit-bucket histogram as `<name>_bucket{le}` (cumulative), `<name>_sum` and `<name>_count`, as Prometheus's OTLP receiver exposes them. Costs about one extra series per bucket. Applies to data ingested after the change. |
+| `max_exemplars` | Integer | `100000` | Newest metric exemplars each ingest node keeps under `<data_dir>/exemplars` for `/api/v1/query_exemplars`. Written before the request is acknowledged, without fsync. `0` disables. |
 
 Buffer and rejection counters:
 
