@@ -218,55 +218,6 @@ impl QueryExecutor {
         self
     }
 
-    /// The reader's watermark: the newest block timestamp it can already see
-    /// for a signal. Zero when no block is visible yet, so every buffered row
-    /// on the writers is requested.
-    pub(crate) async fn remote_watermark_ns(&self, signal: crate::remote::RemoteSignal) -> i64 {
-        use crate::remote::RemoteSignal;
-        let index = match signal {
-            RemoteSignal::Metrics => &self.index,
-            RemoteSignal::Logs => &self.log_index,
-            RemoteSignal::Traces => &self.trace_index,
-        };
-        index
-            .read()
-            .await
-            .blocks
-            .iter()
-            .map(|block| block.end_timestamp_ns)
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Newest block this node flushed itself for `signal`. Adopted remote
-    /// blocks are read through a cache copy, so `is_locally_produced` is the
-    /// ownership test; a writer with no local block answers 0.
-    ///
-    /// This exists because writers flush on skewed schedules. The reader sends
-    /// one global watermark — the newest block it can see anywhere — and a
-    /// writer that flushed earlier would then drop its own buffered rows in
-    /// `(its flush, reader watermark]`. Block storage still serves the flushed
-    /// rows, so the buffer only needs rows newer than
-    /// `min(reader_watermark, local_flushed)`; the reader dedups the overlap.
-    pub async fn local_flushed_watermark_ns(&self, signal: crate::remote::RemoteSignal) -> i64 {
-        use crate::remote::RemoteSignal;
-        let index = match signal {
-            RemoteSignal::Metrics => &self.index,
-            RemoteSignal::Logs => &self.log_index,
-            RemoteSignal::Traces => &self.trace_index,
-        };
-        let store = parqtel_core::storage::block_store::store();
-        index
-            .read()
-            .await
-            .blocks
-            .iter()
-            .filter(|block| store.is_locally_produced(&block.path))
-            .map(|block| block.end_timestamp_ns)
-            .max()
-            .unwrap_or(0)
-    }
-
     /// Buffered rows from every configured writer. An unreachable writer is a
     /// warning, not a failed query: the reader still answers from block
     /// storage plus whichever writers did respond.
@@ -280,11 +231,9 @@ impl QueryExecutor {
         let Some(remote) = self.remote.clone() else {
             return Default::default();
         };
-        let since_ns = self.remote_watermark_ns(signal).await;
         let request = crate::remote::RemoteBufferRequest {
             signal,
             metric,
-            since_ns,
             start_ns,
             end_ns,
             limit: crate::remote::MAX_BUFFER_ROWS,
@@ -323,7 +272,7 @@ impl QueryExecutor {
     }
 
     /// Remote metric points for one series name, keeping only rows that match
-    /// the selector and are newer than the watermark.
+    /// the selector .
     pub(crate) async fn remote_points_for(
         &self,
         name: &str,

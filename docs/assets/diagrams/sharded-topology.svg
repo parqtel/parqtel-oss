@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 640" role="img" aria-labelledby="shard-title shard-desc">
   <title id="shard-title">Parqtel sharded topology</title>
-  <desc id="shard-desc">Animated diagram of one chart rendering four workloads: collectors fan OTLP out to a writer StatefulSet whose pods keep one PVC each and publish Parquet blocks to a shared bucket with a compare-and-swap catalog; a reader Deployment (with an HPA) serves queries from the bucket and fetches rows newer than its watermark from every writer over the internal buffer endpoint; a single compactor merges level-zero and level-one blocks and applies retention, retiring only its own blocks.</desc>
+  <desc id="shard-desc">Animated diagram of one chart rendering four workloads: collectors fan OTLP out to a writer StatefulSet whose pods keep one PVC each and publish Parquet blocks to a shared bucket with a compare-and-swap catalog; a reader Deployment (with an HPA) serves queries from the bucket and fetches buffered rows from every writer over the internal buffer endpoint; a single compactor merges level-zero and level-one blocks and applies retention, retiring only its own blocks.</desc>
   <defs>
     <linearGradient id="s-teal" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#2dd4bf"/><stop offset="1" stop-color="#38bdf8"/>
@@ -90,13 +90,13 @@
   <text x="558" y="340" class="h">READER · DEPLOYMENT + HPA</text>
   <g class="pulse">
     <rect class="node" x="558" y="350" width="400" height="58" rx="9"/>
-    <text x="572" y="372" class="t">Scan · watermark = newest block end</text>
+    <text x="572" y="372" class="t">Scan bucket blocks</text>
     <text x="572" y="390" class="s">index → series table → row groups → predicate</text>
   </g>
   <g class="pulse2">
     <rect class="hot" x="558" y="420" width="400" height="58" rx="9"/>
     <text x="572" y="442" class="t">POST /internal/v1/buffer</text>
-    <text x="572" y="460" class="s">bearer token · rows newer than the watermark</text>
+    <text x="572" y="460" class="s">bearer token · buffered rows in the window</text>
   </g>
   <g class="pulse3">
     <rect class="node" x="558" y="490" width="400" height="58" rx="9"/>

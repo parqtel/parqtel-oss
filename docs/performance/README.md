@@ -7,6 +7,7 @@ measurement showed an optimisation was not worth doing, that is recorded as well
 
 | Page | Subject |
 |---|---|
+| [Correctness and latency harness](harness.md) | Seeded OTLP checks against brute-force answers, and what is still unmeasured |
 | [Hot-path optimisations](hot-path.md) | First round of ingest and scan changes |
 | [Query evaluation](query-evaluation.md) | Label sets, streaming steps, prepared log queries |
 | [Block and row-group pruning](block-pruning.md) | Statistics, bloom filters, projection |

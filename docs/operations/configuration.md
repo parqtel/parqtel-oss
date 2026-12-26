@@ -309,7 +309,7 @@ not run are not mounted, so they answer `404`; there are no stub handlers.
 A `reader` has no ingest path, so the newest seconds of each signal live in the
 writers' memory until the next flush. Point `query.writer_endpoints` at the
 writers' per-pod DNS names and set `query.internal_auth_token` on every pod;
-the reader then merges each writer's buffered rows above its own watermark into
+the reader then merges each writer's buffered rows into
 the query result. Without the endpoints a reader is still correct, just older
 by up to one flush interval. See
 [Sharded writers and stateless readers](deployment.md#sharded-writers-and-stateless-readers).

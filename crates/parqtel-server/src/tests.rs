@@ -387,7 +387,6 @@ async fn internal_buffer_endpoint_is_closed_without_a_configured_token() {
     let body = serde_json::to_vec(&parqtel_query::remote::RemoteBufferRequest {
         signal: parqtel_query::remote::RemoteSignal::Logs,
         metric: None,
-        since_ns: 0,
         start_ns: 0,
         end_ns: 1_000,
         limit: 10,
@@ -414,10 +413,10 @@ async fn internal_buffer_endpoint_is_closed_without_a_configured_token() {
 }
 
 /// With a token configured the endpoint answers only authenticated calls and
-/// returns the buffered rows newer than the caller's watermark.
+/// returns every buffered row in the window.
 #[cfg(test)]
 #[tokio::test(flavor = "current_thread")]
-async fn internal_buffer_endpoint_requires_the_token_and_respects_the_watermark() {
+async fn internal_buffer_endpoint_requires_the_token_and_returns_late_rows() {
     use parqtel_query::remote::{RemoteBufferRequest, RemoteSignal};
 
     let mut config = temp_config();
@@ -436,24 +435,16 @@ async fn internal_buffer_endpoint_requires_the_token_and_respects_the_watermark(
             }],
         )
         .await;
-    // A writer clamps the caller's watermark to its own newest local flush,
-    // so the watermark is only honoured once this node has a block of its own.
-    let flushed = state
-        .inner
-        .config
-        .storage
-        .data_dir
-        .join("flushed-at-1000.parquet");
-    std::fs::write(&flushed, b"").unwrap();
+    // A published block newer than the buffered point: late data stays visible.
     state
         .inner
         .index
         .write()
         .await
         .add(parqtel_core::models::storage::BlockMetadata {
-            path: flushed,
-            start_timestamp_ns: 0,
-            end_timestamp_ns: 1_000,
+            path: state.inner.config.storage.data_dir.join("newer.parquet"),
+            start_timestamp_ns: 2_000,
+            end_timestamp_ns: 9_000,
             row_count: 1,
             size_bytes: 1,
             metric_names: Default::default(),
@@ -465,11 +456,10 @@ async fn internal_buffer_endpoint_requires_the_token_and_respects_the_watermark(
         });
     let app = build_router(state);
 
-    let request = |since_ns: i64, token: Option<&'static str>| {
+    let request = |token: Option<&'static str>| {
         let body = serde_json::to_vec(&RemoteBufferRequest {
             signal: RemoteSignal::Metrics,
             metric: Some("cpu".into()),
-            since_ns,
             start_ns: 0,
             end_ns: 5_000,
             limit: 100,
@@ -485,38 +475,16 @@ async fn internal_buffer_endpoint_requires_the_token_and_respects_the_watermark(
         builder.body(Body::from(body)).unwrap()
     };
 
-    let unauthorized = app.clone().oneshot(request(0, None)).await.unwrap();
+    let unauthorized = app.clone().oneshot(request(None)).await.unwrap();
     assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
-    let wrong = app
-        .clone()
-        .oneshot(request(0, Some("wrong")))
-        .await
-        .unwrap();
+    let wrong = app.clone().oneshot(request(Some("wrong"))).await.unwrap();
     assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
 
-    let ok = app
-        .clone()
-        .oneshot(request(0, Some("s3cret")))
-        .await
-        .unwrap();
+    let ok = app.clone().oneshot(request(Some("s3cret"))).await.unwrap();
     assert_eq!(ok.status(), StatusCode::OK);
     let body = to_bytes(ok.into_body(), usize::MAX).await.unwrap();
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["points"].as_array().unwrap().len(), 1);
-    assert_eq!(value["watermark_ns"], 1_000);
-
-    // Past the watermark the writer has nothing new to offer.
-    let empty = app
-        .clone()
-        .oneshot(request(1_000, Some("s3cret")))
-        .await
-        .unwrap();
-    assert_eq!(empty.status(), StatusCode::OK);
-    let body = to_bytes(empty.into_body(), usize::MAX).await.unwrap();
-    let value: Value = serde_json::from_slice(&body).unwrap();
-    // Empty vectors are omitted on the wire, so an absent field is empty.
-    assert_eq!(value["points"].as_array().map(Vec::len).unwrap_or(0), 0);
-    assert!(value["watermark_ns"].is_null());
 }
 
 /// Writes a real `cpu` block (one series, `host="r1"`) so the reader can decode
@@ -602,10 +570,8 @@ async fn instant_cpu_samples(app: &axum::Router) -> Vec<(i64, f64)> {
 }
 
 /// Two writers flush on skewed schedules: writer-0 flushed through ts=1000,
-/// writer-1 still holds 300/600/900 in its buffer. The reader sees writer-0's
-/// block, so its global watermark is 1000; without the per-writer clamp,
-/// writer-1 would drop every buffered row below the watermark and the answer
-/// would silently lose them. Once writer-1 flushes, the same rows must arrive
+/// writer-1 still holds the older 300/600/900 in its buffer. They must reach the
+/// answer although the reader already sees a newer block. Once writer-1 flushes, the same rows must arrive
 /// through block storage with no duplicate.
 #[tokio::test(flavor = "current_thread")]
 async fn skewed_writers_lose_no_buffered_rows_and_do_not_duplicate_them() {
@@ -709,12 +675,17 @@ async fn skewed_writers_lose_no_buffered_rows_and_do_not_duplicate_them() {
         );
     }
 
-    // Writer-1 flushes the same rows: a block ending at 1000 lands in its own
-    // index and in the reader's published view. Its clamp now hides the
-    // buffered copy, so no row is served twice.
+    // Writer-1 flushes the same rows: the block lands in its own index and in the
+    // reader's view, and the rows leave its buffer, so none is served twice.
     let writer1_block = write_cpu_block(&writer1_dir, "w1-flushed.parquet", buffered);
     writer1.inner.index.write().await.add(writer1_block.clone());
     reader_index.write().await.add(writer1_block);
+    writer1
+        .inner
+        .query_executor
+        .memory_buffer()
+        .take_metrics()
+        .await;
 
     let second = tokio::time::timeout(
         std::time::Duration::from_secs(10),
