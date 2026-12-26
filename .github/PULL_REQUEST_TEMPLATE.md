@@ -66,3 +66,5 @@ breaking even if no function signature changed.
 ## Screenshots
 
 <!-- UI changes only. -->
+
+Co-authored-by: parqtel[bot] <373598310+parqtel[bot]@users.noreply.github.com>
