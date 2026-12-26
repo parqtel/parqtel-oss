@@ -378,7 +378,11 @@ impl IngestionService {
         }
         // Duration-based rotation. Whatever a flush covers leaves the buffer
         // when its block is durable, not here.
-        self.rotator.check_and_flush(contention.clone()).await?;
+        // The points are stored by now, so a failed flush must not fail the
+        // request: the client would send them again.
+        if let Err(e) = self.rotator.check_and_flush(contention.clone()).await {
+            tracing::warn!(error = %e, "metrics flush failed; the batch is stored");
+        }
         self.stats
             .ingested_points
             .fetch_add(count, Ordering::Relaxed);

@@ -154,6 +154,10 @@ Counters: `parqtel_ingest_rejected_total`,
 Ingest is not wrapped in `query.timeout_secs`; a slow ingest is backpressure,
 not a query timeout.
 
+A retryable answer (gRPC `UNAVAILABLE`, HTTP 503) can follow a batch that was
+partly stored, for example when the disk fills midway. The retry stores those
+rows again: delivery is at-least-once.
+
 ## Verify ingestion
 
 ```bash
