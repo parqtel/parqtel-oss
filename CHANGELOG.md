@@ -15,6 +15,7 @@ build cannot reach a registry or the release page.
 #### Features
 
 - enable SQL by default and move MSRV to 1.95
+- enable SQL by default and raise MSRV from 1.88 to 1.95 (#142)
 
 #### Bug Fixes
 
