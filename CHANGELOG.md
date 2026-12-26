@@ -33,7 +33,7 @@ build cannot reach a registry or the release page.
 - A query that could not find an indexed block now says so in the
   `x-parqtel-missing-blocks` header instead of returning less without a sign.
 - `/api/v1/query` and `query_range` accept `explain=true`.
-- Delta sums and explicit-bucket histograms are now added into cumulative
+- Delta sums and histograms are now added into cumulative
   values at ingest; before, each delta was read as a cumulative value. Data
   already stored is unchanged.
 - Ingest failures that are not the payload's fault now answer gRPC

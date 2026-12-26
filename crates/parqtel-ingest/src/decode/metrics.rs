@@ -44,7 +44,7 @@ pub(crate) fn decode_metrics_json(json: serde_json::Value) -> Result<Vec<Metric>
     decode_metrics_json_flagged(json).map(|(metrics, _)| metrics)
 }
 
-/// Positions of the delta sums and explicit-bucket histograms of `request`, in
+/// Positions of the delta sums and histograms of `request`, in
 /// the order [`decode_metrics`] returns its metrics.
 pub(crate) fn delta_metrics(request: &ExportMetricsServiceRequest) -> Vec<usize> {
     request
@@ -57,6 +57,7 @@ pub(crate) fn delta_metrics(request: &ExportMetricsServiceRequest) -> Vec<usize>
             let temporality = match &m.data {
                 Some(Data::Sum(sum)) => sum.aggregation_temporality,
                 Some(Data::Histogram(hist)) => hist.aggregation_temporality,
+                Some(Data::ExponentialHistogram(hist)) => hist.aggregation_temporality,
                 _ => return false,
             };
             temporality == DELTA
@@ -137,7 +138,8 @@ pub(crate) fn decode_metrics_json_flagged(
                                     let temporality = section
                                         .get("aggregationTemporality")
                                         .or_else(|| section.get("aggregation_temporality"));
-                                    if matches!(key, "sum" | "histogram")
+                                    if key != "gauge"
+                                        && key != "summary"
                                         && temporality.is_some_and(|t| {
                                             t.as_i64() == Some(i64::from(DELTA))
                                                 || t == "AGGREGATION_TEMPORALITY_DELTA"

@@ -10,7 +10,7 @@ back.
 - **0.6.3 with a relative `data_dir`** (the default, and the container image):
   queries lose flushed data after a restart. The files are still on disk and
   this version reads them again.
-- **Delta temporality**: sums and explicit-bucket histograms sent as deltas are
+- **Delta temporality**: sums and histograms sent as deltas are
   now added up. Points already stored stay as they were, so `rate()` across the
   upgrade is wrong for those series.
 - **Summaries**: update rules and dashboards that read a summary by its bare

@@ -41,7 +41,7 @@ decompressed size.
 
 ### Temporality
 
-Delta sums and explicit-bucket histograms are added into cumulative ones as they
+Delta sums and histograms are added into cumulative ones as they
 arrive, so `rate()` and `increase()` work on them. The running totals are kept
 in memory:
 
@@ -50,8 +50,7 @@ in memory:
   out-of-order delta points are lost;
 - send each series to one node, or each node keeps its own partial total.
 
-Delta **exponential** histograms are stored as sent and read as cumulative: send
-those cumulative. Start times are not stored.
+Start times are not stored.
 
 ## Generic JSON logs
 
