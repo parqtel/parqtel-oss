@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "seed": 1,
+  "targets": { "logs": 10000000000, "points": 10000000000, "series": 100000 },
+  "method": { "concurrency": 8, "requests": 200, "warmup": 20, "runs": 3, "timeout_secs": 60 },
+  "gates": {
+    "trace_lookup": { "signal": "logs", "p95_ms": 1000 },
+    "newest_100_filtered": { "signal": "logs", "p95_ms": 1000 },
+    "selective_text": { "signal": "logs", "p95_ms": 1000 },
+    "indexed_count": { "signal": "logs", "p95_ms": 1000 },
+    "exact_selector": { "signal": "metrics", "p95_ms": 1000 },
+    "rate_100_series_1h": { "signal": "metrics", "p95_ms": 1000 },
+    "dashboard_24h": { "signal": "metrics", "p95_ms": 1000 },
+    "trace_to_logs": { "signal": "logs", "p95_ms": 1000 },
+    "searchable_delay": { "signal": "ingest", "p95_ms": 2000 }
+  },
+  "not_covered_here": {
+    "exemplar_to_trace": "exemplars are dropped at ingest, so this drill-down cannot run",
+    "elasticity": "scripts/checks/scale_cycle.py (no leases or writer fencing)",
+    "migration": "scripts/bench/harness.py --from-bin",
+    "storage_contracts": "cargo test -p parqtel-core --test object_store_contract",
+    "max_ingest_rate_per_signal": "not implemented",
+    "searchbench": "not implemented"
+  }
+}

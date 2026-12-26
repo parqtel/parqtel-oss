@@ -48,8 +48,25 @@ Once ingest has stopped, a search for a term that no record holds has a p50 of
 
 A non-ASCII search term is not listed: 0.6.3 returned no matches for it.
 
+## Full-scale qualification
+
+`scripts/bench/qualify.py` checks the gates frozen in
+`scripts/bench/qualification.json` against 10 B logs and, separately, 10 B metric
+points (100 K series). Expected answers come from the generator.
+
+```bash
+python3 scripts/bench/qualify.py --plan   # size and time estimate, no I/O
+python3 scripts/bench/qualify.py --bin target/release/parqtel --points 0 --data-dir /big/disk/logs
+python3 scripts/bench/qualify.py --bin target/release/parqtel --logs 0 --data-dir /big/disk/metrics
+```
+
+A smaller `--logs`/`--points` run checks the runner and reports
+`reduced scale: not a qualification`. Each full run covers one signal, so read the
+two reports together. The manifest lists the gates the runner does not cover.
+
 ## What has not been measured
 
 No run at 10 M, 100 M, 1 B or 10 B records exists. The development machine has
-about 20 GB of free disk, so the 10 B log and 10 B metric point latency targets
+about 8 GB of free disk, while the runner estimates 360 GB of data for 10 B of
+each signal (extrapolated from 1 M records), so the 10 B log and 10 B metric point latency targets
 are unverified, and nothing here extrapolates to them.
