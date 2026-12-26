@@ -1066,6 +1066,40 @@ async fn test_query_logs() {
 }
 
 #[tokio::test]
+async fn count_false_matches_selectors_like_a_counted_query() {
+    let state = AppState::default_for_tests().await;
+    let record = |level: &str, t: u64| {
+        serde_json::json!({"timeUnixNano": t.to_string(), "body": {"stringValue": level},
+            "attributes": [{"key": "level", "value": {"stringValue": level}}]})
+    };
+    let payload = serde_json::json!({"resourceLogs": [{"scopeLogs": [{"logRecords": [
+        record("debug", 1_000_000_000), record("error", 2_000_000_000)]}]}]});
+    state
+        .inner
+        .log_ingestion_service
+        .ingest_json(bytes::Bytes::from(payload.to_string()))
+        .await
+        .unwrap();
+    let app = build_router(state);
+
+    // {level!="debug"} and {level=~"err.*"}
+    for query in ["%7Blevel!%3D%22debug%22%7D", "%7Blevel%3D~%22err.*%22%7D"] {
+        for count in [true, false] {
+            let uri = format!("/api/v1/logs?query={query}&start=0&end=100&count={count}");
+            let req = Request::builder().uri(&uri).body(Body::empty()).unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let logs = body["data"]["logs"].as_array().unwrap();
+            assert_eq!(logs.len(), 1, "{uri}: {body}");
+            assert_eq!(logs[0]["body"], "error", "{uri}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_search_traces() {
     let app = setup_test_app().await;
     let req = Request::builder()

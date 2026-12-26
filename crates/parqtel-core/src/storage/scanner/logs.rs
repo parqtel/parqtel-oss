@@ -643,6 +643,7 @@ impl Scanner {
             prefilter.clone(),
         )
         .await?;
+        let total_blocks = blocks.len();
         let (summarised, others): (Vec<_>, Vec<_>) = blocks.into_iter().partition(|b| covered(b));
         let (_, mut stats) = Box::pin(Self::scan_logs_counted_prefiltered(
             others,
@@ -676,8 +677,11 @@ impl Scanner {
                 stats.volume_buckets[bucket as usize] += matched;
             }
         }
-        stats.scanned_blocks += rows.scanned_blocks;
-        stats.truncated_blocks += rows.truncated_blocks;
+        // Both runs may read the same block, so their figures are not summed
+        // past the number of blocks there are.
+        stats.truncated_blocks = stats.truncated_blocks.max(rows.truncated_blocks);
+        stats.scanned_blocks =
+            (stats.scanned_blocks + rows.scanned_blocks).min(total_blocks - stats.truncated_blocks);
         stats.cost.add(rows.cost);
         stats.cost.summarised_blocks = summarised.len() as u64;
         Ok((logs, stats))

@@ -87,15 +87,6 @@ pub async fn query_logs(
     let limit = params.limit.unwrap_or(1000).min(10000);
     let order_desc = params.order.as_deref() != Some("asc");
 
-    if params.count == Some(false) {
-        if params.severity_min.is_some() || params.search.is_some() {
-            return map_error(parqtel_core::Error::Validation(
-                "with count=false, put every filter in query".into(),
-            ));
-        }
-        return latest(&state, &params, start_ns, end_ns, limit, order_desc).await;
-    }
-
     // ParqtelQL dispatch: an explicit selector shape (`{...}` or
     // `key="value"` with quoted values) uses the legacy matcher path;
     // everything else — bare terms, field:value, severity>=, ranges —
@@ -105,6 +96,25 @@ pub async fn query_logs(
     let selector_shape = q_trim.starts_with('{')
         || (q_trim.contains("=\"") && !q_trim.contains(' '))
         || q_trim.is_empty();
+    if params.count == Some(false) {
+        if params.severity_min.is_some() || params.search.is_some() {
+            return map_error(parqtel_core::Error::Validation(
+                "with count=false, put every filter in query".into(),
+            ));
+        }
+        let matchers = if selector_shape {
+            match parqtel_query::parse_selector(&params.query) {
+                Ok((_, matchers)) => Some(matchers),
+                Err(e) => return map_error(e),
+            }
+        } else {
+            None
+        };
+        return latest(
+            &state, &params, matchers, start_ns, end_ns, limit, order_desc,
+        )
+        .await;
+    }
     if !selector_shape || params.severity_min.is_some() || params.search.is_some() {
         // ParqtelQL path (severity_min/search params fold into clauses).
         // Boolean shapes (OR / NOT / grouping) take the predicate-tree path.
@@ -244,6 +254,7 @@ pub async fn query_logs(
 async fn latest(
     state: &AppState,
     params: &LogQuery,
+    matchers: Option<Vec<parqtel_query::LabelMatcher>>,
     start_ns: i64,
     end_ns: i64,
     limit: usize,
@@ -252,7 +263,7 @@ async fn latest(
     let result = state
         .inner
         .query_executor
-        .latest_logs(start_ns, end_ns, &params.query, limit, order_desc)
+        .latest_logs(start_ns, end_ns, &params.query, matchers, limit, order_desc)
         .await;
     match result {
         Ok(result) => {

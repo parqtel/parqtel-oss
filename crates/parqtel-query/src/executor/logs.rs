@@ -17,6 +17,65 @@ struct LiveLogs {
     buckets: Vec<u64>,
 }
 
+/// Row predicate of a selector search: severity, then body, then matchers.
+fn matcher_filter(
+    matchers: Vec<crate::matcher::LabelMatcher>,
+    severity_min: Option<i32>,
+    search: Option<String>,
+) -> parqtel_core::storage::LogRowFilter {
+    // The needle is prepared once, not per row.
+    let needle = search
+        .as_ref()
+        .map(|p| parqtel_core::text::CiNeedle::new(&parqtel_core::text::fold_case(p)));
+    std::sync::Arc::new(move |log| {
+        if severity_min.is_some_and(|min| log.severity_number < min) {
+            return false;
+        }
+        if needle.as_ref().is_some_and(|n| !n.is_in(&log.body)) {
+            return false;
+        }
+        if matchers.is_empty() {
+            return true;
+        }
+        let all_labels = log.attributes.merge(&log.resource_attributes);
+        evaluate_matchers(&matchers, &all_labels, "")
+    })
+}
+
+/// Column conditions that hold for every row [`matcher_filter`] accepts.
+fn matcher_prefilter(
+    matchers: &[crate::matcher::LabelMatcher],
+    severity_min: Option<i32>,
+    search: Option<&str>,
+) -> parqtel_core::storage::LogColumnPrefilter {
+    // Severity and body search are decidable from two columns, so the scan
+    // rejects on them before decoding a row. Lowercasing the needle makes the
+    // scan's test the same comparison as the row predicate's.
+    parqtel_core::storage::LogColumnPrefilter {
+        min_severity: severity_min,
+        body_contains_lower: search
+            .map(|s| vec![parqtel_core::text::fold_case(s)])
+            .unwrap_or_default(),
+        // A label matcher also sees record attributes, which may override
+        // the resource's service, so it cannot use the column.
+        service_equals: Vec::new(),
+        // Equalities narrow which granules are read; the matcher still
+        // judges every row that is.
+        attr_equals: matchers
+            .iter()
+            .filter(|m| {
+                m.op == crate::matcher::MatchOp::Equal
+                    && !m.value.is_empty()
+                    && m.name != "__name__"
+            })
+            .map(|m| (m.name.clone(), m.value.clone()))
+            .collect(),
+        // With no label matchers the row predicate is exactly the two
+        // column conditions.
+        exact: matchers.is_empty(),
+    }
+}
+
 impl QueryExecutor {
     async fn live_logs(
         &self,
@@ -71,44 +130,12 @@ impl QueryExecutor {
             idx.query(start_ns, end_ns, None)
         };
 
-        // Build the row predicate once: severity → body search → matchers.
-        // It is pushed down INTO the block scan (runs inside the blocking
-        // task), so only matching rows materialize — bounded by `limit` —
-        // while the scan still counts every match and buckets volume.
-        // Previously every row of every block in range was decoded into
-        // memory before filtering: the primary RSS driver under the UI's
-        // 10s auto-refresh.
-        let make_filter =
-            |matchers: Vec<crate::matcher::LabelMatcher>,
-             severity_min: Option<i32>,
-             search: Option<String>|
-             -> std::sync::Arc<dyn Fn(&parqtel_core::LogRecord) -> bool + Send + Sync> {
-                // The needle is prepared once, not per row.
-                let needle = search
-                    .as_ref()
-                    .map(|p| parqtel_core::text::CiNeedle::new(&parqtel_core::text::fold_case(p)));
-                std::sync::Arc::new(move |log| {
-                    if let Some(min) = severity_min {
-                        if log.severity_number < min {
-                            return false;
-                        }
-                    }
-                    if let Some(ref needle) = needle {
-                        if !needle.is_in(&log.body) {
-                            return false;
-                        }
-                    }
-                    if matchers.is_empty() {
-                        return true;
-                    }
-                    let all_labels = log.attributes.merge(&log.resource_attributes);
-                    evaluate_matchers(&matchers, &all_labels, "")
-                })
-            };
-
+        // The predicate is pushed down INTO the block scan (runs inside the
+        // blocking task), so only matching rows materialize, bounded by
+        // `limit`, while the scan still counts every match and buckets volume.
         // Unflushed logs: only the rows that can be returned are copied out.
         let live = {
-            let keep = make_filter(matchers.clone(), severity_min, search.clone());
+            let keep = matcher_filter(matchers.clone(), severity_min, search.clone());
             self.live_logs(start_ns, end_ns, limit, order_desc, |l| keep(l))
                 .await
         };
@@ -124,33 +151,7 @@ impl QueryExecutor {
             });
         }
 
-        // Severity and body search are decidable from two columns, so the scan
-        // rejects on them before decoding a row. Lowercasing the needle makes the
-        // scan's test the same comparison as the row predicate's.
-        let prefilter = parqtel_core::storage::LogColumnPrefilter {
-            min_severity: severity_min,
-            body_contains_lower: search
-                .as_ref()
-                .map(|s| vec![parqtel_core::text::fold_case(s)])
-                .unwrap_or_default(),
-            // A label matcher also sees record attributes, which may override
-            // the resource's service, so it cannot use the column.
-            service_equals: Vec::new(),
-            // Equalities narrow which granules are read; the matcher still
-            // judges every row that is.
-            attr_equals: matchers
-                .iter()
-                .filter(|m| {
-                    m.op == crate::matcher::MatchOp::Equal
-                        && !m.value.is_empty()
-                        && m.name != "__name__"
-                })
-                .map(|m| (m.name.clone(), m.value.clone()))
-                .collect(),
-            // With no label matchers the row predicate is exactly the two
-            // column conditions.
-            exact: matchers.is_empty(),
-        };
+        let prefilter = matcher_prefilter(&matchers, severity_min, search.as_deref());
 
         let mut total_logs_count = live.matched;
         let mut volume_summary = live.buckets;
@@ -161,7 +162,7 @@ impl QueryExecutor {
         let mut filtered = if blocks.is_empty() {
             live.logs
         } else {
-            let filter = make_filter(matchers, severity_min, search);
+            let filter = matcher_filter(matchers, severity_min, search);
             // keep_newest follows the ordering contract: `desc` (the UI's
             // logs view) returns the newest `limit` matches — Loki-style
             // "last N logs" — while `asc` keeps the oldest.
@@ -253,13 +254,17 @@ impl QueryExecutor {
         })
     }
 
-    /// The newest (or oldest) `limit` matches of a ParqtelQL query, without
+    /// The newest (or oldest) `limit` matches of a query, without
     /// counting the others: the scan stops as soon as no older block can matter.
+    ///
+    /// `matchers` carries an already parsed label selector, which decides
+    /// instead of `query` so both forms of the request match the same rows.
     pub async fn latest_logs(
         &self,
         start_ns: i64,
         end_ns: i64,
         query: &str,
+        matchers: Option<Vec<crate::matcher::LabelMatcher>>,
         limit: usize,
         order_desc: bool,
     ) -> Result<LogQueryResult> {
@@ -267,17 +272,23 @@ impl QueryExecutor {
         let start_time = Instant::now();
         let extra = std::collections::HashMap::new();
         // The same split as a counted search: OR and NOT need the predicate tree.
-        let tree = crate::logql::parse_predicate(query.trim())
-            .ok()
+        let tree = matchers
+            .is_none()
+            .then(|| crate::logql::parse_predicate(query.trim()).ok())
+            .flatten()
             .filter(|p| matches!(p, Predicate::Or(_) | Predicate::Not(_)));
-        let (keep, prefilter): (parqtel_core::storage::LogRowFilter, _) = match tree {
-            Some(pred) => {
+        let (keep, prefilter): (parqtel_core::storage::LogRowFilter, _) = match (matchers, tree) {
+            (Some(matchers), _) => {
+                let prefilter = matcher_prefilter(&matchers, None, None);
+                (matcher_filter(matchers, None, None), prefilter)
+            }
+            (None, Some(pred)) => {
                 let prepared = PreparedPredicate::new(&pred);
                 let prefilter = prepared.column_prefilter_without_extra();
                 let keep = move |log: &parqtel_core::LogRecord| prepared.matches(log, &extra);
                 (std::sync::Arc::new(keep), prefilter)
             }
-            None => {
+            (None, None) => {
                 let prepared = PreparedLogQuery::new(&crate::logql::parse_search(query));
                 let prefilter = prepared.column_prefilter_without_extra();
                 let keep = move |log: &parqtel_core::LogRecord| prepared.matches(log, &extra);
