@@ -22,6 +22,9 @@ find (0 of 1004); that is the bug fixed here, and the data is intact.
 `--url` points it at a server that is already running (it writes data there), and
 `--out` saves a JSON report. `scripts/checks/scale_cycle.py` covers writers,
 readers and a compactor over one bucket; its header says how to run it.
+`scripts/checks/crash_recovery.py --bin …` kills one node with `kill -9` while
+it ingests and checks that every acknowledged log, span and point comes back
+once; it finds the restart data loss in 0.6.3.
 
 `scripts/demo/correlation_workflows.py` runs two cross-signal investigations
 over data with a known answer: error logs to slow spans to service rate, and a
