@@ -16,7 +16,7 @@ parqtel is an ultra-lightweight SRE observability engine — streaming OTel metr
 
 ```bash
 # Published chart (public GHCR package, no login needed)
-helm install parqtel oci://ghcr.io/parqtel/charts/parqtel --version 0.6.1
+helm install parqtel oci://ghcr.io/parqtel/charts/parqtel --version 0.6.2
 
 # From the charts directory
 helm install my-parqtel ./charts/parqtel
@@ -45,7 +45,7 @@ Refer to [values.yaml](values.yaml) for a full list of configuration options.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `image.repository` | string | `ghcr.io/parqtel/parqtel` | Container image repository |
+| `image.repository` | string | `ghcr.io/parqtel/parqtel-oss` | Container image repository |
 | `replicaCount` | int | `1` | Number of replicas. Values above 1 require `ha.enabled: true` |
 | `ha.enabled` | bool | `false` | Use independent StatefulSet replicas with per-pod storage, anti-affinity, and disruption protection |
 | `ha.storageSize` | string | `30Gi` | PVC size per HA replica; storage class and access mode use `storage.*` values |
