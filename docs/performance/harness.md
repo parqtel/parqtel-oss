@@ -125,6 +125,13 @@ runs each, limit 50), the p50 was:
 Totals and scores were identical in the two layouts. The cost grows with the
 range, so ranked search over billions of records needs a positional index.
 
+A block whose filter shows it holds none of the query's words is no longer read:
+only its record and word counts enter the corpus. On 100,000 logs in 99 blocks
+the search for one exact record fell from 60 ms to 10 ms. Queries with a word
+found in most blocks did not change.
+`scripts/checks/ranked_equivalence.py --bin …` checks that totals and scores are
+the same with and without the filters.
+
 ## Positional index: Tantivy against a minimal one
 
 A scratch prototype outside the repository, 1 M log bodies of about ten words

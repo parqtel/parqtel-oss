@@ -11,9 +11,11 @@ use super::scanner::LogColumnPrefilter;
 use super::series_index::{SeriesSelector, SeriesTable};
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 4] = b"PQF2";
-/// Magic, log2 of the size in bits, then the CRC32 of the bits.
-const HEADER: usize = 9;
+const MAGIC: &[u8; 4] = b"PQF3";
+/// Magic, log2 of the size in bits, the block's records and body words, then the
+/// CRC32 of everything but itself.
+const HEADER: usize = 25;
+const CRC_AT: usize = HEADER - 4;
 const BITS_PER_TERM: usize = 10;
 const MIN_BITS_LOG2: u8 = 9;
 /// 2 MiB at most.
@@ -27,7 +29,11 @@ pub fn path_of(block: &Path) -> PathBuf {
 }
 
 /// The file contents for a block holding `terms`.
-pub(super) fn encode<'a>(terms: impl ExactSizeIterator<Item = &'a u64>) -> Vec<u8> {
+pub(super) fn encode<'a>(
+    terms: impl ExactSizeIterator<Item = &'a u64>,
+    records: u64,
+    words: u64,
+) -> Vec<u8> {
     let bits_log2 = ((terms.len().max(1) * BITS_PER_TERM)
         .next_power_of_two()
         .trailing_zeros() as u8)
@@ -35,13 +41,15 @@ pub(super) fn encode<'a>(terms: impl ExactSizeIterator<Item = &'a u64>) -> Vec<u
     let mut out = vec![0u8; HEADER + (1usize << bits_log2) / 8];
     out[..4].copy_from_slice(MAGIC);
     out[4] = bits_log2;
+    out[5..13].copy_from_slice(&records.to_le_bytes());
+    out[13..CRC_AT].copy_from_slice(&words.to_le_bytes());
     for term in terms {
         for p in probes(*term, bits_log2) {
             out[HEADER + p / 8] |= 1 << (p % 8);
         }
     }
-    let crc = crc32fast::hash(&out[HEADER..]);
-    out[5..HEADER].copy_from_slice(&crc.to_le_bytes());
+    let crc = checksum(&out);
+    out[CRC_AT..HEADER].copy_from_slice(&crc.to_le_bytes());
     out
 }
 
@@ -64,7 +72,7 @@ pub fn of_series(table: &SeriesTable) -> Vec<u8> {
             };
         }
     }
-    encode(terms.iter())
+    encode(terms.iter(), 0, 0)
 }
 
 /// Writes the filter of a block already in place. A failure costs speed only.
@@ -83,29 +91,72 @@ pub fn write(block: &Path, contents: &[u8]) {
     }
 }
 
-/// The bits of the filter file and their size, `None` when the file is missing
-/// or not intact: only an intact filter may rule a block out.
-fn load(block: &Path) -> Option<(u8, Vec<u8>)> {
+fn checksum(file: &[u8]) -> u32 {
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&file[..CRC_AT]);
+    hasher.update(&file[HEADER..]);
+    hasher.finalize()
+}
+
+struct Filter {
+    bits_log2: u8,
+    records: u64,
+    words: u64,
+    bits: Vec<u8>,
+}
+
+/// The filter of the block, `None` when the file is missing or not intact: only
+/// an intact filter may rule a block out.
+fn load(block: &Path) -> Option<Filter> {
     let mut bytes = std::fs::read(path_of(block)).ok()?;
     let header = bytes.get(..HEADER)?;
     let bits_log2 = header[4];
-    let crc = u32::from_le_bytes(header[5..].try_into().ok()?);
+    let records = u64::from_le_bytes(header[5..13].try_into().ok()?);
+    let words = u64::from_le_bytes(header[13..CRC_AT].try_into().ok()?);
+    let crc = u32::from_le_bytes(header[CRC_AT..].try_into().ok()?);
     let intact = &header[..4] == MAGIC
         && (MIN_BITS_LOG2..=MAX_BITS_LOG2).contains(&bits_log2)
         && bytes.len() == HEADER + (1usize << bits_log2) / 8
-        && crc32fast::hash(&bytes[HEADER..]) == crc;
+        && checksum(&bytes) == crc;
     intact.then(|| {
         bytes.drain(..HEADER);
-        (bits_log2, bytes)
+        Filter {
+            bits_log2,
+            records,
+            words,
+            bits: bytes,
+        }
     })
 }
 
-fn holds_all((bits_log2, bits): &(u8, Vec<u8>), terms: &[u64]) -> bool {
+fn holds_all(filter: &Filter, terms: &[u64]) -> bool {
     terms.iter().all(|term| {
-        probes(*term, *bits_log2)
+        probes(*term, filter.bits_log2)
             .iter()
-            .all(|p| bits[p / 8] & (1 << (p % 8)) != 0)
+            .all(|p| filter.bits[p / 8] & (1 << (p % 8)) != 0)
     })
+}
+
+/// The records and body words of a log block that provably holds none of
+/// `needles` in any body, `None` when it might hold one. Needles are folded.
+pub fn without_words(block: &Path, needles: &[String]) -> Option<(u64, u64)> {
+    let terms: Vec<Vec<u64>> = needles
+        .iter()
+        .map(|needle| {
+            necessary_terms(
+                &LogColumnPrefilter {
+                    body_contains_lower: vec![needle.clone()],
+                    ..Default::default()
+                },
+                false,
+            )
+        })
+        .collect();
+    if terms.iter().any(Vec::is_empty) {
+        return None;
+    }
+    let filter = load(block)?;
+    (!terms.iter().any(|t| holds_all(&filter, t))).then_some((filter.records, filter.words))
 }
 
 /// Whether the filter proves the block holds no row meeting `pre`.

@@ -5,12 +5,13 @@
 //! those figures, so the result does not depend on how records are split into
 //! blocks or shards.
 
-// shortcut: two full passes and no postings, so cost grows with the range.
-// A positional index replaces this; its results must equal these.
+// shortcut: two passes and no postings, so cost grows with the blocks that may
+// hold a word. A positional index replaces this; its results must equal these.
 
 use super::QueryExecutor;
 use crate::logql::{PreparedLogQuery, SearchQuery};
 use crate::models::LogQueryResult;
+use parqtel_core::models::storage::BlockMetadata;
 use parqtel_core::storage::{LogColumnPrefilter, LogRowFilter};
 use parqtel_core::{Error, LogRecord, Result, Scanner};
 use std::cmp::Ordering;
@@ -54,6 +55,32 @@ impl Eq for Hit {}
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Sets aside the blocks wholly inside the range that hold no word of `terms`:
+/// they add only their records and words to the corpus.
+fn split(
+    blocks: Vec<BlockMetadata>,
+    start_ns: i64,
+    end_ns: i64,
+    terms: &[String],
+) -> (Vec<BlockMetadata>, (u64, u64)) {
+    let (mut docs, mut words) = (0, 0);
+    let read = blocks
+        .into_iter()
+        .filter(|b| {
+            let inside = b.start_timestamp_ns >= start_ns && b.end_timestamp_ns <= end_ns;
+            let counted = inside
+                .then(|| parqtel_core::storage::block_filter::without_words(&b.path, terms))
+                .flatten();
+            if let Some((records, body_words)) = counted {
+                docs += records;
+                words += body_words;
+            }
+            counted.is_none()
+        })
+        .collect();
+    (read, (docs, words))
 }
 
 impl QueryExecutor {
@@ -115,7 +142,28 @@ impl QueryExecutor {
                 false
             })
         };
-        self.visit_logs(start_ns, end_ns, measure, prefilter.clone())
+        let (blocks, elsewhere) = {
+            let all = {
+                let idx = self.log_index.read().await;
+                idx.query(start_ns, end_ns, None)
+            };
+            // Field clauses decide which records count, so only a block's rows
+            // can answer then.
+            if clauses.is_empty() {
+                let terms = terms.clone();
+                tokio::task::spawn_blocking(move || split(all, start_ns, end_ns, &terms))
+                    .await
+                    .map_err(|e| Error::Internal(e.to_string()))?
+            } else {
+                (all, (0, 0))
+            }
+        };
+        {
+            let mut corpus = lock(&corpus);
+            corpus.docs += elsewhere.0;
+            corpus.words += elsewhere.1;
+        }
+        self.visit_logs(start_ns, end_ns, blocks.clone(), measure, prefilter.clone())
             .await?;
 
         let (docs, average, idf) = {
@@ -158,7 +206,8 @@ impl QueryExecutor {
         let stats = if docs == 0 {
             Default::default()
         } else {
-            self.visit_logs(start_ns, end_ns, score, prefilter).await?
+            self.visit_logs(start_ns, end_ns, blocks, score, prefilter)
+                .await?
         };
         let (matched, hits) = std::mem::take(&mut *lock(&best));
         let (scores, logs) = hits
@@ -185,13 +234,10 @@ impl QueryExecutor {
         &self,
         start_ns: i64,
         end_ns: i64,
+        blocks: Vec<BlockMetadata>,
         visit: LogRowFilter,
         prefilter: LogColumnPrefilter,
     ) -> Result<parqtel_core::storage::LogScanStats> {
-        let blocks = {
-            let idx = self.log_index.read().await;
-            idx.query(start_ns, end_ns, None)
-        };
         self.live_logs(start_ns, end_ns, 0, true, |log| visit(log))
             .await;
         let (_, stats) = Scanner::scan_logs_counted_prefiltered(

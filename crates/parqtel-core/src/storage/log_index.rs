@@ -202,6 +202,8 @@ pub struct LogIndexBuilder {
     span_terms: Vec<u64>,
     /// Distinct terms of the whole block, for its filter file.
     block_terms: ahash::AHashSet<u64>,
+    /// Whitespace-separated words of every body, for ranking.
+    words: u64,
 }
 
 impl Default for LogIndexBuilder {
@@ -231,6 +233,7 @@ impl LogIndexBuilder {
             seen_pairs: ahash::AHashSet::new(),
             span_terms: Vec::new(),
             block_terms: ahash::AHashSet::new(),
+            words: 0,
         }
     }
 
@@ -271,6 +274,7 @@ impl LogIndexBuilder {
         self.min_ts = self.min_ts.min(timestamp_ns);
         self.max_ts = self.max_ts.max(timestamp_ns);
         self.max_severity = self.max_severity.max(severity);
+        self.words += body.split_whitespace().count() as u64;
 
         let b = body.as_bytes();
         if b.len() >= 3 {
@@ -389,7 +393,8 @@ impl LogIndexBuilder {
 
     pub fn finish(mut self) -> LogIndexTable {
         self.close_granule();
-        self.table.block_filter = super::block_filter::encode(self.block_terms.iter());
+        self.table.block_filter =
+            super::block_filter::encode(self.block_terms.iter(), self.table.rows, self.words);
         self.table.bloom = base64::engine::general_purpose::STANDARD.encode(&self.bloom);
         self.table
     }
