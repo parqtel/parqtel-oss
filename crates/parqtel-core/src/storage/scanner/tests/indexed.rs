@@ -544,9 +544,18 @@ fn a_damaged_log_index_is_ignored() {
             wal_range: None,
             services: None,
         };
-        let (got, stats, _) =
-            Scanner::scan_log_block_filtered(meta, 0, i64::MAX, usize::MAX, false, None, None, 0)
-                .unwrap();
+        let (got, stats, _) = Scanner::scan_log_block_filtered(
+            meta,
+            (0, u64::MAX),
+            0,
+            i64::MAX,
+            usize::MAX,
+            false,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
         assert_eq!(got.len(), 10, "{name}");
         assert_eq!(stats, 10, "{name}");
     }

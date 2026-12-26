@@ -8,7 +8,7 @@ use super::pruning::{
 use super::Scanner;
 use super::{
     acquire_scan_slot, max_scan_blocks, prefetch_block_footers, record_scan_block,
-    record_scan_output, SCAN_BATCH_ROWS,
+    record_scan_output, scan_slot_limit, SCAN_BATCH_ROWS,
 };
 use crate::error::{Error, Result};
 use crate::models::logs::LogRecord;
@@ -19,6 +19,30 @@ use parquet::arrow::ProjectionMask;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
+
+/// Smallest share of a block worth a scan slot of its own. Small under test, so
+/// the scan tests run split into parts.
+const PART_ROWS: usize = if cfg!(test) {
+    4_000
+} else {
+    16 * SCAN_BATCH_ROWS
+};
+
+/// Cuts a block into file-row windows that are scanned side by side, at most
+/// `max_parts` of them. The last window is open-ended, so a block whose recorded
+/// row count is short loses nothing.
+fn row_windows(rows: usize, max_parts: usize) -> impl Iterator<Item = (u64, u64)> {
+    let parts = (rows / PART_ROWS).clamp(1, max_parts.max(1));
+    let step = rows.div_ceil(parts) as u64;
+    (0..parts as u64).map(move |i| {
+        let end = if i + 1 == parts as u64 {
+            u64::MAX
+        } else {
+            (i + 1) * step
+        };
+        (i * step, end)
+    })
+}
 
 /// Row predicate pushed down into blocking scan tasks.
 pub type LogRowFilter = Arc<dyn Fn(&LogRecord) -> bool + Send + Sync>;
@@ -267,6 +291,21 @@ fn log_prefilter_mask(
 /// timestamp statistics overlap the window.
 fn log_row_ranges(
     opened: &OpenedBlock,
+    window: (u64, u64),
+    start_ns: i64,
+    end_ns: i64,
+    pre: Option<&LogColumnPrefilter>,
+) -> Vec<(u64, u64)> {
+    let mut ranges = block_row_ranges(opened, start_ns, end_ns, pre);
+    ranges.retain_mut(|r| {
+        *r = (r.0.max(window.0), r.1.min(window.1));
+        r.0 < r.1
+    });
+    ranges
+}
+
+fn block_row_ranges(
+    opened: &OpenedBlock,
     start_ns: i64,
     end_ns: i64,
     pre: Option<&LogColumnPrefilter>,
@@ -369,25 +408,29 @@ impl Scanner {
         // reopens its block as a cache hit.
         prefetch_block_footers(&blocks).await;
         for block in blocks {
-            let waiting = std::time::Instant::now();
-            let permit = acquire_scan_slot().await?;
-            admission_wait += waiting.elapsed();
-            let filter = filter.clone();
-            let prefilter = prefilter.clone();
-            tasks.push(tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                record_scan_block(&block.path);
-                Self::scan_log_block_filtered(
-                    block,
-                    start_ns,
-                    end_ns,
-                    keep,
-                    keep_newest,
-                    filter,
-                    prefilter,
-                    window_ns,
-                )
-            }));
+            record_scan_block(&block.path);
+            for window in row_windows(block.row_count, scan_slot_limit()) {
+                let waiting = std::time::Instant::now();
+                let permit = acquire_scan_slot().await?;
+                admission_wait += waiting.elapsed();
+                let block = block.clone();
+                let filter = filter.clone();
+                let prefilter = prefilter.clone();
+                tasks.push(tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    Self::scan_log_block_filtered(
+                        block,
+                        window,
+                        start_ns,
+                        end_ns,
+                        keep,
+                        keep_newest,
+                        filter,
+                        prefilter,
+                        window_ns,
+                    )
+                }));
+            }
             blocks_scheduled += 1;
         }
 
@@ -414,6 +457,7 @@ impl Scanner {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn scan_log_block_filtered(
         meta: BlockMetadata,
+        window: (u64, u64),
         start_ns: i64,
         end_ns: i64,
         keep: usize,
@@ -430,6 +474,7 @@ impl Scanner {
         if let Some(pre) = prefilter.as_ref().filter(|p| p.exact && !p.is_empty()) {
             if let Some(found) = Self::scan_log_block_exact(
                 &opened,
+                window,
                 pre,
                 start_ns,
                 end_ns,
@@ -440,7 +485,7 @@ impl Scanner {
                 return Ok(found);
             }
         }
-        let ranges = log_row_ranges(&opened, start_ns, end_ns, prefilter.as_ref());
+        let ranges = log_row_ranges(&opened, window, start_ns, end_ns, prefilter.as_ref());
         if ranges.is_empty() {
             return Ok((Vec::new(), 0, vec![0; 60]));
         }
@@ -529,9 +574,10 @@ impl Scanner {
     ///
     /// Returns `None` when the block lacks the columns this needs, so the caller
     /// scans it the ordinary way.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn scan_log_block_exact(
         opened: &OpenedBlock,
+        window: (u64, u64),
         pre: &LogColumnPrefilter,
         start_ns: i64,
         end_ns: i64,
@@ -539,7 +585,7 @@ impl Scanner {
         keep_newest: bool,
         window_ns: i64,
     ) -> Result<Option<(Vec<LogRecord>, usize, Vec<u64>)>> {
-        let ranges = log_row_ranges(opened, start_ns, end_ns, Some(pre));
+        let ranges = log_row_ranges(opened, window, start_ns, end_ns, Some(pre));
         if ranges.is_empty() {
             return Ok(Some((Vec::new(), 0, vec![0; 60])));
         }
@@ -677,6 +723,17 @@ impl Scanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_windows_tile_the_block_without_gaps() {
+        for (rows, max_parts) in [(0, 8), (10, 8), (PART_ROWS * 3, 8), (1_000_000, 4)] {
+            let windows: Vec<_> = row_windows(rows, max_parts).collect();
+            assert!(!windows.is_empty() && windows.len() <= max_parts);
+            assert_eq!(windows[0].0, 0);
+            assert!(windows.windows(2).all(|w| w[0].1 == w[1].0));
+            assert_eq!(windows[windows.len() - 1].1, u64::MAX);
+        }
+    }
 
     fn log(timestamp_ns: i64, body: &str) -> LogRecord {
         LogRecord::new(
