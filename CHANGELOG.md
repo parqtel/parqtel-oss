@@ -37,6 +37,8 @@ build cannot reach a registry or the release page.
 - Readers now return late and out-of-order rows still buffered on a writer, and
   up to 1 000 000 rows per writer instead of 10 000. Upgrade writers and readers
   together: the internal buffer request changed.
+- A query over more than `query.max_scan_blocks` blocks now drops the oldest
+  blocks instead of the newest.
 - `object_store.provider` selects `s3` (default), `azure` or `gcs`.
 
 ## [0.6.3] - 2026-12-25

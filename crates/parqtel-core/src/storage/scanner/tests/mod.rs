@@ -68,6 +68,12 @@ fn runtime_is_installed_once_and_lazily_defaulted() {
     );
 }
 
+#[test]
+fn truncation_keeps_the_newest_blocks() {
+    assert_eq!(keep_newest_blocks(vec![1, 2, 3, 4], 2), [3, 4]);
+    assert_eq!(keep_newest_blocks(vec![1, 2], 5), [1, 2]);
+}
+
 #[tokio::test]
 async fn over_limit_scan_reports_truncated_blocks() {
     let dir = tempfile::tempdir().expect("temp dir");

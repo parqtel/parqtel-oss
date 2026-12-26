@@ -1,6 +1,7 @@
 //! Metric scans: the series-table path and the full-scan fallback.
 
 use super::block::{open_block, BlockStamp, OpenedBlock};
+use super::keep_newest_blocks;
 use super::pruning::{
     page_ranges_in_time, plan_row_selection, project_present, restrict_to_ranges,
     row_groups_in_range, row_groups_matching_value,
@@ -535,7 +536,7 @@ impl Scanner {
         let mut tasks = Vec::new();
         let mut admission_wait = std::time::Duration::ZERO;
         let requested_blocks = blocks.len();
-        let blocks: Vec<_> = blocks.into_iter().take(limit).collect();
+        let blocks = keep_newest_blocks(blocks, limit);
         // Footer I/O happens before a scan slot is taken; the decode phase then
         // reopens each block as a cache hit (see `prefetch_block_footers`).
         prefetch_block_footers(&blocks).await;
@@ -663,7 +664,7 @@ impl Scanner {
         let budget = Arc::new(RowBudget::new(disk_budget));
         let requested_blocks = blocks.len();
         let limit = max_scan_blocks();
-        let blocks: Vec<_> = blocks.into_iter().take(limit).collect();
+        let blocks = keep_newest_blocks(blocks, limit);
         let scanned_blocks = blocks.len();
         let truncated_blocks = requested_blocks.saturating_sub(blocks.len());
         // The planning pass opens every block inside a scan slot; warm the

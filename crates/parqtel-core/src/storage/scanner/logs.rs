@@ -1,6 +1,7 @@
 //! Log scans: column prefilter, skip-index ranges and the two-phase scan.
 
 use super::block::{open_block, OpenedBlock};
+use super::keep_newest_blocks;
 use super::pruning::{
     page_ranges_in_time, plan_row_selection, project_present, restrict_to_ranges,
     row_groups_in_range,
@@ -422,7 +423,7 @@ impl Scanner {
         let mut admission_wait = std::time::Duration::ZERO;
         let requested_blocks = blocks.len();
         let limit = max_scan_blocks();
-        let blocks: Vec<_> = blocks.into_iter().take(limit).collect();
+        let blocks = keep_newest_blocks(blocks, limit);
         // Warm the footers before any scan slot is held; each decode below then
         // reopens its block as a cache hit.
         prefetch_block_footers(&blocks).await;

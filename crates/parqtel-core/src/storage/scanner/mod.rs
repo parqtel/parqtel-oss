@@ -123,6 +123,13 @@ pub(super) fn max_scan_blocks() -> usize {
     scan_limits().max_scan_blocks
 }
 
+/// Keeps the last `limit` of a time-ordered block list, so a truncated query
+/// loses its oldest blocks rather than the newest data.
+pub(super) fn keep_newest_blocks<T>(mut blocks: Vec<T>, limit: usize) -> Vec<T> {
+    blocks.drain(..blocks.len().saturating_sub(limit));
+    blocks
+}
+
 /// Concurrent query scan slots; also the capacity hint for per-block task lists.
 pub(super) fn scan_slot_limit() -> usize {
     scan_limits().max_concurrent_scans
