@@ -39,3 +39,5 @@ Any change to the HTTP API, on-disk format, configuration schema, default values
 ## Screenshots
 
 <!-- UI changes only. -->
+
+Co-authored-by: parqtel[bot] <373598310+parqtel[bot]@users.noreply.github.com>
