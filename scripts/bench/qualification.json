@@ -19,7 +19,7 @@
     "elasticity": "scripts/checks/scale_cycle.py (no leases or writer fencing)",
     "migration": "scripts/bench/harness.py --from-bin",
     "storage_contracts": "cargo test -p parqtel-core --test object_store_contract",
-    "max_ingest_rate_per_signal": "not implemented",
+    "max_ingest_rate_per_signal": "crates/parqtel-server/examples/otlp_load.rs; not run by this runner",
     "searchbench": "not implemented"
   }
 }

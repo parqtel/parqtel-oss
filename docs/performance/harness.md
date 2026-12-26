@@ -103,6 +103,26 @@ runs each, limit 50), the p50 was:
 Totals and scores were identical in the two layouts. The cost grows with the
 range, so ranked search over billions of records needs a positional index.
 
+## Ingest rate
+
+`cargo run --release -p parqtel-server --example otlp_load` sends OTLP/gRPC in
+batches of 1,000 (usage is in the file header). One node, local disk, eight
+connections for 20 seconds, with the load generator on the same eight-core
+machine, which was also busy with other work (load average above 30):
+
+| Signal | Accepted per second | Batch p99 | Peak memory | Refused batches |
+|---|---:|---:|---:|---:|
+| logs | 1,039,000 | 91 ms | 901 MB | 0 |
+| metric points | 1,538,000 | 20 ms | 653 MB | 0 |
+| spans | 510,000 | 62 ms | 1,548 MB | 750 |
+| all three in turn | 1,019,000 | 67 ms | 1,668 MB | 0 |
+
+Spans are refused with `UNAVAILABLE` when the queue deriving request metrics
+from them is full; the client retries. At a fixed 300,000 items per second of
+all three for 45 seconds nothing was refused, and a marker log sent meanwhile
+was searchable within 10 ms at p95 (60 samples). These are short runs: they do
+not show that a rate is sustained while blocks compact.
+
 ## What has not been measured
 
 No run at 10 M, 100 M, 1 B or 10 B records exists. The development machine has
