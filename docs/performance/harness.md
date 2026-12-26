@@ -102,8 +102,8 @@ read. On 1.5 M logs in 1,499 blocks (3 MB of filters), p50 with and without:
 | logs of one trace | 27 ms | 58 ms |
 
 With a 64 KB footer cache the two are closer: 48 to 51 ms against 59 to 60 ms
-for the first two. The filters are kept on the node that wrote the block; with
-object storage, other nodes do not have them yet.
+for the first two. With object storage, a filter is uploaded beside its block and copied by nodes
+that adopt it.
 
 The per-block counts also grow the log block index: each block adds one entry per
 (service, severity) pair, up to 256.

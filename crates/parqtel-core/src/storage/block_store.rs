@@ -75,6 +75,17 @@ pub trait BlockStore: Send + Sync + std::fmt::Debug {
         Ok(())
     }
 
+    /// Shares the filter file of the block at `key`, if the store is shared.
+    fn publish_filter(&self, _key: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    /// Brings the filter of a block another node wrote to beside `key`. A block
+    /// without one is left as it is.
+    fn fetch_filter(&self, _key: &Path) -> Result<()> {
+        Ok(())
+    }
+
     /// Makes [`Self::delete`] keep shared objects until
     /// [`Self::delete_deferred`], for a node whose catalog is shared.
     fn defer_deletes(&self) {}
@@ -488,6 +499,17 @@ impl ObjectBlockStore {
         self.cache_dir.join(name)
     }
 
+    /// Best effort: an orphaned filter costs a few bytes and matches nothing.
+    fn delete_filter_object(&self, block: &Path) {
+        let object_key = self.key(&crate::storage::block_filter::path_of(block));
+        let deleted = self.block_on(async { self.store.delete(&object_key).await });
+        if let Ok(Err(e)) = deleted {
+            if !matches!(e, object_store::Error::NotFound { .. }) {
+                tracing::debug!(key = %object_key, error = %e, "block filter not deleted");
+            }
+        }
+    }
+
     fn block_on<F: std::future::Future>(&self, future: F) -> Result<F::Output> {
         if tokio::runtime::Handle::try_current().is_ok() {
             // Only legal on a multi-thread runtime; the server and scans are.
@@ -779,11 +801,45 @@ impl BlockStore for ObjectBlockStore {
             return Ok(true);
         }
         let object_key = self.key(key);
+        self.delete_filter_object(key);
         match self.block_on(async { self.store.delete(&object_key).await })? {
             Ok(()) => Ok(true),
             Err(object_store::Error::NotFound { .. }) => Ok(false),
             Err(e) => Err(Error::Io(std::io::Error::other(e.to_string()))),
         }
+    }
+
+    fn publish_filter(&self, key: &Path) -> Result<()> {
+        let path = crate::storage::block_filter::path_of(key);
+        let bytes = fs::read(&path)?;
+        let object_key = self.key(&path);
+        let len = bytes.len() as u64;
+        self.block_on(async {
+            self.store
+                .put(&object_key, bytes::Bytes::from(bytes).into())
+                .await
+        })?
+        .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+        crate::storage::object_io::record_put(len);
+        Ok(())
+    }
+
+    fn fetch_filter(&self, key: &Path) -> Result<()> {
+        let path = crate::storage::block_filter::path_of(key);
+        let object_key = self.key(&path);
+        let fetched = self.block_on(async { self.store.get(&object_key).await?.bytes().await })?;
+        let bytes = match fetched {
+            Ok(bytes) => bytes,
+            Err(object_store::Error::NotFound { .. }) => return Ok(()),
+            Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
+        };
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, &bytes)?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
     }
 
     fn defer_deletes(&self) {
@@ -800,6 +856,7 @@ impl BlockStore for ObjectBlockStore {
 
     fn delete_deferred(&self, name: &str) -> Result<()> {
         let object_key = self.key(Path::new(name));
+        self.delete_filter_object(Path::new(name));
         match self.block_on(async { self.store.delete(&object_key).await })? {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
@@ -859,6 +916,9 @@ impl BlockStore for ObjectBlockStore {
         for item in listed {
             let item = item.map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
             let name = item.location.filename().unwrap_or_default();
+            if !name.ends_with(".parquet") {
+                continue;
+            }
             out.push(BlockObject {
                 key: PathBuf::from(name),
                 size_bytes: item.size,
@@ -1236,6 +1296,40 @@ mod object_tests {
         store.delete_deferred("block.parquet").unwrap();
         assert!(store.head(&src).unwrap().is_none());
         assert!(store.deferred_deletes().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_filter_reaches_another_node_and_goes_with_its_block() {
+        let (writer_dir, reader_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let bucket = Arc::new(object_store::memory::InMemory::new());
+        let open = |dir: &Path| {
+            ObjectBlockStore::new(
+                bucket.clone(),
+                "blocks",
+                dir.join("cache"),
+                1024,
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap()
+        };
+        let (writer, reader) = (open(writer_dir.path()), open(reader_dir.path()));
+        let src = writer_dir.path().join("b.parquet");
+        File::create(&src).unwrap().write_all(b"parquet").unwrap();
+        let filter = crate::storage::block_filter::path_of(&src);
+        fs::write(&filter, b"bits").unwrap();
+        writer.publish(&src).unwrap();
+        writer.publish_filter(&src).unwrap();
+
+        let adopted = reader_dir.path().join("b.parquet");
+        reader.fetch_filter(&adopted).unwrap();
+        let copy = crate::storage::block_filter::path_of(&adopted);
+        assert_eq!(fs::read(&copy).unwrap(), b"bits");
+        assert_eq!(reader.list(Path::new("")).unwrap().len(), 1);
+
+        writer.delete(&src).unwrap();
+        fs::remove_file(&copy).unwrap();
+        reader.fetch_filter(&adopted).unwrap();
+        assert!(!copy.exists() && !filter.exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]

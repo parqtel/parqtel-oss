@@ -50,7 +50,10 @@ pub fn write(block: &Path, contents: &[u8]) {
     let path = path_of(block);
     let tmp = path.with_extension("tmp");
     let written = std::fs::write(&tmp, contents).and_then(|()| std::fs::rename(&tmp, &path));
-    if let Err(e) = written {
+    if let Err(e) = written.map_err(crate::error::Error::Io).and_then(|()| {
+        // Other nodes of a shared bucket read it from there.
+        crate::storage::block_store::store().publish_filter(block)
+    }) {
         tracing::warn!(path = %path.display(), error = %e, "block filter not written");
     }
 }

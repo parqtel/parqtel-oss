@@ -412,6 +412,7 @@ pub(crate) fn spawn_catalog_sync_task(
             }
 
             let local_node = node_id.as_deref().unwrap_or_default();
+            let mut filters = Vec::new();
             for block in remote_blocks {
                 // Compaction and retention consult this registry before
                 // retiring a block; a key another writer owns must survive
@@ -427,14 +428,34 @@ pub(crate) fn spawn_catalog_sync_task(
                     continue;
                 }
                 idx.add(block.to_metadata(&dirs[signal]));
+                if block.signal_type == parqtel_core::models::storage::SignalType::Logs {
+                    filters.push(path);
+                }
                 adopted_keys.insert(block.key.clone());
                 stores[signal].mark_dirty();
                 tracing::info!(key = %block.key, "adopted remote block from catalog");
             }
 
+            fetch_filters(filters);
             delete_unlisted(&catalog).await;
         }
     })
+}
+
+/// Copies the filters of newly adopted log blocks, without holding up the sync.
+/// Until one arrives its block's footer answers instead.
+fn fetch_filters(paths: Vec<std::path::PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    tokio::task::spawn_blocking(move || {
+        let store = parqtel_core::storage::block_store::store();
+        for path in paths {
+            if let Err(e) = store.fetch_filter(&path) {
+                tracing::debug!(path = %path.display(), error = %e, "block filter not fetched");
+            }
+        }
+    });
 }
 
 /// Deletes the objects compaction and retention are done with, once the catalog
