@@ -6,7 +6,8 @@ use crate::router::build_router;
 use crate::state::AppState;
 use crate::tasks::{
     activate_alert_presets, load_alert_rules, shutdown_signal, spawn_alert_eval_task,
-    spawn_catalog_sync_task, spawn_flush_task, spawn_index_task, spawn_span_metrics_consumer,
+    spawn_catalog_sync_task, spawn_filter_backfill, spawn_flush_task, spawn_index_task,
+    spawn_span_metrics_consumer,
 };
 use crate::{grpc, telemetry};
 use flate2::write::GzEncoder;
@@ -416,6 +417,10 @@ pub(crate) async fn run_server(
     }
 
     let retention_interval_secs = config.server.retention_interval_secs;
+    // Compaction owns block files, so it is also who completes them.
+    if role.runs_compaction() {
+        spawn_filter_backfill([index.clone(), log_index.clone()]);
+    }
     let metrics_maintenance = if role.runs_compaction() {
         Some(start_maintenance_owned(
             index.clone(),

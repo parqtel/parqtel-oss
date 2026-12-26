@@ -1097,6 +1097,50 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    #[test]
+    fn a_backfilled_log_filter_matches_the_rows_of_its_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.parquet");
+        let rows: Vec<LogRecord> = vec![serde_json::from_value(serde_json::json!({
+            "timestamp_ns": 1, "observed_timestamp_ns": 1, "severity_number": 9,
+            "severity_text": "INFO", "body": "payment declined", "attributes": {"order": "o-7"},
+            "resource_attributes": {}, "trace_id": [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3],
+            "span_id": [1, 1, 1, 1, 1, 1, 1, 1], "flags": 0, "scope_name": "", "scope_version": ""
+        }))
+        .unwrap()];
+        let chunk = StorageModel::logs_to_chunk(&rows).unwrap();
+        crate::storage::block_file::write_block_file(&path, chunk, "zstd", None, 100, None, None)
+            .unwrap();
+        let meta = BlockMetadata {
+            path: path.clone(),
+            start_timestamp_ns: 1,
+            end_timestamp_ns: 1,
+            row_count: 1,
+            size_bytes: 0,
+            metric_names: Default::default(),
+            label_names: Default::default(),
+            label_values: Default::default(),
+            signal_type: crate::models::storage::SignalType::Logs,
+            wal_range: None,
+            services: None,
+            log_counts: None,
+        };
+        assert!(Scanner::backfill_filter(&meta).unwrap());
+        let body = |needle: &str| LogColumnPrefilter {
+            body_contains_lower: vec![needle.into()],
+            attr_equals: vec![("order".into(), "o-7".into())],
+            ..Default::default()
+        };
+        assert!(!crate::storage::block_filter::rules_out(
+            &path,
+            &body("declined")
+        ));
+        assert!(crate::storage::block_filter::rules_out(
+            &path,
+            &body("refunded")
+        ));
+    }
+
     #[tokio::test]
     async fn only_blocks_that_may_match_count_against_the_limit() {
         use crate::storage::{write_block_file, FooterIndex};

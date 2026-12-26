@@ -164,6 +164,27 @@ async fn a_filter_file_keeps_a_block_without_the_series_from_being_opened() {
     );
 }
 
+#[test]
+fn backfill_writes_a_missing_filter_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("indexed.parquet");
+    write_indexed(&path, &metrics());
+    let meta = block_meta(path.clone());
+    assert!(Scanner::backfill_filter(&meta).unwrap());
+    assert!(!Scanner::backfill_filter(&meta).unwrap());
+    let gone = SeriesSelector::all();
+    assert!(crate::storage::block_filter::rules_out_series(
+        &path,
+        "scan.gone",
+        std::slice::from_ref(&gone)
+    ));
+    assert!(!crate::storage::block_filter::rules_out_series(
+        &path,
+        "scan.cpu",
+        &[gone]
+    ));
+}
+
 #[tokio::test]
 async fn blocks_without_a_wanted_series_do_not_count_against_the_limit() {
     let dir = tempfile::tempdir().unwrap();

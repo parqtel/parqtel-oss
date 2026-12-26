@@ -843,6 +843,10 @@ impl SeriesIndex {
             .count()
     }
 
+    pub(crate) fn table(&self) -> &SeriesTable {
+        &self.table
+    }
+
     /// Names of the metrics the block holds series of.
     pub fn metric_names(&self) -> impl Iterator<Item = &str> {
         self.metric_ranges.keys().map(String::as_str)

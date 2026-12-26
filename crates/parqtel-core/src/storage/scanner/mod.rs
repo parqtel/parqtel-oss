@@ -511,6 +511,52 @@ fn record_scan_output(rows_considered: u64, rows_returned: usize) {
 pub struct Scanner;
 
 impl Scanner {
+    /// Writes the filter file of a log or metric block that has none, from what
+    /// the block holds. Returns whether it wrote one. Blocking.
+    pub fn backfill_filter(meta: &BlockMetadata) -> Result<bool> {
+        use crate::models::storage::{SignalType, StorageModel};
+        if meta.signal_type == SignalType::Traces
+            || crate::storage::block_filter::path_of(&meta.path).exists()
+        {
+            return Ok(false);
+        }
+        let Some(opened) = block::open_block(&meta.path, meta.size_bytes)? else {
+            return Ok(false);
+        };
+        let contents = if meta.signal_type == SignalType::Metrics {
+            match &opened.series {
+                Some(index) => crate::storage::block_filter::of_series(index.table()),
+                None => return Ok(false),
+            }
+        } else {
+            let reader =
+                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::new_with_metadata(
+                    opened.source,
+                    opened.meta,
+                )
+                .build()
+                .map_err(|e| Error::Parquet(e.to_string()))?;
+            let mut builder = crate::storage::LogIndexBuilder::new();
+            for batch in reader {
+                let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
+                let (mut attributes, mut resources) = Default::default();
+                for row in 0..batch.num_rows() {
+                    builder.push_record(&StorageModel::row_to_log(
+                        &batch,
+                        row,
+                        &mut attributes,
+                        &mut resources,
+                    )?);
+                }
+            }
+            builder.finish().block_filter
+        };
+        crate::storage::block_filter::write(&meta.path, &contents);
+        Ok(!contents.is_empty())
+    }
+}
+
+impl Scanner {
     /// Blocks one query may scan (`query.max_scan_blocks`).
     pub fn scan_block_limit() -> usize {
         max_scan_blocks()

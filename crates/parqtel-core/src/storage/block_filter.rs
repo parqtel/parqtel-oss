@@ -9,12 +9,11 @@
 use super::log_index::{necessary_terms, pair_hash, probes};
 use super::scanner::LogColumnPrefilter;
 use super::series_index::{SeriesSelector, SeriesTable};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 4] = b"PQF1";
-const HEADER: u64 = 5;
+const MAGIC: &[u8; 4] = b"PQF2";
+/// Magic, log2 of the size in bits, then the CRC32 of the bits.
+const HEADER: usize = 9;
 const BITS_PER_TERM: usize = 10;
 const MIN_BITS_LOG2: u8 = 9;
 /// 2 MiB at most.
@@ -33,14 +32,16 @@ pub(super) fn encode<'a>(terms: impl ExactSizeIterator<Item = &'a u64>) -> Vec<u
         .next_power_of_two()
         .trailing_zeros() as u8)
         .clamp(MIN_BITS_LOG2, MAX_BITS_LOG2);
-    let mut out = vec![0u8; HEADER as usize + (1usize << bits_log2) / 8];
+    let mut out = vec![0u8; HEADER + (1usize << bits_log2) / 8];
     out[..4].copy_from_slice(MAGIC);
     out[4] = bits_log2;
     for term in terms {
         for p in probes(*term, bits_log2) {
-            out[HEADER as usize + p / 8] |= 1 << (p % 8);
+            out[HEADER + p / 8] |= 1 << (p % 8);
         }
     }
+    let crc = crc32fast::hash(&out[HEADER..]);
+    out[5..HEADER].copy_from_slice(&crc.to_le_bytes());
     out
 }
 
@@ -82,46 +83,29 @@ pub fn write(block: &Path, contents: &[u8]) {
     }
 }
 
-/// Filters up to this size are read whole; larger ones bit by bit.
-const WHOLE: u64 = 64 << 10;
-
-fn holds_all(file: &mut File, terms: &[u64], whole: &mut Vec<u8>) -> std::io::Result<bool> {
-    let len = file.metadata()?.len();
-    let mut header = [0u8; HEADER as usize];
-    whole.clear();
-    if len <= WHOLE {
-        file.read_to_end(whole)?;
-        let Some(start) = whole.get(..HEADER as usize) else {
-            return Ok(true);
-        };
-        header.copy_from_slice(start);
-    } else {
-        file.read_exact(&mut header)?;
-    }
+/// The bits of the filter file and their size, `None` when the file is missing
+/// or not intact: only an intact filter may rule a block out.
+fn load(block: &Path) -> Option<(u8, Vec<u8>)> {
+    let mut bytes = std::fs::read(path_of(block)).ok()?;
+    let header = bytes.get(..HEADER)?;
     let bits_log2 = header[4];
-    let sized = (MIN_BITS_LOG2..=MAX_BITS_LOG2).contains(&bits_log2)
-        && len == HEADER + (1u64 << bits_log2) / 8;
-    if &header[..4] != MAGIC || !sized {
-        return Ok(true);
-    }
-    for term in terms {
-        for p in probes(*term, bits_log2) {
-            let at = HEADER as usize + p / 8;
-            let byte = match whole.get(at) {
-                Some(byte) => *byte,
-                None => {
-                    let mut byte = [0u8];
-                    file.seek(SeekFrom::Start(at as u64))?;
-                    file.read_exact(&mut byte)?;
-                    byte[0]
-                }
-            };
-            if byte & (1 << (p % 8)) == 0 {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
+    let crc = u32::from_le_bytes(header[5..].try_into().ok()?);
+    let intact = &header[..4] == MAGIC
+        && (MIN_BITS_LOG2..=MAX_BITS_LOG2).contains(&bits_log2)
+        && bytes.len() == HEADER + (1usize << bits_log2) / 8
+        && crc32fast::hash(&bytes[HEADER..]) == crc;
+    intact.then(|| {
+        bytes.drain(..HEADER);
+        (bits_log2, bytes)
+    })
+}
+
+fn holds_all((bits_log2, bits): &(u8, Vec<u8>), terms: &[u64]) -> bool {
+    terms.iter().all(|term| {
+        probes(*term, *bits_log2)
+            .iter()
+            .all(|p| bits[p / 8] & (1 << (p % 8)) != 0)
+    })
 }
 
 /// Whether the filter proves the block holds no row meeting `pre`.
@@ -130,10 +114,7 @@ pub fn rules_out(block: &Path, pre: &LogColumnPrefilter) -> bool {
     if terms.is_empty() {
         return false;
     }
-    let Ok(mut file) = File::open(path_of(block)) else {
-        return false;
-    };
-    matches!(holds_all(&mut file, &terms, &mut Vec::new()), Ok(false))
+    load(block).is_some_and(|filter| !holds_all(&filter, &terms))
 }
 
 /// Whether the filter proves the block holds no series of `metric` that any of
@@ -155,15 +136,7 @@ pub fn rules_out_series(block: &Path, metric: &str, selectors: &[SeriesSelector]
     if terms.is_empty() || terms.iter().any(Vec::is_empty) {
         return false;
     }
-    let Ok(mut file) = File::open(path_of(block)) else {
-        return false;
-    };
-    let mut whole = Vec::new();
-    terms.iter().all(|terms| {
-        whole.clear();
-        matches!(file.seek(SeekFrom::Start(0)), Ok(0))
-            && matches!(holds_all(&mut file, terms, &mut whole), Ok(false))
-    })
+    load(block).is_some_and(|filter| terms.iter().all(|t| !holds_all(&filter, t)))
 }
 
 #[cfg(test)]
@@ -209,5 +182,9 @@ mod tests {
 
         std::fs::write(path_of(&block), &filter[..filter.len() - 1]).unwrap();
         assert!(!rules_out(&block, &absent), "a short file is ignored");
+        let mut damaged = filter.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        std::fs::write(path_of(&block), &damaged).unwrap();
+        assert!(!rules_out(&block, &absent), "a damaged file is ignored");
     }
 }

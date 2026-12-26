@@ -19,8 +19,9 @@ back.
 
 ## Single node
 
-Stop 0.6.3, start the new version on the same data directory. Nothing is
-rewritten and there is no migration step.
+Stop 0.6.3, start the new version on the same data directory. No block is
+rewritten and there is no migration step. In the background the node writes a
+filter file for each older log and metric block; queries work meanwhile.
 
 ## Sharded, with object storage
 

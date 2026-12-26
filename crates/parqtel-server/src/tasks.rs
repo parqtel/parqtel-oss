@@ -442,6 +442,34 @@ pub(crate) fn spawn_catalog_sync_task(
     })
 }
 
+/// Gives blocks written before filter files existed one each, a block at a time.
+/// It skips the ones already done, so a restart carries on where it stopped.
+pub(crate) fn spawn_filter_backfill(indexes: [Arc<RwLock<BlockIndex>>; 2]) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut blocks = Vec::new();
+        for index in &indexes {
+            let index = index.read().await;
+            blocks.extend(index.blocks.iter().filter(|b| b.path.exists()).cloned());
+        }
+        let mut written = 0usize;
+        for block in blocks {
+            let path = block.path.clone();
+            let done =
+                tokio::task::spawn_blocking(move || parqtel_core::Scanner::backfill_filter(&block));
+            match done.await {
+                Ok(Ok(wrote)) => written += usize::from(wrote),
+                Ok(Err(e)) => {
+                    tracing::warn!(path = %path.display(), error = %e, "block filter backfill failed");
+                }
+                Err(e) => return tracing::warn!(error = %e, "block filter backfill stopped"),
+            }
+        }
+        if written > 0 {
+            tracing::info!(blocks = written, "wrote missing block filters");
+        }
+    })
+}
+
 /// Copies the filters of newly adopted blocks, without holding up the sync.
 /// Until one arrives its block's footer answers instead.
 fn fetch_filters(paths: Vec<std::path::PathBuf>) {
