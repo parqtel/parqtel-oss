@@ -1652,9 +1652,13 @@ fn prune_compacted_sources(data_dir: &Path) -> Result<usize> {
     let mut deleted = 0usize;
     for entry in fs::read_dir(data_dir)? {
         let path = entry?.path();
-        if !(is_levelled_metric_path(&path)
-            || is_levelled_log_path(&path)
-            || is_levelled_trace_path(&path))
+        // The level tests read the name's prefix, which a block's filter file
+        // shares.
+        let is_block = path.extension().is_some_and(|e| e == "parquet");
+        if !is_block
+            || !(is_levelled_metric_path(&path)
+                || is_levelled_log_path(&path)
+                || is_levelled_trace_path(&path))
         {
             continue;
         }
@@ -2422,6 +2426,21 @@ mod tests {
             services: None,
             log_counts: None,
         }
+    }
+
+    #[test]
+    fn an_aged_filter_beside_a_compacted_block_does_not_stop_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = dir.path().join("logs_l1_1_2_x.parquet.filter");
+        std::fs::write(&sidecar, b"PQF1").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&sidecar)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - SOURCE_DELETE_GRACE * 2)
+            .unwrap();
+        assert_eq!(prune_compacted_sources(dir.path()).unwrap(), 0);
+        assert!(sidecar.exists());
     }
 
     #[test]
