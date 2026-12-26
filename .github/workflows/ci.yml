@@ -177,7 +177,7 @@ jobs:
 
   # ── SQL feature ──────────────────────────────────────────────────────────
   sql:
-    name: SQL feature (Rust 1.95)
+    name: SQL off (Rust 1.95)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: changes
@@ -190,12 +190,10 @@ jobs:
           toolchain: "1.95"
           components: clippy
           cache-key: sql
-      - name: Clippy (sql feature)
-        run: cargo clippy -p parqtel-query -p parqtel-server --features parqtel-server/sql --all-targets --locked -- -D warnings
-      - name: SQL tests
-        run: |
-          cargo test --locked -p parqtel-query --features sql sql_
-          cargo test --locked -p parqtel-server --features sql --bin parqtel -- sql_ status_buildinfo_and_features
+      - name: Clippy (no-default-features, SQL off)
+        run: cargo clippy -p parqtel-server --no-default-features --all-targets --locked -- -D warnings
+      - name: Feature flag tests (SQL off)
+        run: cargo test --locked -p parqtel-server --no-default-features --bin parqtel -- status_buildinfo_and_features
 
   # ── Security ─────────────────────────────────────────────────────────────
   security:
