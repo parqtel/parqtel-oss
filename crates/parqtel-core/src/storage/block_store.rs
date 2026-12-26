@@ -312,12 +312,12 @@ pub fn client(config: &ObjectStoreConfig) -> Result<Arc<dyn object_store::Object
     })
 }
 
-/// Object-storage store backed by `object_store`, with a bounded local read
-/// cache. `open` materialises a cache file because Parquet reading needs
-/// `Seek`; `publish` uploads a locally closed block.
 /// Under the cache directory; eviction looks at files only, not directories.
 const DEFERRED_DIR: &str = "deferred";
 
+/// Object-storage store backed by `object_store`, with a bounded local read
+/// cache. `open` materialises a cache file because Parquet reading needs
+/// `Seek`; `publish` uploads a locally closed block.
 #[derive(Debug)]
 pub struct ObjectBlockStore {
     store: Arc<dyn object_store::ObjectStore>,
