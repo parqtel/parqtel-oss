@@ -7,6 +7,7 @@
 //! - `metrics`, `logs` and `traces` are the per-signal services.
 
 mod common;
+mod delta;
 mod flush;
 mod logs;
 mod metrics;

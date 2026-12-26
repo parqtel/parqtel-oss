@@ -41,11 +41,17 @@ decompressed size.
 
 ### Temporality
 
-Send cumulative sums and histograms. Aggregation temporality and start time are
-not stored, so points from a delta exporter are read as cumulative values and
-`rate()` and `increase()` over them are wrong. Set
-`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative` in the SDK, or
-use the Collector's `deltatocumulative` processor.
+Delta sums and explicit-bucket histograms are added into cumulative ones as they
+arrive, so `rate()` and `increase()` work on them. The running totals are kept
+in memory:
+
+- a restart starts them again from zero, which queries see as a counter reset;
+- a point no newer than the last one of its series is dropped as a retry, so
+  out-of-order delta points are lost;
+- send each series to one node, or each node keeps its own partial total.
+
+Delta **exponential** histograms are stored as sent and read as cumulative: send
+those cumulative. Start times are not stored.
 
 ## Generic JSON logs
 

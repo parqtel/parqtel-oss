@@ -29,6 +29,7 @@ pub struct IngestionService {
     /// Whether explicit-bucket histograms also get classic `_bucket`/`_sum`/`_count` series.
     classic_histogram_series: bool,
     exemplars: Option<Arc<ExemplarStore>>,
+    delta: std::sync::Mutex<super::delta::DeltaState>,
     /// Block layout and index channel for startup recovery; the same values the
     /// rotator was built with, kept here so recovery never reaches into it.
     recovery_config: BlockConfig,
@@ -47,14 +48,18 @@ fn decode_request(
     request: ExportMetricsServiceRequest,
     keep_exemplars: bool,
     classic: bool,
-) -> Result<(Vec<Metric>, Vec<exemplars::Exemplar>)> {
+) -> Result<Decoded> {
     let found = if keep_exemplars {
         or_none(exemplars::from_proto(&request, classic))
     } else {
         Vec::new()
     };
-    Ok((OtlpDecoder::decode_metrics(request)?, found))
+    let delta = crate::decode::delta_metrics(&request);
+    Ok((OtlpDecoder::decode_metrics(request)?, delta, found))
 }
+
+/// The metrics of a request, which of them are delta, and its exemplars.
+type Decoded = (Vec<Metric>, Vec<usize>, Vec<exemplars::Exemplar>);
 
 /// The points of `metric` as the memory buffer should hold them: each carrying
 /// the resource's `service.name` unless the point has its own.
@@ -126,6 +131,7 @@ impl IngestionService {
             series_limiter: Arc::new(SeriesLimiter::new(0)),
             classic_histogram_series: true,
             exemplars: None,
+            delta: Default::default(),
             recovery_config,
             recovery_index_tx,
         }
@@ -265,14 +271,25 @@ impl IngestionService {
         self.accept(decoded).await
     }
 
-    async fn accept(
-        &self,
-        decoded: Result<(Vec<Metric>, Vec<exemplars::Exemplar>)>,
-    ) -> Result<u64> {
-        let (metrics, found) = decoded.inspect_err(|_| {
+    async fn accept(&self, decoded: Result<Decoded>) -> Result<u64> {
+        let (mut metrics, delta, found) = decoded.inspect_err(|_| {
             self.stats.failed_batches.fetch_add(1, Ordering::Relaxed);
         })?;
-        let count = self.process_metrics(metrics).await?;
+        let mut undo = super::delta::Undo::new();
+        if !delta.is_empty() {
+            let mut state = self.delta.lock().unwrap_or_else(|e| e.into_inner());
+            for i in delta {
+                if let Some(metric) = metrics.get_mut(i) {
+                    state.accumulate(metric, &mut undo);
+                }
+            }
+        }
+        let count = self.process_metrics(metrics).await.inspect_err(|_| {
+            self.delta
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .undo(undo)
+        })?;
         self.keep_exemplars(found);
         Ok(count)
     }
@@ -314,7 +331,8 @@ impl IngestionService {
             } else {
                 Vec::new()
             };
-            Ok((OtlpDecoder::decode_metrics_json(json)?, found))
+            let (metrics, delta) = crate::decode::decode_metrics_json_flagged(json)?;
+            Ok((metrics, delta, found))
         })
         .await;
         self.accept(decoded).await

@@ -28,6 +28,9 @@ build cannot reach a registry or the release page.
 
 #### Upgrade notes
 
+- Delta sums and explicit-bucket histograms are now added into cumulative
+  values at ingest; before, each delta was read as a cumulative value. Data
+  already stored is unchanged.
 - Ingest failures that are not the payload's fault now answer gRPC
   `UNAVAILABLE` and HTTP 503 instead of `INVALID_ARGUMENT` and 500, so
   collectors retry them instead of dropping the batch.

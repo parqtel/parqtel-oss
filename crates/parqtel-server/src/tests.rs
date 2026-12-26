@@ -1158,6 +1158,33 @@ async fn order_score_ranks_by_term_weight() {
 }
 
 #[tokio::test]
+async fn delta_sums_are_queried_as_cumulative() {
+    let state = AppState::default_for_tests().await;
+    for (time, value) in [(1, "5"), (2, "3"), (2, "3")] {
+        let payload = serde_json::json!({"resourceMetrics": [{"scopeMetrics": [{"metrics": [
+            {"name": "hits", "sum": {"aggregationTemporality": 1, "isMonotonic": true,
+             "dataPoints": [{"timeUnixNano": (time * 1_000_000_000i64).to_string(),
+                             "asInt": value}]}}]}]}]});
+        state
+            .inner
+            .ingestion_service
+            .ingest_json(bytes::Bytes::from(payload.to_string()))
+            .await
+            .unwrap();
+    }
+    let req = Request::builder()
+        .uri("/api/v1/query?query=hits&time=10")
+        .body(Body::empty())
+        .unwrap();
+    let res = build_router(state).oneshot(req).await.unwrap();
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["data"]["result"][0]["value"][1], "8", "{body}");
+}
+
+#[tokio::test]
 async fn test_search_traces() {
     let app = setup_test_app().await;
     let req = Request::builder()

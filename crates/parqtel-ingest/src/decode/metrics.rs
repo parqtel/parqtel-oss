@@ -41,7 +41,40 @@ pub(crate) fn decode_metrics(request: ExportMetricsServiceRequest) -> Result<Vec
 }
 
 pub(crate) fn decode_metrics_json(json: serde_json::Value) -> Result<Vec<Metric>> {
+    decode_metrics_json_flagged(json).map(|(metrics, _)| metrics)
+}
+
+/// Positions of the delta sums and explicit-bucket histograms of `request`, in
+/// the order [`decode_metrics`] returns its metrics.
+pub(crate) fn delta_metrics(request: &ExportMetricsServiceRequest) -> Vec<usize> {
+    request
+        .resource_metrics
+        .iter()
+        .flat_map(|r| &r.scope_metrics)
+        .flat_map(|s| &s.metrics)
+        .enumerate()
+        .filter(|(_, m)| {
+            let temporality = match &m.data {
+                Some(Data::Sum(sum)) => sum.aggregation_temporality,
+                Some(Data::Histogram(hist)) => hist.aggregation_temporality,
+                _ => return false,
+            };
+            temporality == DELTA
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// `AGGREGATION_TEMPORALITY_DELTA`.
+const DELTA: i32 = 1;
+
+/// As [`decode_metrics_json`], also returning the positions of the delta sums
+/// and histograms.
+pub(crate) fn decode_metrics_json_flagged(
+    json: serde_json::Value,
+) -> Result<(Vec<Metric>, Vec<usize>)> {
     let mut metrics = Vec::new();
+    let mut delta = Vec::new();
     let resource_metrics = json
         .get("resource_metrics")
         .or(json.get("resourceMetrics"))
@@ -101,6 +134,17 @@ pub(crate) fn decode_metrics_json(json: serde_json::Value) -> Result<Vec<Metric>
                                             json_dp_to_point(dp, exponential).transpose()
                                         })
                                         .collect();
+                                    let temporality = section
+                                        .get("aggregationTemporality")
+                                        .or_else(|| section.get("aggregation_temporality"));
+                                    if matches!(key, "sum" | "histogram")
+                                        && temporality.is_some_and(|t| {
+                                            t.as_i64() == Some(i64::from(DELTA))
+                                                || t == "AGGREGATION_TEMPORALITY_DELTA"
+                                        })
+                                    {
+                                        delta.push(metrics.len());
+                                    }
                                     metrics.push(Metric {
                                         name: name.clone(),
                                         description: "".into(),
@@ -118,7 +162,7 @@ pub(crate) fn decode_metrics_json(json: serde_json::Value) -> Result<Vec<Metric>
             }
         }
     }
-    Ok(metrics)
+    Ok((metrics, delta))
 }
 
 /// Prometheus's `le` label text: `+Inf` for infinity, otherwise the shortest float form.

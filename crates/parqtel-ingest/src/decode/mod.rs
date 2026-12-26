@@ -9,7 +9,10 @@ use crate::otel::collector::trace::v1::ExportTraceServiceRequest;
 use parqtel_core::{LogRecord, Metric, Result, Span};
 
 pub(crate) use common::{json_attrs_to_labels, kv_labels, parse_json_hex, parse_json_timestamp};
-pub(crate) use metrics::{expand_summaries, le_label, recorded, with_classic_series};
+pub(crate) use metrics::{
+    decode_metrics_json_flagged, delta_metrics, expand_summaries, le_label, recorded,
+    with_classic_series,
+};
 
 /// Decodes OTLP metric, log, and trace payloads into internal types.
 pub struct OtlpDecoder;
