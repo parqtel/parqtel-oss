@@ -109,6 +109,27 @@ runs each, limit 50), the p50 was:
 Totals and scores were identical in the two layouts. The cost grows with the
 range, so ranked search over billions of records needs a positional index.
 
+## Positional index: Tantivy against a minimal one
+
+A scratch prototype outside the repository, 1 M log bodies of about ten words
+each with a unique id, one thread, p50 of nine warm runs on the development
+machine. Neither is part of Parqtel.
+
+| | Tantivy 0.27 | Sorted terms with delta-coded postings |
+|---|---:|---:|
+| documents indexed per second | 340,000 | 516,000 |
+| index size | 42 MB | 74 MB |
+| peak memory while building | 0.3 GB | 0.7 GB |
+| top 50 for a word in every record | 3.9 ms | 17 ms |
+| top 50 for a word in 1,004 records | 0.01 ms | 0.02 ms |
+| two-word phrase in every record | 43 ms | 53 ms |
+| text inside a word | 274 ms | 4.8 ms |
+
+Parqtel's search matches inside words, which favours a plain term dictionary
+that can be scanned, so a future index should be that. Log blocks in the
+measurements above take about 14 bytes a record, against 42 to 74 for either
+index, so it should be optional.
+
 ## Ingest rate
 
 `cargo run --release -p parqtel-server --example otlp_load` sends OTLP/gRPC in
