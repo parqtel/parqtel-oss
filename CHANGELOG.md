@@ -28,6 +28,9 @@ build cannot reach a registry or the release page.
 
 #### Upgrade notes
 
+- Ingest failures that are not the payload's fault now answer gRPC
+  `UNAVAILABLE` and HTTP 503 instead of `INVALID_ARGUMENT` and 500, so
+  collectors retry them instead of dropping the batch.
 - Summary metrics are stored as `name{quantile}`, `name_sum` and `name_count`,
   as in Prometheus. Querying `name` returned the sum before; data already
   stored keeps that form.
