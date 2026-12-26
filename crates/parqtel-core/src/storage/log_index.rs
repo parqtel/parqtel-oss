@@ -445,7 +445,9 @@ impl LogSkipIndex {
         if let Some(pre) = pre {
             for needle in &pre.body_contains_lower {
                 let b = needle.as_bytes();
-                for w in b.windows(3) {
+                // Only ASCII windows: the index folds ASCII case alone, while a
+                // non-ASCII letter may match its other case.
+                for w in b.windows(3).filter(|w| w.is_ascii()) {
                     terms.push(trigram_hash(w));
                 }
             }

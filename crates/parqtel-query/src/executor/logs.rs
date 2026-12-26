@@ -86,7 +86,7 @@ impl QueryExecutor {
                 // The needle is prepared once, not per row.
                 let needle = search
                     .as_ref()
-                    .map(|p| parqtel_core::text::CiNeedle::new(&p.to_ascii_lowercase()));
+                    .map(|p| parqtel_core::text::CiNeedle::new(&p.to_lowercase()));
                 std::sync::Arc::new(move |log| {
                     if let Some(min) = severity_min {
                         if log.severity_number < min {
@@ -124,13 +124,13 @@ impl QueryExecutor {
         }
 
         // Severity and body search are decidable from two columns, so the scan
-        // rejects on them before decoding a row. Folding the needle to ASCII
-        // lowercase makes the scan's test the same comparison as `contains_ci`.
+        // rejects on them before decoding a row. Lowercasing the needle makes the
+        // scan's test the same comparison as the row predicate's.
         let prefilter = parqtel_core::storage::LogColumnPrefilter {
             min_severity: severity_min,
             body_contains_lower: search
                 .as_ref()
-                .map(|s| vec![s.to_ascii_lowercase()])
+                .map(|s| vec![s.to_lowercase()])
                 .unwrap_or_default(),
             // Equalities narrow which granules are read; the matcher still
             // judges every row that is.

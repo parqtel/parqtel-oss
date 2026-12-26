@@ -49,3 +49,7 @@ necessary conditions, and neither do bare field names when the caller supplies
 pipeline-enriched fields. A term present in a large share of the records cannot be
 narrowed: `status=500` above is limited by decoding and testing the bodies of the
 matching granules.
+
+Body search ignores case for non-ASCII letters too (`überlauf` finds `ÜBERLAUF`).
+The index folds ASCII case only, so it narrows on the ASCII trigrams of a needle
+and leaves the others to the row predicate.

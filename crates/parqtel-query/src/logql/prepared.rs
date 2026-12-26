@@ -13,14 +13,7 @@ use super::logs::{wildcard_to_regex_ci, LogRow};
 use super::parse::severity_rank;
 use std::collections::HashMap;
 
-/// Case-insensitive substring test without allocating a lowercased haystack.
-///
-/// Scans byte windows, comparing case-folded, so a 2 KB body costs no
-/// allocation per term per row. The needle must already be lowercase, which
-/// the prepared clauses and terms guarantee.
-pub fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
-    parqtel_core::text::contains_ascii_ci(haystack, needle_lower)
-}
+pub use parqtel_core::text::contains_ci;
 
 /// A [`Clause`] with its per-query work already done.
 #[derive(Debug, Clone)]

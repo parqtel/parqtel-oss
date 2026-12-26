@@ -518,6 +518,7 @@ fn contains_ci_matches_lowercase_contains() {
         ("MiXeD", "mixed"),
         ("MiXeD", "mIxEd"),
         ("MiXeD", "mixedx"),
+        ("Disk ÜBERLAUF", "überlauf"),
     ];
     for (hay, needle) in cases {
         let via_lower = hay.to_lowercase().contains(&needle.to_lowercase());

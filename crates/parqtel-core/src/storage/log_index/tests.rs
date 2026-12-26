@@ -17,7 +17,7 @@ fn sample() -> LogSkipIndex {
     let res = ls(&[("service.name", "api")]);
     for i in 0..(3 * GRANULE_ROWS + 100) {
         let body = if i == 5_000 {
-            "an unusual NEEDLE-xyz appears".to_string()
+            "an unusual NEEDLE-xyz ÜBERLAUF appears".to_string()
         } else {
             format!("request {i} handled ok")
         };
@@ -53,6 +53,10 @@ fn a_rare_body_term_leaves_only_its_granule() {
     let ix = sample();
     let g = GRANULE_ROWS as u64;
     let got = ix.candidate_ranges(0, i64::MAX, Some(&pre(&["needle-xyz"], &[], None)));
+    assert_eq!(got, vec![(g, 2 * g)]);
+    // The index folds ASCII only, so a non-ASCII letter in another case must not
+    // rule its granule out.
+    let got = ix.candidate_ranges(0, i64::MAX, Some(&pre(&["überlauf"], &[], None)));
     assert_eq!(got, vec![(g, 2 * g)]);
     // Case is folded by the caller; a common term keeps everything.
     let all = ix.candidate_ranges(0, i64::MAX, Some(&pre(&["handled"], &[], None)));
