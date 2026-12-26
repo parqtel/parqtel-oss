@@ -485,3 +485,87 @@ async fn test_scanner_reads_real_logs() {
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].body, "hello");
 }
+
+/// The early-stopping scan returns what a counted scan returns, over blocks that
+/// overlap in time and share timestamps, and reads fewer of them.
+#[tokio::test]
+async fn test_latest_scan_matches_counted_scan_and_stops_early() {
+    let dir = tempdir().unwrap();
+    let mut blocks = Vec::new();
+    for block in 0..40i64 {
+        // Each block overlaps the next by half, with repeated timestamps.
+        let logs: Vec<LogRecord> = (0..100i64)
+            .map(|i| {
+                LogRecord::new(
+                    block * 50 + i / 2 + 1,
+                    1,
+                    if i % 3 == 0 { 17 } else { 9 },
+                    "X".into(),
+                    format!("block {block} row {i}"),
+                    LabelSet::default(),
+                    LabelSet::default(),
+                    [0u8; 16],
+                    [0u8; 8],
+                    0,
+                    "".into(),
+                    "".into(),
+                )
+            })
+            .collect();
+        let path = dir.path().join(format!("logs_{block}.parquet"));
+        let chunk = StorageModel::logs_to_chunk(&logs).unwrap();
+        let mut w =
+            ArrowWriter::try_new(fs::File::create(&path).unwrap(), chunk.schema(), None).unwrap();
+        w.write(&chunk).unwrap();
+        w.close().unwrap();
+        blocks.push(BlockMetadata {
+            path,
+            start_timestamp_ns: logs[0].timestamp_ns,
+            end_timestamp_ns: logs[99].timestamp_ns,
+            row_count: logs.len(),
+            size_bytes: 0,
+            metric_names: HashSet::new(),
+            label_names: HashSet::new(),
+            label_values: Default::default(),
+            signal_type: SignalType::Logs,
+            wal_range: None,
+            services: None,
+        });
+    }
+    let errors: LogRowFilter = Arc::new(|l: &LogRecord| l.severity_number >= 17);
+    for (keep, newest, end) in [
+        (1, true, i64::MAX),
+        (7, true, i64::MAX),
+        (100, true, 1_000),
+        (7, false, i64::MAX),
+        (100, false, i64::MAX),
+        (10_000, true, i64::MAX),
+    ] {
+        let (want, _) = Scanner::scan_logs_counted_filtered(
+            blocks.clone(),
+            0,
+            end,
+            keep,
+            newest,
+            Some(errors.clone()),
+        )
+        .await
+        .unwrap();
+        let (got, stats) = Scanner::scan_logs_latest(
+            blocks.clone(),
+            0,
+            end,
+            keep,
+            newest,
+            Some(errors.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, want, "keep {keep} newest {newest} end {end}");
+        assert_eq!(stats.truncated_blocks, 0);
+        if keep == 7 {
+            assert!(stats.scanned_blocks < blocks.len(), "read every block");
+        }
+    }
+}

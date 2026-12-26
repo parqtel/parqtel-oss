@@ -23,6 +23,9 @@ pub struct LogQuery {
     /// Adds `data.explain`: the work the query did.
     #[serde(default)]
     pub explain: bool,
+    /// `false` skips `total_matched` and the volume histogram, and reads only as
+    /// far back as the returned rows need.
+    pub count: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +86,15 @@ pub async fn query_logs(
     let end_ns = (params.end * 1_000_000_000.0) as i64;
     let limit = params.limit.unwrap_or(1000).min(10000);
     let order_desc = params.order.as_deref() != Some("asc");
+
+    if params.count == Some(false) {
+        if params.severity_min.is_some() || params.search.is_some() {
+            return map_error(parqtel_core::Error::Validation(
+                "with count=false, put every filter in query".into(),
+            ));
+        }
+        return latest(&state, &params, start_ns, end_ns, limit, order_desc).await;
+    }
 
     // ParqtelQL dispatch: an explicit selector shape (`{...}` or
     // `key="value"` with quoted values) uses the legacy matcher path;
@@ -218,6 +230,46 @@ pub async fn query_logs(
                         "total_matched": result.total_logs_count,
                         "truncated": result.total_logs_count > limit,
                         "volume_summary": result.volume_summary,
+                    }
+                })),
+            )
+                .into_response();
+            with_truncation_header(response, truncated)
+        }
+        Err(e) => map_error(e),
+    }
+}
+
+/// GET /api/v1/logs with `count=false`.
+async fn latest(
+    state: &AppState,
+    params: &LogQuery,
+    start_ns: i64,
+    end_ns: i64,
+    limit: usize,
+    order_desc: bool,
+) -> Response {
+    let result = state
+        .inner
+        .query_executor
+        .latest_logs(start_ns, end_ns, &params.query, limit, order_desc)
+        .await;
+    match result {
+        Ok(result) => {
+            let warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
+            let explain = params.explain.then(|| explain(&result));
+            let truncated = result.truncated_blocks;
+            let response = (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "success",
+                    "warnings": warnings,
+                    "data": {
+                        "explain": explain,
+                        "logs": result.logs,
+                        "total_matched": null,
+                        "volume_summary": null,
+                        "language": "parqtelql",
                     }
                 })),
             )

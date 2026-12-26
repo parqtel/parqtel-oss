@@ -130,8 +130,10 @@ def log_gates(data, counts, newest):
         rows = [data.log(i) for i in range(first, min(first + h.SPANS_PER_TRACE, data.logs))]
         return h.trace_id(data.seed, g), {x["span_id"] for x in rows}
 
-    def logs(client, query, limit):
-        body, ms, _ = client.get("/api/v1/logs", {"query": query, "limit": limit, **window})
+    def logs(client, query, limit, **extra):
+        body, ms, _ = client.get(
+            "/api/v1/logs", {"query": query, "limit": limit, **extra, **window}
+        )
         return body["data"], ms, body.get("warnings")
 
     def trace_lookup(client, r):
@@ -142,7 +144,7 @@ def log_gates(data, counts, newest):
 
     def newest_filtered(client, r):
         s = r.choice(h.SERVICES)
-        got, ms, warn = logs(client, f"service:{s} severity>=ERROR", 100)
+        got, ms, warn = logs(client, f"service:{s} severity>=ERROR", 100, count="false")
         return [x["timestamp_ns"] for x in got["logs"]] == newest[s] and not warn, ms
 
     def selective_text(client, r):

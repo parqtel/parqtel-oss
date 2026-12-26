@@ -66,7 +66,10 @@ two reports together. The manifest lists the gates the runner does not cover.
 
 ## Why the 10 B log gates cannot pass yet
 
-A query scans at most `query.max_scan_blocks` blocks (default 1024) and reports
+`count=false` answers "the newest matches" without this limit, because it stops
+reading once older blocks cannot matter. The other log gates still hit it.
+
+A counted query scans at most `query.max_scan_blocks` blocks (default 1024) and reports
 `scan truncated` beyond that. With 200 K rows per log block that is about 205 M
 rows before compaction, so exact counts and text lookups over 10 B rows would be
 incomplete however large the machine. Reproduced at small scale: 200 K logs in

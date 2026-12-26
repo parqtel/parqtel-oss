@@ -253,6 +253,72 @@ impl QueryExecutor {
         })
     }
 
+    /// The newest (or oldest) `limit` matches of a ParqtelQL query, without
+    /// counting the others: the scan stops as soon as no older block can matter.
+    pub async fn latest_logs(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        query: &str,
+        limit: usize,
+        order_desc: bool,
+    ) -> Result<LogQueryResult> {
+        use crate::logql::{Predicate, PreparedLogQuery, PreparedPredicate};
+        let start_time = Instant::now();
+        let extra = std::collections::HashMap::new();
+        // The same split as a counted search: OR and NOT need the predicate tree.
+        let tree = crate::logql::parse_predicate(query.trim())
+            .ok()
+            .filter(|p| matches!(p, Predicate::Or(_) | Predicate::Not(_)));
+        let (keep, prefilter): (parqtel_core::storage::LogRowFilter, _) = match tree {
+            Some(pred) => {
+                let prepared = PreparedPredicate::new(&pred);
+                let prefilter = prepared.column_prefilter_without_extra();
+                let keep = move |log: &parqtel_core::LogRecord| prepared.matches(log, &extra);
+                (std::sync::Arc::new(keep), prefilter)
+            }
+            None => {
+                let prepared = PreparedLogQuery::new(&crate::logql::parse_search(query));
+                let prefilter = prepared.column_prefilter_without_extra();
+                let keep = move |log: &parqtel_core::LogRecord| prepared.matches(log, &extra);
+                (std::sync::Arc::new(keep), prefilter)
+            }
+        };
+        let blocks = {
+            let idx = self.log_index.read().await;
+            idx.query(start_ns, end_ns, None)
+        };
+        let live = self
+            .live_logs(start_ns, end_ns, limit, order_desc, |l| keep(l))
+            .await;
+        let (mut logs, stats) = Scanner::scan_logs_latest(
+            blocks,
+            start_ns,
+            end_ns,
+            limit,
+            order_desc,
+            Some(keep),
+            Some(prefilter),
+        )
+        .await?;
+        logs.extend(live.logs);
+        if order_desc {
+            logs.sort_by_key(|l| std::cmp::Reverse(l.timestamp_ns));
+        } else {
+            logs.sort_by_key(|l| l.timestamp_ns);
+        }
+        logs.truncate(limit);
+        Ok(LogQueryResult {
+            logs,
+            execution_time: start_time.elapsed(),
+            total_logs_count: 0,
+            volume_summary: Vec::new(),
+            scanned_blocks: stats.scanned_blocks,
+            truncated_blocks: stats.truncated_blocks,
+            cost: stats.cost,
+        })
+    }
+
     /// Executes a trace query and returns matching spans.
     /// At petabyte scale, caps the number of blocks scanned and pushes limit down.
     /// ParqtelQL search over logs: reuses the scan/windowing of query_logs

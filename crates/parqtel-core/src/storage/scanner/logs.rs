@@ -523,6 +523,136 @@ impl Scanner {
         Ok((all_logs, stats))
     }
 
+    /// The `keep` newest (or oldest) matching rows, without counting matches.
+    ///
+    /// Blocks are read from the wanted end, a scan slot's worth at a time, and
+    /// reading stops once `keep` rows are held and no unread block's time bounds
+    /// reach them. The rows equal those of a counted scan over every block, so
+    /// only blocks actually read count against `query.max_scan_blocks`; running
+    /// into it reports the rest as truncated. The counts and buckets of the
+    /// returned stats are left empty.
+    pub async fn scan_logs_latest(
+        blocks: Vec<BlockMetadata>,
+        start_ns: i64,
+        end_ns: i64,
+        keep: usize,
+        keep_newest: bool,
+        filter: Option<LogRowFilter>,
+        prefilter: Option<LogColumnPrefilter>,
+    ) -> Result<(Vec<LogRecord>, LogScanStats)> {
+        let mut stats = LogScanStats::default();
+        if keep == 0 {
+            return Ok((Vec::new(), stats));
+        }
+        // The caller's position breaks timestamp ties, as in a counted scan.
+        let mut order: Vec<(usize, BlockMetadata)> = blocks.into_iter().enumerate().collect();
+        if keep_newest {
+            order.sort_by_key(|(_, b)| std::cmp::Reverse(b.end_timestamp_ns));
+        } else {
+            order.sort_by_key(|(_, b)| b.start_timestamp_ns);
+        }
+        let limit = max_scan_blocks().min(order.len());
+        let mut found: Vec<((usize, usize), Vec<LogRecord>)> = Vec::new();
+        let mut read = 0;
+        // The keep-th best timestamp held, once that many rows are held.
+        let mut bound: Option<i64> = None;
+        let beyond = |block: &BlockMetadata, bound: i64| {
+            if keep_newest {
+                block.end_timestamp_ns < bound
+            } else {
+                block.start_timestamp_ns > bound
+            }
+        };
+        while read < limit && !bound.is_some_and(|b| beyond(&order[read].1, b)) {
+            // Blocks until there is a part for every slot, so the rows held
+            // before the next pruning stay proportional to the slots.
+            let mut parts = 0;
+            let batch: Vec<_> = order[read..limit]
+                .iter()
+                .take_while(|(_, block)| {
+                    let wanted =
+                        parts < scan_slot_limit() && !bound.is_some_and(|b| beyond(block, b));
+                    parts += row_windows(block.row_count, scan_slot_limit()).count();
+                    wanted
+                })
+                .cloned()
+                .collect();
+            read += batch.len();
+            let blocks: Vec<_> = batch.iter().map(|(_, b)| b.clone()).collect();
+            prefetch_block_footers(&blocks).await;
+            let mut tasks = Vec::new();
+            for (position, block) in batch {
+                record_scan_block(&block.path);
+                stats.cost.block_rows += block.row_count as u64;
+                for (part, window) in row_windows(block.row_count, scan_slot_limit()).enumerate() {
+                    let permit = acquire_scan_slot().await?;
+                    let (block, filter, prefilter) =
+                        (block.clone(), filter.clone(), prefilter.clone());
+                    tasks.push((
+                        (position, part),
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            let mut cost = LogScanCost::default();
+                            Self::scan_log_block_filtered(
+                                block,
+                                window,
+                                start_ns,
+                                end_ns,
+                                keep,
+                                keep_newest,
+                                filter,
+                                prefilter,
+                                0,
+                                &mut cost,
+                            )
+                            .map(|(logs, _, _)| (logs, cost))
+                        }),
+                    ));
+                }
+            }
+            for (at, task) in tasks {
+                let (logs, cost) = task.await.map_err(|e| Error::Internal(e.to_string()))??;
+                stats.cost.add(cost);
+                stats.cost.parts += 1;
+                found.push((at, logs));
+            }
+            let mut times: Vec<i64> = found
+                .iter()
+                .flat_map(|(_, logs)| logs.iter().map(|l| l.timestamp_ns))
+                .collect();
+            if times.len() >= keep {
+                times.sort_unstable();
+                let kth = times[if keep_newest {
+                    times.len() - keep
+                } else {
+                    keep - 1
+                }];
+                bound = Some(kth);
+                // Rows that can no longer make the answer are dropped now.
+                for (_, logs) in &mut found {
+                    logs.retain(|l| {
+                        if keep_newest {
+                            l.timestamp_ns >= kth
+                        } else {
+                            l.timestamp_ns <= kth
+                        }
+                    });
+                }
+            }
+        }
+        let proven = bound.is_some_and(|b| order.get(read).is_none_or(|(_, x)| beyond(x, b)));
+        stats.scanned_blocks = read;
+        stats.truncated_blocks = if proven { 0 } else { order.len() - read };
+        found.sort_by_key(|(at, _)| *at);
+        let mut merger = LogResultMerger::new(keep, keep_newest);
+        for (_, logs) in found {
+            merger.add(logs, 0, Vec::new());
+        }
+        let (logs, _) = merger.finish();
+        record_scan_output(0, logs.len());
+        Ok((logs, stats))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn scan_log_block_filtered(
         meta: BlockMetadata,

@@ -277,6 +277,24 @@ def checks(client, expected, base_ns, ticks):
             error = f"spans {sorted(got)} != {sorted(expected.trace_spans)}"
         return error, ms, size
 
+    def latest(name):
+        query = expected.queries[name][0]
+
+        def run():
+            body, ms, size = client.get(
+                "/api/v1/logs",
+                {"query": query, "limit": expected.limit, "count": "false", **window},
+            )
+            got = [r["timestamp_ns"] for r in body["data"]["logs"]]
+            error = None
+            if got != expected.timestamps(name):
+                error = f"latest {len(got)} timestamps differ from the reference"
+            elif body.get("warnings"):
+                error = f"partial result: {body['warnings']}"
+            return error, ms, size
+
+        return f"latest_{name}", run
+
     last = ticks - 1
 
     def metric(name, query, want):
@@ -296,7 +314,8 @@ def checks(client, expected, base_ns, ticks):
         env = "prod" if s % 4 else "stage"
         sums[env] = sums.get(env, 0.0) + metric_value(s, last)
 
-    return [logs(name) for name in expected.queries] + [
+    fast = [latest(name) for name in ("newest_errors", "service_errors", "common_text")]
+    return [logs(name) for name in expected.queries] + fast + [
         ("trace_lookup", trace_lookup),
         metric("metric_selector", 'harness_value{host="h17"}', {"prod": metric_value(17, last)}),
         metric("metric_sum_by", "sum by (env) (harness_value)", sums),

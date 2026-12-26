@@ -2475,6 +2475,17 @@ paths:
           schema:
             type: string
           description: Full-text search in log body
+        - name: count
+          in: query
+          schema:
+            type: boolean
+            default: true
+          description: >-
+            `false` returns the newest (or oldest) `limit` matches without
+            counting the rest: `total_matched` and `volume_summary` are null and
+            the scan stops once no unread block can hold a better row, so a range
+            wider than `query.max_scan_blocks` can still be answered in full.
+            Not combinable with `severity_min` or `search`.
         - name: explain
           in: query
           schema:
