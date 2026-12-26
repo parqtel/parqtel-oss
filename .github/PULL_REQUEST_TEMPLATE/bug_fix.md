@@ -19,6 +19,10 @@
 - [ ] Documentation updated if user-facing behaviour changed
 - [ ] Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/) and include `Co-authored-by: parqtel[bot] <373598310+parqtel[bot]@users.noreply.github.com>`
 
+<!-- Every commit ends with this exact trailer line, after a blank line:
+Co-authored-by: parqtel[bot] <373598310+parqtel[bot]@users.noreply.github.com>
+-->
+
 ## Breaking changes
 
 <!-- Write "None" if none. -->
