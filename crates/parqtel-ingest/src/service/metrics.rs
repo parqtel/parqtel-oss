@@ -29,7 +29,7 @@ pub struct IngestionService {
     /// Whether explicit-bucket histograms also get classic `_bucket`/`_sum`/`_count` series.
     classic_histogram_series: bool,
     exemplars: Option<Arc<ExemplarStore>>,
-    delta: std::sync::Mutex<super::delta::DeltaState>,
+    delta: tokio::sync::Mutex<super::delta::DeltaState>,
     /// Block layout and index channel for startup recovery; the same values the
     /// rotator was built with, kept here so recovery never reaches into it.
     recovery_config: BlockConfig,
@@ -275,21 +275,31 @@ impl IngestionService {
         let (mut metrics, delta, found) = decoded.inspect_err(|_| {
             self.stats.failed_batches.fetch_add(1, Ordering::Relaxed);
         })?;
+        // shortcut: delta batches are stored one at a time. The lock is held
+        // until the batch is in, so taking a failed one back out cannot remove
+        // another's increments.
         let mut undo = super::delta::Undo::new();
-        if !delta.is_empty() {
-            let mut state = self.delta.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = match delta.is_empty() {
+            true => None,
+            false => Some(self.delta.lock().await),
+        };
+        if let Some(state) = state.as_mut() {
             for i in delta {
                 if let Some(metric) = metrics.get_mut(i) {
                     state.accumulate(metric, &mut undo);
                 }
             }
         }
-        let count = self.process_metrics(metrics).await.inspect_err(|_| {
-            self.delta
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .undo(undo)
-        })?;
+        let count = match self.process_metrics(metrics).await {
+            Ok(count) => count,
+            Err(e) => {
+                if let Some(state) = state.as_mut() {
+                    state.undo(undo);
+                }
+                return Err(e);
+            }
+        };
+        drop(state);
         self.keep_exemplars(found);
         Ok(count)
     }
