@@ -22,6 +22,63 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
+/// How many blocks' footers a query may probe, as a multiple of the block limit.
+const PROBE_FACTOR: usize = 64;
+
+/// Drops the blocks whose skip index rules the conditions out, so that only
+/// blocks which may hold a match count against `limit`. Returns the survivors in
+/// their given (oldest first) order and how many blocks were ruled out. Blocks
+/// beyond the probe bound are kept unprobed, so the limit reports them.
+async fn prune_blocks(
+    blocks: Vec<BlockMetadata>,
+    start_ns: i64,
+    end_ns: i64,
+    prefilter: Option<&LogColumnPrefilter>,
+    limit: usize,
+) -> Result<(Vec<BlockMetadata>, usize)> {
+    // Severity and time alone rarely rule out a whole block, and a list within
+    // the limit is read anyway.
+    let selective = prefilter.is_some_and(|p| {
+        !p.attr_equals.is_empty() || p.body_contains_lower.iter().any(|n| n.len() >= 3)
+    });
+    let Some(pre) = prefilter.filter(|_| selective && blocks.len() > limit) else {
+        return Ok((blocks, 0));
+    };
+    let total = blocks.len();
+    let unprobed = total.saturating_sub(limit.saturating_mul(PROBE_FACTOR));
+    let pre = Arc::new(pre.clone());
+    let mut blocks = blocks.into_iter();
+    let mut kept: Vec<BlockMetadata> = blocks.by_ref().take(unprobed).collect();
+    let probes = stream::iter(blocks)
+        .map(|block| {
+            let pre = pre.clone();
+            async move {
+                let permit = acquire_scan_slot().await?;
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    // Anything short of a clear "no" is left for the scan.
+                    let ruled_out = match open_block(&block.path, block.size_bytes) {
+                        Ok(Some(opened)) => {
+                            log_row_ranges(&opened, (0, u64::MAX), start_ns, end_ns, Some(&pre))
+                                .is_empty()
+                        }
+                        _ => false,
+                    };
+                    (!ruled_out).then_some(block)
+                })
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))
+            }
+        })
+        .buffered(scan_slot_limit());
+    tokio::pin!(probes);
+    while let Some(block) = probes.next().await {
+        kept.extend(block?);
+    }
+    let ruled_out = total - kept.len();
+    Ok((kept, ruled_out))
+}
+
 /// Most rows for which a query takes its counts from the block index.
 const MAX_SUMMARY_KEEP: usize = 10_000;
 
@@ -132,6 +189,8 @@ pub struct LogScanCost {
     pub parts: u64,
     /// Parts answered by the column path, which decodes only the returned rows.
     pub column_path_parts: u64,
+    /// Blocks ruled out by their footers, which do not count against the limit.
+    pub pruned_blocks: u64,
     /// Blocks counted from the block index without being opened.
     pub summarised_blocks: u64,
     /// Time spent waiting for a scan slot.
@@ -147,6 +206,7 @@ impl LogScanCost {
         self.column_path_parts += other.column_path_parts;
         self.slot_wait_us += other.slot_wait_us;
         self.summarised_blocks += other.summarised_blocks;
+        self.pruned_blocks += other.pruned_blocks;
     }
 }
 
@@ -482,8 +542,10 @@ impl Scanner {
                 .await;
             }
         }
-        let requested_blocks = blocks.len();
         let limit = max_scan_blocks();
+        let (blocks, pruned) =
+            prune_blocks(blocks, start_ns, end_ns, prefilter.as_ref(), limit).await?;
+        let requested_blocks = blocks.len();
         let blocks = keep_newest_blocks(blocks, limit);
         let blocks_scheduled = blocks.len();
         // Warm the footers before any scan slot is held; each decode below then
@@ -530,6 +592,7 @@ impl Scanner {
         tokio::pin!(tasks);
 
         let mut cost = LogScanCost {
+            pruned_blocks: pruned as u64,
             block_rows,
             ..Default::default()
         };
@@ -644,6 +707,15 @@ impl Scanner {
         if keep == 0 {
             return Ok((Vec::new(), stats));
         }
+        let (blocks, pruned) = prune_blocks(
+            blocks,
+            start_ns,
+            end_ns,
+            prefilter.as_ref(),
+            max_scan_blocks(),
+        )
+        .await?;
+        stats.cost.pruned_blocks = pruned as u64;
         // The caller's position breaks timestamp ties, as in a counted scan.
         let mut order: Vec<(usize, BlockMetadata)> = blocks.into_iter().enumerate().collect();
         if keep_newest {
@@ -1033,7 +1105,63 @@ impl Scanner {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[tokio::test]
+    async fn only_blocks_that_may_match_count_against_the_limit() {
+        use crate::storage::{write_block_file, FooterIndex};
+        let dir = tempfile::tempdir().unwrap();
+        let blocks: Vec<BlockMetadata> = (0..10)
+            .map(|n| {
+                let body = if n % 3 == 0 { "a needle here" } else { "hay" };
+                let rows = vec![log(n + 1, body)];
+                let (batch, index) =
+                    crate::models::storage::StorageModel::logs_to_block(&rows).unwrap();
+                let path = dir.path().join(format!("logs_{n}.parquet"));
+                write_block_file(
+                    &path,
+                    batch,
+                    "zstd",
+                    None,
+                    100,
+                    None,
+                    Some(FooterIndex::Logs(&index)),
+                )
+                .unwrap();
+                BlockMetadata {
+                    path,
+                    start_timestamp_ns: n + 1,
+                    end_timestamp_ns: n + 1,
+                    row_count: 1,
+                    size_bytes: 0,
+                    metric_names: Default::default(),
+                    label_names: Default::default(),
+                    label_values: Default::default(),
+                    signal_type: crate::models::storage::SignalType::Logs,
+                    wal_range: None,
+                    services: None,
+                    log_counts: None,
+                }
+            })
+            .collect();
+        let pre = LogColumnPrefilter {
+            body_contains_lower: vec!["needle".into()],
+            ..Default::default()
+        };
+        let (kept, pruned) = prune_blocks(blocks.clone(), 0, 100, Some(&pre), 4)
+            .await
+            .unwrap();
+        let ends: Vec<i64> = kept.iter().map(|b| b.end_timestamp_ns).collect();
+        assert_eq!((ends, pruned), (vec![1, 4, 7, 10], 6));
+        // Within the limit, or with nothing to probe for, the list is untouched.
+        for (pre, limit) in [(Some(&pre), 10), (None, 4)] {
+            let (kept, pruned) = prune_blocks(blocks.clone(), 0, 100, pre, limit)
+                .await
+                .unwrap();
+            assert_eq!((kept.len(), pruned), (10, 0));
+        }
+    }
 
     #[test]
     fn row_windows_tile_the_block_without_gaps() {

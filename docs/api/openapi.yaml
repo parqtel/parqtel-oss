@@ -2494,7 +2494,7 @@ paths:
           description: >-
             Adds `data.explain`: `block_rows`, `candidate_rows` (left after time
             statistics and the skip index), `decoded_rows`, `parts`,
-            `column_path_parts`, `summarised_blocks`, `scanned_blocks`, `truncated_blocks`,
+            `column_path_parts`, `summarised_blocks`, `pruned_blocks`, `scanned_blocks`, `truncated_blocks`,
             `slot_wait_us` and `execution_us`. `data.explain` is null otherwise.
       responses:
         "200":

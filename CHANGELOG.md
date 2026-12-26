@@ -41,6 +41,8 @@ build cannot reach a registry or the release page.
   blocks instead of the newest.
 - Counts by severity and service come from the block index for new log blocks
   that fall inside one histogram bucket, without opening them.
+- Log blocks whose skip index rules out a trace id, attribute or body term no
+  longer count against `query.max_scan_blocks`.
 - `/api/v1/logs?count=false` returns the latest matches without counting and
   stops reading once they are settled.
 - `/api/v1/logs?explain=true` reports the rows, blocks and time a search used.

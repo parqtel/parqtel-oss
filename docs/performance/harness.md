@@ -73,14 +73,13 @@ rows before compaction) and reports `scan truncated` beyond that.
 |---|---|
 | newest matches with `count=false` | exact: reading stops once older blocks cannot matter |
 | counts by severity and service | exact when each block falls inside one of the 60 histogram buckets, because the block index holds the counts; a narrow range still opens blocks |
-| counts or lookups by body text, attribute or trace id | **truncated** |
+| counts or lookups by body text, attribute or trace id | blocks ruled out by their footer skip index do not count; exact while at most `max_scan_blocks` blocks may match and at most 64 times that are in range |
 
-Measured with 200 K logs in 20 K-row blocks and the limit at 4, over 24 hours:
-counts by severity and service were exact with 9 blocks answered from the index,
-and a body term returned half its matches with the warning.
+A term that many blocks may hold is still truncated. Over 10 B rows the footer
+probe itself is about 50,000 footer reads for one query, which has not been
+measured and is unlikely to meet 1 s when cold: that needs a block-level index
+kept outside the footers.
 
-The `selective_text`, `indexed_count` (by text) and `trace_lookup` gates therefore
-need an index that rules blocks out before they are opened. It does not exist yet.
 The per-block counts also grow the log block index: each block adds one entry per
 (service, severity) pair, up to 256.
 
