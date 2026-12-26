@@ -185,7 +185,7 @@ pub struct ObjectCatalog {
     retries: usize,
     /// The view the last [`Self::refresh`] returned.
     view: std::sync::Mutex<Option<CatalogView>>,
-    lease: std::sync::Mutex<Option<lease::Lease>>,
+    lease: std::sync::Mutex<Option<Arc<lease::Lease>>>,
     /// Set when another process took the lease; nothing is written after.
     fenced: Arc<std::sync::atomic::AtomicBool>,
 }

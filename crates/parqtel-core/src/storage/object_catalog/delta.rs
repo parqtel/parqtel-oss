@@ -64,6 +64,10 @@ pub struct CatalogDelta {
     /// Signal name to committed WAL position, for `writer`.
     #[serde(default)]
     pub commits: BTreeMap<String, u64>,
+    /// The lease this delta is committed under; it counts only once that
+    /// lease's head lists it. `None` for a publisher without a lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
 }
 
 /// The snapshot plus the deltas applied on top of it, and the state a refresh
@@ -130,7 +134,7 @@ impl ObjectCatalog {
     }
 
     /// Names of the deltas currently in the bucket.
-    async fn list_deltas(&self) -> Result<BTreeSet<String>> {
+    pub(super) async fn list_deltas(&self) -> Result<BTreeSet<String>> {
         Ok(self
             .list_delta_metas()
             .await?
@@ -171,17 +175,29 @@ impl ObjectCatalog {
         Ok(Some(serde_json::from_slice(&bytes).map_err(Error::Serde)?))
     }
 
-    /// Writes `delta` under a fresh name. Writers never contend: nothing is
-    /// read and no existing object is replaced. A refused create (a name clash,
-    /// or a store that reports a lost race as a failed precondition) retries
-    /// under a new name.
+    /// Publishes `delta`: writes it, then commits it under this handle's lease.
     pub async fn append_delta(&self, delta: &CatalogDelta) -> Result<()> {
         self.check_fenced()?;
-        let body = serde_json::to_vec(delta).map_err(Error::Serde)?;
+        let name = self.stage_delta(delta).await?;
+        self.commit_delta(&name).await
+    }
+
+    /// Writes `delta` under a fresh name and returns it. Writers never contend:
+    /// nothing is read and no existing object is replaced. A refused create (a
+    /// name clash, or a store that reports a lost race as a failed
+    /// precondition) retries under a new name.
+    pub(super) async fn stage_delta(&self, delta: &CatalogDelta) -> Result<String> {
+        let body = match self.publisher() {
+            Some(publisher) => serde_json::to_vec(&CatalogDelta {
+                publisher: Some(publisher),
+                ..delta.clone()
+            }),
+            None => serde_json::to_vec(delta),
+        }
+        .map_err(Error::Serde)?;
         for attempt in 0..self.retries {
-            let path = self
-                .deltas_dir()
-                .join(format!("{}.json", uuid::Uuid::new_v4().simple()));
+            let name = format!("{}.json", uuid::Uuid::new_v4().simple());
+            let path = self.deltas_dir().join(name.as_str());
             let options = PutOptions {
                 mode: PutMode::Create,
                 ..Default::default()
@@ -193,7 +209,7 @@ impl ObjectCatalog {
             {
                 Ok(_) => {
                     super::super::object_io::record_put(body.len() as u64);
-                    return Ok(());
+                    return Ok(name);
                 }
                 Err(object_store::Error::AlreadyExists { .. })
                 | Err(object_store::Error::Precondition { .. }) => {
@@ -209,6 +225,33 @@ impl ObjectCatalog {
             "catalog delta append lost {} CAS races",
             self.retries
         )))
+    }
+
+    /// Whether `delta` counts, or `None` when it has since been deleted.
+    /// `heads` caches one read per publisher.
+    async fn is_committed(
+        &self,
+        name: &str,
+        delta: &CatalogDelta,
+        heads: &mut BTreeMap<String, BTreeSet<String>>,
+    ) -> Result<Option<bool>> {
+        let Some(publisher) = &delta.publisher else {
+            return Ok(Some(true));
+        };
+        if !heads.contains_key(publisher) {
+            let committed = self.committed_deltas(publisher).await?;
+            heads.insert(publisher.clone(), committed);
+        }
+        if heads.get(publisher).is_some_and(|c| c.contains(name)) {
+            return Ok(Some(true));
+        }
+        // A folded delta is deleted before its name leaves the head, so one
+        // that is still there was never committed.
+        match self.store.head(&self.deltas_dir().join(name)).await {
+            Ok(_) => Ok(Some(false)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(io(e)),
+        }
     }
 
     /// As [`Self::read_view`], reusing the view this catalog handle last
@@ -252,16 +295,31 @@ impl ObjectCatalog {
                     previous = None;
                 }
             }
+            // Only committed deltas are kept, so a cached one needs no check.
             let mut deltas = BTreeMap::new();
+            let mut heads = BTreeMap::new();
             let mut vanished = false;
             for name in &names {
                 if let Some(body) = known.get(name) {
                     deltas.insert(name.clone(), body.clone());
-                } else if let Some(body) = self.get_delta(name).await? {
-                    deltas.insert(name.clone(), Arc::new(body));
-                } else {
-                    vanished = true;
-                    break;
+                    continue;
+                }
+                let found = match self.get_delta(name).await? {
+                    Some(body) => self
+                        .is_committed(name, &body, &mut heads)
+                        .await?
+                        .map(|committed| (body, committed)),
+                    None => None,
+                };
+                match found {
+                    Some((body, true)) => {
+                        deltas.insert(name.clone(), Arc::new(body));
+                    }
+                    Some((_, false)) => {}
+                    None => {
+                        vanished = true;
+                        break;
+                    }
                 }
             }
             if vanished {
@@ -395,14 +453,29 @@ impl ObjectCatalog {
             Some((manifest, version)) => (manifest, PutMode::Update(version)),
             None => (CatalogManifest::default(), PutMode::Create),
         };
+        // shortcut: a delta staged and never committed stays in the bucket. Only
+        // a crash or a takeover in that instant leaves one.
         let mut deltas = Vec::with_capacity(names.len());
-        for name in &names {
-            match self.get_delta(name).await? {
-                Some(delta) => deltas.push(delta),
-                // Another folder already applied and deleted it.
+        let mut heads = BTreeMap::new();
+        let mut folding = Vec::with_capacity(names.len());
+        for name in names {
+            // Gone either way: another folder already applied and deleted it.
+            let Some(delta) = self.get_delta(&name).await? else {
+                return Ok(0);
+            };
+            match self.is_committed(&name, &delta, &mut heads).await? {
+                Some(true) => {
+                    deltas.push(delta);
+                    folding.push(name);
+                }
+                Some(false) => {}
                 None => return Ok(0),
             }
         }
+        if folding.is_empty() {
+            return Ok(0);
+        }
+        let names = folding;
         let mut merged = apply(&snapshot, deltas.iter(), true);
         merged.generation = merged.generation.saturating_add(1);
         let body = serde_json::to_vec(&merged).map_err(Error::Serde)?;

@@ -19,7 +19,7 @@ cache before a scan opens it.
 | Shared catalog: a folded snapshot plus append-only deltas | Yes |
 | Multi-node block adoption | Yes |
 | Several writers on one prefix (`server.role`: writer, reader, compactor) | Yes, with a unique `server.node_id` per writer and a single compactor |
-| Writer leases | Yes: one live process per `server.node_id` and one compactor per prefix. A replaced process stops writing the catalog within one heartbeat |
+| Writer leases | Yes: one live process per `server.node_id` and one compactor per prefix. A replaced process cannot publish; its object deletes are not fenced |
 | Azure Blob Storage (`provider = "azure"`) | Yes |
 | Google Cloud Storage (`provider = "gcs"`) | Yes |
 | Object Lock / immutability policy | Not enforced by Parqtel |
@@ -29,9 +29,11 @@ Object storage is **not** a distributed consensus system. Each publishing node
 holds a lease (`_catalog/leases/`), renewed every `catalog_interval_secs`. A
 second process with the same name waits three intervals to see whether the
 holder is alive, then refuses to start. A lease left by a crash is taken over
-after that wait, and a clean shutdown releases it. A process that finds its
-lease taken stops writing the catalog and reports not ready; a write already in
-flight still lands. Supported shapes on one prefix:
+after that wait, and a clean shutdown releases it. A catalog change counts only
+once the publisher's lease object lists it, and a takeover rewrites that object,
+so a replaced process cannot publish however long it was paused. It stops and
+reports not ready. Object deletes are not fenced: a replaced compactor that
+resumes can still delete objects it had already scheduled. Supported shapes on one prefix:
 
 - one `role = "all"` node, optionally with extra read-only nodes; or
 - the sharded topology: N `writer` nodes, each with a unique `server.node_id`,
