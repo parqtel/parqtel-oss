@@ -3985,6 +3985,12 @@ paths:
     get:
       tags: [Correlation]
       summary: Cross-signal correlation
+      description: >-
+        Logs and traces join on `trace_id` when `anchor_labels` has one. Otherwise,
+        and for metrics, records are associated by `k8s.pod.uid`, pod and namespace,
+        `service.name` or namespace (dotted or underscored names), constrained by
+        namespace and `deployment.environment` when given. Such results carry
+        `inferred: true`. `truncated: true` means more records matched than returned.
       operationId: correlate
       parameters:
         - name: anchor_signal
