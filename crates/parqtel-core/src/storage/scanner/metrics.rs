@@ -1,7 +1,6 @@
 //! Metric scans: the series-table path and the full-scan fallback.
 
 use super::block::{open_block, BlockStamp, OpenedBlock};
-use super::keep_newest_blocks;
 use super::pruning::{
     page_ranges_in_time, plan_row_selection, project_present, restrict_to_ranges,
     row_groups_in_range, row_groups_matching_value,
@@ -11,6 +10,7 @@ use super::{
     acquire_scan_slot, max_scan_blocks, prefetch_block_footers, record_scan_block,
     record_scan_output, SCAN_BATCH_ROWS,
 };
+use super::{keep_newest_blocks, probe_blocks};
 use crate::error::{Error, Result};
 use crate::models::metrics::DataPoint;
 use crate::models::storage::BlockMetadata;
@@ -286,6 +286,31 @@ fn add_volume(volume: &mut [u64; 60], timestamp_ns: i64, start_ns: i64, window_n
     }
 }
 
+/// Drops the blocks whose series table holds nothing any selector wants, when
+/// the list is longer than the block limit. Blocks without a table are kept.
+async fn prune_series_blocks(
+    blocks: Vec<BlockMetadata>,
+    metric_name: &str,
+    start_ns: i64,
+    end_ns: i64,
+    selectors: Arc<Vec<SeriesSelector>>,
+    limit: usize,
+) -> Result<Vec<BlockMetadata>> {
+    if blocks.len() <= limit {
+        return Ok(blocks);
+    }
+    let metric = metric_name.to_string();
+    let (blocks, _) = probe_blocks(blocks, limit, move |opened| {
+        opened.series.as_ref().is_some_and(|index| {
+            selectors
+                .iter()
+                .all(|s| index.select(&metric, s, start_ns, end_ns).is_empty())
+        })
+    })
+    .await?;
+    Ok(blocks)
+}
+
 /// A selector that accepts what any of `selectors` accepts, for the paths that
 /// read rows without a series table. The index path asks each selector itself, so
 /// it keeps every selector's narrowing.
@@ -535,6 +560,15 @@ impl Scanner {
         );
         let mut tasks = Vec::new();
         let mut admission_wait = std::time::Duration::ZERO;
+        let blocks = prune_series_blocks(
+            blocks,
+            &metric_name,
+            start_ns,
+            end_ns,
+            Arc::new(vec![(*selector).clone()]),
+            limit,
+        )
+        .await?;
         let requested_blocks = blocks.len();
         let blocks = keep_newest_blocks(blocks, limit);
         // Footer I/O happens before a scan slot is taken; the decode phase then
@@ -662,8 +696,18 @@ impl Scanner {
                 ))
             })?;
         let budget = Arc::new(RowBudget::new(disk_budget));
-        let requested_blocks = blocks.len();
         let limit = max_scan_blocks();
+        let selectors = Arc::new(selectors);
+        let blocks = prune_series_blocks(
+            blocks,
+            &metric_name,
+            start_ns,
+            end_ns,
+            Arc::clone(&selectors),
+            limit,
+        )
+        .await?;
+        let requested_blocks = blocks.len();
         let blocks = keep_newest_blocks(blocks, limit);
         let scanned_blocks = blocks.len();
         let truncated_blocks = requested_blocks.saturating_sub(blocks.len());
@@ -671,7 +715,6 @@ impl Scanner {
         // footers outside the slots first.
         prefetch_block_footers(&blocks).await;
         let fallback_blocks = blocks.clone();
-        let selectors = Arc::new(selectors);
         let mut plans = Vec::with_capacity(blocks.len());
         let mut tasks = Vec::with_capacity(blocks.len());
         let mut admission_wait = std::time::Duration::ZERO;

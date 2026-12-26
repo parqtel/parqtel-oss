@@ -86,6 +86,12 @@ fn pair(dir: &std::path::Path) -> (BlockMetadata, BlockMetadata) {
     w.close().unwrap();
 
     let indexed = dir.join("indexed.parquet");
+    write_indexed(&indexed, &ms);
+
+    (block_meta(plain), block_meta(indexed))
+}
+
+fn write_indexed(path: &std::path::Path, ms: &[Metric]) {
     let runs: Vec<MetricRun<'_>> = ms
         .iter()
         .map(|m| {
@@ -106,7 +112,7 @@ fn pair(dir: &std::path::Path) -> (BlockMetadata, BlockMetadata) {
         .collect();
     let (batch, table) = StorageModel::metric_runs_to_block(&runs).unwrap();
     write_block_file(
-        &indexed,
+        path,
         batch,
         "zstd",
         None,
@@ -115,7 +121,45 @@ fn pair(dir: &std::path::Path) -> (BlockMetadata, BlockMetadata) {
         Some(crate::storage::FooterIndex::Series(&table)),
     )
     .unwrap();
-    (block_meta(plain), block_meta(indexed))
+}
+
+#[tokio::test]
+async fn blocks_without_a_wanted_series_do_not_count_against_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let wanted = Metric {
+        name: "scan.cpu".into(),
+        kind: MetricKind::Gauge,
+        data_points: vec![DataPoint::new(
+            7,
+            MetricValue::Double(1.0),
+            LabelSet::try_from_iter(vec![("host", "only")]).unwrap(),
+        )
+        .unwrap()],
+        ..Default::default()
+    };
+    let (old, new) = (
+        dir.path().join("old.parquet"),
+        dir.path().join("new.parquet"),
+    );
+    write_indexed(&old, &[wanted]);
+    write_indexed(&new, &metrics());
+
+    let scan = Scanner::scan_filtered_with_limit(
+        vec![block_meta(old), block_meta(new)],
+        "scan.cpu".into(),
+        0,
+        ROWS as i64,
+        SeriesSelector {
+            equals: vec![("host".into(), "only".into())],
+            ..SeriesSelector::all()
+        },
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(scan.points.len(), 1);
+    assert_eq!(scan.truncated_blocks, 0);
 }
 
 #[test]

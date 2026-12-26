@@ -125,6 +125,51 @@ pub(super) fn max_scan_blocks() -> usize {
 
 /// Keeps the last `limit` of a time-ordered block list, so a truncated query
 /// loses its oldest blocks rather than the newest data.
+/// How many blocks' footers a query may probe, as a multiple of the block limit.
+const PROBE_FACTOR: usize = 64;
+
+/// Drops the blocks whose footer `rules_out`, so that only blocks which may
+/// hold a match count against `limit`. Returns the survivors in their order
+/// and how many were dropped. A block that cannot be opened is kept, and so
+/// are the oldest blocks past [`PROBE_FACTOR`] times the limit.
+async fn probe_blocks(
+    blocks: Vec<BlockMetadata>,
+    limit: usize,
+    rules_out: impl Fn(&block::OpenedBlock) -> bool + Send + Sync + 'static,
+) -> Result<(Vec<BlockMetadata>, usize)> {
+    use futures::StreamExt;
+    let total = blocks.len();
+    let unprobed = total.saturating_sub(limit.saturating_mul(PROBE_FACTOR));
+    let rules_out = Arc::new(rules_out);
+    let mut blocks = blocks.into_iter();
+    let mut kept: Vec<BlockMetadata> = blocks.by_ref().take(unprobed).collect();
+    let probes = futures::stream::iter(blocks)
+        .map(|block| {
+            let rules_out = rules_out.clone();
+            async move {
+                let permit = acquire_scan_slot().await?;
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    // Anything short of a clear "no" is left for the scan.
+                    let ruled_out = matches!(
+                        block::open_block(&block.path, block.size_bytes),
+                        Ok(Some(opened)) if rules_out(&opened)
+                    );
+                    (!ruled_out).then_some(block)
+                })
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))
+            }
+        })
+        .buffered(scan_slot_limit());
+    futures::pin_mut!(probes);
+    while let Some(block) = probes.next().await {
+        kept.extend(block?);
+    }
+    let ruled_out = total - kept.len();
+    Ok((kept, ruled_out))
+}
+
 pub(super) fn keep_newest_blocks<T>(mut blocks: Vec<T>, limit: usize) -> Vec<T> {
     blocks.drain(..blocks.len().saturating_sub(limit));
     blocks

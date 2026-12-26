@@ -8,7 +8,7 @@ use super::pruning::{
 };
 use super::Scanner;
 use super::{
-    acquire_scan_slot, max_scan_blocks, prefetch_block_footers, record_scan_block,
+    acquire_scan_slot, max_scan_blocks, prefetch_block_footers, probe_blocks, record_scan_block,
     record_scan_output, scan_slot_limit, SCAN_BATCH_ROWS,
 };
 use crate::error::{Error, Result};
@@ -21,9 +21,6 @@ use parquet::arrow::ProjectionMask;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
-
-/// How many blocks' footers a query may probe, as a multiple of the block limit.
-const PROBE_FACTOR: usize = 64;
 
 /// Drops the blocks whose skip index rules the conditions out, so that only
 /// blocks which may hold a match count against `limit`. Returns the survivors in
@@ -44,39 +41,11 @@ async fn prune_blocks(
     let Some(pre) = prefilter.filter(|_| selective && blocks.len() > limit) else {
         return Ok((blocks, 0));
     };
-    let total = blocks.len();
-    let unprobed = total.saturating_sub(limit.saturating_mul(PROBE_FACTOR));
-    let pre = Arc::new(pre.clone());
-    let mut blocks = blocks.into_iter();
-    let mut kept: Vec<BlockMetadata> = blocks.by_ref().take(unprobed).collect();
-    let probes = stream::iter(blocks)
-        .map(|block| {
-            let pre = pre.clone();
-            async move {
-                let permit = acquire_scan_slot().await?;
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    // Anything short of a clear "no" is left for the scan.
-                    let ruled_out = match open_block(&block.path, block.size_bytes) {
-                        Ok(Some(opened)) => {
-                            log_row_ranges(&opened, (0, u64::MAX), start_ns, end_ns, Some(&pre))
-                                .is_empty()
-                        }
-                        _ => false,
-                    };
-                    (!ruled_out).then_some(block)
-                })
-                .await
-                .map_err(|e| Error::Internal(e.to_string()))
-            }
-        })
-        .buffered(scan_slot_limit());
-    tokio::pin!(probes);
-    while let Some(block) = probes.next().await {
-        kept.extend(block?);
-    }
-    let ruled_out = total - kept.len();
-    Ok((kept, ruled_out))
+    let pre = pre.clone();
+    probe_blocks(blocks, limit, move |opened| {
+        log_row_ranges(opened, (0, u64::MAX), start_ns, end_ns, Some(&pre)).is_empty()
+    })
+    .await
 }
 
 /// Most rows for which a query takes its counts from the block index.

@@ -28,6 +28,8 @@ build cannot reach a registry or the release page.
 
 #### Upgrade notes
 
+- Metric queries no longer count blocks with no matching series against
+  `query.max_scan_blocks`, so selective queries over long ranges truncate less.
 - `/api/v1/logs` accepts `order=score` for BM25-ranked search.
 - With object storage, a second process using a writer's `server.node_id`, or a
   second compactor, now refuses to start. After an unclean shutdown, startup
