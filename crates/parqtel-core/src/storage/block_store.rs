@@ -9,11 +9,11 @@ use crate::config::{ObjectStoreConfig, ObjectStoreProvider};
 use crate::error::{Error, Result};
 use crate::storage::block_source::{BlockSource, ChunkCache, RemoteBlock, RANGE_READ_MIN_BYTES};
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -315,6 +315,9 @@ pub fn client(config: &ObjectStoreConfig) -> Result<Arc<dyn object_store::Object
 /// Object-storage store backed by `object_store`, with a bounded local read
 /// cache. `open` materialises a cache file because Parquet reading needs
 /// `Seek`; `publish` uploads a locally closed block.
+/// Under the cache directory; eviction looks at files only, not directories.
+const DEFERRED_DIR: &str = "deferred";
+
 #[derive(Debug)]
 pub struct ObjectBlockStore {
     store: Arc<dyn object_store::ObjectStore>,
@@ -335,9 +338,10 @@ pub struct ObjectBlockStore {
     lengths: Mutex<HashMap<object_store::path::Path, u64>>,
     /// HEADs sent for lengths, so a test can show a warm open sends none.
     length_heads: AtomicU64,
-    /// Objects awaiting [`BlockStore::delete_deferred`]; `None` deletes at once.
-    // shortcut: held in memory, so a restart can leave retired objects behind.
-    deferred: Mutex<Option<HashSet<String>>>,
+    /// Whether deletes wait for [`BlockStore::delete_deferred`]. What waits is
+    /// one empty file per object under [`DEFERRED_DIR`], so it survives a
+    /// restart: a retired object left behind could be published again.
+    defer: AtomicBool,
     /// Blocks under this size are downloaded whole; larger ones are read by range.
     range_read_min_bytes: u64,
     /// Size from which `publish` uploads in parts.
@@ -389,7 +393,7 @@ impl ObjectBlockStore {
             )),
             lengths: Mutex::new(HashMap::new()),
             length_heads: AtomicU64::new(0),
-            deferred: Mutex::new(None),
+            defer: AtomicBool::new(false),
             range_read_min_bytes: RANGE_READ_MIN_BYTES,
             multipart_threshold: MULTIPART_THRESHOLD,
             multipart_part_bytes: MULTIPART_PART_BYTES,
@@ -790,14 +794,10 @@ impl BlockStore for ObjectBlockStore {
         let _ = fs::remove_file(crate::storage::block_filter::path_of(key));
         // A node that lost its lease may not have committed the retirement of
         // this object, so the catalog decides when it may go.
-        if let (Some(pending), Some(name)) = (
-            self.deferred
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_mut(),
-            key.file_name(),
-        ) {
-            pending.insert(name.to_string_lossy().into_owned());
+        if let (true, Some(name)) = (self.defer.load(Ordering::Relaxed), key.file_name()) {
+            let dir = self.cache_dir.join(DEFERRED_DIR);
+            fs::create_dir_all(&dir)?;
+            File::create(dir.join(name))?;
             return Ok(true);
         }
         let object_key = self.key(key);
@@ -843,15 +843,16 @@ impl BlockStore for ObjectBlockStore {
     }
 
     fn defer_deletes(&self) {
-        self.deferred
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_default();
+        self.defer.store(true, Ordering::Relaxed);
     }
 
     fn deferred_deletes(&self) -> Vec<String> {
-        let pending = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
-        pending.iter().flatten().cloned().collect()
+        let Ok(dir) = fs::read_dir(self.cache_dir.join(DEFERRED_DIR)) else {
+            return Vec::new();
+        };
+        dir.flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect()
     }
 
     fn delete_deferred(&self, name: &str) -> Result<()> {
@@ -861,13 +862,10 @@ impl BlockStore for ObjectBlockStore {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
         }
-        if let Some(pending) = self
-            .deferred
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-        {
-            pending.remove(name);
+        match fs::remove_file(self.cache_dir.join(DEFERRED_DIR).join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::Io(e)),
         }
         Ok(())
     }
@@ -1275,14 +1273,18 @@ mod object_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_deferred_delete_keeps_the_object_until_asked_again() {
         let dir = tempfile::tempdir().unwrap();
-        let store = ObjectBlockStore::new(
-            Arc::new(object_store::memory::InMemory::new()),
-            "blocks",
-            dir.path().join("cache"),
-            1024,
-            tokio::runtime::Handle::current(),
-        )
-        .unwrap();
+        let bucket = Arc::new(object_store::memory::InMemory::new());
+        let open = || {
+            ObjectBlockStore::new(
+                bucket.clone(),
+                "blocks",
+                dir.path().join("cache"),
+                1024,
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap()
+        };
+        let store = open();
         let src = dir.path().join("block.parquet");
         File::create(&src).unwrap().write_all(b"parquet").unwrap();
         store.publish(&src).unwrap();
@@ -1293,6 +1295,12 @@ mod object_tests {
         assert!(store.head(&src).unwrap().is_some());
         assert_eq!(store.deferred_deletes(), ["block.parquet"]);
 
+        let store = open();
+        assert_eq!(
+            store.deferred_deletes(),
+            ["block.parquet"],
+            "after a restart"
+        );
         store.delete_deferred("block.parquet").unwrap();
         assert!(store.head(&src).unwrap().is_none());
         assert!(store.deferred_deletes().is_empty());

@@ -33,8 +33,11 @@ after that wait, and a clean shutdown releases it. A catalog change counts only
 once the publisher's lease object lists it, and a takeover rewrites that object,
 so a replaced process cannot publish however long it was paused. It stops and
 reports not ready. A block object is deleted only once the catalog no longer
-lists it, so a replaced process cannot delete what is still in use. A restart
-between retiring a block and deleting it leaves the object behind. Supported shapes on one prefix:
+lists it, so a replaced process cannot delete what is still in use. Pending
+deletes are kept under `deferred/` in the cache directory and resume after a
+restart. A node that loses that directory in the window leaves the object
+behind, and a writer that returns much later could list it again, so give the
+compactor a persistent volume. Supported shapes on one prefix:
 
 - one `role = "all"` node, optionally with extra read-only nodes; or
 - the sharded topology: N `writer` nodes, each with a unique `server.node_id`,
