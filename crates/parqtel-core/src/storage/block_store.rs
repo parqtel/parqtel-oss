@@ -9,7 +9,7 @@ use crate::config::{ObjectStoreConfig, ObjectStoreProvider};
 use crate::error::{Error, Result};
 use crate::storage::block_source::{BlockSource, ChunkCache, RemoteBlock, RANGE_READ_MIN_BYTES};
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -72,6 +72,21 @@ pub trait BlockStore: Send + Sync + std::fmt::Debug {
     /// Called after a writer closes a local block. Local mode is a no-op;
     /// object storage uploads here.
     fn publish(&self, _key: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    /// Makes [`Self::delete`] keep shared objects until
+    /// [`Self::delete_deferred`], for a node whose catalog is shared.
+    fn defer_deletes(&self) {}
+
+    /// Names of the objects waiting for [`Self::delete_deferred`].
+    fn deferred_deletes(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Deletes a deferred object. The caller has seen that the catalog no
+    /// longer lists it; it never will again, so a late delete is harmless.
+    fn delete_deferred(&self, _name: &str) -> Result<()> {
         Ok(())
     }
 
@@ -307,6 +322,9 @@ pub struct ObjectBlockStore {
     lengths: Mutex<HashMap<object_store::path::Path, u64>>,
     /// HEADs sent for lengths, so a test can show a warm open sends none.
     length_heads: AtomicU64,
+    /// Objects awaiting [`BlockStore::delete_deferred`]; `None` deletes at once.
+    // shortcut: held in memory, so a restart can leave retired objects behind.
+    deferred: Mutex<Option<HashSet<String>>>,
     /// Blocks under this size are downloaded whole; larger ones are read by range.
     range_read_min_bytes: u64,
     /// Size from which `publish` uploads in parts.
@@ -358,6 +376,7 @@ impl ObjectBlockStore {
             )),
             lengths: Mutex::new(HashMap::new()),
             length_heads: AtomicU64::new(0),
+            deferred: Mutex::new(None),
             range_read_min_bytes: RANGE_READ_MIN_BYTES,
             multipart_threshold: MULTIPART_THRESHOLD,
             multipart_part_bytes: MULTIPART_PART_BYTES,
@@ -744,12 +763,53 @@ impl BlockStore for ObjectBlockStore {
         // Leaving it behind lets startup reconciliation adopt a block that was
         // compacted or expired, resurrecting an index entry with no object.
         let _ = fs::remove_file(key);
+        // A node that lost its lease may not have committed the retirement of
+        // this object, so the catalog decides when it may go.
+        if let (Some(pending), Some(name)) = (
+            self.deferred
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut(),
+            key.file_name(),
+        ) {
+            pending.insert(name.to_string_lossy().into_owned());
+            return Ok(true);
+        }
         let object_key = self.key(key);
         match self.block_on(async { self.store.delete(&object_key).await })? {
             Ok(()) => Ok(true),
             Err(object_store::Error::NotFound { .. }) => Ok(false),
             Err(e) => Err(Error::Io(std::io::Error::other(e.to_string()))),
         }
+    }
+
+    fn defer_deletes(&self) {
+        self.deferred
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_default();
+    }
+
+    fn deferred_deletes(&self) -> Vec<String> {
+        let pending = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+        pending.iter().flatten().cloned().collect()
+    }
+
+    fn delete_deferred(&self, name: &str) -> Result<()> {
+        let object_key = self.key(Path::new(name));
+        match self.block_on(async { self.store.delete(&object_key).await })? {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
+        }
+        if let Some(pending) = self
+            .deferred
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            pending.remove(name);
+        }
+        Ok(())
     }
 
     fn discard_local(&self, key: &Path) -> Result<()> {
@@ -1146,6 +1206,32 @@ mod object_tests {
         assert_eq!(local.list(Path::new("")).unwrap().len(), 1);
         assert!(local.delete(&src).unwrap());
         assert!(local.head(&src).unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deferred_delete_keeps_the_object_until_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ObjectBlockStore::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "blocks",
+            dir.path().join("cache"),
+            1024,
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let src = dir.path().join("block.parquet");
+        File::create(&src).unwrap().write_all(b"parquet").unwrap();
+        store.publish(&src).unwrap();
+        store.defer_deletes();
+
+        store.delete(&src).unwrap();
+        assert!(!src.exists(), "the local copy goes at once");
+        assert!(store.head(&src).unwrap().is_some());
+        assert_eq!(store.deferred_deletes(), ["block.parquet"]);
+
+        store.delete_deferred("block.parquet").unwrap();
+        assert!(store.head(&src).unwrap().is_none());
+        assert!(store.deferred_deletes().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

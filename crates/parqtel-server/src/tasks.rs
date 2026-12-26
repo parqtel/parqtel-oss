@@ -125,6 +125,7 @@ pub(crate) fn spawn_catalog_sync_task(
     ownership: Arc<parqtel_core::OwnershipRegistry>,
     wal_dirs: Option<[std::path::PathBuf; 3]>,
 ) -> JoinHandle<()> {
+    parqtel_core::storage::block_store::store().defer_deletes();
     tokio::spawn(async move {
         // The last WAL commit this node recorded in the manifest, per signal.
         let mut recorded_commits: std::collections::BTreeMap<String, u64> =
@@ -430,8 +431,36 @@ pub(crate) fn spawn_catalog_sync_task(
                 stores[signal].mark_dirty();
                 tracing::info!(key = %block.key, "adopted remote block from catalog");
             }
+
+            delete_unlisted(&catalog).await;
         }
     })
+}
+
+/// Deletes the objects compaction and retention are done with, once the catalog
+/// no longer lists them.
+async fn delete_unlisted(catalog: &parqtel_core::storage::ObjectCatalog) {
+    let store = parqtel_core::storage::block_store::store();
+    let pending = store.deferred_deletes();
+    if pending.is_empty() {
+        return;
+    }
+    let listed: std::collections::HashSet<String> = match catalog.manifest().await {
+        Ok(manifest) => manifest
+            .map(|m| m.blocks.into_iter().map(|b| b.key).collect())
+            .unwrap_or_default(),
+        Err(e) => return tracing::warn!(error = %e, "catalog read failed; deletes wait"),
+    };
+    let deleted = tokio::task::spawn_blocking(move || {
+        for name in pending.iter().filter(|name| !listed.contains(*name)) {
+            if let Err(e) = store.delete_deferred(name) {
+                tracing::warn!(key = %name, error = %e, "block delete failed; retrying");
+            }
+        }
+    });
+    if let Err(e) = deleted.await {
+        tracing::warn!(error = %e, "block delete task failed");
+    }
 }
 
 /// Applies the block metadata a flush publishes to an in-memory index.

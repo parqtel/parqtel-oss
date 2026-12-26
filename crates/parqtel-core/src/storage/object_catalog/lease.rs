@@ -8,7 +8,8 @@
 //! long it was paused. Liveness is judged by the head changing while it is
 //! watched, never by comparing clocks.
 //!
-//! Only publication is fenced. Object deletes by a replaced compactor are not.
+//! Object deletes need no lease: they wait until the catalog no longer lists
+//! the block, which only a committed retirement makes true.
 
 use super::ObjectCatalog;
 use crate::error::{Error, Result};
