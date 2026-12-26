@@ -82,13 +82,20 @@ impl LogColumnPrefilter {
             && self.attr_equals.is_empty()
     }
 
-    /// The columns a row is judged on before the rest are decoded.
-    fn columns(&self) -> &'static [&'static str] {
-        if self.service_equals.is_empty() {
-            &["timestamp_ns", "severity_number", "body"]
-        } else {
-            &["timestamp_ns", "severity_number", "body", "service_name"]
+    /// The columns a row is judged on before the rest are decoded: the time,
+    /// and only what the conditions look at. Bodies are the expensive one.
+    fn columns(&self) -> Vec<&'static str> {
+        let mut columns = vec!["timestamp_ns"];
+        if self.min_severity.is_some() {
+            columns.push("severity_number");
         }
+        if !self.body_contains_lower.is_empty() {
+            columns.push("body");
+        }
+        if !self.service_equals.is_empty() {
+            columns.push("service_name");
+        }
+        columns
     }
 }
 
@@ -232,14 +239,26 @@ fn log_prefilter_mask(
         .as_any()
         .downcast_ref::<TimestampNanosecondArray>()
         .ok_or_else(|| bad("timestamp_ns type"))?;
-    let sev = col("severity_number")?
-        .as_any()
-        .downcast_ref::<arrow_array::Int32Array>()
-        .ok_or_else(|| bad("severity_number type"))?;
-    let body = col("body")?
-        .as_any()
-        .downcast_ref::<arrow_array::StringArray>()
-        .ok_or_else(|| bad("body type"))?;
+    let severity = match pre.min_severity {
+        Some(min) => Some((
+            col("severity_number")?
+                .as_any()
+                .downcast_ref::<arrow_array::Int32Array>()
+                .ok_or_else(|| bad("severity_number type"))?,
+            min,
+        )),
+        None => None,
+    };
+    let body = if pre.body_contains_lower.is_empty() {
+        None
+    } else {
+        Some(
+            col("body")?
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .ok_or_else(|| bad("body type"))?,
+        )
+    };
     // Prepared once per batch, not once per row.
     let needles: Vec<crate::text::CiNeedle> = pre
         .body_contains_lower
@@ -277,9 +296,9 @@ fn log_prefilter_mask(
             let t = ts.value(i);
             t >= start_ns
                 && t <= end_ns
-                && pre.min_severity.is_none_or(|m| sev.value(i) >= m)
+                && severity.is_none_or(|(sev, min)| sev.value(i) >= min)
                 && service_matches(i)
-                && needles.iter().all(|n| n.is_in(body.value(i)))
+                && body.is_none_or(|body| needles.iter().all(|n| n.is_in(body.value(i))))
         })
         .collect())
 }
@@ -499,8 +518,9 @@ impl Scanner {
         let reader_builder = match prefilter.filter(|p| !p.is_empty()) {
             Some(pre) => {
                 let schema = reader_builder.parquet_schema();
-                let cols = project_present(schema, pre.columns());
-                if cols.len() == pre.columns().len() {
+                let names = pre.columns();
+                let cols = project_present(schema, &names);
+                if cols.len() == names.len() {
                     let mask = ProjectionMask::leaves(schema, cols);
                     let predicate = ArrowPredicateFn::new(mask, move |batch| {
                         log_prefilter_mask(&batch, &pre, start_ns, end_ns)
@@ -593,8 +613,9 @@ impl Scanner {
             opened.source.clone(),
             opened.meta.clone(),
         );
-        let cols = project_present(builder.parquet_schema(), pre.columns());
-        if cols.len() != pre.columns().len() {
+        let names = pre.columns();
+        let cols = project_present(builder.parquet_schema(), &names);
+        if cols.len() != names.len() {
             return Ok(None);
         }
         let mask = ProjectionMask::leaves(builder.parquet_schema(), cols);
