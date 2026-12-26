@@ -168,7 +168,8 @@ impl QueryExecutor {
         // Exact volume from block metadata — the row_count of every block
         // overlapping the range. Never requires decoding a single span.
         let total_spans_in_range: usize = blocks.iter().map(|b| b.row_count).sum();
-        let id_set: Option<std::collections::HashSet<[u8; 16]>> =
+        // Probed once per buffered span, so the hasher matters.
+        let id_set: Option<std::collections::HashSet<[u8; 16], ahash::RandomState>> =
             trace_ids.as_ref().map(|ids| ids.iter().copied().collect());
         // The predicate runs on every candidate while scanning, before any limit.
         // A trace-id lookup is the same idea at row level: the scanner prunes on

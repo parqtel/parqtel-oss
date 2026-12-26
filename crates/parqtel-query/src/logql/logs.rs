@@ -8,6 +8,15 @@ use super::prepared::{
 use parqtel_core::Result;
 use std::collections::HashMap;
 
+/// Whether `text` is the lower-case hex form of `bytes`.
+fn is_hex_of(text: &str, bytes: &[u8]) -> bool {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    text.len() == 2 * bytes.len()
+        && text.bytes().eq(bytes
+            .iter()
+            .flat_map(|b| [DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 0xf)]]))
+}
+
 /// A flat (AND-only) search query with its per-query work already done.
 #[derive(Debug, Clone)]
 pub struct PreparedLogQuery {
@@ -100,6 +109,14 @@ impl PreparedClause {
                 } else {
                     found
                 }
+            }
+            // Ids are compared in place: encoding each row's id to text first
+            // cost an allocation per row.
+            PreparedClause::Eq { field, value } if field == "trace_id" => {
+                is_hex_of(value, &row.log.trace_id)
+            }
+            PreparedClause::Eq { field, value } if field == "span_id" => {
+                is_hex_of(value, &row.log.span_id)
             }
             PreparedClause::Eq { field, value } => row
                 .field_value(field)
@@ -295,4 +312,18 @@ pub(super) fn parse_legacy_selector(selector: &str) -> Result<SearchQuery> {
         }
     }
     Ok(q)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_hex_of;
+
+    #[test]
+    fn hex_comparison_matches_encoding() {
+        let id = [0x00, 0x0f, 0xa0, 0xff];
+        assert!(is_hex_of("000fa0ff", &id));
+        for other in ["000FA0FF", "000fa0f", "000fa0ff00", "100fa0ff", ""] {
+            assert!(!is_hex_of(other, &id), "{other}");
+        }
+    }
 }

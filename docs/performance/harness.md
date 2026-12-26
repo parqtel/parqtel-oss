@@ -23,6 +23,10 @@ find (0 of 1004); that is the bug fixed here, and the data is intact.
 `--out` saves a JSON report. `scripts/checks/scale_cycle.py` covers writers,
 readers and a compactor over one bucket; its header says how to run it.
 
+`scripts/demo/correlation_workflows.py` runs two cross-signal investigations
+over data with a known answer: error logs to slow spans to service rate, and a
+slow service to nearby errors with no ids.
+
 ## Results at 1 M logs and 1 M spans
 
 Apple M1, 8 cores, 8 GB, release build, 40 requests per query at concurrency 8,
