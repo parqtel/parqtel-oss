@@ -29,20 +29,24 @@ slow service to nearby errors with no ids.
 
 ## Results at 1 M logs and 1 M spans
 
-Apple M1, 8 cores, 8 GB, release build, 40 requests per query at concurrency 8,
-before the process is restarted. One run per row, so treat differences under
-about 30% as noise.
+Apple M1, 8 cores, 8 GB, release builds. Query p95 in milliseconds at
+concurrency 8 while the newest 200 K logs and all spans are still in memory;
+mean of two alternating runs of 24 requests. "Before" is 0.6.3.
 
-| Query, p95 | First harness run | Current |
+| Query | Before | After |
 |---|---|---|
-| newest 100 errors | 123 ms | 44 ms |
-| one service, errors | 676 ms | 69 ms |
-| term in every record | 304 ms | 195 ms |
-| one record by text | 187 ms | 177 ms |
-| spans of one trace | 184 ms | 144 ms |
+| newest 100 errors | 128 | 54 |
+| one service, errors | 564 | 91 |
+| term in every record | 780 | 262 |
+| spans of one trace | 676 | 92 |
+| logs of one trace | 142 | 22 |
+| one series selector | 4 | 3 |
+| `sum by` | 8 | 9 |
 
-The first run already included the memory-buffer fix that stopped searches from
-copying every matching buffered row.
+Once ingest has stopped, a search for a term that no record holds has a p50 of
+74 ms before and 14 ms after at concurrency 8.
+
+A non-ASCII search term is not listed: 0.6.3 returned no matches for it.
 
 ## What has not been measured
 

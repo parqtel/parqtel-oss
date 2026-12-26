@@ -2,8 +2,8 @@
 
 use super::ast::{Clause, CmpOp, Predicate, SearchQuery};
 use super::prepared::{
-    contains_ci, prefilter_clause_is_exact, prefilter_term_is_exact, ColumnPrefilter,
-    PrefilterBuilder, PreparedClause, PreparedPredicate, PreparedTerm,
+    prefilter_clause_is_exact, prefilter_term_is_exact, ColumnPrefilter, PrefilterBuilder,
+    PreparedClause, PreparedPredicate, PreparedTerm,
 };
 use parqtel_core::Result;
 use std::collections::HashMap;
@@ -99,11 +99,8 @@ impl PreparedClause {
     pub(super) fn matches(&self, row: &LogRow<'_>) -> bool {
         match self {
             PreparedClause::SeverityMin(min) => row.log.severity_number >= *min,
-            PreparedClause::BodyContains {
-                needle_lower,
-                negate,
-            } => {
-                let found = contains_ci(&row.log.body, needle_lower);
+            PreparedClause::BodyContains { needle, negate } => {
+                let found = needle.is_in(&row.log.body);
                 if *negate {
                     !found
                 } else {
@@ -150,11 +147,8 @@ impl PreparedClause {
 impl PreparedTerm {
     pub(super) fn matches(&self, row: &LogRow<'_>) -> bool {
         match self {
-            PreparedTerm::Contains {
-                needle_lower,
-                negate,
-            } => {
-                let found = contains_ci(&row.log.body, needle_lower);
+            PreparedTerm::Contains { needle, negate } => {
+                let found = needle.is_in(&row.log.body);
                 if *negate {
                     !found
                 } else {

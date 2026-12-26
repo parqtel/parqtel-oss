@@ -14,6 +14,7 @@ use super::parse::severity_rank;
 use std::collections::HashMap;
 
 pub use parqtel_core::text::contains_ci;
+use parqtel_core::text::CiNeedle;
 
 /// A [`Clause`] with its per-query work already done.
 #[derive(Debug, Clone)]
@@ -22,7 +23,7 @@ pub(super) enum PreparedClause {
     SeverityMin(i32),
     /// `body:` / `body=` — a case-insensitive substring of the raw body.
     BodyContains {
-        needle_lower: String,
+        needle: CiNeedle,
         negate: bool,
     },
     Eq {
@@ -59,7 +60,7 @@ pub(super) enum PreparedClause {
 #[derive(Debug, Clone)]
 pub(super) enum PreparedTerm {
     /// Substring of the raw body, case-insensitive.
-    Contains { needle_lower: String, negate: bool },
+    Contains { needle: CiNeedle, negate: bool },
     /// `(?i)`-prefixed, so it matches the raw body without lowercasing it.
     Wildcard {
         regex: Option<regex::Regex>,
@@ -74,11 +75,11 @@ impl PreparedClause {
                 PreparedClause::SeverityMin(severity_rank(sev).unwrap_or(9))
             }
             Clause::Eq { field, value } if field == "body" => PreparedClause::BodyContains {
-                needle_lower: value.to_lowercase(),
+                needle: CiNeedle::new(&value.to_lowercase()),
                 negate: false,
             },
             Clause::Ne { field, value } if field == "body" => PreparedClause::BodyContains {
-                needle_lower: value.to_lowercase(),
+                needle: CiNeedle::new(&value.to_lowercase()),
                 negate: true,
             },
             Clause::Eq { field, value } => PreparedClause::Eq {
@@ -120,7 +121,7 @@ impl PreparedTerm {
             }
         } else {
             PreparedTerm::Contains {
-                needle_lower: term.text.to_lowercase(),
+                needle: CiNeedle::new(&term.text.to_lowercase()),
                 negate: term.negate,
             }
         }
@@ -244,9 +245,9 @@ impl PrefilterBuilder for ColumnPrefilter {
                 self.min_severity = Some(self.min_severity.map_or(*min, |m| m.max(*min)));
             }
             PreparedClause::BodyContains {
-                needle_lower,
+                needle,
                 negate: false,
-            } => self.body_contains_lower.push(needle_lower.clone()),
+            } => self.body_contains_lower.push(needle.as_str().to_string()),
             // An equality can only hold if the record carries that exact pair.
             PreparedClause::Eq { field, value } => {
                 if is_service_field(field) {
@@ -262,11 +263,11 @@ impl PrefilterBuilder for ColumnPrefilter {
 
     fn add_term(&mut self, term: &PreparedTerm) {
         if let PreparedTerm::Contains {
-            needle_lower,
+            needle,
             negate: false,
         } = term
         {
-            self.body_contains_lower.push(needle_lower.clone());
+            self.body_contains_lower.push(needle.as_str().to_string());
         }
     }
 }

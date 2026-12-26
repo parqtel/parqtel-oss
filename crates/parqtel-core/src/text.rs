@@ -107,25 +107,30 @@ fn find_folded(haystack: &str, needle: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct CiNeedle {
     lower: String,
-    /// Index in `lower` of the byte searched for.
-    anchor: usize,
+    /// Index in `lower` of the byte searched for; `None` when the needle is not
+    /// ASCII and takes the folding search.
+    anchor: Option<usize>,
 }
 
 impl CiNeedle {
     /// `needle_lower` must already be lowercase.
     pub fn new(needle_lower: &str) -> Self {
         let lower = needle_lower.to_owned();
-        let anchor = anchor_of(lower.as_bytes());
+        let anchor = lower.is_ascii().then(|| anchor_of(lower.as_bytes()));
         Self { lower, anchor }
     }
 
     /// Whether `haystack` contains the needle.
     pub fn is_in(&self, haystack: &str) -> bool {
-        if self.lower.is_ascii() {
-            find_ci(haystack.as_bytes(), self.lower.as_bytes(), self.anchor)
-        } else {
-            find_folded(haystack, &self.lower)
+        match self.anchor {
+            Some(anchor) => find_ci(haystack.as_bytes(), self.lower.as_bytes(), anchor),
+            None => find_folded(haystack, &self.lower),
         }
+    }
+
+    /// The lowercase needle.
+    pub fn as_str(&self) -> &str {
+        &self.lower
     }
 }
 
