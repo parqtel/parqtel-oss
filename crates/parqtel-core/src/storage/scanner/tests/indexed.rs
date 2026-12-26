@@ -124,6 +124,47 @@ fn write_indexed(path: &std::path::Path, ms: &[Metric]) {
 }
 
 #[tokio::test]
+async fn a_filter_file_keeps_a_block_without_the_series_from_being_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("indexed.parquet");
+    let ms = metrics();
+    write_indexed(&path, &ms);
+    let runs: Vec<MetricRun<'_>> = ms
+        .iter()
+        .map(|m| MetricRun {
+            name: &m.name,
+            kind: m.kind,
+            resource: &m.resource_attributes,
+            points: m.data_points.iter().collect(),
+        })
+        .collect();
+    let (_, table) = StorageModel::metric_runs_to_block(&runs).unwrap();
+    let filter = crate::storage::block_filter::of_series(&table);
+    crate::storage::block_filter::write(&path, &filter);
+
+    let ruled_out = |metric: &str, pairs: &[(&str, &str)]| {
+        let selector = SeriesSelector {
+            equals: pairs
+                .iter()
+                .map(|(n, v)| ((*n).into(), (*v).into()))
+                .collect(),
+            ..SeriesSelector::all()
+        };
+        crate::storage::block_filter::rules_out_series(&path, metric, &[selector])
+    };
+    assert!(ruled_out("scan.gone", &[]));
+    assert!(ruled_out("scan.cpu", &[("host", "nowhere")]));
+    assert!(!ruled_out(
+        "scan.cpu",
+        &[("host", "h3"), ("service.name", "a")]
+    ));
+    assert!(
+        !ruled_out("", &[]),
+        "every metric, no matcher: nothing to prove"
+    );
+}
+
+#[tokio::test]
 async fn blocks_without_a_wanted_series_do_not_count_against_the_limit() {
     let dir = tempfile::tempdir().unwrap();
     let wanted = Metric {

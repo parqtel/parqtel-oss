@@ -428,7 +428,7 @@ pub(crate) fn spawn_catalog_sync_task(
                     continue;
                 }
                 idx.add(block.to_metadata(&dirs[signal]));
-                if block.signal_type == parqtel_core::models::storage::SignalType::Logs {
+                if block.signal_type != parqtel_core::models::storage::SignalType::Traces {
                     filters.push(path);
                 }
                 adopted_keys.insert(block.key.clone());
@@ -442,7 +442,7 @@ pub(crate) fn spawn_catalog_sync_task(
     })
 }
 
-/// Copies the filters of newly adopted log blocks, without holding up the sync.
+/// Copies the filters of newly adopted blocks, without holding up the sync.
 /// Until one arrives its block's footer answers instead.
 fn fetch_filters(paths: Vec<std::path::PathBuf>) {
     if paths.is_empty() {

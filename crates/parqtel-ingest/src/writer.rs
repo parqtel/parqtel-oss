@@ -318,6 +318,10 @@ impl BlockWriter {
         )?;
         fs::rename(&tmp_path, &final_path)?;
         publish_or_discard(&final_path)?;
+        parqtel_core::storage::block_filter::write(
+            &final_path,
+            &parqtel_core::storage::block_filter::of_series(&series),
+        );
         let size_bytes = fs::metadata(&final_path)?.len();
         self.batches.clear();
         self.rows = 0;

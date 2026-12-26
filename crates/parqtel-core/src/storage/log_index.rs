@@ -123,7 +123,7 @@ fn trigram_hash(window: &[u8]) -> u64 {
 /// Hash of a `name=value` pair. Lengths are folded in so `("a", "b=c")` and
 /// `("a=b", "c")` differ, and the high bit separates the pair space from the
 /// trigram space.
-fn pair_hash(name: &str, value: &str) -> u64 {
+pub(super) fn pair_hash(name: &str, value: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in (name.len() as u64)
         .to_le_bytes()

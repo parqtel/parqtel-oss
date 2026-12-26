@@ -25,6 +25,9 @@ readers and a compactor over one bucket; its header says how to run it.
 `scripts/checks/crash_recovery.py --bin …` kills one node with `kill -9` while
 it ingests and checks that every acknowledged log, span and point comes back
 once; it finds the restart data loss in 0.6.3.
+`scripts/checks/selector_semantics.py --bin …` compares PromQL label matchers,
+with absent and empty labels and series that come and go, against a brute-force
+reference, buffered, flushed and mixed.
 `scripts/checks/collector_roundtrip.py --bin …` sends every metric type, logs
 and spans through an OpenTelemetry Collector (Docker) over gzipped OTLP/gRPC
 and OTLP/HTTP, and compares what reads back.

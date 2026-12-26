@@ -1,12 +1,14 @@
-//! One bloom filter per log block, in a small file beside it, so a block can be
-//! ruled out without opening it.
+//! One bloom filter per log or metric block, in a small file beside it, so a
+//! block can be ruled out without opening it.
 //!
-//! It holds the block's body trigrams, trace ids and attribute pairs, hashed as
-//! in [`super::log_index`]; span ids are left to the footer. The file is only a
+//! A log block's holds its body trigrams, trace ids and attribute pairs; span
+//! ids are left to the footer. A metric block's holds its metric names and
+//! label pairs. Terms are hashed as in [`super::log_index`]. The file is only a
 //! hint: without it, or when it does not look right, the footer is asked.
 
-use super::log_index::{necessary_terms, probes};
+use super::log_index::{necessary_terms, pair_hash, probes};
 use super::scanner::LogColumnPrefilter;
+use super::series_index::{SeriesSelector, SeriesTable};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -40,6 +42,28 @@ pub(super) fn encode<'a>(terms: impl ExactSizeIterator<Item = &'a u64>) -> Vec<u
         }
     }
     out
+}
+
+/// The label a metric's name is held under; no series carries it as a label.
+const METRIC: &str = "__name__";
+
+/// The file contents for a metric block laid out as `table`.
+pub fn of_series(table: &SeriesTable) -> Vec<u8> {
+    let mut terms = std::collections::HashSet::new();
+    for name in table.stored_metric_names() {
+        terms.insert(pair_hash(METRIC, name));
+    }
+    for series in 0..table.series_count() {
+        let pairs = table.label_ids(series).unwrap_or_default();
+        for pair in pairs.as_chunks::<2>().0 {
+            match (table.string(pair[0]), table.string(pair[1])) {
+                (Some(name), Some(value)) => terms.insert(pair_hash(name, value)),
+                // A table that cannot be read gets no filter.
+                _ => return Vec::new(),
+            };
+        }
+    }
+    encode(terms.iter())
 }
 
 /// Writes the filter of a block already in place. A failure costs speed only.
@@ -110,6 +134,36 @@ pub fn rules_out(block: &Path, pre: &LogColumnPrefilter) -> bool {
         return false;
     };
     matches!(holds_all(&mut file, &terms, &mut Vec::new()), Ok(false))
+}
+
+/// Whether the filter proves the block holds no series of `metric` that any of
+/// `selectors` wants. An empty `metric` means every metric.
+pub fn rules_out_series(block: &Path, metric: &str, selectors: &[SeriesSelector]) -> bool {
+    let name = (!metric.is_empty()).then(|| pair_hash(METRIC, metric));
+    let terms: Vec<Vec<u64>> = selectors
+        .iter()
+        .map(|selector| {
+            let pairs = selector
+                .equals
+                .iter()
+                .filter(|(_, value)| !value.is_empty());
+            name.into_iter()
+                .chain(pairs.map(|(name, value)| pair_hash(name, value)))
+                .collect()
+        })
+        .collect();
+    if terms.is_empty() || terms.iter().any(Vec::is_empty) {
+        return false;
+    }
+    let Ok(mut file) = File::open(path_of(block)) else {
+        return false;
+    };
+    let mut whole = Vec::new();
+    terms.iter().all(|terms| {
+        whole.clear();
+        matches!(file.seek(SeekFrom::Start(0)), Ok(0))
+            && matches!(holds_all(&mut file, terms, &mut whole), Ok(false))
+    })
 }
 
 #[cfg(test)]

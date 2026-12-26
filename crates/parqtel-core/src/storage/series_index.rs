@@ -423,6 +423,13 @@ impl SeriesTable {
         None
     }
 
+    /// Every metric name in the table; one may appear more than once.
+    pub(crate) fn stored_metric_names(&self) -> impl Iterator<Item = &str> {
+        self.metrics
+            .iter()
+            .filter_map(|(name, _, _)| self.string(*name))
+    }
+
     /// Flat label id pairs for `series`, or `None` when out of bounds.
     pub fn label_ids(&self, series: usize) -> Option<&[u32]> {
         let start = *self.label_offsets.get(series)? as usize;

@@ -286,8 +286,9 @@ fn add_volume(volume: &mut [u64; 60], timestamp_ns: i64, start_ns: i64, window_n
     }
 }
 
-/// Drops the blocks whose series table holds nothing any selector wants, when
-/// the list is longer than the block limit. Blocks without a table are kept.
+/// Drops the blocks whose filter file rules every selector out and, when the
+/// list is still longer than the block limit, those whose series table holds
+/// nothing any selector wants. Blocks with neither are kept.
 async fn prune_series_blocks(
     blocks: Vec<BlockMetadata>,
     metric_name: &str,
@@ -296,10 +297,22 @@ async fn prune_series_blocks(
     selectors: Arc<Vec<SeriesSelector>>,
     limit: usize,
 ) -> Result<Vec<BlockMetadata>> {
+    // The filter files first: a few bytes each, where a footer is a parse.
+    let metric = metric_name.to_string();
+    let permit = acquire_scan_slot().await?;
+    let (blocks, metric, selectors) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut blocks = blocks;
+        blocks.retain(|b| {
+            !crate::storage::block_filter::rules_out_series(&b.path, &metric, &selectors)
+        });
+        (blocks, metric, selectors)
+    })
+    .await
+    .map_err(|e| Error::Internal(e.to_string()))?;
     if blocks.len() <= limit {
         return Ok(blocks);
     }
-    let metric = metric_name.to_string();
     let (blocks, _) = probe_blocks(blocks, limit, move |opened| {
         opened.series.as_ref().is_some_and(|index| {
             selectors

@@ -655,6 +655,10 @@ impl Compactor {
         if let Some(index) = &log_index {
             crate::storage::block_filter::write(&final_path, &index.block_filter);
         }
+        if let Some(table) = &series {
+            let filter = crate::storage::block_filter::of_series(table);
+            crate::storage::block_filter::write(&final_path, &filter);
+        }
         let size_bytes = fs::metadata(&final_path)?.len();
         tracing::debug!(
             signal = ?signal_type,
