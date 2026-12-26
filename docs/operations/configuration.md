@@ -149,6 +149,7 @@ profiling_frequency = 99            # clamped 10..999
 # Optional object storage. See object-storage.md for the deployment guide.
 # [object_store]
 # enabled = true
+# provider = "s3"                # or "azure", "gcs"; see object-storage.md
 # bucket = "parqtel-blocks"
 # region = "eu-north-1"
 # endpoint = "http://127.0.0.1:9000" # MinIO; omit for AWS

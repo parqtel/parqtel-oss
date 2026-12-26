@@ -5,6 +5,7 @@
 //! file, without teaching the scanner about a bucket SDK. Local mode keeps
 //! every key as a filesystem path and is byte-for-byte the previous behavior.
 
+use crate::config::{ObjectStoreConfig, ObjectStoreProvider};
 use crate::error::{Error, Result};
 use crate::storage::block_source::{BlockSource, ChunkCache, RemoteBlock, RANGE_READ_MIN_BYTES};
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
@@ -250,6 +251,56 @@ mod tests {
     }
 }
 
+/// The `object_store` client for the configured provider.
+pub fn client(config: &ObjectStoreConfig) -> Result<Arc<dyn object_store::ObjectStore>> {
+    let failed = |e: object_store::Error| Error::Internal(format!("object store client: {e}"));
+    let endpoint = config.endpoint.as_deref();
+    let plain_http = endpoint.is_some_and(|e| e.starts_with("http://"));
+    let credentials = config
+        .access_key
+        .as_deref()
+        .zip(config.secret_key.as_deref());
+    Ok(match config.provider {
+        ObjectStoreProvider::S3 => {
+            let mut builder = object_store::aws::AmazonS3Builder::from_env()
+                .with_bucket_name(&config.bucket)
+                .with_region(&config.region);
+            if let Some(endpoint) = endpoint {
+                builder = builder.with_endpoint(endpoint).with_allow_http(plain_http);
+            }
+            if let Some((access, secret)) = credentials {
+                builder = builder
+                    .with_access_key_id(access)
+                    .with_secret_access_key(secret);
+            }
+            Arc::new(builder.build().map_err(failed)?)
+        }
+        ObjectStoreProvider::Azure => {
+            let mut builder = object_store::azure::MicrosoftAzureBuilder::from_env()
+                .with_container_name(&config.bucket);
+            if let Some(endpoint) = endpoint {
+                builder = builder
+                    .with_endpoint(endpoint.to_string())
+                    .with_allow_http(plain_http);
+            }
+            if let Some((account, key)) = credentials {
+                builder = builder.with_account(account).with_access_key(key);
+            }
+            Arc::new(builder.build().map_err(failed)?)
+        }
+        ObjectStoreProvider::Gcs => {
+            let mut builder = object_store::gcp::GoogleCloudStorageBuilder::from_env()
+                .with_bucket_name(&config.bucket);
+            if let Some(endpoint) = endpoint {
+                builder = builder.with_base_url(endpoint).with_client_options(
+                    object_store::ClientOptions::new().with_allow_http(plain_http),
+                );
+            }
+            Arc::new(builder.build().map_err(failed)?)
+        }
+    })
+}
+
 /// Object-storage store backed by `object_store`, with a bounded local read
 /// cache. `open` materialises a cache file because Parquet reading needs
 /// `Seek`; `publish` uploads a locally closed block.
@@ -395,36 +446,21 @@ impl ObjectBlockStore {
         Ok(())
     }
 
-    /// Builds an S3 client from explicit configuration.
-    #[allow(clippy::too_many_arguments)]
-    pub fn s3(
-        bucket: &str,
-        region: &str,
-        endpoint: Option<&str>,
-        access_key: Option<&str>,
-        secret_key: Option<&str>,
-        prefix: &str,
+    /// Builds the configured provider's client and a store over it. Credentials
+    /// not named in the configuration come from the provider's environment
+    /// variables or workload identity.
+    pub fn connect(
+        config: &ObjectStoreConfig,
         cache_dir: PathBuf,
-        cache_bytes: u64,
         handle: tokio::runtime::Handle,
     ) -> Result<Self> {
-        let mut builder = object_store::aws::AmazonS3Builder::from_env()
-            .with_bucket_name(bucket)
-            .with_region(region);
-        if let Some(endpoint) = endpoint {
-            builder = builder
-                .with_endpoint(endpoint)
-                .with_allow_http(endpoint.starts_with("http://"));
-        }
-        if let (Some(access), Some(secret)) = (access_key, secret_key) {
-            builder = builder
-                .with_access_key_id(access)
-                .with_secret_access_key(secret);
-        }
-        let store = builder
-            .build()
-            .map_err(|e| Error::Internal(format!("S3 client: {e}")))?;
-        Self::new(Arc::new(store), prefix, cache_dir, cache_bytes, handle)
+        Self::new(
+            client(config)?,
+            &config.prefix,
+            cache_dir,
+            config.cache_bytes,
+            handle,
+        )
     }
 
     /// Catalog over the same bucket and prefix.

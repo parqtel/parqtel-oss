@@ -39,6 +39,7 @@ data:
 
     [object_store]
     enabled = true
+    provider = {{ .Values.sharding.objectStore.provider | default "s3" | quote }}
     bucket = {{ .Values.sharding.objectStore.bucket | quote }}
     region = {{ .Values.sharding.objectStore.region | quote }}
     prefix = {{ .Values.sharding.objectStore.prefix | quote }}

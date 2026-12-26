@@ -26,6 +26,16 @@ build cannot reach a registry or the release page.
 - drop the PR template trailer comments
 <!-- changelog:auto-end -->
 
+#### Upgrade notes
+
+- Log and trace search now ignore case for non-ASCII letters, so such terms can
+  match more records than before.
+- `/v1/correlate` changed: it matches OTLP trace ids and dotted resource names,
+  accepts `traces` as a target, constrains inferred matches by namespace and
+  environment, keeps the records nearest the anchor, adds `inferred` and
+  `truncated` to the response, and rejects an unknown `target_signal` with 400.
+- `object_store.provider` selects `s3` (default), `azure` or `gcs`.
+
 ## [0.6.3] - 2026-12-25
 
 #### Features

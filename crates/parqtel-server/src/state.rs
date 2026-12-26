@@ -72,15 +72,9 @@ pub(crate) fn resolve_block_store(
         // An enabled remote backend must work or startup fails. A silent
         // fall back to local disk would run scoped ownership against the
         // wrong store.
-        let store = parqtel_core::storage::block_store::ObjectBlockStore::s3(
-            &config.object_store.bucket,
-            &config.object_store.region,
-            config.object_store.endpoint.as_deref(),
-            config.object_store.access_key.as_deref(),
-            config.object_store.secret_key.as_deref(),
-            &config.object_store.prefix,
+        let store = parqtel_core::storage::block_store::ObjectBlockStore::connect(
+            &config.object_store,
             cache_dir,
-            config.object_store.cache_bytes,
             tokio::runtime::Handle::current(),
         )
         .map_err(|e| anyhow::anyhow!("object store build failed: {e}"))?;
