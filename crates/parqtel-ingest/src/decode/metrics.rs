@@ -9,6 +9,14 @@ use parqtel_core::{
     DataPoint, Error, LabelSet, Metric, MetricKind, MetricValue, NativeHistogramValue, Result,
 };
 
+/// `DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK`: the series has no value at this
+/// time. There is no stale marker to store, so the point is left out.
+const NO_RECORDED_VALUE: u32 = 1;
+
+fn recorded(flags: u32) -> bool {
+    flags & NO_RECORDED_VALUE == 0
+}
+
 /// Prometheus native histogram schema range for exponential buckets.
 const EXP_SCHEMA_MIN: i32 = -4;
 const EXP_SCHEMA_MAX: i32 = 8;
@@ -84,7 +92,14 @@ pub(crate) fn decode_metrics_json(json: serde_json::Value) -> Result<Vec<Metric>
                                 {
                                     let points: Result<Vec<_>> = dps
                                         .iter()
-                                        .map(|dp| json_dp_to_point(dp, exponential))
+                                        .filter(|dp| {
+                                            dp.get("flags")
+                                                .and_then(json_u64)
+                                                .is_none_or(|f| recorded(f as u32))
+                                        })
+                                        .filter_map(|dp| {
+                                            json_dp_to_point(dp, exponential).transpose()
+                                        })
                                         .collect();
                                     metrics.push(Metric {
                                         name: name.clone(),
@@ -227,14 +242,16 @@ fn convert_metric(proto: ProtoMetric, resource_attributes: LabelSet) -> Result<M
 fn convert_number_data_points(protos: Vec<ProtoNumberDataPoint>) -> Result<Vec<DataPoint>> {
     protos
         .into_iter()
-        .map(|proto| {
-            let value = match proto.value {
-                Some(number_data_point::Value::AsDouble(f)) => MetricValue::Double(f),
-                Some(number_data_point::Value::AsInt(i)) => MetricValue::Int(i),
-                None => MetricValue::Double(0.0),
+        .filter(|proto| recorded(proto.flags))
+        .filter_map(|proto| {
+            let value = match proto.value? {
+                number_data_point::Value::AsDouble(f) => MetricValue::Double(f),
+                number_data_point::Value::AsInt(i) => MetricValue::Int(i),
             };
-            let labels = kv_labels(&proto.attributes)?;
-            DataPoint::new(proto.time_unix_nano as i64, value, labels)
+            Some(
+                kv_labels(&proto.attributes)
+                    .and_then(|labels| DataPoint::new(proto.time_unix_nano as i64, value, labels)),
+            )
         })
         .collect()
 }
@@ -242,6 +259,7 @@ fn convert_number_data_points(protos: Vec<ProtoNumberDataPoint>) -> Result<Vec<D
 fn convert_histogram_data_points(protos: Vec<ProtoHistogramDataPoint>) -> Result<Vec<DataPoint>> {
     protos
         .into_iter()
+        .filter(|proto| recorded(proto.flags))
         .map(|proto| {
             let value = MetricValue::histogram(
                 proto.count,
@@ -260,6 +278,7 @@ fn convert_histogram_data_points(protos: Vec<ProtoHistogramDataPoint>) -> Result
 fn convert_exponential_data_points(protos: Vec<ProtoExpDataPoint>) -> Result<Vec<DataPoint>> {
     protos
         .into_iter()
+        .filter(|proto| recorded(proto.flags))
         .map(|proto| {
             let positive = proto.positive.unwrap_or_default();
             let negative = proto.negative.unwrap_or_default();
@@ -286,6 +305,7 @@ fn convert_exponential_data_points(protos: Vec<ProtoExpDataPoint>) -> Result<Vec
 fn convert_summary_data_points(protos: Vec<ProtoSummaryDataPoint>) -> Result<Vec<DataPoint>> {
     protos
         .into_iter()
+        .filter(|proto| recorded(proto.flags))
         .map(|proto| {
             let quantiles = proto
                 .quantile_values
@@ -299,7 +319,8 @@ fn convert_summary_data_points(protos: Vec<ProtoSummaryDataPoint>) -> Result<Vec
         .collect()
 }
 
-fn json_dp_to_point(dp: &serde_json::Value, exponential: bool) -> Result<DataPoint> {
+/// One OTLP/JSON data point; `None` when it carries no value.
+fn json_dp_to_point(dp: &serde_json::Value, exponential: bool) -> Result<Option<DataPoint>> {
     let ts = parse_json_timestamp(dp.get("time_unix_nano").or(dp.get("timeUnixNano")))?;
     // Histogram data points carry count/sum/bucket_counts/explicit_bounds
     // (snake or camel keys); number points carry as_double/as_int.
@@ -309,30 +330,22 @@ fn json_dp_to_point(dp: &serde_json::Value, exponential: bool) -> Result<DataPoi
         json_hist_value(dp)
     } else {
         let source = dp.get("value").unwrap_or(dp);
-        let val_fields = ["as_double", "asDouble", "as_int", "asInt"];
-        let mut value = MetricValue::Double(0.0);
-        for field in val_fields {
-            if let Some(v) = source.get(field) {
-                if field.contains("int") || field.contains("Int") {
-                    value = MetricValue::Int(
-                        v.as_i64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                            .unwrap_or(0),
-                    );
-                } else if let Some(f) = v.as_f64() {
-                    value = MetricValue::Double(f);
-                }
-                break;
-            }
+        let bad = |v: &serde_json::Value| Error::Validation(format!("invalid metric value {v}"));
+        if let Some(v) = source.get("asInt").or_else(|| source.get("as_int")) {
+            MetricValue::Int(json_i64(v).ok_or_else(|| bad(v))?)
+        } else if let Some(v) = source.get("asDouble").or_else(|| source.get("as_double")) {
+            // Proto3 JSON writes the non-finite values as strings.
+            MetricValue::Double(json_f64(v).ok_or_else(|| bad(v))?)
+        } else {
+            return Ok(None);
         }
-        value
     };
     let labels = if let Some(attrs) = dp.get("attributes").and_then(|a| a.as_array()) {
         json_attrs_to_labels(attrs)?
     } else {
         LabelSet::default()
     };
-    DataPoint::new(ts, value, labels)
+    Ok(Some(DataPoint::new(ts, value, labels)?))
 }
 
 /// Builds a Histogram value from an OTLP/JSON histogram data point

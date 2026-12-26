@@ -397,4 +397,37 @@ mod tests {
             Err(parqtel_core::Error::Validation(_))
         ));
     }
+
+    #[test]
+    fn a_point_without_a_value_is_left_out_not_stored_as_zero() {
+        let json = serde_json::json!({ "resourceMetrics": [{ "scopeMetrics": [{ "metrics": [{
+            "name": "m",
+            "gauge": { "dataPoints": [
+                { "timeUnixNano": 1, "asDouble": 1.5 },
+                { "timeUnixNano": 2 },
+                { "timeUnixNano": 3, "asDouble": 9.0, "flags": 1 },
+                { "timeUnixNano": 4, "asDouble": "NaN" },
+                { "timeUnixNano": 5, "asInt": "7" },
+            ] }
+        }] }] }] });
+        let metrics = OtlpDecoder::decode_metrics_json(json).unwrap();
+        let points: Vec<(i64, String)> = metrics[0]
+            .data_points
+            .iter()
+            .map(|p| (p.timestamp_ns, format!("{:?}", p.value)))
+            .collect();
+        assert_eq!(
+            points,
+            [
+                (1, "Double(1.5)".to_string()),
+                (4, "Double(NaN)".to_string()),
+                (5, "Int(7)".to_string()),
+            ]
+        );
+        let bad = serde_json::json!({ "resourceMetrics": [{ "scopeMetrics": [{ "metrics": [{
+            "name": "m",
+            "gauge": { "dataPoints": [{ "timeUnixNano": 1, "asDouble": "many" }] }
+        }] }] }] });
+        assert!(OtlpDecoder::decode_metrics_json(bad).is_err());
+    }
 }
