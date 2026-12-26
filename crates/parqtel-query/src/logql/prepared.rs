@@ -14,7 +14,7 @@ use super::parse::severity_rank;
 use std::collections::HashMap;
 
 pub use parqtel_core::text::contains_ci;
-use parqtel_core::text::CiNeedle;
+use parqtel_core::text::{fold_case, CiNeedle};
 
 /// A [`Clause`] with its per-query work already done.
 #[derive(Debug, Clone)]
@@ -75,11 +75,11 @@ impl PreparedClause {
                 PreparedClause::SeverityMin(severity_rank(sev).unwrap_or(9))
             }
             Clause::Eq { field, value } if field == "body" => PreparedClause::BodyContains {
-                needle: CiNeedle::new(&value.to_lowercase()),
+                needle: CiNeedle::new(&fold_case(value)),
                 negate: false,
             },
             Clause::Ne { field, value } if field == "body" => PreparedClause::BodyContains {
-                needle: CiNeedle::new(&value.to_lowercase()),
+                needle: CiNeedle::new(&fold_case(value)),
                 negate: true,
             },
             Clause::Eq { field, value } => PreparedClause::Eq {
@@ -121,7 +121,7 @@ impl PreparedTerm {
             }
         } else {
             PreparedTerm::Contains {
-                needle: CiNeedle::new(&term.text.to_lowercase()),
+                needle: CiNeedle::new(&fold_case(&term.text)),
                 negate: term.negate,
             }
         }

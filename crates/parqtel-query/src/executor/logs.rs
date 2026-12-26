@@ -86,7 +86,7 @@ impl QueryExecutor {
                 // The needle is prepared once, not per row.
                 let needle = search
                     .as_ref()
-                    .map(|p| parqtel_core::text::CiNeedle::new(&p.to_lowercase()));
+                    .map(|p| parqtel_core::text::CiNeedle::new(&parqtel_core::text::fold_case(p)));
                 std::sync::Arc::new(move |log| {
                     if let Some(min) = severity_min {
                         if log.severity_number < min {
@@ -130,7 +130,7 @@ impl QueryExecutor {
             min_severity: severity_min,
             body_contains_lower: search
                 .as_ref()
-                .map(|s| vec![s.to_lowercase()])
+                .map(|s| vec![parqtel_core::text::fold_case(s)])
                 .unwrap_or_default(),
             // A label matcher also sees record attributes, which may override
             // the resource's service, so it cannot use the column.

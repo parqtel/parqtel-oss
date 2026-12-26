@@ -35,8 +35,8 @@ build cannot reach a registry or the release page.
   environment, keeps the records nearest the anchor, adds `inferred` and
   `truncated` to the response, and rejects an unknown `target_signal` with 400.
 - Readers now return late and out-of-order rows still buffered on a writer, and
-  up to 1 000 000 rows per writer instead of 10 000. Upgrade writers and readers
-  together: the internal buffer request changed.
+  up to 1 000 000 rows per writer instead of 10 000. Readers and writers of this
+  and the previous version can be mixed during a rolling upgrade.
 - A query over more than `query.max_scan_blocks` blocks now drops the oldest
   blocks instead of the newest.
 - `object_store.provider` selects `s3` (default), `azure` or `gcs`.

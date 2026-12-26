@@ -234,6 +234,7 @@ impl QueryExecutor {
         let request = crate::remote::RemoteBufferRequest {
             signal,
             metric,
+            since_ns: 0,
             start_ns,
             end_ns,
             limit: crate::remote::MAX_BUFFER_ROWS,

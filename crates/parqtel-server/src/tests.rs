@@ -387,6 +387,7 @@ async fn internal_buffer_endpoint_is_closed_without_a_configured_token() {
     let body = serde_json::to_vec(&parqtel_query::remote::RemoteBufferRequest {
         signal: parqtel_query::remote::RemoteSignal::Logs,
         metric: None,
+        since_ns: 0,
         start_ns: 0,
         end_ns: 1_000,
         limit: 10,
@@ -460,6 +461,7 @@ async fn internal_buffer_endpoint_requires_the_token_and_returns_late_rows() {
         let body = serde_json::to_vec(&RemoteBufferRequest {
             signal: RemoteSignal::Metrics,
             metric: Some("cpu".into()),
+            since_ns: 0,
             start_ns: 0,
             end_ns: 5_000,
             limit: 100,

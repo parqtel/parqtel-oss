@@ -87,6 +87,12 @@ fn fold(c: char) -> char {
     }
 }
 
+/// Folds a search needle the way the text it is compared with is folded.
+/// `str::to_lowercase` differs for characters such as `İ` and the Kelvin sign.
+pub fn fold_case(text: &str) -> String {
+    text.chars().map(fold).collect()
+}
+
 /// The slow path for a needle with non-ASCII characters.
 fn find_folded(haystack: &str, needle: &str) -> bool {
     // ASCII text cannot hold a non-ASCII needle.
@@ -113,7 +119,7 @@ pub struct CiNeedle {
 }
 
 impl CiNeedle {
-    /// `needle_lower` must already be lowercase.
+    /// `needle_lower` must already be folded with [`fold_case`].
     pub fn new(needle_lower: &str) -> Self {
         let lower = needle_lower.to_owned();
         let anchor = lower.is_ascii().then(|| anchor_of(lower.as_bytes()));
@@ -135,7 +141,7 @@ impl CiNeedle {
 }
 
 /// Whether `haystack` contains `needle_lower`, ignoring case. `needle_lower`
-/// must already be lowercase. For many haystacks, build a [`CiNeedle`] once
+/// must already be folded with [`fold_case`]. For many haystacks, build a [`CiNeedle`] once
 /// instead.
 pub fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
     if needle_lower.is_ascii() {
@@ -184,6 +190,13 @@ mod tests {
                 let want = h.to_lowercase().contains(&n.to_lowercase());
                 assert_eq!(contains_ci(h, &n.to_lowercase()), want, "{h:?} / {n:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_folded_needle_finds_the_text_it_was_typed_from() {
+        for text in ["İstanbul", "5 \u{212A}", "Überlauf", "ΟΔΟΣ", "STRASSE ẞ"] {
+            assert!(contains_ci(text, &super::fold_case(text)), "{text:?}");
         }
     }
 

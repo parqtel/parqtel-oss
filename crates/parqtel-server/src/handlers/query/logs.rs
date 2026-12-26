@@ -132,7 +132,7 @@ pub async fn query_logs(
         }
         if let Some(text) = &params.search {
             q.terms.push(parqtel_query::logql::SearchTerm {
-                text: text.to_lowercase(),
+                text: parqtel_core::text::fold_case(text),
                 negate: false,
                 phrase: false,
                 wildcard: false,

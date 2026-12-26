@@ -15,6 +15,7 @@ use crate::error::{Error, Result};
 use crate::models::logs::LogRecord;
 use crate::models::storage::{BlockMetadata, StorageModel};
 use arrow_array::{Array, TimestampNanosecondArray};
+use futures::{stream, StreamExt};
 use parquet::arrow::arrow_reader::{ArrowPredicateFn, ParquetRecordBatchReaderBuilder, RowFilter};
 use parquet::arrow::ProjectionMask;
 use std::cmp::Ordering;
@@ -418,46 +419,54 @@ impl Scanner {
         prefilter: Option<LogColumnPrefilter>,
     ) -> Result<(Vec<LogRecord>, LogScanStats)> {
         let window_ns = (end_ns - start_ns) / 60;
-        let mut tasks = Vec::new();
-        let mut blocks_scheduled = 0;
-        let mut admission_wait = std::time::Duration::ZERO;
         let requested_blocks = blocks.len();
         let limit = max_scan_blocks();
         let blocks = keep_newest_blocks(blocks, limit);
+        let blocks_scheduled = blocks.len();
         // Warm the footers before any scan slot is held; each decode below then
         // reopens its block as a cache hit.
         prefetch_block_footers(&blocks).await;
-        for block in blocks {
+        // Each part returns up to `keep` rows, so only as many are in flight as
+        // there are scan slots, and each is merged as soon as its turn comes.
+        let parts = blocks.into_iter().flat_map(|block| {
             record_scan_block(&block.path);
-            for window in row_windows(block.row_count, scan_slot_limit()) {
-                let waiting = std::time::Instant::now();
-                let permit = acquire_scan_slot().await?;
-                admission_wait += waiting.elapsed();
-                let block = block.clone();
+            row_windows(block.row_count, scan_slot_limit()).map(move |w| (block.clone(), w))
+        });
+        let tasks = stream::iter(parts)
+            .map(|(block, window)| {
                 let filter = filter.clone();
                 let prefilter = prefilter.clone();
-                tasks.push(tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    Self::scan_log_block_filtered(
-                        block,
-                        window,
-                        start_ns,
-                        end_ns,
-                        keep,
-                        keep_newest,
-                        filter,
-                        prefilter,
-                        window_ns,
-                    )
-                }));
-            }
-            blocks_scheduled += 1;
-        }
+                async move {
+                    let waiting = std::time::Instant::now();
+                    let permit = acquire_scan_slot().await?;
+                    let waited = waiting.elapsed();
+                    let found = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        Self::scan_log_block_filtered(
+                            block,
+                            window,
+                            start_ns,
+                            end_ns,
+                            keep,
+                            keep_newest,
+                            filter,
+                            prefilter,
+                            window_ns,
+                        )
+                    })
+                    .await
+                    .map_err(|e| Error::Internal(e.to_string()))??;
+                    Ok::<_, Error>((found, waited))
+                }
+            })
+            .buffered(scan_slot_limit());
+        tokio::pin!(tasks);
 
+        let mut admission_wait = std::time::Duration::ZERO;
         let mut results = LogResultMerger::new(keep, keep_newest);
-        for task in tasks {
-            let (logs, matched, buckets) =
-                task.await.map_err(|e| Error::Internal(e.to_string()))??;
+        while let Some(task) = tasks.next().await {
+            let ((logs, matched, buckets), waited) = task?;
+            admission_wait += waited;
             results.add(logs, matched, buckets);
         }
         let (all_logs, mut stats) = results.finish();

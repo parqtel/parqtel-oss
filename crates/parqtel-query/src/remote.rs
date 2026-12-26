@@ -34,6 +34,10 @@ pub struct RemoteBufferRequest {
     /// Metric name for `Metrics`; ignored by the other signals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric: Option<String>,
+    /// Always 0. Writers before 0.7 require the field and return only newer
+    /// rows, so 0 gets every row from them during a rolling upgrade.
+    #[serde(default)]
+    pub since_ns: i64,
     pub start_ns: i64,
     pub end_ns: i64,
     /// Upper bound on returned rows, so one writer cannot flood a reader.

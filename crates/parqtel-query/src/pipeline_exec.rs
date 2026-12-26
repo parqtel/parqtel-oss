@@ -174,7 +174,7 @@ impl PreparedRowPredicate {
                 PreparedRowPredicateKind::Not(Box::new(PreparedRowPredicate::new(inner)))
             }
             Predicate::Atom(Atom::Term(term)) => PreparedRowPredicateKind::Term {
-                needle_lower: term.text.to_lowercase(),
+                needle_lower: parqtel_core::text::fold_case(&term.text),
                 negate: term.negate,
             },
             Predicate::Atom(Atom::Clause(clause)) => {

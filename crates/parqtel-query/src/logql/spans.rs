@@ -166,7 +166,7 @@ impl PreparedSpanTerm {
             }
         } else {
             PreparedSpanTerm::Contains {
-                needle_lower: term.text.to_lowercase(),
+                needle_lower: parqtel_core::text::fold_case(&term.text),
                 negate: term.negate,
             }
         }
