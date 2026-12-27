@@ -12,6 +12,21 @@ pub(super) fn is_stale(v: f64) -> bool {
     v.to_bits() == 0x7ff0_0000_0000_0002
 }
 
+/// How many of `points` are at or before `at`, searching outwards from `hint`.
+fn seek(points: &[(i64, f64)], hint: usize, at: i64) -> usize {
+    let mut low = hint.min(points.len());
+    if low > 0 && points[low - 1].0 > at {
+        return points[..low].partition_point(|(t, _)| *t <= at);
+    }
+    let mut step = 1;
+    while points.get(low + step - 1).is_some_and(|(t, _)| *t <= at) {
+        low += step;
+        step *= 2;
+    }
+    let high = points.len().min(low + step);
+    low + points[low..high].partition_point(|(t, _)| *t <= at)
+}
+
 fn rolled_sample_at(buckets: &[RolledBucket], at: i64) -> Option<(i64, f64, i64)> {
     let mut idx = buckets.partition_point(|b| b.bucket.ts <= at);
     while idx > 0 {
@@ -103,8 +118,9 @@ impl<'a> Evaluator<'a> {
             };
             let lookback = ctx.range_ns.max(self.lookback_ns);
             let rolled = self.rolled.and_then(|r| r.get(name));
-            let mut cache = self.named_cache.lock().unwrap_or_else(|e| e.into_inner());
-            let named = cache.entry(name.to_owned()).or_default();
+            let mut cursors = self.cursors.lock().unwrap_or_else(|e| e.into_inner());
+            let cursors = cursors.entry(name.to_owned()).or_default();
+            cursors.resize(series.len(), Default::default());
             out.reserve(series.len());
             times.reserve(series.len());
             for (i, (labels, points)) in series.iter().enumerate() {
@@ -120,7 +136,9 @@ impl<'a> Evaluator<'a> {
                         .map(Dur::ns)
                         .transpose()?
                         .unwrap_or(0);
-                let idx = points.partition_point(|(t, _)| *t <= shifted);
+                let (cursor, named) = &mut cursors[i];
+                let idx = seek(points, *cursor, shifted);
+                *cursor = idx;
                 // A stale marker as the latest sample ends the series: no point until the next sample.
                 let mut best = (idx > 0 && points[idx - 1].0 > shifted - lookback)
                     .then(|| points[idx - 1])
@@ -155,7 +173,9 @@ impl<'a> Evaluator<'a> {
                 if let Some((t, v)) = best {
                     // Every selector's series carry the metric name they read (stored labels do not),
                     // so an aggregation can group on __name__ (sum by (__name__)).
-                    let labels = Self::named_labels(named, labels, name);
+                    let labels = std::sync::Arc::clone(named.get_or_insert_with(|| {
+                        crate::ast::shared_labels(labels.with("__name__", name))
+                    }));
                     out.push((labels, v));
                     times.push(t);
                 }
@@ -284,5 +304,27 @@ impl<'a> Evaluator<'a> {
             "range vector cannot be used directly; wrap in a function like rate() or avg_over_time()"
                 .into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::seek;
+
+    #[test]
+    fn seek_finds_the_same_place_from_any_hint() {
+        for len in 0..12 {
+            let points: Vec<(i64, f64)> = (0..len).map(|i| (i64::from(i / 2) * 2, 0.0)).collect();
+            for at in -1..14 {
+                let want = points.partition_point(|(t, _)| *t <= at);
+                for hint in 0..=points.len() + 1 {
+                    assert_eq!(
+                        seek(&points, hint, at),
+                        want,
+                        "{points:?} at {at} from {hint}"
+                    );
+                }
+            }
+        }
     }
 }
