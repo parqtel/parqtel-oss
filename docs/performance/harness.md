@@ -213,21 +213,23 @@ the eight-core development machine (commit `effab13`):
 
 At 10 M points the metric data spans only about 4 h 10 m, so the dashboard rows
 above do not test a day. A second run held a full day, 57.6 M points in 10,000
-series (`--logs 0 --points 57600000 --series 10000`):
+series (`--logs 0 --points 57600000 --series 10000`). The 24-hour sum over all
+series, worst warm p95 with eight clients, in five runs of one build:
 
-| Gate | Worst p95 |
-|---|---:|
-| 24-hour sum over all series, 1 client | 157 ms |
-| 24-hour sum over all series, 8 clients | 983 ms |
-| one-hour rate over 100 series | 19 ms |
-| exact metric selector | 3 ms |
+| Run | Worst p95 | Under 1 s |
+|---|---:|---|
+| 1 | 961 ms | yes |
+| 2 | 1,408 ms | no |
+| 3 | 964 ms | yes |
+| 4 | 1,117 ms | no |
+| 5 | 995 ms | yes |
 
-The 24-hour sum passes the 1 s target by little: the other two warm runs with
-eight clients were at 837 ms and 793 ms, and two earlier builds with slower scans
-missed it (1.89 s and 1.16 s). The machine was busy with other work (load
-average around 10). A query made only of instant selectors keeps one sample a
-series a step, so it stays within `query.max_raw_samples`, but every stored
-sample is still read, so a longer range or more series will miss the target.
+**The 1 s target is not met reliably.** With one client the p95 stayed under
+200 ms. The one-hour rate over 100 series and the exact selector stayed under
+30 ms. The machine was busy with other work (load average 6 to 20). The query
+keeps one sample a series a step, so it stays within `query.max_raw_samples`,
+but every stored sample is still read. A dependable margin would need recent
+windows served from pre-aggregated data, which does not exist.
 
 ## What has not been measured
 
