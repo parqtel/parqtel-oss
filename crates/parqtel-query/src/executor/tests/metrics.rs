@@ -1519,6 +1519,39 @@ async fn aggregations_under_unary_minus_keep_their_own_grouping() {
     assert_eq!(only_value(&res), Some(3.0));
 }
 
+/// A block the index lists but the disk no longer has is reported, not silently
+/// left out.
+#[tokio::test]
+async fn a_block_that_stays_missing_is_warned_about() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("gone.parquet");
+    let mut index = BlockIndex::new(dir.path());
+    index.add(cpu_block(&path, &["h1"]));
+    std::fs::remove_file(&path).unwrap();
+    let exec = QueryExecutor::new(
+        Arc::new(RwLock::new(index)),
+        Arc::new(RwLock::new(BlockIndex::new(&dir.path().join("logs")))),
+        dir.path().join("traces"),
+    );
+    let warned = ["1 blocks could not be read; the result may be incomplete"];
+    let expr = crate::parser::parse_expr("race_cpu").unwrap();
+    let res = exec.execute_ast(&expr, 0, 5000, Some(1000)).await.unwrap();
+    assert_eq!(res.warnings, warned);
+    let plan = QueryPlan::new(
+        "race_cpu".into(),
+        vec![],
+        0,
+        5000,
+        None,
+        10,
+        100,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(exec.execute(plan).await.unwrap().warnings, warned);
+}
+
 /// Hooks are process-global: tests that install one take turns.
 static COMPACTION_RACE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

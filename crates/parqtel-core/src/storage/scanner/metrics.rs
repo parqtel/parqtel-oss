@@ -247,13 +247,8 @@ struct SeriesSet {
 }
 
 impl SeriesSet {
-    /// `more` is how many further runs like this one may follow.
-    fn push(
-        &mut self,
-        labels: crate::LabelSet,
-        run: impl ExactSizeIterator<Item = (i64, crate::MetricValue)>,
-        more: usize,
-    ) {
+    /// Where the series with these labels is, adding it if it is new.
+    fn slot(&mut self, labels: &crate::LabelSet) -> usize {
         let fingerprint = labels.fingerprint();
         let next = self.last + 1;
         let guessed = [next, 0].into_iter().find(|&at| {
@@ -265,18 +260,42 @@ impl SeriesSet {
             Some(at) => at,
             None => *self.at.entry(fingerprint).or_insert_with(|| {
                 self.series.push(ScannedSeries {
-                    labels,
+                    labels: labels.clone(),
                     samples: Vec::new(),
                 });
                 self.series.len() - 1
             }),
         };
         self.last = at;
-        let samples = &mut self.series[at].samples;
-        if samples.len() + run.len() > samples.capacity() {
-            samples.reserve(run.len() * (more + 1));
+        at
+    }
+
+    /// Joins the runs of every block. Run lengths are summed first, so each
+    /// series is allocated once and never for more than it holds.
+    fn push_blocks(&mut self, blocks: Vec<BlockSeries>) {
+        let mut sizes = Vec::new();
+        let mut places = Vec::new();
+        for (labels, len) in blocks.iter().flat_map(|block| &block.runs) {
+            let at = self.slot(labels);
+            sizes.resize(sizes.len().max(at + 1), 0);
+            sizes[at] += len;
+            places.push(at);
         }
-        samples.extend(run);
+        for (series, size) in self.series.iter_mut().zip(sizes) {
+            series.samples.reserve(size);
+        }
+        let mut places = places.into_iter();
+        for block in blocks {
+            let mut samples = block.samples.into_iter();
+            for ((_, len), at) in block.runs.into_iter().zip(places.by_ref()) {
+                self.series[at].samples.extend(samples.by_ref().take(len));
+            }
+        }
+    }
+
+    fn push(&mut self, labels: crate::LabelSet, run: Vec<(i64, crate::MetricValue)>) {
+        let at = self.slot(&labels);
+        self.series[at].samples.extend(run);
     }
 
     /// Adds points read without a series table.
@@ -292,13 +311,13 @@ impl SeriesSet {
                         samples: vec![sample],
                     };
                     if let Some(done) = run.replace(next) {
-                        self.push(done.labels, done.samples.into_iter(), 0);
+                        self.push(done.labels, done.samples);
                     }
                 }
             }
         }
         if let Some(done) = run {
-            self.push(done.labels, done.samples.into_iter(), 0);
+            self.push(done.labels, done.samples);
         }
     }
 
@@ -694,26 +713,23 @@ impl Scanner {
             }));
         }
 
-        let mut set = SeriesSet::default();
+        let mut blocks = Vec::with_capacity(tasks.len());
         let mut volume = [0; 60];
         let (mut disk_rows, mut disk_points, mut missing_blocks) = (0u64, 0usize, 0usize);
-        let mut left = tasks.len();
         for task in tasks {
-            left -= 1;
             let Some(block) = task.await.map_err(|e| Error::Internal(e.to_string()))?? else {
                 missing_blocks += 1;
                 continue;
             };
             disk_rows += block.rows_considered;
+            disk_points += block.samples.len();
             for (total, count) in volume.iter_mut().zip(block.volume) {
                 *total += count;
             }
-            disk_points += block.samples.len();
-            let mut samples = block.samples.into_iter();
-            for (labels, len) in block.runs {
-                set.push(labels, samples.by_ref().take(len), left);
-            }
+            blocks.push(block);
         }
+        let mut set = SeriesSet::default();
+        set.push_blocks(blocks);
         for point in &buffered_points {
             add_volume(
                 &mut volume,

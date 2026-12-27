@@ -31,6 +31,16 @@ fn instant_selectors_only(expr: &crate::ast::Expr) -> bool {
     }
 }
 
+/// Says when listed blocks were still gone after the list was taken again, so
+/// the answer may be incomplete.
+fn warn_missing(missing_blocks: usize, warnings: &mut Vec<String>) {
+    if missing_blocks > 0 {
+        warnings.push(format!(
+            "{missing_blocks} blocks could not be read; the result may be incomplete"
+        ));
+    }
+}
+
 /// Says when a result holds fewer series than the query matched. Only results
 /// are cut: any input series may yield no output, so cutting one could lose a
 /// series the result had room for.
@@ -267,6 +277,8 @@ impl QueryExecutor {
                 scanned_blocks += scan.scanned_blocks;
                 truncated_blocks += scan.truncated_blocks;
 
+                warn_missing(scan.missing_blocks, &mut warnings);
+
                 // Value conversion runs on the blocking pool.
                 let volume = scan.volume;
                 let mut fingerprints: Vec<u64> =
@@ -478,6 +490,7 @@ impl QueryExecutor {
         let volume_summary = scan.volume.to_vec();
         let scanned_blocks = scan.scanned_blocks;
         let truncated_blocks = scan.truncated_blocks;
+        let missing_blocks = scan.missing_blocks;
         // Whether each series becomes its own output. Then only the first
         // `max_series` are built; otherwise all are, within what a full result
         // holds.
@@ -607,6 +620,7 @@ impl QueryExecutor {
             results.truncate(plan.max_series);
         }
         warn_cut(results.len(), matched, &mut warnings);
+        warn_missing(missing_blocks, &mut warnings);
 
         tracing::debug!(
             metric = %plan.metric_name,
