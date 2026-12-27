@@ -7,12 +7,12 @@ use crate::ast::*;
 use parqtel_core::{Error, LabelSet, Result};
 use std::collections::BTreeMap;
 
-/// Per grouping, each input series' label set, group key and whether its name
+/// Per aggregation node, each input series' label set, group key and whether its name
 /// was dropped, in input order. A step usually hands an aggregation the same
 /// series in the same order as the step before, so these are not hashed again.
 /// A group key depends only on the label set and the grouping; holding the set
 /// keeps its address from being reused.
-pub(super) type MemberMemo = Vec<(Grouping, Vec<(crate::ast::SharedLabels, u64, bool)>)>;
+pub(super) type MemberMemo = Vec<(usize, Grouping, Vec<(crate::ast::SharedLabels, u64, bool)>)>;
 
 /// Canonical form of a grouping: the `By` label list sorted and deduplicated.
 ///
@@ -380,32 +380,27 @@ impl<'a> Evaluator<'a> {
         // Groups with any member whose metric name a Drop node removed: their output keeps the marker.
         let mut drop_name_groups: ahash::AHashSet<u64> = ahash::AHashSet::new();
         let mut memos = self.member_memo.lock().unwrap_or_else(|e| e.into_inner());
-        // Aggregations that share a grouping, as in `sum(a) / sum(b)`, are told
-        // apart by their first series, so they do not overwrite each other's
-        // memo. Past a few the memos are shared, which only costs hashing.
+        // One memo per aggregation node, so `sum(a) / sum(b)` does not overwrite
+        // itself. A node's address can be reused (unary minus evaluates a copy),
+        // so the grouping must match too; the label sets are checked below.
+        // Past a few nodes the last memo is shared, which only costs hashing.
         const MAX_MEMOS: usize = 8;
-        let first = v.series.first().map(|(labels, _)| labels);
-        let same_input = |memo: &[(crate::ast::SharedLabels, u64, bool)]| {
-            let seen = memo.first().map(|m| &m.0);
-            seen.zip(first)
-                .is_some_and(|(a, b)| std::sync::Arc::ptr_eq(a, b))
-        };
+        let node = std::ptr::from_ref(agg) as usize;
         let found = memos
             .iter()
-            .position(|(g, m)| *g == grouping && same_input(m))
-            .or_else(|| {
-                let full = memos.len() >= MAX_MEMOS;
-                full.then(|| memos.iter().position(|(g, _)| *g == grouping))
-                    .flatten()
-            });
+            .position(|(n, g, _)| *n == node && *g == grouping);
         let at = match found {
             Some(at) => at,
-            None => {
-                memos.push((grouping.clone(), Vec::new()));
+            None if memos.len() < MAX_MEMOS => {
+                memos.push((node, grouping.clone(), Vec::new()));
                 memos.len() - 1
             }
+            None => {
+                memos[MAX_MEMOS - 1] = (node, grouping.clone(), Vec::new());
+                MAX_MEMOS - 1
+            }
         };
-        let memo = &mut memos[at].1;
+        let memo = &mut memos[at].2;
         for (i, (labels, val)) in v.series.iter().enumerate() {
             let (key, dropped) = match memo.get(i) {
                 Some((seen, key, dropped)) if std::sync::Arc::ptr_eq(seen, labels) => {

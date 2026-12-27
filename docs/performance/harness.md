@@ -208,13 +208,23 @@ the eight-core development machine (commit `effab13`):
 | one-hour rate over 100 series | 33 ms |
 | metric exemplar to trace to logs | 362 ms |
 | delay until searchable | 8 ms |
-| 24-hour sum over all series, 1 client | 165 ms |
-| 24-hour sum over all series, 8 clients | 803 ms |
+| sum over all series, 4 h of data, 1 client | 165 ms |
+| sum over all series, 4 h of data, 8 clients | 803 ms |
 
-Every gate passed at this size; the runner reports it as `reduced scale`, not a
-qualification. The 24-hour sum reads 10 M points in 10,000 series. A query made
-only of instant selectors keeps one sample a series a step, so it stays within
-`query.max_raw_samples`.
+At 10 M points the metric data spans only about 4 h 10 m, so the dashboard rows
+above do not test a day. A second run held a full day, 57.6 M points in 10,000
+series (`--logs 0 --points 57600000 --series 10000`):
+
+| Gate | Worst p95 |
+|---|---:|
+| 24-hour sum over all series, 1 client | 311 ms |
+| 24-hour sum over all series, 8 clients | 1.89 s |
+| one-hour rate over 100 series | 28 ms |
+| exact metric selector | 3 ms |
+
+**The 24-hour sum misses the 1 s target** with eight clients. A query made only
+of instant selectors keeps one sample a series a step, so it stays within
+`query.max_raw_samples`, but every stored sample is still read.
 
 ## What has not been measured
 
