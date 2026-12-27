@@ -571,15 +571,15 @@ fn record_scan_output(rows_considered: u64, rows_returned: usize) {
 pub struct Scanner;
 
 impl Scanner {
-    /// Writes the filter file of a log or metric block that has none, from what
-    /// the block holds. Returns whether it wrote one. Blocking.
+    /// Writes the index files of a log or metric block that are missing or do
+    /// not read back, from what the block holds. Returns whether it wrote one. Blocking.
     pub fn backfill_filter(meta: &BlockMetadata) -> Result<bool> {
         use crate::models::storage::{SignalType, StorageModel};
         let terms_missing = meta.signal_type == SignalType::Logs
             && crate::storage::term_index::enabled()
-            && !crate::storage::term_index::path_of(&meta.path).exists();
+            && !crate::storage::term_index::TermIndex::is_settled(&meta.path);
         if meta.signal_type == SignalType::Traces
-            || (crate::storage::block_filter::path_of(&meta.path).exists() && !terms_missing)
+            || (crate::storage::block_filter::is_intact(&meta.path) && !terms_missing)
         {
             return Ok(false);
         }

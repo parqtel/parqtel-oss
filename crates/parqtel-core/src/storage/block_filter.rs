@@ -120,6 +120,11 @@ struct Filter {
     bits: Vec<u8>,
 }
 
+/// Whether the block has a filter file that reads back.
+pub fn is_intact(block: &Path) -> bool {
+    load(block).is_some()
+}
+
 /// The filter of the block, `None` when the file is missing or not intact: only
 /// an intact filter may rule a block out.
 fn load(block: &Path) -> Option<Filter> {

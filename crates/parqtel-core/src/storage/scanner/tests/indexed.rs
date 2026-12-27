@@ -172,6 +172,13 @@ fn backfill_writes_a_missing_filter_once() {
     let meta = block_meta(path.clone());
     assert!(Scanner::backfill_filter(&meta).unwrap());
     assert!(!Scanner::backfill_filter(&meta).unwrap());
+
+    // A damaged file is written again.
+    let filter = crate::storage::block_filter::path_of(&meta.path);
+    let written = std::fs::read(&filter).unwrap();
+    std::fs::write(&filter, &written[..written.len() - 1]).unwrap();
+    assert!(Scanner::backfill_filter(&meta).unwrap());
+    assert_eq!(std::fs::read(&filter).unwrap(), written);
     let gone = SeriesSelector::all();
     assert!(crate::storage::block_filter::rules_out_series(
         &path,

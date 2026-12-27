@@ -172,13 +172,26 @@ pub struct TermIndex {
     data: Vec<u8>,
 }
 
+/// Whether the file has this version's header and its contents match it.
+fn checked(bytes: &[u8]) -> bool {
+    bytes
+        .split_at_checked(HEADER)
+        .is_some_and(|(header, body)| {
+            header[..4] == *MAGIC && header[4..] == crc32fast::hash(body).to_le_bytes()
+        })
+}
+
 impl TermIndex {
+    /// Whether nothing is left to write: the block's index reads back, or the
+    /// block was found too large to have one.
+    pub fn is_settled(block: &Path) -> bool {
+        std::fs::read(path_of(block)).is_ok_and(|bytes| bytes == TOO_LARGE || checked(&bytes))
+    }
+
     /// The index of the block, `None` when there is none or it is not intact.
     pub fn load(block: &Path) -> Option<Self> {
         let bytes = std::fs::read(path_of(block)).ok()?;
-        let header = bytes.get(..HEADER)?;
-        let crc = u32::from_le_bytes(header[4..].try_into().ok()?);
-        if &header[..4] != MAGIC || crc32fast::hash(&bytes[HEADER..]) != crc {
+        if !checked(&bytes) {
             return None;
         }
         Self::parse(zstd::decode_all(&bytes[HEADER..]).ok()?)
