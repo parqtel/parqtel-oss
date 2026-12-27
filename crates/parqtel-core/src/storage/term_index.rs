@@ -15,6 +15,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const MAGIC: &[u8; 4] = b"PQT2";
 /// Magic, then the CRC32 of the rest.
 const HEADER: usize = 8;
+/// What the file of a block too large to index holds, so it is not tried again.
+const TOO_LARGE: &[u8] = b"PQT0";
+/// Word occurrences a block may have and still be indexed.
+// shortcut: the index is built in memory, at least 8 bytes an occurrence.
+// Sorted runs spilled to disk would lift this.
+const MAX_OCCURRENCES: usize = 16_000_000;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -56,16 +62,35 @@ fn get(data: &[u8], at: &mut usize) -> Option<u64> {
 }
 
 /// Collects a block's words, row by row.
-#[derive(Default)]
 pub(super) struct TermIndexBuilder {
+    /// Occurrences still allowed; the builder is emptied when they run out.
+    left: Option<usize>,
     /// Per word: `(row, position)`, ascending.
     terms: HashMap<String, Vec<(u32, u32)>>,
     timestamps: Vec<i64>,
     lengths: Vec<u32>,
 }
 
+impl Default for TermIndexBuilder {
+    fn default() -> Self {
+        Self::with_limit(MAX_OCCURRENCES)
+    }
+}
+
 impl TermIndexBuilder {
+    fn with_limit(occurrences: usize) -> Self {
+        Self {
+            left: Some(occurrences),
+            terms: Default::default(),
+            timestamps: Vec::new(),
+            lengths: Vec::new(),
+        }
+    }
+
     pub(super) fn push(&mut self, timestamp_ns: i64, body: &str) {
+        let Some(left) = self.left else {
+            return;
+        };
         let row = self.timestamps.len() as u32;
         let folded = crate::text::fold_case(body);
         let mut length = 0;
@@ -79,10 +104,20 @@ impl TermIndexBuilder {
         }
         self.timestamps.push(timestamp_ns);
         self.lengths.push(length);
+        self.left = left.checked_sub(length as usize);
+        if self.left.is_none() {
+            *self = Self {
+                left: None,
+                ..Self::with_limit(0)
+            };
+        }
     }
 
     /// The file contents; empty when they could not be compressed.
     pub(super) fn finish(self) -> Vec<u8> {
+        if self.left.is_none() {
+            return TOO_LARGE.to_vec();
+        }
         let mut body = Vec::new();
         put(&mut body, self.timestamps.len() as u64);
         let mut previous = 0i64;
@@ -314,6 +349,19 @@ fn corrupt() -> Error {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn a_block_over_the_limit_is_left_unindexed() {
+        let mut builder = TermIndexBuilder::with_limit(3);
+        for body in ["one two", "three four", "five"] {
+            builder.push(1, body);
+        }
+        assert!(builder.terms.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let block = dir.path().join("b.parquet");
+        std::fs::write(path_of(&block), builder.finish()).unwrap();
+        assert!(TermIndex::load(&block).is_none());
+    }
 
     #[test]
     fn counts_match_the_bodies_and_damage_is_noticed() {

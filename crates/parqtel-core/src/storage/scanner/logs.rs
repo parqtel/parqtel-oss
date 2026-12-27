@@ -716,6 +716,46 @@ impl Scanner {
         Ok(out)
     }
 
+    /// A scan slot, held until dropped, for blocking work on block files.
+    pub async fn scan_slot() -> Result<impl Send> {
+        acquire_scan_slot().await
+    }
+
+    /// How often the body of each given row holds `needle`, which must be
+    /// folded. Only the body column is read, a batch at a time. Rows must be
+    /// ascending. Blocking; the caller holds a scan slot.
+    pub fn count_in_bodies(meta: &BlockMetadata, rows: &[u64], needle: &str) -> Result<Vec<u32>> {
+        let Some(opened) = open_block(&meta.path, meta.size_bytes)? else {
+            return Err(Error::SourceChanged(format!(
+                "block {:?} disappeared while being searched",
+                meta.path
+            )));
+        };
+        let ranges: Vec<(u64, u64)> = rows.iter().map(|&r| (r, r + 1)).collect();
+        let builder =
+            ParquetRecordBatchReaderBuilder::new_with_metadata(opened.source, opened.meta);
+        let body = project_present(builder.parquet_schema(), &["body"]);
+        let mask = ProjectionMask::leaves(builder.parquet_schema(), body);
+        let reader = restrict_to_ranges(builder, &ranges)
+            .with_projection(mask)
+            .build()
+            .map_err(|e| Error::Parquet(e.to_string()))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for batch in reader {
+            let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
+            let bodies = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .ok_or_else(|| Error::Arrow("Invalid body column".into()))?;
+            out.extend(bodies.iter().map(|body| {
+                let folded = crate::text::fold_case(body.unwrap_or_default());
+                folded.matches(needle).count() as u32
+            }));
+        }
+        Ok(out)
+    }
+
     /// The `keep` newest (or oldest) matching rows, without counting matches.
     ///
     /// Blocks are read from the wanted end, a scan slot's worth at a time, and

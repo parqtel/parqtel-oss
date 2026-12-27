@@ -86,10 +86,9 @@ fn frequencies(block: &BlockMetadata, index: &TermIndex, needle: &str) -> Result
     let rows = index.phrase_candidates(needle)?;
     let mut out = vec![0; index.timestamps.len()];
     if !rows.is_empty() {
-        let records = Scanner::read_log_rows_blocking(block, &rows)?;
-        for (row, record) in rows.iter().zip(records) {
-            let body = parqtel_core::text::fold_case(&record.body);
-            out[*row as usize] = body.matches(needle).count() as u32;
+        let counts = Scanner::count_in_bodies(block, &rows, needle)?;
+        for (row, count) in rows.iter().zip(counts) {
+            out[*row as usize] = count;
         }
     }
     Ok(out)
@@ -239,6 +238,20 @@ impl QueryExecutor {
         query: &str,
         limit: usize,
     ) -> Result<(LogQueryResult, Vec<f64>)> {
+        match self.ranked_once(start_ns, end_ns, query, limit).await {
+            // Compaction or retention removed a block between the passes.
+            Err(Error::SourceChanged(_)) => self.ranked_once(start_ns, end_ns, query, limit).await,
+            done => done,
+        }
+    }
+
+    async fn ranked_once(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        query: &str,
+        limit: usize,
+    ) -> Result<(LogQueryResult, Vec<f64>)> {
         let started = Instant::now();
         let parsed = crate::logql::parse_search(query);
         let fold = parqtel_core::text::fold_case;
@@ -342,7 +355,9 @@ impl QueryExecutor {
         let (indexed, blocks) = match &words {
             Some(words) => {
                 let (words, corpus) = (words.clone(), corpus.clone());
+                let slot = Scanner::scan_slot().await?;
                 tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
                     measure_indexed(blocks, start_ns, end_ns, &words, &corpus)
                 })
                 .await
@@ -402,7 +417,9 @@ impl QueryExecutor {
 
         // Rows of indexed blocks are read only once they are among the best.
         if let (Some(words), false) = (words, indexed.is_empty()) {
+            let slot = Scanner::scan_slot().await?;
             let (found, top, indexed) = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
                 rank_indexed(&indexed, &words, average, &idf, limit)
                     .map(|(found, top)| (found, top, indexed))
             })
