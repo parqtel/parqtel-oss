@@ -196,25 +196,26 @@ not show that a rate is sustained while blocks compact.
 
 `qualify.py` with 10 M logs, 10 M spans and 10 M metric points in 10,000 series,
 default settings, three runs of 200 requests per gate at concurrency 1 and 8, on
-the eight-core development machine (commit `9c184ba`):
+the eight-core development machine (commit `eb37832`):
 
 | Gate | Worst p95 |
 |---|---:|
-| trace lookup | 21 ms |
-| newest 100 filtered logs | 87 ms |
-| selective text | 43 ms |
-| exact indexed count | 116 ms |
-| exact metric selector | 4 ms |
-| one-hour rate over 100 series | 29 ms |
-| metric exemplar to trace to logs | 324 ms |
+| trace lookup | 54 ms |
+| newest 100 filtered logs | 93 ms |
+| selective text | 39 ms |
+| exact indexed count | 120 ms |
+| exact metric selector | 3 ms |
+| one-hour rate over 100 series | 28 ms |
+| metric exemplar to trace to logs | 311 ms |
 | delay until searchable | 8 ms |
-| 24-hour sum over all series | failed |
+| 24-hour sum over all series, 1 client | 476 ms |
+| 24-hour sum over all series, 8 clients | 1.8 s |
 
-The last query reads all 10 M points, past `query.max_raw_samples` (5 M), so it
-is refused with HTTP 400. With the budget raised to 20 M its answers were correct,
-at about 2 s p95 for one client and about 20 s for eight (a run with debug
-logging on, so read the times as rough). Aggregating while scanning, or
-serving recent windows from pre-aggregated data, would be needed; neither exists.
+The last row misses the 1 s target, so the run is a failure. The 24-hour sum reads 10 M points in 10,000
+series. It used to be refused past `query.max_raw_samples`; a query made only of
+instant selectors now keeps one sample a series a step. Faster concurrent
+aggregation, or serving recent windows from pre-aggregated data, would be needed
+to bring it under the target.
 
 ## What has not been measured
 
