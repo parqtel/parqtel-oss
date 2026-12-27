@@ -649,6 +649,7 @@ async fn reference_ast(
             &hist_data,
             &Default::default(),
             exec.lookback_ns,
+            usize::MAX,
             (start_ns, end_ns, step_ns, step_ns),
         )
         .unwrap(),
@@ -1477,6 +1478,23 @@ async fn the_series_cap_never_changes_an_aggregate() {
             "{query}"
         );
     }
+}
+
+/// An expression that keeps every series may not build an unbounded result for
+/// `query.max_series` to cut afterwards: 6 points against 1 series of 4.
+#[tokio::test]
+async fn an_oversized_result_is_refused() {
+    let (exec, _dir) = setup_with_data().await;
+    let exec = exec.with_result_limits(1, 4);
+    let expr = crate::parser::parse_expr("cpu * 2").unwrap();
+    let err = exec
+        .execute_ast(&expr, 1000, 4000, Some(1000))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("produces more than 4 points"),
+        "{err}"
+    );
 }
 
 /// Hooks are process-global: tests that install one take turns.

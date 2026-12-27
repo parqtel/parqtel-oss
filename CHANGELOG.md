@@ -38,7 +38,9 @@ build cannot reach a registry or the release page.
   result warns. Before, it also dropped input series, so `sum`, `count` and
   joins over more than 1,000 series returned wrong values without a warning,
   in dashboards and in alert rules. Such queries now read every series and fail
-  with HTTP 400 past `query.max_raw_samples` (5 million).
+  with HTTP 400 past `query.max_raw_samples` (5 million), A query whose result
+  holds more than `query.max_series` times `query.max_samples_per_series`
+  points (10 million) fails the same way.
 - A query that times out, or whose client goes away, now stops reading
   blocks. Before, its reads ran to the end and kept their scan slots.
 - A query that could not find an indexed block now says so in the

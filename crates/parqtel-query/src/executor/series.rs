@@ -271,8 +271,10 @@ pub(super) fn apply_post_processing(
 ) -> Vec<crate::models::TimeSeries> {
     // ── by / without grouping ──────────────────────────────────────────────
     if !plan.group_by.is_empty() || !plan.group_without.is_empty() {
-        use std::collections::HashMap;
-        let mut grouped: HashMap<Vec<(String, String)>, crate::models::TimeSeries> = HashMap::new();
+        // Ordered, so a result cut to `query.max_series` keeps the same groups
+        // every time.
+        let mut grouped =
+            std::collections::BTreeMap::<Vec<(String, String)>, crate::models::TimeSeries>::new();
         for ts in series {
             let key: Vec<(String, String)> = if !plan.group_by.is_empty() {
                 plan.group_by
@@ -367,6 +369,7 @@ pub(super) fn evaluate_steps_to_series(
     hist_data: &crate::ast::HistData,
     rolled: &crate::ast::RollupData,
     lookback_ns: i64,
+    max_points: usize,
     (start_ns, end_ns, step, requested_step): (i64, i64, i64, i64),
 ) -> Result<Vec<TimeSeries>> {
     let eval = crate::eval::Evaluator::with_lookback(data, lookback_ns)
@@ -385,7 +388,18 @@ pub(super) fn evaluate_steps_to_series(
     let mut out_series: BTreeMap<u64, TimeSeries> = BTreeMap::new();
     // First-appearance order of each series; only `sort*` output reads it.
     let mut order: Vec<u64> = Vec::new();
+    let mut points = 0usize;
     eval.eval_steps_into(expr, start_ns, end_ns, step, |ts, iv| {
+        // Series times steps is bounded by neither input limit, and the result is
+        // held in full before `query.max_series` cuts it.
+        points = points.saturating_add(iv.series.len());
+        if points > max_points {
+            return Err(parqtel_core::Error::Validation(format!(
+                "query produces more than {max_points} points (query.max_series times \
+                 query.max_samples_per_series); widen the step or narrow the time range \
+                 or the series selector"
+            )));
+        }
         // Two output series with one labelset at one step is an error (Prometheus). Output
         // labels drop __name__ first, so series that differ only by name collide here.
         let mut step_labels: std::collections::HashSet<Vec<(String, String)>> =

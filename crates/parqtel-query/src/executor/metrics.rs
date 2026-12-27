@@ -392,6 +392,8 @@ impl QueryExecutor {
         // few dozen nodes, against a CPU cost orders of magnitude larger.
         let eval_expr = expr.clone();
         let lookback_ns = self.lookback_ns;
+        // What a result of `max_series` full series holds.
+        let max_points = self.max_series.saturating_mul(self.max_samples_per_series);
         let mut series_vec = tokio::task::spawn_blocking(move || {
             evaluate_steps_to_series(
                 &eval_expr,
@@ -399,6 +401,7 @@ impl QueryExecutor {
                 &hist_data,
                 &rolled,
                 lookback_ns,
+                max_points,
                 // An instant request (no requested step) is a single point: start == end, so
                 // range() is 0 and step() is 0, as in Prometheus.
                 match requested_step {

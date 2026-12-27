@@ -109,6 +109,7 @@ fn test_ast_result_keeps_metric_name_only_where_prometheus_does() {
             &Default::default(),
             &Default::default(),
             300_000_000_000,
+            usize::MAX,
             (0, 1, 1, 1),
         )
         .unwrap()
@@ -179,6 +180,7 @@ fn fill_origin_marker_never_reaches_output_or_grouping() {
             &Default::default(),
             &Default::default(),
             300_000_000_000,
+            usize::MAX,
             (0, 1, 1, 1),
         )
         .unwrap()
@@ -248,6 +250,7 @@ fn runtime_step_reports_requested_step_when_longer_than_range() {
         &Default::default(),
         &Default::default(),
         300_000_000_000,
+        usize::MAX,
         (0, span, span + 1, 30_000_000_000),
     )
     .unwrap();
@@ -279,6 +282,7 @@ fn test_ts_of_over_time_drops_the_metric_name() {
             &Default::default(),
             &Default::default(),
             300_000_000_000,
+            usize::MAX,
             (3_000_000_000, 3_000_000_000, 1, 1),
         )
         .unwrap()
