@@ -196,26 +196,25 @@ not show that a rate is sustained while blocks compact.
 
 `qualify.py` with 10 M logs, 10 M spans and 10 M metric points in 10,000 series,
 default settings, three runs of 200 requests per gate at concurrency 1 and 8, on
-the eight-core development machine (commit `eb37832`):
+the eight-core development machine (commit `2ddd396`):
 
 | Gate | Worst p95 |
 |---|---:|
-| trace lookup | 54 ms |
-| newest 100 filtered logs | 93 ms |
-| selective text | 39 ms |
-| exact indexed count | 120 ms |
+| trace lookup | 21 ms |
+| newest 100 filtered logs | 69 ms |
+| selective text | 40 ms |
+| exact indexed count | 110 ms |
 | exact metric selector | 3 ms |
-| one-hour rate over 100 series | 28 ms |
-| metric exemplar to trace to logs | 311 ms |
+| one-hour rate over 100 series | 26 ms |
+| metric exemplar to trace to logs | 282 ms |
 | delay until searchable | 8 ms |
-| 24-hour sum over all series, 1 client | 476 ms |
-| 24-hour sum over all series, 8 clients | 1.8 s |
+| 24-hour sum over all series, 1 client | 166 ms |
+| 24-hour sum over all series, 8 clients | 781 ms |
 
-The last row misses the 1 s target, so the run is a failure. The 24-hour sum reads 10 M points in 10,000
-series. It used to be refused past `query.max_raw_samples`; a query made only of
-instant selectors now keeps one sample a series a step. Faster concurrent
-aggregation, or serving recent windows from pre-aggregated data, would be needed
-to bring it under the target.
+Every gate passed at this size; the runner reports it as `reduced scale`, not a
+qualification. The 24-hour sum reads 10 M points in 10,000 series. A query made
+only of instant selectors keeps one sample a series a step, so it stays within
+`query.max_raw_samples`.
 
 ## What has not been measured
 

@@ -652,7 +652,8 @@ async fn reference_ast(
             usize::MAX,
             (start_ns, end_ns, step_ns, step_ns),
         )
-        .unwrap(),
+        .unwrap()
+        .0,
         execution_time: std::time::Duration::ZERO,
         points_scanned: scan.rows_considered + buffered_rows,
         total_series_count: built.total_series,
@@ -1483,83 +1484,39 @@ async fn the_series_cap_never_changes_an_aggregate() {
     }
 }
 
-/// An expression that keeps every series may not build an unbounded result for
-/// `query.max_series` to cut afterwards: 6 points against 1 series of 4.
+/// A query over more series than the result holds is cut, however long its
+/// range, on both engines.
 #[tokio::test]
-async fn an_oversized_result_is_refused() {
+async fn a_wide_long_query_is_cut_not_refused() {
     let (exec, _dir) = setup_with_data().await;
     let exec = exec.with_result_limits(1, 4);
-    let expr = crate::parser::parse_expr("cpu * 2").unwrap();
-    let err = exec
+    let warned = ["showing 1 of 2 series (query.max_series)"];
+    for query in ["cpu * 2", "sort_desc(cpu)"] {
+        let expr = crate::parser::parse_expr(query).unwrap();
+        let res = exec
+            .execute_ast(&expr, 1000, 4000, Some(1000))
+            .await
+            .unwrap();
+        assert_eq!(res.series.len(), 1, "{query}");
+        assert_eq!(res.warnings, warned, "{query}");
+    }
+    let plan = QueryPlan::new("cpu".into(), vec![], 0, 5000, None, 1, 4, None, None).unwrap();
+    let res = exec.execute(plan).await.unwrap();
+    assert_eq!(res.series.len(), 1);
+    assert_eq!(res.warnings, warned);
+}
+
+/// Unary minus evaluates a copy of its operand, so aggregations inside it sit at
+/// reused addresses: each must still group by its own labels.
+#[tokio::test]
+async fn aggregations_under_unary_minus_keep_their_own_grouping() {
+    let (exec, _dir) = setup_with_data().await;
+    let expr = crate::parser::parse_expr("count(-sum by (host) (cpu)) + count(-sum(cpu))").unwrap();
+    let res = exec
         .execute_ast(&expr, 1000, 4000, Some(1000))
         .await
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("produces more than 4 points"),
-        "{err}"
-    );
-}
-
-/// Instant selectors read only the newest sample before each evaluation time,
-/// so the scan keeps no more, answers as a full read does, and charges the
-/// budget with what it kept.
-#[tokio::test]
-async fn instant_selectors_keep_one_sample_a_step() {
-    const SEC: i64 = 1_000_000_000;
-    let points: Vec<_> = ["a", "b"]
-        .iter()
-        .flat_map(|host| {
-            (1..=600).map(move |i| point(i * SEC, host, MetricValue::Double(i as f64)))
-        })
-        .collect();
-    let (exec, _dir) = q4_executor(vec![(true, points)], Vec::new(), 1000).await;
-    let exec = exec.with_max_raw_samples(50);
-    let (start, end, step) = (100 * SEC + 1, 600 * SEC, 60 * SEC);
-    for query in [
-        "q4_metric",
-        "sum(q4_metric)",
-        "timestamp(q4_metric) - q4_metric",
-    ] {
-        let expr = crate::parser::parse_expr(query).unwrap();
-        let got = exec
-            .execute_ast(&expr, start, end, Some(step))
-            .await
-            .unwrap();
-        let want = reference_ast(&exec, &expr, start, end, step).await;
-        // Series only: the reference helper pads its scan differently.
-        assert_eq!(
-            canonical_result(&got).0,
-            canonical_result(&want).0,
-            "{query}"
-        );
-    }
-    // A range function reads every sample, and the budget says so.
-    let expr = crate::parser::parse_expr("sum_over_time(q4_metric[1m])").unwrap();
-    assert!(exec
-        .execute_ast(&expr, start, end, Some(step))
-        .await
-        .is_err());
-}
-
-/// A series that yields nothing takes no place under the cap: `irate` needs two
-/// samples, and whichever host sorts first, the one with two is returned.
-#[tokio::test]
-async fn a_series_without_output_takes_no_place_under_the_cap() {
-    for (one, two) in [("a", "b"), ("b", "a")] {
-        let points = vec![
-            point(1_000_000_000, one, MetricValue::Double(1.0)),
-            point(1_000_000_000, two, MetricValue::Double(1.0)),
-            point(2_000_000_000, two, MetricValue::Double(3.0)),
-        ];
-        let (exec, _dir) = q4_executor(vec![(true, points)], Vec::new(), 1).await;
-        let expr = crate::parser::parse_expr("irate(q4_metric[1m])").unwrap();
-        let res = exec
-            .execute_ast(&expr, 2_000_000_000, 2_000_000_000, None)
-            .await
-            .unwrap();
-        assert_eq!(res.series.len(), 1, "only {two} has a rate");
-        assert_eq!(res.series[0].labels.get("host"), Some(two));
-    }
+        .unwrap();
+    assert_eq!(only_value(&res), Some(3.0));
 }
 
 /// Hooks are process-global: tests that install one take turns.

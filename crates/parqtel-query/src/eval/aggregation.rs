@@ -7,11 +7,12 @@ use crate::ast::*;
 use parqtel_core::{Error, LabelSet, Result};
 use std::collections::BTreeMap;
 
-/// Per aggregation node, each input series' label set, group key and whether
-/// its name was dropped, in input order. A step usually hands an aggregation the
-/// same series in the same order as the step before, so these are not hashed
-/// again. Holding the label set keeps its address from being reused.
-pub(super) type MemberMemo = ahash::AHashMap<usize, Vec<(crate::ast::SharedLabels, u64, bool)>>;
+/// Per grouping, each input series' label set, group key and whether its name
+/// was dropped, in input order. A step usually hands an aggregation the same
+/// series in the same order as the step before, so these are not hashed again.
+/// A group key depends only on the label set and the grouping; holding the set
+/// keeps its address from being reused.
+pub(super) type MemberMemo = Vec<(Grouping, Vec<(crate::ast::SharedLabels, u64, bool)>)>;
 
 /// Canonical form of a grouping: the `By` label list sorted and deduplicated.
 ///
@@ -379,7 +380,14 @@ impl<'a> Evaluator<'a> {
         // Groups with any member whose metric name a Drop node removed: their output keeps the marker.
         let mut drop_name_groups: ahash::AHashSet<u64> = ahash::AHashSet::new();
         let mut memos = self.member_memo.lock().unwrap_or_else(|e| e.into_inner());
-        let memo = memos.entry(std::ptr::from_ref(agg) as usize).or_default();
+        let at = match memos.iter().position(|(g, _)| *g == grouping) {
+            Some(at) => at,
+            None => {
+                memos.push((grouping.clone(), Vec::new()));
+                memos.len() - 1
+            }
+        };
+        let memo = &mut memos[at].1;
         for (i, (labels, val)) in v.series.iter().enumerate() {
             let (key, dropped) = match memo.get(i) {
                 Some((seen, key, dropped)) if std::sync::Arc::ptr_eq(seen, labels) => {

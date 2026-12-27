@@ -103,7 +103,7 @@ pub enum AggregationOp {
 }
 
 /// `sum by (l1, l2) (...)` grouping modifier.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Grouping {
     /// No modifier: aggregate across all series into one result.
     None,

@@ -375,11 +375,16 @@ pub async fn cancel_on_drop<F: std::future::Future>(query: F) -> F::Output {
 pub fn carry_cancel<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
     let flag = QUERY_CANCEL.try_with(Arc::clone).ok();
     move || {
+        // Blocking threads are reused, and `work` may panic.
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                THREAD_CANCEL.set(None);
+            }
+        }
+        let _reset = Reset;
         THREAD_CANCEL.set(flag);
-        let done = work();
-        // Blocking threads are reused.
-        THREAD_CANCEL.set(None);
-        done
+        work()
     }
 }
 

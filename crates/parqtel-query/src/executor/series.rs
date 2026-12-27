@@ -376,9 +376,9 @@ pub(super) fn evaluate_steps_to_series(
     hist_data: &crate::ast::HistData,
     rolled: &crate::ast::RollupData,
     lookback_ns: i64,
-    max_points: usize,
+    max_series: usize,
     (start_ns, end_ns, step, requested_step): (i64, i64, i64, i64),
-) -> Result<Vec<TimeSeries>> {
+) -> Result<(Vec<TimeSeries>, usize)> {
     let eval = crate::eval::Evaluator::with_lookback(data, lookback_ns)
         .with_hist_data(hist_data)
         .with_rolled(rolled)
@@ -395,19 +395,10 @@ pub(super) fn evaluate_steps_to_series(
     let mut out_series: BTreeMap<u64, TimeSeries> = BTreeMap::new();
     // First-appearance order of each series; only `sort*` output reads it.
     let mut order: Vec<u64> = Vec::new();
-    let mut points = 0usize;
+    // Every output series seen, kept or not, for the warning.
+    let mut seen = std::collections::HashSet::new();
     eval.eval_steps_into(expr, start_ns, end_ns, step, |ts, iv| {
         parqtel_core::storage::scanner::check_cancelled()?;
-        // Series times steps is bounded by neither input limit, and the result is
-        // held in full before `query.max_series` cuts it.
-        points = points.saturating_add(iv.series.len());
-        if points > max_points {
-            return Err(parqtel_core::Error::Validation(format!(
-                "query produces more than {max_points} points (query.max_series times \
-                 query.max_samples_per_series); widen the step or narrow the time range \
-                 or the series selector"
-            )));
-        }
         // Two output series with one labelset at one step is an error (Prometheus). Output
         // labels drop __name__ first, so series that differ only by name collide here.
         let mut step_labels: std::collections::HashSet<Vec<(String, String)>> =
@@ -435,6 +426,17 @@ pub(super) fn evaluate_steps_to_series(
             // output series (engine.go keys the merged result on its output labelset).
             let out_labels = output_labels(labels, rule);
             let fp = out_labels.fingerprint();
+            seen.insert(fp);
+            // Only the series the result will hold collect samples, so memory is
+            // `max_series` times the steps however many the query matches: the
+            // first to appear under `sort*`, else the smallest fingerprints.
+            if out_series.len() >= max_series && !out_series.contains_key(&fp) {
+                let largest = out_series.last_key_value().map(|(k, _)| *k);
+                if sorted || largest.is_none_or(|largest| fp > largest) {
+                    continue;
+                }
+                out_series.pop_last();
+            }
             let ts_entry = out_series.entry(fp).or_insert_with(|| {
                 if sorted {
                     order.push(fp);
@@ -453,13 +455,15 @@ pub(super) fn evaluate_steps_to_series(
         // step is evaluated.
         Ok(())
     })?;
-    if sorted {
-        return Ok(order
+    let series = if sorted {
+        order
             .into_iter()
             .filter_map(|fp| out_series.remove(&fp))
-            .collect());
-    }
-    Ok(out_series.into_values().collect())
+            .collect()
+    } else {
+        out_series.into_values().collect()
+    };
+    Ok((series, seen.len()))
 }
 
 /// What the result of an expression does to the metric name of each series.

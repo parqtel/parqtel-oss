@@ -38,9 +38,9 @@ build cannot reach a registry or the release page.
   result warns. Before, it also dropped input series, so `sum`, `count` and
   joins over more than 1,000 series returned wrong values without a warning,
   in dashboards and in alert rules. Queries now read every matching series and
-  fail with HTTP 400 past `query.max_raw_samples` (5 million), A query whose result
-  holds more than `query.max_series` times `query.max_samples_per_series`
-  points (10 million) fails the same way.
+  fail with HTTP 400 past `query.max_raw_samples` (5 million), Grouped or `topk`
+  queries that build more than `query.max_series` times
+  `query.max_samples_per_series` points (10 million) fail the same way.
 - A query made only of instant selectors, such as `sum by (env) (x)` over a
   day, reads one sample a series a step instead of all of them, and only those
   count against `query.max_raw_samples`.

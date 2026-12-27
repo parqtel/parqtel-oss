@@ -31,15 +31,13 @@ fn instant_selectors_only(expr: &crate::ast::Expr) -> bool {
     }
 }
 
-/// Cuts a result to `query.max_series` series and says so. Only results are cut:
-/// any input series may yield no output, so cutting one could lose a series the
-/// result had room for.
-fn cap_series(series: &mut Vec<TimeSeries>, max_series: usize, warnings: &mut Vec<String>) {
-    let total = series.len();
-    if total > max_series {
-        series.truncate(max_series);
+/// Says when a result holds fewer series than the query matched. Only results
+/// are cut: any input series may yield no output, so cutting one could lose a
+/// series the result had room for.
+fn warn_cut(shown: usize, matched: usize, warnings: &mut Vec<String>) {
+    if matched > shown {
         warnings.push(format!(
-            "showing {max_series} of {total} series (query.max_series)"
+            "showing {shown} of {matched} series (query.max_series)"
         ));
     }
 }
@@ -368,8 +366,7 @@ impl QueryExecutor {
         // few dozen nodes, against a CPU cost orders of magnitude larger.
         let eval_expr = expr.clone();
         let lookback_ns = self.lookback_ns;
-        // What a result of `max_series` full series holds.
-        let max_points = self.max_series.saturating_mul(self.max_samples_per_series);
+        let max_series = self.max_series;
         let evaluate = parqtel_core::storage::scanner::carry_cancel(move || {
             evaluate_steps_to_series(
                 &eval_expr,
@@ -377,7 +374,7 @@ impl QueryExecutor {
                 &hist_data,
                 &rolled,
                 lookback_ns,
-                max_points,
+                max_series,
                 // An instant request (no requested step) is a single point: start == end, so
                 // range() is 0 and step() is 0, as in Prometheus.
                 match requested_step {
@@ -386,11 +383,12 @@ impl QueryExecutor {
                 },
             )
         });
-        let mut series_vec = tokio::task::spawn_blocking(evaluate).await.map_err(|e| {
-            parqtel_core::Error::Internal(format!("query evaluation task panicked: {e}"))
-        })??;
+        let (series_vec, matched) =
+            tokio::task::spawn_blocking(evaluate).await.map_err(|e| {
+                parqtel_core::Error::Internal(format!("query evaluation task panicked: {e}"))
+            })??;
 
-        cap_series(&mut series_vec, self.max_series, &mut warnings);
+        warn_cut(series_vec.len(), matched, &mut warnings);
 
         tracing::debug!(
             metric = %format!("{:?}", expr),
@@ -491,6 +489,15 @@ impl QueryExecutor {
         }
 
         // Downsample and format results.
+        // Whether each series becomes its own output. Then only the first
+        // `max_series` are built; otherwise all are, within what a full result
+        // holds.
+        let one_to_one = plan.group_by.is_empty()
+            && plan.group_without.is_empty()
+            && plan.topk_n.is_none()
+            && plan.label_replace.is_none();
+        let max_points = self.max_series.saturating_mul(self.max_samples_per_series);
+        let (mut built_points, mut left_out, mut shown) = (0usize, 0usize, 0usize);
         let mut results = Vec::new();
         for (_, (mut labels, mut points)) in series_map {
             // Float functions skip native histogram samples (Prometheus filterFloats); only
@@ -577,11 +584,36 @@ impl QueryExecutor {
                     .collect()
             };
 
+            // A series with nothing to show takes no place under the cap: it is
+            // kept only while there is room for it.
+            if one_to_one && samples.is_empty() && results.len() >= plan.max_series {
+                left_out += 1;
+                continue;
+            }
+            if one_to_one && shown >= plan.max_series {
+                left_out += 1;
+                continue;
+            }
+            built_points = built_points.saturating_add(samples.len());
+            if built_points > max_points {
+                return Err(parqtel_core::Error::Validation(format!(
+                    "query builds more than {max_points} points (query.max_series times \
+                     query.max_samples_per_series); widen the step or narrow the time range \
+                     or the series selector"
+                )));
+            }
+            shown += usize::from(!samples.is_empty());
             results.push(TimeSeries { labels, samples });
         }
         results = apply_post_processing(results, &plan);
         let mut warnings = Vec::new();
-        cap_series(&mut results, plan.max_series, &mut warnings);
+        let matched = results.len() + left_out;
+        if results.len() > plan.max_series {
+            // Empty series give up their places first.
+            results.sort_by_key(|series| series.samples.is_empty() && one_to_one);
+            results.truncate(plan.max_series);
+        }
+        warn_cut(results.len(), matched, &mut warnings);
 
         tracing::debug!(
             metric = %plan.metric_name,
