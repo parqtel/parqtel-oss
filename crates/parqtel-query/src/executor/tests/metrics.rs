@@ -637,12 +637,12 @@ async fn reference_ast(
         .await;
     let mut raw = scan.points;
     raw.extend(buffered);
-    let built = build_series_data(raw, start_ns, (end_ns - start_ns) / 60, exec.max_series);
+    let built = build_series_data(raw, start_ns, (end_ns - start_ns) / 60, usize::MAX);
     let mut data = crate::ast::SeriesData::default();
     data.insert(metric.into(), built.numeric);
     let mut hist_data = crate::ast::HistData::default();
     hist_data.insert(metric.into(), built.histograms);
-    QueryResult {
+    let mut result = QueryResult {
         series: evaluate_steps_to_series(
             expr,
             &data,
@@ -660,7 +660,10 @@ async fn reference_ast(
         scanned_blocks: scan.scanned_blocks,
         truncated_blocks: scan.truncated_blocks,
         warnings: Vec::new(),
-    }
+    };
+    // The cap cuts the answer, not what it was computed from.
+    result.series.truncate(exec.max_series);
+    result
 }
 
 async fn reference_plan(
@@ -1536,6 +1539,27 @@ async fn instant_selectors_keep_one_sample_a_step() {
         .execute_ast(&expr, start, end, Some(step))
         .await
         .is_err());
+}
+
+/// A series that yields nothing takes no place under the cap: `irate` needs two
+/// samples, and whichever host sorts first, the one with two is returned.
+#[tokio::test]
+async fn a_series_without_output_takes_no_place_under_the_cap() {
+    for (one, two) in [("a", "b"), ("b", "a")] {
+        let points = vec![
+            point(1_000_000_000, one, MetricValue::Double(1.0)),
+            point(1_000_000_000, two, MetricValue::Double(1.0)),
+            point(2_000_000_000, two, MetricValue::Double(3.0)),
+        ];
+        let (exec, _dir) = q4_executor(vec![(true, points)], Vec::new(), 1).await;
+        let expr = crate::parser::parse_expr("irate(q4_metric[1m])").unwrap();
+        let res = exec
+            .execute_ast(&expr, 2_000_000_000, 2_000_000_000, None)
+            .await
+            .unwrap();
+        assert_eq!(res.series.len(), 1, "only {two} has a rate");
+        assert_eq!(res.series[0].labels.get("host"), Some(two));
+    }
 }
 
 /// Hooks are process-global: tests that install one take turns.

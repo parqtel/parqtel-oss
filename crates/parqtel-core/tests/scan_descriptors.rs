@@ -95,7 +95,6 @@ async fn limited_scan_descriptors_do_not_scale_with_planned_blocks() {
             0,
             i64::MAX,
             SeriesSelector::all(),
-            1000,
             0,
             0,
             Vec::new(),

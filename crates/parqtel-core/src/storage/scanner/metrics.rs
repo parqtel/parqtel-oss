@@ -198,18 +198,17 @@ impl StepGrid {
     }
 }
 
-/// A metrics scan that has applied the per-query series limit before decoding values.
+/// A metrics scan that counts its series and their volume.
 #[derive(Debug)]
 pub struct LimitedMetricScan {
-    /// Points from the smallest matching fingerprints, in block order.
+    /// Points of the matching series, in block order.
     pub points: Vec<DataPoint>,
     /// Rows considered by the disk scan and memory buffer.
     pub rows_considered: u64,
-    /// Distinct matching fingerprints before the series limit.
+    /// Distinct matching fingerprints.
     pub total_series: usize,
-    /// Every matching fingerprint, ascending: the series limit keeps a prefix.
-    /// Lets a caller that adds series from another source apply the limit to
-    /// the union.
+    /// Every matching fingerprint, ascending.
+    /// Lets a caller that adds series from another source count the union.
     pub matched_fingerprints: Vec<u64>,
     /// Counts every matched point in the visible timeline.
     pub volume: [u64; 60],
@@ -338,19 +337,16 @@ fn union_selector(selectors: &[SeriesSelector]) -> SeriesSelector {
     SeriesSelector::all().with_filter(filter)
 }
 
-/// The series limit keeps the `max_series` smallest fingerprints. Returns every
-/// fingerprint, ascending, and the kept ones.
-fn apply_limit(mut all: Vec<u64>, max_series: usize) -> (Vec<u64>, HashSet<u64>) {
+fn sorted_unique(fingerprints: impl Iterator<Item = u64>) -> Vec<u64> {
+    let mut all: Vec<u64> = fingerprints.collect();
     all.sort_unstable();
     all.dedup();
-    let kept = all.iter().take(max_series).copied().collect();
-    (all, kept)
+    all
 }
 
-/// What the limited scan keeps once the points are collected.
+/// What the full-scan fallback reports once the points are collected.
 #[derive(Clone, Copy)]
 struct LimitSummary {
-    max_series: usize,
     volume_start_ns: i64,
     volume_window_ns: i64,
     scanned_blocks: usize,
@@ -364,21 +360,19 @@ fn limit_full_scan(
     summary: LimitSummary,
 ) -> LimitedMetricScan {
     let fingerprints = scan.points.iter().chain(&buffered_points);
-    let fingerprints = fingerprints.map(|p| p.labels.fingerprint()).collect();
-    let (ordered, kept) = apply_limit(fingerprints, summary.max_series);
+    let ordered = sorted_unique(fingerprints.map(|p| p.labels.fingerprint()));
     let mut volume = [0; 60];
     let points = scan
         .points
         .into_iter()
         .chain(buffered_points)
-        .filter(|point| {
+        .inspect(|point| {
             add_volume(
                 &mut volume,
                 point.timestamp_ns,
                 summary.volume_start_ns,
                 summary.volume_window_ns,
             );
-            kept.contains(&point.labels.fingerprint())
         })
         .collect();
     LimitedMetricScan {
@@ -571,8 +565,7 @@ impl Scanner {
         Ok(out)
     }
 
-    /// Scans matched series while decoding values only for the smallest
-    /// `max_series` fingerprints. The buffer points participate in that limit.
+    /// Scans the series one selector matches. Buffered points are included.
     #[allow(clippy::too_many_arguments)]
     pub async fn scan_filtered_limited(
         blocks: Vec<BlockMetadata>,
@@ -580,7 +573,6 @@ impl Scanner {
         start_ns: i64,
         end_ns: i64,
         selector: SeriesSelector,
-        max_series: usize,
         volume_start_ns: i64,
         volume_window_ns: i64,
         buffered_points: Vec<DataPoint>,
@@ -593,7 +585,6 @@ impl Scanner {
             start_ns,
             end_ns,
             vec![selector],
-            max_series,
             volume_start_ns,
             volume_window_ns,
             buffered_points,
@@ -607,8 +598,7 @@ impl Scanner {
     ///
     /// A block is read once, for the series any selector accepts, so raw samples,
     /// the volume histogram and `rows_considered` count each row once however many
-    /// selectors match it. `max_series` cuts the union, so a caller that evaluates
-    /// selectors apart or aggregates across series must not pass a limit.
+    /// selectors match it.
     ///
     /// `buffered_points` must already be filtered by the union of the selectors.
     #[allow(clippy::too_many_arguments)]
@@ -618,7 +608,6 @@ impl Scanner {
         start_ns: i64,
         end_ns: i64,
         selectors: Vec<SeriesSelector>,
-        max_series: usize,
         volume_start_ns: i64,
         volume_window_ns: i64,
         buffered_points: Vec<DataPoint>,
@@ -631,7 +620,6 @@ impl Scanner {
             start_ns,
             end_ns,
             selectors,
-            max_series,
             volume_start_ns,
             volume_window_ns,
             buffered_points,
@@ -653,7 +641,6 @@ impl Scanner {
         start_ns: i64,
         end_ns: i64,
         selectors: Vec<SeriesSelector>,
-        max_series: usize,
         volume_start_ns: i64,
         volume_window_ns: i64,
         buffered_points: Vec<DataPoint>,
@@ -752,8 +739,7 @@ impl Scanner {
             }
         }
         fingerprints.extend(buffered_points.iter().map(|p| p.labels.fingerprint()));
-        let (matched_fingerprints, kept) =
-            apply_limit(fingerprints.into_iter().collect(), max_series);
+        let matched_fingerprints = sorted_unique(fingerprints.into_iter());
         let total_series = matched_fingerprints.len();
 
         let mut block_points: Vec<Vec<DataPoint>> = (0..plans.len()).map(|_| Vec::new()).collect();
@@ -782,10 +768,8 @@ impl Scanner {
                             volume_start_ns,
                             volume_window_ns,
                         );
-                        if kept.contains(&point.labels.fingerprint()) {
-                            disk_points_returned += 1;
-                            block_points[block_index].push(point);
-                        }
+                        disk_points_returned += 1;
+                        block_points[block_index].push(point);
                     }
                 }
                 LimitedBlockPlan::Indexed(plan) => {
@@ -803,11 +787,7 @@ impl Scanner {
             let LimitedBlockPlan::Indexed(plan) = plan else {
                 continue;
             };
-            let kept_ids: Vec<_> = plan
-                .matched
-                .iter()
-                .filter_map(|(id, fingerprint)| kept.contains(fingerprint).then_some(*id))
-                .collect();
+            let ids: Vec<_> = plan.matched.iter().map(|(id, _)| *id).collect();
             let waiting = std::time::Instant::now();
             let permit = acquire_scan_slot().await?;
             admission_wait += waiting.elapsed();
@@ -816,7 +796,7 @@ impl Scanner {
                 block_index,
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit.enter();
-                    Self::read_planned_block(&plan, &kept_ids, start_ns, end_ns, &budget, grid)
+                    Self::read_planned_block(&plan, &ids, start_ns, end_ns, &budget, grid)
                 }),
             ));
         }
@@ -851,7 +831,6 @@ impl Scanner {
                 buffered_points.clone(),
                 buffered_rows,
                 LimitSummary {
-                    max_series,
                     volume_start_ns,
                     volume_window_ns,
                     scanned_blocks,
@@ -868,11 +847,7 @@ impl Scanner {
         let points = block_points
             .into_iter()
             .flatten()
-            .chain(
-                buffered_points
-                    .into_iter()
-                    .filter(|point| kept.contains(&point.labels.fingerprint())),
-            )
+            .chain(buffered_points)
             .collect::<Vec<_>>();
 
         record_scan_output(disk_rows_considered, disk_points_returned);

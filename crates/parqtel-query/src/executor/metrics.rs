@@ -14,37 +14,6 @@ use parqtel_core::{LabelSet, MetricValue, Result, Scanner};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-/// Whether each series `expr` reads becomes at most one series of its result,
-/// so that cutting the input cuts the result and changes nothing else.
-fn one_series_out_per_series_in(expr: &crate::ast::Expr) -> bool {
-    use crate::ast::Expr;
-    match expr {
-        Expr::Selector(s) => s.metric_name.is_some(),
-        Expr::Paren(e) | Expr::Range(crate::ast::RangeExpr { expr: e, .. }) => {
-            one_series_out_per_series_in(e)
-        }
-        Expr::Call(c) => {
-            let name = c.name.as_str();
-            // `absent_over_time` folds its input; `quantile_over_time` takes two
-            // arguments.
-            let per_series = name.ends_with("_over_time") && name != "absent_over_time"
-                || matches!(
-                    name,
-                    "rate"
-                        | "irate"
-                        | "increase"
-                        | "delta"
-                        | "idelta"
-                        | "deriv"
-                        | "changes"
-                        | "resets"
-                );
-            per_series && matches!(&c.args[..], [only] if one_series_out_per_series_in(only))
-        }
-        _ => false,
-    }
-}
-
 /// Whether `expr` reads every series through a plain instant selector: no range
 /// or subquery, and no `offset`, `@` or modifier that moves what is read.
 fn instant_selectors_only(expr: &crate::ast::Expr) -> bool {
@@ -62,20 +31,15 @@ fn instant_selectors_only(expr: &crate::ast::Expr) -> bool {
     }
 }
 
-/// Cuts a result to `query.max_series` series and says so. `cut` is the number of
-/// series matched when the scan already applied the limit.
-fn cap_series(
-    series: &mut Vec<TimeSeries>,
-    max_series: usize,
-    cut: Option<usize>,
-    warnings: &mut Vec<String>,
-) {
-    let total = cut.or_else(|| (series.len() > max_series).then_some(series.len()));
-    series.truncate(max_series);
-    if let Some(total) = total {
+/// Cuts a result to `query.max_series` series and says so. Only results are cut:
+/// any input series may yield no output, so cutting one could lose a series the
+/// result had room for.
+fn cap_series(series: &mut Vec<TimeSeries>, max_series: usize, warnings: &mut Vec<String>) {
+    let total = series.len();
+    if total > max_series {
+        series.truncate(max_series);
         warnings.push(format!(
-            "showing {} of {total} series (query.max_series)",
-            series.len()
+            "showing {max_series} of {total} series (query.max_series)"
         ));
     }
 }
@@ -147,14 +111,6 @@ impl QueryExecutor {
         // leaf would append its series to the metric's slot again, and every
         // selector over that metric would then see each series twice.
         let mut seen_selectors = std::collections::HashSet::new();
-        // Series are cut before evaluation only where each input series is one
-        // output series. Anything that combines series must read them all, or its
-        // answer is silently wrong.
-        let scan_cap = if one_series_out_per_series_in(expr) {
-            self.max_series
-        } else {
-            usize::MAX
-        };
         refs.retain(|(name, matchers)| seen_selectors.insert(selector_key(name, matchers)));
         // The distinct selectors of one metric share a physical read. Metrics keep
         // the order they first appear in.
@@ -293,7 +249,6 @@ impl QueryExecutor {
                         scan_start,
                         scan_end,
                         selectors.clone(),
-                        scan_cap,
                         start_ns,
                         window_ns,
                         buffered,
@@ -329,23 +284,15 @@ impl QueryExecutor {
                 let mut metric_total = built.total_series;
                 let mut buckets: Option<(i64, Vec<Vec<crate::ast::RolledBucket>>)> = None;
                 if let Some(plan) = plan {
-                    // Rolled series join each selector's own matches, and the series
-                    // limit applies to raw and rolled together by the same
-                    // ascending-fingerprint rule the scan uses.
+                    // Rolled series join the raw ones of the same labels.
                     fingerprints.extend(plan.series.iter().map(|(l, _)| l.fingerprint()));
                     fingerprints.sort_unstable();
                     fingerprints.dedup();
                     metric_total = fingerprints.len();
-                    let keep: std::collections::HashSet<u64> =
-                        fingerprints.iter().take(scan_cap).copied().collect();
-                    numeric.retain(|(l, _)| keep.contains(&l.fingerprint()));
                     let mut by_fp: std::collections::HashMap<u64, Vec<crate::ast::RolledBucket>> =
                         Default::default();
                     for (labels, series_buckets) in plan.series {
                         let fp = labels.fingerprint();
-                        if !keep.contains(&fp) {
-                            continue;
-                        }
                         if !numeric.iter().any(|(l, _)| l.fingerprint() == fp) {
                             numeric.push((crate::ast::shared_labels(labels), Vec::new()));
                         }
@@ -444,8 +391,7 @@ impl QueryExecutor {
             parqtel_core::Error::Internal(format!("query evaluation task panicked: {e}"))
         })??;
 
-        let cut = (scan_cap != usize::MAX && total_series > scan_cap).then_some(total_series);
-        cap_series(&mut series_vec, self.max_series, cut, &mut warnings);
+        cap_series(&mut series_vec, self.max_series, &mut warnings);
 
         tracing::debug!(
             metric = %format!("{:?}", expr),
@@ -485,15 +431,6 @@ impl QueryExecutor {
         // the scan repeated once.
         let mut attempt = 0;
         let mut blocks_count;
-        let one_to_one = plan.group_by.is_empty()
-            && plan.group_without.is_empty()
-            && plan.topk_n.is_none()
-            && plan.label_replace.is_none();
-        let scan_cap = if one_to_one {
-            plan.max_series
-        } else {
-            usize::MAX
-        };
         let scan = loop {
             let blocks = {
                 let idx = self.index.read().await;
@@ -525,7 +462,6 @@ impl QueryExecutor {
                 plan.start_ns,
                 plan.end_ns,
                 series_selector(&plan.matchers, &plan.metric_name),
-                scan_cap,
                 plan.start_ns,
                 window_ns,
                 buffered,
@@ -646,8 +582,7 @@ impl QueryExecutor {
         }
         results = apply_post_processing(results, &plan);
         let mut warnings = Vec::new();
-        let cut = (one_to_one && total_series_count > scan_cap).then_some(total_series_count);
-        cap_series(&mut results, plan.max_series, cut, &mut warnings);
+        cap_series(&mut results, plan.max_series, &mut warnings);
 
         tracing::debug!(
             metric = %plan.metric_name,

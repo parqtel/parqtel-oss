@@ -319,7 +319,6 @@ async fn limited_scan_prefetches_cold_footers() {
         0,
         ROWS as i64,
         SeriesSelector::all(),
-        usize::MAX,
         0,
         window_ns,
         Vec::new(),
@@ -486,13 +485,7 @@ async fn limited_indexed_scan_keeps_smallest_fingerprint_and_exact_summary() {
         .collect();
     fingerprints.sort_unstable();
     fingerprints.dedup();
-    let kept = fingerprints[0];
-    let want: Vec<_> = reference
-        .points
-        .iter()
-        .filter(|point| point.labels.fingerprint() == kept)
-        .cloned()
-        .collect();
+    let want = reference.points.to_vec();
     let mut volume = [0u64; 60];
     for point in &reference.points {
         let bucket = ((point.timestamp_ns - start_ns) / window_ns).clamp(0, 59) as usize;
@@ -505,7 +498,6 @@ async fn limited_indexed_scan_keeps_smallest_fingerprint_and_exact_summary() {
         start_ns,
         end_ns,
         SeriesSelector::all(),
-        1,
         start_ns,
         window_ns,
         Vec::new(),
@@ -713,7 +705,6 @@ async fn limited_scan_fails_over_the_raw_sample_budget() {
             0,
             ROWS as i64,
             SeriesSelector::all(),
-            usize::MAX,
             0,
             ROWS as i64 / 60,
             buffered,
@@ -799,7 +790,6 @@ async fn limited(blocks: Vec<BlockMetadata>) -> crate::Result<LimitedMetricScan>
         0,
         i64::MAX,
         SeriesSelector::all(),
-        1000,
         0,
         0,
         Vec::new(),
@@ -908,7 +898,6 @@ async fn a_refilled_cache_file_is_the_same_block() {
 async fn separate_and_together(
     blocks: &[BlockMetadata],
     picks: &[&str],
-    max_series: usize,
 ) -> (Vec<LimitedMetricScan>, LimitedMetricScan) {
     let all = selectors();
     let chosen: Vec<SeriesSelector> = picks
@@ -922,7 +911,6 @@ async fn separate_and_together(
             0,
             ROWS as i64,
             selectors,
-            max_series,
             0,
             ROWS as i64 / 60,
             Vec::new(),
@@ -954,8 +942,7 @@ async fn one_read_for_many_selectors_equals_the_union_of_separate_reads() {
             "regex narrowing",
             "absent value",
         ];
-        let (apart, together) =
-            separate_and_together(std::slice::from_ref(&block), &picks, usize::MAX).await;
+        let (apart, together) = separate_and_together(std::slice::from_ref(&block), &picks).await;
 
         let mut union: Vec<_> = apart
             .iter()
@@ -1012,7 +999,6 @@ async fn overlapping_selectors_are_charged_to_the_raw_budget_once() {
                 ROWS as i64,
                 // `everything` contains every row the other selector reads.
                 vec![pick("everything"), pick("host equality")],
-                usize::MAX,
                 0,
                 ROWS as i64 / 60,
                 Vec::new(),
@@ -1035,7 +1021,6 @@ async fn a_scan_without_a_selector_is_refused() {
         0,
         1,
         Vec::new(),
-        10,
         0,
         0,
         Vec::new(),
