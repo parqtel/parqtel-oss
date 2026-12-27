@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Ranked search must give the same totals and scores with and without the
-block filter files, which only let it skip blocks.
+"""Ranked search must give the same totals and scores whether it reads the
+blocks, skips some by their filter files, or answers from their word indexes.
 
     scripts/checks/ranked_equivalence.py --bin target/release/parqtel
 """
@@ -24,7 +24,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", required=True)
     binary = os.path.abspath(parser.parse_args().bin)
-    os.environ.update(PARQTEL__LOGS__MAX_ROWS_PER_BLOCK="1000", PARQTEL__LOGS__ROW_GROUP_SIZE="1000")
+    os.environ.update(PARQTEL__LOGS__MAX_ROWS_PER_BLOCK="1000", PARQTEL__LOGS__ROW_GROUP_SIZE="1000",
+                      PARQTEL__LOGS__TERM_INDEX="true")
     work = tempfile.mkdtemp(prefix="parqtel-ranked-")
     port = h.free_port()
     server = h.start_server(binary, work, port)
@@ -41,6 +42,8 @@ def main():
         "handled -status=200",
         "zzz-not-there handled",
         "handled",
+        "quest tatus=500",
+        f'"request {COUNT // 2} handled" status=200',
     ]
 
     def run():
@@ -59,6 +62,12 @@ def main():
         return results
 
     try:
+        with_index = run()
+        indexes = glob.glob(f"{work}/logs/*.terms")
+        size = sum(map(os.path.getsize, indexes))
+        blocks = sum(map(os.path.getsize, glob.glob(f"{work}/logs/*.parquet")))
+        for path in indexes:
+            os.rename(path, path + ".off")
         with_filters = run()
         filters = glob.glob(f"{work}/logs/*.filter")
         for path in filters:
@@ -68,12 +77,15 @@ def main():
         server.terminate()
         server.wait()
     failed = 0
-    print(f"  {len(filters)} filter files")
-    for query, (a, fast), (b, slow) in zip(queries, with_filters, without):
-        failed += a != b
-        print(f"  {'ok' if a == b else 'FAIL':<5}{query!r:<34} matches={a[0]:<7} "
-              f"with={fast:.0f}ms without={slow:.0f}ms")
-    if failed or not filters:
+    print(f"  {len(filters)} filter files, {len(indexes)} word indexes "
+          f"({size / COUNT:.1f} bytes a record, blocks {blocks / COUNT:.1f})")
+    for query, (a, indexed), (b, filtered), (c, scanned) in zip(
+            queries, with_index, with_filters, without):
+        same = a == b == c
+        failed += not same
+        print(f"  {'ok' if same else 'FAIL':<5}{query!r:<40} matches={c[0]:<7} "
+              f"index={indexed:.0f}ms filters={filtered:.0f}ms scan={scanned:.0f}ms")
+    if failed or not filters or not indexes:
         print(f"data kept in {work}")
         return 1
     shutil.rmtree(work)

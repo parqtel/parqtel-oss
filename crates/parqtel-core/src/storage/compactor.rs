@@ -653,7 +653,7 @@ impl Compactor {
         sync_parent_dir(&final_path)?;
         crate::storage::block_store::store().publish(&final_path)?;
         if let Some(index) = &log_index {
-            crate::storage::block_filter::write(&final_path, &index.block_filter);
+            crate::storage::block_filter::write_log(&final_path, index);
         }
         if let Some(table) = &series {
             let filter = crate::storage::block_filter::of_series(table);

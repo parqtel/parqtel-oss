@@ -28,6 +28,8 @@ build cannot reach a registry or the release page.
 
 #### Upgrade notes
 
+- `logs.term_index = true` (off by default) writes a word index beside each log
+  block, which speeds up ranked search by whole words.
 - Log and metric blocks gain a small `.parquet.filter` file, used to skip
   blocks without opening them. Blocks without one still read as before.
 - A query that could not find an indexed block now says so in the

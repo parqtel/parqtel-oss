@@ -75,14 +75,14 @@ pub trait BlockStore: Send + Sync + std::fmt::Debug {
         Ok(())
     }
 
-    /// Shares the filter file of the block at `key`, if the store is shared.
-    fn publish_filter(&self, _key: &Path) -> Result<()> {
+    /// Shares a block's index file at `path`, if the store is shared.
+    fn publish_sidecar(&self, _path: &Path) -> Result<()> {
         Ok(())
     }
 
-    /// Brings the filter of a block another node wrote to beside `key`. A block
-    /// without one is left as it is.
-    fn fetch_filter(&self, _key: &Path) -> Result<()> {
+    /// Brings the index files of a block another node wrote to beside `key`.
+    /// Those the block does not have are left out.
+    fn fetch_sidecars(&self, _key: &Path) -> Result<()> {
         Ok(())
     }
 
@@ -135,7 +135,9 @@ impl BlockStore for LocalBlockStore {
     }
 
     fn delete(&self, key: &Path) -> Result<bool> {
-        let _ = fs::remove_file(crate::storage::block_filter::path_of(key));
+        for sidecar in crate::storage::block_filter::sidecars_of(key) {
+            let _ = fs::remove_file(sidecar);
+        }
         match fs::remove_file(key) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -146,7 +148,9 @@ impl BlockStore for LocalBlockStore {
     fn discard_local(&self, key: &Path) -> Result<()> {
         // Local mode has no bucket: the file is the only copy, and a caller
         // only discards a block it already dropped from its index.
-        let _ = fs::remove_file(crate::storage::block_filter::path_of(key));
+        for sidecar in crate::storage::block_filter::sidecars_of(key) {
+            let _ = fs::remove_file(sidecar);
+        }
         match fs::remove_file(key) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -503,13 +507,15 @@ impl ObjectBlockStore {
         self.cache_dir.join(name)
     }
 
-    /// Best effort: an orphaned filter costs a few bytes and matches nothing.
-    fn delete_filter_object(&self, block: &Path) {
-        let object_key = self.key(&crate::storage::block_filter::path_of(block));
-        let deleted = self.block_on(async { self.store.delete(&object_key).await });
-        if let Ok(Err(e)) = deleted {
-            if !matches!(e, object_store::Error::NotFound { .. }) {
-                tracing::debug!(key = %object_key, error = %e, "block filter not deleted");
+    /// Best effort: an orphaned index file costs space and matches nothing.
+    fn delete_sidecar_objects(&self, block: &Path) {
+        for path in crate::storage::block_filter::sidecars_of(block) {
+            let object_key = self.key(&path);
+            let deleted = self.block_on(async { self.store.delete(&object_key).await });
+            if let Ok(Err(e)) = deleted {
+                if !matches!(e, object_store::Error::NotFound { .. }) {
+                    tracing::debug!(key = %object_key, error = %e, "index file not deleted");
+                }
             }
         }
     }
@@ -791,7 +797,9 @@ impl BlockStore for ObjectBlockStore {
         // Leaving it behind lets startup reconciliation adopt a block that was
         // compacted or expired, resurrecting an index entry with no object.
         let _ = fs::remove_file(key);
-        let _ = fs::remove_file(crate::storage::block_filter::path_of(key));
+        for sidecar in crate::storage::block_filter::sidecars_of(key) {
+            let _ = fs::remove_file(sidecar);
+        }
         // A node that lost its lease may not have committed the retirement of
         // this object, so the catalog decides when it may go.
         if let (true, Some(name)) = (self.defer.load(Ordering::Relaxed), key.file_name()) {
@@ -801,7 +809,7 @@ impl BlockStore for ObjectBlockStore {
             return Ok(true);
         }
         let object_key = self.key(key);
-        self.delete_filter_object(key);
+        self.delete_sidecar_objects(key);
         match self.block_on(async { self.store.delete(&object_key).await })? {
             Ok(()) => Ok(true),
             Err(object_store::Error::NotFound { .. }) => Ok(false),
@@ -809,10 +817,9 @@ impl BlockStore for ObjectBlockStore {
         }
     }
 
-    fn publish_filter(&self, key: &Path) -> Result<()> {
-        let path = crate::storage::block_filter::path_of(key);
-        let bytes = fs::read(&path)?;
-        let object_key = self.key(&path);
+    fn publish_sidecar(&self, path: &Path) -> Result<()> {
+        let bytes = fs::read(path)?;
+        let object_key = self.key(path);
         let len = bytes.len() as u64;
         self.block_on(async {
             self.store
@@ -824,21 +831,24 @@ impl BlockStore for ObjectBlockStore {
         Ok(())
     }
 
-    fn fetch_filter(&self, key: &Path) -> Result<()> {
-        let path = crate::storage::block_filter::path_of(key);
-        let object_key = self.key(&path);
-        let fetched = self.block_on(async { self.store.get(&object_key).await?.bytes().await })?;
-        let bytes = match fetched {
-            Ok(bytes) => bytes,
-            Err(object_store::Error::NotFound { .. }) => return Ok(()),
-            Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
-        };
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
+    fn fetch_sidecars(&self, key: &Path) -> Result<()> {
+        for path in crate::storage::block_filter::sidecars_of(key) {
+            let object_key = self.key(&path);
+            let fetched =
+                self.block_on(async { self.store.get(&object_key).await?.bytes().await })?;
+            let bytes = match fetched {
+                Ok(bytes) => bytes,
+                Err(object_store::Error::NotFound { .. }) => continue,
+                Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
+            };
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            let mut tmp = path.as_os_str().to_os_string();
+            tmp.push(".tmp");
+            fs::write(&tmp, &bytes)?;
+            fs::rename(&tmp, &path)?;
         }
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, &bytes)?;
-        fs::rename(&tmp, &path)?;
         Ok(())
     }
 
@@ -857,7 +867,7 @@ impl BlockStore for ObjectBlockStore {
 
     fn delete_deferred(&self, name: &str) -> Result<()> {
         let object_key = self.key(Path::new(name));
-        self.delete_filter_object(Path::new(name));
+        self.delete_sidecar_objects(Path::new(name));
         match self.block_on(async { self.store.delete(&object_key).await })? {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
@@ -873,7 +883,9 @@ impl BlockStore for ObjectBlockStore {
     fn discard_local(&self, key: &Path) -> Result<()> {
         self.forget_length(key);
         self.remove_cached(&self.cache_path(key));
-        let _ = fs::remove_file(crate::storage::block_filter::path_of(key));
+        for sidecar in crate::storage::block_filter::sidecars_of(key) {
+            let _ = fs::remove_file(sidecar);
+        }
         match fs::remove_file(key) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1326,17 +1338,17 @@ mod object_tests {
         let filter = crate::storage::block_filter::path_of(&src);
         fs::write(&filter, b"bits").unwrap();
         writer.publish(&src).unwrap();
-        writer.publish_filter(&src).unwrap();
+        writer.publish_sidecar(&filter).unwrap();
 
         let adopted = reader_dir.path().join("b.parquet");
-        reader.fetch_filter(&adopted).unwrap();
+        reader.fetch_sidecars(&adopted).unwrap();
         let copy = crate::storage::block_filter::path_of(&adopted);
         assert_eq!(fs::read(&copy).unwrap(), b"bits");
         assert_eq!(reader.list(Path::new("")).unwrap().len(), 1);
 
         writer.delete(&src).unwrap();
         fs::remove_file(&copy).unwrap();
-        reader.fetch_filter(&adopted).unwrap();
+        reader.fetch_sidecars(&adopted).unwrap();
         assert!(!copy.exists() && !filter.exists());
     }
 

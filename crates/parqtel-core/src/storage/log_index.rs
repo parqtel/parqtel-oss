@@ -65,6 +65,9 @@ pub struct LogIndexTable {
     /// Contents of the block's [`super::block_filter`] file.
     #[serde(skip)]
     pub block_filter: Vec<u8>,
+    /// Contents of the block's [`super::term_index`] file, empty when off.
+    #[serde(skip)]
+    pub terms: Vec<u8>,
 }
 
 impl LogIndexTable {
@@ -204,6 +207,7 @@ pub struct LogIndexBuilder {
     block_terms: ahash::AHashSet<u64>,
     /// Whitespace-separated words of every body, for ranking.
     words: u64,
+    term_index: Option<super::term_index::TermIndexBuilder>,
 }
 
 impl Default for LogIndexBuilder {
@@ -234,6 +238,7 @@ impl LogIndexBuilder {
             span_terms: Vec::new(),
             block_terms: ahash::AHashSet::new(),
             words: 0,
+            term_index: super::term_index::enabled().then(Default::default),
         }
     }
 
@@ -275,6 +280,9 @@ impl LogIndexBuilder {
         self.max_ts = self.max_ts.max(timestamp_ns);
         self.max_severity = self.max_severity.max(severity);
         self.words += body.split_whitespace().count() as u64;
+        if let Some(index) = &mut self.term_index {
+            index.push(timestamp_ns, body);
+        }
 
         let b = body.as_bytes();
         if b.len() >= 3 {
@@ -395,6 +403,9 @@ impl LogIndexBuilder {
         self.close_granule();
         self.table.block_filter =
             super::block_filter::encode(self.block_terms.iter(), self.table.rows, self.words);
+        if let Some(index) = self.term_index.take() {
+            self.table.terms = index.finish();
+        }
         self.table.bloom = base64::engine::general_purpose::STANDARD.encode(&self.bloom);
         self.table
     }

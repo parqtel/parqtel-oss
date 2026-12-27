@@ -515,19 +515,24 @@ impl Scanner {
     /// the block holds. Returns whether it wrote one. Blocking.
     pub fn backfill_filter(meta: &BlockMetadata) -> Result<bool> {
         use crate::models::storage::{SignalType, StorageModel};
+        let terms_missing = meta.signal_type == SignalType::Logs
+            && crate::storage::term_index::enabled()
+            && !crate::storage::term_index::path_of(&meta.path).exists();
         if meta.signal_type == SignalType::Traces
-            || crate::storage::block_filter::path_of(&meta.path).exists()
+            || (crate::storage::block_filter::path_of(&meta.path).exists() && !terms_missing)
         {
             return Ok(false);
         }
         let Some(opened) = block::open_block(&meta.path, meta.size_bytes)? else {
             return Ok(false);
         };
-        let contents = if meta.signal_type == SignalType::Metrics {
-            match &opened.series {
-                Some(index) => crate::storage::block_filter::of_series(index.table()),
-                None => return Ok(false),
-            }
+        if meta.signal_type == SignalType::Metrics {
+            let Some(index) = &opened.series else {
+                return Ok(false);
+            };
+            let contents = crate::storage::block_filter::of_series(index.table());
+            crate::storage::block_filter::write(&meta.path, &contents);
+            Ok(!contents.is_empty())
         } else {
             let reader =
                 parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::new_with_metadata(
@@ -549,10 +554,9 @@ impl Scanner {
                     )?);
                 }
             }
-            builder.finish().block_filter
-        };
-        crate::storage::block_filter::write(&meta.path, &contents);
-        Ok(!contents.is_empty())
+            crate::storage::block_filter::write_log(&meta.path, &builder.finish());
+            Ok(true)
+        }
     }
 }
 

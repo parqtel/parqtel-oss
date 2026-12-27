@@ -53,6 +53,17 @@ pub(super) fn encode<'a>(
     out
 }
 
+/// The files that live and die with the block at `block`.
+pub fn sidecars_of(block: &Path) -> [PathBuf; 2] {
+    [path_of(block), super::term_index::path_of(block)]
+}
+
+/// Writes the files a log block's index yields.
+pub fn write_log(block: &Path, index: &super::log_index::LogIndexTable) {
+    write(block, &index.block_filter);
+    store(&super::term_index::path_of(block), &index.terms);
+}
+
 /// The label a metric's name is held under; no series carries it as a label.
 const METRIC: &str = "__name__";
 
@@ -77,17 +88,21 @@ pub fn of_series(table: &SeriesTable) -> Vec<u8> {
 
 /// Writes the filter of a block already in place. A failure costs speed only.
 pub fn write(block: &Path, contents: &[u8]) {
+    store(&path_of(block), contents);
+}
+
+fn store(path: &Path, contents: &[u8]) {
     if contents.is_empty() {
         return;
     }
-    let path = path_of(block);
-    let tmp = path.with_extension("tmp");
-    let written = std::fs::write(&tmp, contents).and_then(|()| std::fs::rename(&tmp, &path));
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let written = std::fs::write(&tmp, contents).and_then(|()| std::fs::rename(&tmp, path));
     if let Err(e) = written.map_err(crate::error::Error::Io).and_then(|()| {
         // Other nodes of a shared bucket read it from there.
-        crate::storage::block_store::store().publish_filter(block)
+        crate::storage::block_store::store().publish_sidecar(path)
     }) {
-        tracing::warn!(path = %path.display(), error = %e, "block filter not written");
+        tracing::warn!(path = %path.display(), error = %e, "block index file not written");
     }
 }
 

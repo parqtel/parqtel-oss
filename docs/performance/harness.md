@@ -132,6 +132,22 @@ found in most blocks did not change.
 `scripts/checks/ranked_equivalence.py --bin …` checks that totals and scores are
 the same with and without the filters.
 
+With `logs.term_index = true`, each log block also gets a `.parquet.terms` file
+of its words and how often each row holds them. A ranked search of whole words
+with no field clause is then answered from those files, reading only the rows
+it returns. The same check, 100,000 logs in 99 blocks:
+
+| Query | Word index | Filters only | Neither |
+|---|---:|---:|---:|
+| a word in every record | 27 ms | 175 ms | 209 ms |
+| a word in 101 records | 44 ms | 56 ms | 67 ms |
+| one record by two words | 30 ms | 55 ms | 79 ms |
+
+The files took 3.9 bytes a record against 23 for the blocks; messages with more
+distinct words take more. Quoted phrases and wildcards still read the blocks:
+a phrase matches as an exact substring, spacing included, so word positions
+could only narrow the rows to read, and none are stored.
+
 ## Positional index: Tantivy against a minimal one
 
 A scratch prototype outside the repository, 1 M log bodies of about ten words

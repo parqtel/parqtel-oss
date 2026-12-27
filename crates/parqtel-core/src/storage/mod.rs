@@ -16,6 +16,7 @@ pub mod rollup;
 pub mod scanner;
 pub mod series_index;
 mod stream_compactor;
+pub mod term_index;
 
 pub use block_file::{write_block_file, FooterIndex};
 pub use block_store::{BlockObject, BlockStore, LocalBlockStore};

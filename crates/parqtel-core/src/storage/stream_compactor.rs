@@ -2099,7 +2099,7 @@ fn compact_log_blocks(
     fs::rename(&temp_path, &final_path)?;
     sync_parent_dir(&final_path)?;
     crate::storage::block_store::store().publish(&final_path)?;
-    crate::storage::block_filter::write(&final_path, &index.block_filter);
+    crate::storage::block_filter::write_log(&final_path, &index);
     let size_bytes = fs::metadata(&final_path)?.len();
     let owned: Vec<BlockMetadata> = blocks.to_vec();
     Ok(BlockMetadata {

@@ -5,17 +5,19 @@
 //! those figures, so the result does not depend on how records are split into
 //! blocks or shards.
 
-// shortcut: two passes and no postings, so cost grows with the blocks that may
-// hold a word. A positional index replaces this; its results must equal these.
+// shortcut: two passes, so cost grows with the blocks that may hold a word. The
+// optional word index answers whole-word queries without reading rows; its
+// results must equal the scan's.
 
 use super::QueryExecutor;
 use crate::logql::{PreparedLogQuery, SearchQuery};
 use crate::models::LogQueryResult;
 use parqtel_core::models::storage::BlockMetadata;
+use parqtel_core::storage::term_index::TermIndex;
 use parqtel_core::storage::{LogColumnPrefilter, LogRowFilter};
 use parqtel_core::{Error, LogRecord, Result, Scanner};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -55,6 +57,106 @@ impl Eq for Hit {}
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn bm25(counts: impl Iterator<Item = f64>, idf: &[f64], length: f64, average: f64) -> f64 {
+    let norm = K1 * (1.0 - B + B * length / average.max(1.0));
+    counts
+        .zip(idf)
+        .map(|(tf, idf)| idf * tf * (K1 + 1.0) / (tf + norm))
+        .sum()
+}
+
+/// The words of a query a word index can answer alone.
+struct Words {
+    wanted: Arc<Vec<String>>,
+    excluded: Vec<String>,
+}
+
+/// The index of a block wholly inside the range that agrees with its rows.
+fn usable(block: &BlockMetadata, start_ns: i64, end_ns: i64) -> Option<TermIndex> {
+    let inside = block.start_timestamp_ns >= start_ns && block.end_timestamp_ns <= end_ns;
+    let index = inside.then(|| TermIndex::load(&block.path)).flatten()?;
+    (index.timestamps.len() == block.row_count).then_some(index)
+}
+
+/// Adds the indexed blocks to the corpus and separates them from the rest.
+fn measure_indexed(
+    blocks: Vec<BlockMetadata>,
+    start_ns: i64,
+    end_ns: i64,
+    words: &Words,
+    corpus: &Mutex<Corpus>,
+) -> Result<(Vec<BlockMetadata>, Vec<BlockMetadata>)> {
+    let (mut indexed, mut others) = (Vec::new(), Vec::new());
+    for block in blocks {
+        let Some(index) = usable(&block, start_ns, end_ns) else {
+            others.push(block);
+            continue;
+        };
+        let containing = words
+            .wanted
+            .iter()
+            .map(|w| Ok(index.occurrences(w)?.iter().filter(|n| **n > 0).count() as u64))
+            .collect::<Result<Vec<_>>>()?;
+        let mut corpus = lock(corpus);
+        corpus.docs += index.lengths.len() as u64;
+        corpus.words += index.lengths.iter().map(|&n| u64::from(n)).sum::<u64>();
+        for (seen, more) in corpus.containing.iter_mut().zip(containing) {
+            *seen += more;
+        }
+        indexed.push(block);
+    }
+    Ok((indexed, others))
+}
+
+/// Score, timestamp and, unless its record is already read, block and row.
+type Candidate = (f64, i64, Option<(usize, u64)>);
+
+/// Score, timestamp, block and row of a match in an indexed block.
+type Ranked = (f64, i64, usize, u64);
+
+/// Scores every match of the indexed blocks, returning how many there are and
+/// the best `limit`.
+fn rank_indexed(
+    blocks: &[BlockMetadata],
+    words: &Words,
+    average: f64,
+    idf: &[f64],
+    limit: usize,
+) -> Result<(usize, Vec<Ranked>)> {
+    let mut matched = 0;
+    let mut best: Vec<Ranked> = Vec::new();
+    for (number, block) in blocks.iter().enumerate() {
+        let Some(index) = TermIndex::load(&block.path) else {
+            return Err(Error::SourceChanged(format!(
+                "block {:?} changed while being searched",
+                block.path
+            )));
+        };
+        let wanted = words
+            .wanted
+            .iter()
+            .map(|w| index.occurrences(w))
+            .collect::<Result<Vec<_>>>()?;
+        let excluded = words
+            .excluded
+            .iter()
+            .map(|w| index.occurrences(w))
+            .collect::<Result<Vec<_>>>()?;
+        for row in 0..index.timestamps.len() {
+            if wanted.iter().any(|w| w[row] == 0) || excluded.iter().any(|w| w[row] != 0) {
+                continue;
+            }
+            matched += 1;
+            let counts = wanted.iter().map(|w| f64::from(w[row]));
+            let score = bm25(counts, idf, f64::from(index.lengths[row]), average);
+            best.push((score, index.timestamps[row], number, row as u64));
+        }
+        best.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
+        best.truncate(limit);
+    }
+    Ok((matched, best))
 }
 
 /// Sets aside the blocks wholly inside the range that hold no word of `terms`:
@@ -121,6 +223,22 @@ impl QueryExecutor {
             ));
         }
         let full = Arc::new(PreparedLogQuery::new(&parsed));
+        // Words with no whitespace and no field clause can be answered from a
+        // block's word index.
+        let words = (parsed.clauses.is_empty()
+            && parsed.terms.iter().all(|t| {
+                !t.wildcard && !t.text.is_empty() && !t.text.contains(char::is_whitespace)
+            }))
+        .then(|| {
+            let excluded = parsed.terms.iter().filter(|t| t.negate);
+            Words {
+                wanted: terms.clone(),
+                excluded: excluded
+                    .map(|t| parqtel_core::text::fold_case(&t.text))
+                    .collect(),
+            }
+        })
+        .map(Arc::new);
         let clauses = Arc::new(PreparedLogQuery::new(&SearchQuery {
             clauses: parsed.clauses,
             terms: Vec::new(),
@@ -167,6 +285,27 @@ impl QueryExecutor {
                 (all, (0, 0))
             }
         };
+        // The cap covers indexed and scanned blocks alike.
+        let dropped = if clauses.is_empty() {
+            blocks
+                .len()
+                .saturating_sub(parqtel_core::Scanner::max_scan_blocks())
+        } else {
+            0
+        };
+        let mut blocks = blocks;
+        blocks.drain(..dropped);
+        let (indexed, blocks) = match &words {
+            Some(words) => {
+                let (words, corpus) = (words.clone(), corpus.clone());
+                tokio::task::spawn_blocking(move || {
+                    measure_indexed(blocks, start_ns, end_ns, &words, &corpus)
+                })
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))??
+            }
+            None => (Vec::new(), blocks),
+        };
         {
             let mut corpus = lock(&corpus);
             corpus.docs += elsewhere.0;
@@ -187,20 +326,15 @@ impl QueryExecutor {
         };
         let best = Arc::new(Mutex::new((0usize, BinaryHeap::<Hit>::new())));
         let score: LogRowFilter = {
-            let (best, terms) = (best.clone(), terms.clone());
+            let (best, terms, idf) = (best.clone(), terms.clone(), idf.clone());
             Arc::new(move |log| {
                 if full.matches(log, &HashMap::new()) {
                     let body = parqtel_core::text::fold_case(&log.body);
                     let length = body.split_whitespace().count() as f64;
-                    let norm = K1 * (1.0 - B + B * length / average.max(1.0));
-                    let score = terms
+                    let counts = terms
                         .iter()
-                        .zip(&idf)
-                        .map(|(term, idf)| {
-                            let tf = body.matches(term.as_str()).count() as f64;
-                            idf * tf * (K1 + 1.0) / (tf + norm)
-                        })
-                        .sum();
+                        .map(|t| body.matches(t.as_str()).count() as f64);
+                    let score = bm25(counts, &idf, length, average);
                     let hit = Hit(score, log.clone());
                     let mut best = lock(&best);
                     best.0 += 1;
@@ -212,13 +346,51 @@ impl QueryExecutor {
                 false
             })
         };
-        let stats = if docs == 0 {
+        let mut stats = if docs == 0 {
             Default::default()
         } else {
             self.visit_logs(start_ns, end_ns, blocks, score, prefilter)
                 .await?
         };
-        let (matched, hits) = std::mem::take(&mut *lock(&best));
+        stats.truncated_blocks += dropped;
+        stats.cost.indexed_blocks = indexed.len() as u64;
+        let (mut matched, mut hits) = std::mem::take(&mut *lock(&best));
+
+        // Rows of indexed blocks are read only once they are among the best.
+        if let (Some(words), false) = (words, indexed.is_empty()) {
+            let (found, top, indexed) = tokio::task::spawn_blocking(move || {
+                rank_indexed(&indexed, &words, average, &idf, limit)
+                    .map(|(found, top)| (found, top, indexed))
+            })
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))??;
+            matched += found;
+            let mut candidates: Vec<Candidate> = top
+                .into_iter()
+                .map(|(score, ts, block, row)| (score, ts, Some((block, row))))
+                .collect();
+            let mut read: Vec<Hit> = std::mem::take(&mut hits).into_vec();
+            candidates.extend(read.iter().map(|h| (h.0, h.1.timestamp_ns, None)));
+            candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
+            candidates.truncate(limit);
+            let mut wanted: BTreeMap<usize, Vec<(u64, f64)>> = BTreeMap::new();
+            for (score, _, at) in &candidates {
+                if let Some((block, row)) = at {
+                    wanted.entry(*block).or_default().push((*row, *score));
+                }
+            }
+            read.sort();
+            read.truncate(candidates.iter().filter(|c| c.2.is_none()).count());
+            hits = read.into();
+            for (block, mut rows) in wanted {
+                rows.sort_unstable_by_key(|r| r.0);
+                let numbers = rows.iter().map(|r| r.0).collect();
+                let records = Scanner::read_log_rows(indexed[block].clone(), numbers).await?;
+                for (record, (_, score)) in records.into_iter().zip(rows) {
+                    hits.push(Hit(score, record));
+                }
+            }
+        }
         let (scores, logs) = hits
             .into_sorted_vec()
             .into_iter()

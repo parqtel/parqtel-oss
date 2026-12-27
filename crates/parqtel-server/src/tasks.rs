@@ -479,7 +479,7 @@ fn fetch_filters(paths: Vec<std::path::PathBuf>) {
     tokio::task::spawn_blocking(move || {
         let store = parqtel_core::storage::block_store::store();
         for path in paths {
-            if let Err(e) = store.fetch_filter(&path) {
+            if let Err(e) = store.fetch_sidecars(&path) {
                 tracing::debug!(path = %path.display(), error = %e, "block filter not fetched");
             }
         }

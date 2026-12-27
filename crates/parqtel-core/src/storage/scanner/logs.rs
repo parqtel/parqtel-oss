@@ -176,6 +176,8 @@ pub struct LogScanCost {
     pub column_path_parts: u64,
     /// Blocks ruled out by their footers, which do not count against the limit.
     pub pruned_blocks: u64,
+    /// Blocks answered from their word index, not opened for searching.
+    pub indexed_blocks: u64,
     /// Blocks counted from the block index without being opened.
     pub summarised_blocks: u64,
     /// Time spent waiting for a scan slot.
@@ -192,6 +194,7 @@ impl LogScanCost {
         self.slot_wait_us += other.slot_wait_us;
         self.summarised_blocks += other.summarised_blocks;
         self.pruned_blocks += other.pruned_blocks;
+        self.indexed_blocks += other.indexed_blocks;
     }
 }
 
@@ -670,6 +673,42 @@ impl Scanner {
         stats.cost.add(rows.cost);
         stats.cost.summarised_blocks = summarised.len() as u64;
         Ok((logs, stats))
+    }
+
+    /// The records of the block at the given rows, which must be ascending.
+    pub async fn read_log_rows(meta: BlockMetadata, rows: Vec<u64>) -> Result<Vec<LogRecord>> {
+        let permit = acquire_scan_slot().await?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let Some(opened) = open_block(&meta.path, meta.size_bytes)? else {
+                return Err(Error::SourceChanged(format!(
+                    "block {:?} disappeared while being searched",
+                    meta.path
+                )));
+            };
+            let ranges: Vec<(u64, u64)> = rows.iter().map(|&r| (r, r + 1)).collect();
+            let builder =
+                ParquetRecordBatchReaderBuilder::new_with_metadata(opened.source, opened.meta);
+            let reader = restrict_to_ranges(builder, &ranges)
+                .build()
+                .map_err(|e| Error::Parquet(e.to_string()))?;
+            let mut out = Vec::with_capacity(rows.len());
+            for batch in reader {
+                let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
+                let (mut attributes, mut resources) = Default::default();
+                for row in 0..batch.num_rows() {
+                    out.push(StorageModel::row_to_log(
+                        &batch,
+                        row,
+                        &mut attributes,
+                        &mut resources,
+                    )?);
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| Error::Internal(e.to_string()))?
     }
 
     /// The `keep` newest (or oldest) matching rows, without counting matches.

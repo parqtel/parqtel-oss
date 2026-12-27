@@ -239,11 +239,16 @@ pub struct LogBlockConfig {
     pub compaction_max_level_one_merges_per_pass: usize,
     #[serde(default = "default_compaction_max_tier_two_merges_per_pass")]
     pub compaction_max_tier_two_merges_per_pass: usize,
+    /// Writes a word index beside each log block, which makes ranked search by
+    /// whole words fast and costs disk. Off by default.
+    #[serde(default)]
+    pub term_index: bool,
 }
 
 impl Default for LogBlockConfig {
     fn default() -> Self {
         Self {
+            term_index: false,
             data_dir: PathBuf::from("data/logs"),
             block_duration_secs: 1800,
             max_rows_per_block: 200_000,

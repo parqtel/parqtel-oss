@@ -115,6 +115,9 @@ pub(crate) async fn run_server(
         node_id = %node_id,
         "starting parqtel node"
     );
+    if config.logs.term_index {
+        parqtel_core::storage::term_index::enable();
+    }
     let (ui_content, ui_etag) = ui_assets()?;
     parqtel_core::LabelInterner::set_capacity(config.ingest.label_interner_capacity);
 
