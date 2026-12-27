@@ -784,7 +784,12 @@ pub(crate) fn spawn_alert_eval_task(state: AppState, interval_secs: u64) -> Join
                     tracing::debug!(rule_id = %rule.id, "skipping alert evaluation while its scan slot is busy");
                     continue;
                 };
-                if let Ok(qr) = state.inner.query_executor.execute(plan).await {
+                let evaluated = state.inner.query_executor.execute(plan).await;
+                // A rule that cannot be evaluated cannot fire; say so.
+                if let Err(e) = &evaluated {
+                    tracing::warn!(rule_id = %rule.id, "alert rule not evaluated: {e}");
+                }
+                if let Ok(qr) = evaluated {
                     for series in &qr.series {
                         let Some(sample) = series.samples.last() else {
                             continue;
