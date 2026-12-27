@@ -70,6 +70,7 @@ compaction_max_merges_per_pass = 8
 compaction_max_level_one_merges_per_pass = 2
 compaction_max_tier_two_merges_per_pass = 2
 compaction_max_rows_per_pass = 16000000
+# term_index = true
 
 [ingest]
 max_body_size = 10485760            # decompressed body limit
@@ -366,6 +367,7 @@ shared, so a rule cannot drift between metrics and logs.
 | `compaction_max_level_one_merges_per_pass` | `2` | `2` | Maximum L0 to L1 metric merges one pass performs. |
 | `compaction_max_tier_two_merges_per_pass` | `2` | `2` | Maximum L1 to L2 metric merges one pass performs. |
 | `compaction_max_rows_per_pass` | `16000000` | `16000000` | Maximum rows one pass rewrites across its merges. A group that would exceed the remaining budget waits for a later pass. |
+| `term_index` | n/a | `false` | `[logs]` only. Write a word index beside each log block, which makes ranked search by whole words faster and costs disk. A compacting node also indexes older blocks. |
 
 **Trace blocks** use the metrics `BlockConfig` and live under
 `<storage.data_dir>/traces`, with their own `index.json`. Do not set
