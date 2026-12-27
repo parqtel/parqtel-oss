@@ -69,6 +69,7 @@ build cannot reach a registry or the release page.
 - never cut input series
 - stop evaluating a dropped query
 - bound what a wide query builds, not what it reads
+- one group memo per aggregation node
 
 #### Performance
 
