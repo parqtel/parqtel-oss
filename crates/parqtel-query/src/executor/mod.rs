@@ -260,6 +260,11 @@ impl QueryExecutor {
         local: &mut Vec<parqtel_core::DataPoint>,
         remote: Vec<parqtel_core::DataPoint>,
     ) -> usize {
+        // The set below holds every local point; without writers to merge it
+        // would be built for nothing, on every query.
+        if remote.is_empty() {
+            return 0;
+        }
         let mut seen: std::collections::HashSet<(u64, i64)> = local
             .iter()
             .map(|point| (point.labels.fingerprint(), point.timestamp_ns))
