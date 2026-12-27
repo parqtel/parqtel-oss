@@ -32,7 +32,8 @@ struct Corpus {
     containing: Vec<u64>,
 }
 
-/// Ordered worst first, so the heap drops it: lowest score, then oldest.
+/// Ordered worst first, so the heap drops it: lowest score, then oldest, then by
+/// content, so that the same records win whatever order they were read in.
 struct Hit(f64, LogRecord);
 
 impl Ord for Hit {
@@ -41,6 +42,13 @@ impl Ord for Hit {
             .0
             .total_cmp(&self.0)
             .then(other.1.timestamp_ns.cmp(&self.1.timestamp_ns))
+            .then_with(|| {
+                (&self.1.body, self.1.trace_id, self.1.span_id).cmp(&(
+                    &other.1.body,
+                    other.1.trace_id,
+                    other.1.span_id,
+                ))
+            })
     }
 }
 impl PartialOrd for Hit {
@@ -54,6 +62,20 @@ impl PartialEq for Hit {
     }
 }
 impl Eq for Hit {}
+
+/// Cuts `best`, sorted best first, to `limit`, keeping every entry that ties
+/// with the last on score and timestamp: only its record can order those.
+fn keep_ties<T>(best: &mut Vec<T>, limit: usize, key: impl Fn(&T) -> (f64, i64)) {
+    // shortcut: past this many ties the choice among them is arbitrary.
+    const MAX_TIES: usize = 10_000;
+    let Some(last) = limit.checked_sub(1).and_then(|at| best.get(at)).map(&key) else {
+        best.truncate(limit);
+        return;
+    };
+    let ties = best[limit..].iter().take_while(|c| key(c) == last);
+    let ties = ties.take(MAX_TIES).count();
+    best.truncate(limit + ties);
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -186,7 +208,7 @@ fn rank_indexed(
             best.push((score, index.timestamps[row], number, row as u64));
         }
         best.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
-        best.truncate(limit);
+        keep_ties(&mut best, limit, |c| (c.0, c.1));
     }
     Ok((matched, best))
 }
@@ -433,24 +455,24 @@ impl QueryExecutor {
             let mut read: Vec<Hit> = std::mem::take(&mut hits).into_vec();
             candidates.extend(read.iter().map(|h| (h.0, h.1.timestamp_ns, None)));
             candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
-            candidates.truncate(limit);
+            keep_ties(&mut candidates, limit, |c| (c.0, c.1));
             let mut wanted: BTreeMap<usize, Vec<(u64, f64)>> = BTreeMap::new();
             for (score, _, at) in &candidates {
                 if let Some((block, row)) = at {
                     wanted.entry(*block).or_default().push((*row, *score));
                 }
             }
-            read.sort();
-            read.truncate(candidates.iter().filter(|c| c.2.is_none()).count());
-            hits = read.into();
             for (block, mut rows) in wanted {
                 rows.sort_unstable_by_key(|r| r.0);
                 let numbers = rows.iter().map(|r| r.0).collect();
                 let records = Scanner::read_log_rows(indexed[block].clone(), numbers).await?;
                 for (record, (_, score)) in records.into_iter().zip(rows) {
-                    hits.push(Hit(score, record));
+                    read.push(Hit(score, record));
                 }
             }
+            read.sort();
+            read.truncate(limit);
+            hits = read.into();
         }
         let (scores, logs) = hits
             .into_sorted_vec()
@@ -501,6 +523,15 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use parqtel_core::storage::LogIndexBuilder;
+
+    #[test]
+    fn a_cut_keeps_the_whole_tie() {
+        let mut best = vec![(2.0, 9), (1.0, 5), (1.0, 5), (1.0, 5), (1.0, 4)];
+        keep_ties(&mut best, 2, |c| *c);
+        assert_eq!(best, [(2.0, 9), (1.0, 5), (1.0, 5), (1.0, 5)]);
+        keep_ties(&mut best, 1, |c| *c);
+        assert_eq!(best, [(2.0, 9)]);
+    }
 
     #[test]
     fn blocks_older_than_the_searched_window_leave_the_corpus() {
