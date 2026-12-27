@@ -196,20 +196,20 @@ not show that a rate is sustained while blocks compact.
 
 `qualify.py` with 10 M logs, 10 M spans and 10 M metric points in 10,000 series,
 default settings, three runs of 200 requests per gate at concurrency 1 and 8, on
-the eight-core development machine (commit `2ddd396`):
+the eight-core development machine (commit `effab13`):
 
 | Gate | Worst p95 |
 |---|---:|
-| trace lookup | 21 ms |
-| newest 100 filtered logs | 69 ms |
-| selective text | 40 ms |
-| exact indexed count | 110 ms |
-| exact metric selector | 3 ms |
-| one-hour rate over 100 series | 26 ms |
-| metric exemplar to trace to logs | 282 ms |
+| trace lookup | 26 ms |
+| newest 100 filtered logs | 85 ms |
+| selective text | 46 ms |
+| exact indexed count | 123 ms |
+| exact metric selector | 4 ms |
+| one-hour rate over 100 series | 33 ms |
+| metric exemplar to trace to logs | 362 ms |
 | delay until searchable | 8 ms |
-| 24-hour sum over all series, 1 client | 166 ms |
-| 24-hour sum over all series, 8 clients | 781 ms |
+| 24-hour sum over all series, 1 client | 165 ms |
+| 24-hour sum over all series, 8 clients | 803 ms |
 
 Every gate passed at this size; the runner reports it as `reduced scale`, not a
 qualification. The 24-hour sum reads 10 M points in 10,000 series. A query made
