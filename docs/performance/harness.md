@@ -217,14 +217,17 @@ series (`--logs 0 --points 57600000 --series 10000`):
 
 | Gate | Worst p95 |
 |---|---:|
-| 24-hour sum over all series, 1 client | 311 ms |
-| 24-hour sum over all series, 8 clients | 1.89 s |
-| one-hour rate over 100 series | 28 ms |
+| 24-hour sum over all series, 1 client | 157 ms |
+| 24-hour sum over all series, 8 clients | 983 ms |
+| one-hour rate over 100 series | 19 ms |
 | exact metric selector | 3 ms |
 
-**The 24-hour sum misses the 1 s target** with eight clients. A query made only
-of instant selectors keeps one sample a series a step, so it stays within
-`query.max_raw_samples`, but every stored sample is still read.
+The 24-hour sum passes the 1 s target by little: the other two warm runs with
+eight clients were at 837 ms and 793 ms, and two earlier builds with slower scans
+missed it (1.89 s and 1.16 s). The machine was busy with other work (load
+average around 10). A query made only of instant selectors keeps one sample a
+series a step, so it stays within `query.max_raw_samples`, but every stored
+sample is still read, so a longer range or more series will miss the target.
 
 ## What has not been measured
 

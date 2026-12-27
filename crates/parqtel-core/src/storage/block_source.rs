@@ -18,7 +18,9 @@ use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::reader::{ChunkReader, Length};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom};
 use std::sync::{Arc, Mutex};
 
 /// Size of a cached chunk, and the alignment of every range request.
@@ -106,24 +108,25 @@ impl ChunkReader for BlockSource {
 
     fn get_bytes(&self, start: u64, length: usize) -> ParquetResult<Bytes> {
         match self {
-            Self::Local(file) => {
-                let mut reader = file.try_clone().map_err(io_err)?;
-                reader.seek(SeekFrom::Start(start)).map_err(io_err)?;
-                let mut buffer = Vec::with_capacity(length);
-                let read = reader
-                    .take(length as u64)
-                    .read_to_end(&mut buffer)
-                    .map_err(io_err)?;
-                if read != length {
-                    return Err(ParquetError::EOF(format!(
-                        "expected {length} bytes at {start}, read {read}"
-                    )));
-                }
-                Ok(buffer.into())
-            }
+            Self::Local(file) => read_local(file, start, length),
             Self::Remote(remote) => remote.read(start, length),
         }
     }
+}
+
+/// `length` bytes at `start`. A positional read: one system call a page, and no
+/// shared file offset.
+fn read_local(file: &File, start: u64, length: usize) -> ParquetResult<Bytes> {
+    let mut buffer = vec![0; length];
+    #[cfg(unix)]
+    std::os::unix::fs::FileExt::read_exact_at(file, &mut buffer, start).map_err(io_err)?;
+    #[cfg(not(unix))]
+    {
+        let mut reader = file.try_clone().map_err(io_err)?;
+        reader.seek(SeekFrom::Start(start)).map_err(io_err)?;
+        reader.read_exact(&mut buffer).map_err(io_err)?;
+    }
+    Ok(buffer.into())
 }
 
 /// A sequential reader over a [`BlockSource`] that fetches one chunk at a time.

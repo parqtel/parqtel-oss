@@ -1597,7 +1597,7 @@ async fn a_compaction_between_the_passes_does_not_change_the_answer() {
     let (ra, rb, idx) = (a_path.clone(), b_path.clone(), index.clone());
     let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fired_in_hook = fired.clone();
-    parqtel_core::storage::set_between_passes(Some(Box::new(move |planned| {
+    parqtel_core::storage::set_before_read(Some(Box::new(move |planned| {
         // Only this test's blocks, and only once: a rescan must not retire them
         // again, and a scan from another test must be left alone.
         if !planned.contains(&ra) || fired_in_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -1617,7 +1617,7 @@ async fn a_compaction_between_the_passes_does_not_change_the_answer() {
 
     let expr = crate::parser::parse_expr("count(race_cpu)").unwrap();
     let res = exec.execute_ast(&expr, 0, 5000, Some(1000)).await;
-    parqtel_core::storage::set_between_passes(None);
+    parqtel_core::storage::set_before_read(None);
     let res = res.unwrap();
 
     assert!(
@@ -1661,7 +1661,7 @@ async fn a_compaction_between_the_passes_does_not_change_a_plan_query() {
     let (ra, rb, idx) = (a_path.clone(), b_path.clone(), index.clone());
     let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fired_in_hook = fired.clone();
-    parqtel_core::storage::set_between_passes(Some(Box::new(move |planned| {
+    parqtel_core::storage::set_before_read(Some(Box::new(move |planned| {
         if !planned.contains(&ra) || fired_in_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
@@ -1688,7 +1688,7 @@ async fn a_compaction_between_the_passes_does_not_change_a_plan_query() {
     )
     .unwrap();
     let res = exec.execute(plan).await;
-    parqtel_core::storage::set_between_passes(None);
+    parqtel_core::storage::set_before_read(None);
     let res = res.unwrap();
 
     assert!(

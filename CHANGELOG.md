@@ -106,6 +106,8 @@ build cannot reach a registry or the release page.
   fail with HTTP 400 past `query.max_raw_samples` (5 million). Grouped or `topk`
   queries that build more than `query.max_series` times
   `query.max_samples_per_series` points (10 million) fail the same way.
+- Metric queries scan each block once instead of twice and hold samples per
+  series, so long ranges over many series use less CPU.
 - A query made only of instant selectors, such as `sum by (env) (x)` over a
   day, reads one sample a series a step instead of all of them, and only those
   count against `query.max_raw_samples`.

@@ -278,38 +278,8 @@ pub(super) fn footer_cached(path: &std::path::Path) -> bool {
         .contains_key(&key)
 }
 
-/// What a block file looked like when it was opened: its length. A plan that
-/// outlives its open file keeps this, and reads the block again only if the file
-/// still matches.
-///
-/// Length only, deliberately. A block's name carries a uuid and the object store
-/// writes it with `PutMode::Create`, so one path never holds different content:
-/// the signal that a block was retired is that the path is gone. The
-/// modification time is no signal of change. A reader's cache file is evicted and
-/// refilled under pressure, which gives the same bytes a new mtime; keying on it
-/// would report a block that never changed as changed, on every attempt, for a
-/// reader with a small cache. A length mismatch still catches a path that was
-/// rewritten as a different file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct BlockStamp {
-    len: u64,
-}
-
-impl BlockStamp {
-    fn of(source: &BlockSource) -> Option<Self> {
-        match source {
-            BlockSource::Local(file) => file.metadata().ok().map(|m| Self { len: m.len() }),
-            BlockSource::Remote(_) => Some(Self {
-                len: parquet::file::reader::Length::len(source),
-            }),
-        }
-    }
-}
-
 /// A block opened for reading.
 pub(super) struct OpenedBlock {
-    /// Identity of the file as opened; `None` when the file could not be stat-ed.
-    pub(super) stamp: Option<BlockStamp>,
     pub(super) source: BlockSource,
     pub(super) meta: ArrowReaderMetadata,
     /// The block's series table, when it has a valid one.
@@ -535,7 +505,6 @@ pub(super) fn open_block(path: &std::path::Path, size_hint: u64) -> Result<Optio
         None => base,
     };
     Ok(Some(OpenedBlock {
-        stamp: BlockStamp::of(&file),
         source: file,
         meta,
         series,

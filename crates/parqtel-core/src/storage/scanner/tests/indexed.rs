@@ -313,7 +313,7 @@ async fn limited_scan_prefetches_cold_footers() {
     let window_ns = ROWS as i64 / 60;
 
     let before = Scanner::scan_metrics_snapshot();
-    let got = Scanner::scan_filtered_limited(
+    let got = scan_filtered_limited(
         blocks.clone(),
         "scan.cpu".into(),
         0,
@@ -492,7 +492,7 @@ async fn limited_indexed_scan_keeps_smallest_fingerprint_and_exact_summary() {
         volume[bucket] += 1;
     }
 
-    let got = Scanner::scan_filtered_limited(
+    let got = scan_filtered_limited(
         vec![indexed],
         "scan.cpu".into(),
         start_ns,
@@ -699,7 +699,7 @@ async fn limited_scan_fails_over_the_raw_sample_budget() {
     let dir = tempfile::tempdir().unwrap();
     let (plain, indexed) = pair(dir.path());
     let scan = |blocks: Vec<BlockMetadata>, buffered: Vec<DataPoint>, budget: usize| {
-        Scanner::scan_filtered_limited(
+        scan_filtered_limited(
             blocks,
             "scan.cpu".into(),
             0,
@@ -783,8 +783,8 @@ fn small_block(path: &std::path::Path, hosts: &[&str], rows: i64) -> BlockMetada
     meta
 }
 
-async fn limited(blocks: Vec<BlockMetadata>) -> crate::Result<LimitedMetricScan> {
-    Scanner::scan_filtered_limited(
+async fn limited(blocks: Vec<BlockMetadata>) -> crate::Result<Flat> {
+    scan_filtered_limited(
         blocks,
         "scan.cpu".into(),
         0,
@@ -799,113 +799,183 @@ async fn limited(blocks: Vec<BlockMetadata>) -> crate::Result<LimitedMetricScan>
     .await
 }
 
-/// The plan names series by id in the file it planned. If that file is gone or
-/// replaced before the value pass, the scan says so; it must not read the
-/// replacement with the old ids, and must not quietly return nothing.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_planned_block_that_changes_before_the_value_pass_is_reported() {
-    let _guard = super::BETWEEN_PASSES_TEST.lock().await;
-    for how in ["retired", "replaced"] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a.parquet");
-        let a = small_block(&path, &["h1", "h2"], 5);
-
-        let hook_path = path.clone();
-        // "Replaced" writes a different row count (7 rows per host, not 5), so
-        // the length always differs and the identity check does not depend on the
-        // filesystem's modification-time resolution.
-        super::super::set_between_passes(Some(Box::new(move |planned| {
-            if !planned.contains(&hook_path) {
-                return;
-            }
-            std::fs::remove_file(&hook_path).unwrap();
-            if how == "replaced" {
-                small_block(&hook_path, &["z1", "z2", "z3"], 7);
-            }
-        })));
-        let outcome = limited(vec![a]).await;
-        super::super::set_between_passes(None);
-        assert!(
-            matches!(outcome, Err(crate::Error::SourceChanged(_))),
-            "{how}: {outcome:?}"
-        );
-    }
+/// A [`SeriesScan`] as loose points, which these tests compare.
+#[derive(Debug)]
+struct Flat {
+    points: Vec<DataPoint>,
+    rows_considered: u64,
+    total_series: usize,
+    matched_fingerprints: Vec<u64>,
+    volume: [u64; 60],
+    scanned_blocks: usize,
+    missing_blocks: usize,
 }
 
-/// Retiring a planned block between the passes loses nothing: the caller scans
-/// the current list again and gets exactly the rows the merged block holds, once.
+#[allow(clippy::too_many_arguments)]
+async fn scan_selectors_limited(
+    blocks: Vec<BlockMetadata>,
+    metric: String,
+    start_ns: i64,
+    end_ns: i64,
+    selectors: Vec<SeriesSelector>,
+    volume_start_ns: i64,
+    volume_window_ns: i64,
+    buffered: Vec<DataPoint>,
+    buffered_rows: u64,
+    budget: usize,
+) -> crate::Result<Flat> {
+    let scan = Scanner::scan_series(
+        blocks,
+        metric,
+        start_ns,
+        end_ns,
+        selectors,
+        volume_start_ns,
+        volume_window_ns,
+        buffered,
+        buffered_rows,
+        budget,
+        None,
+    )
+    .await?;
+    let matched_fingerprints: Vec<u64> =
+        scan.series.iter().map(|s| s.labels.fingerprint()).collect();
+    Ok(Flat {
+        total_series: scan.series.len(),
+        points: scan
+            .series
+            .into_iter()
+            .flat_map(|s| {
+                let labels = s.labels;
+                s.samples
+                    .into_iter()
+                    .map(move |(timestamp_ns, value)| DataPoint {
+                        timestamp_ns,
+                        value,
+                        labels: labels.clone(),
+                    })
+            })
+            .collect(),
+        rows_considered: scan.rows_considered,
+        matched_fingerprints,
+        volume: scan.volume,
+        scanned_blocks: scan.scanned_blocks,
+        missing_blocks: scan.missing_blocks,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn scan_filtered_limited(
+    blocks: Vec<BlockMetadata>,
+    metric: String,
+    start_ns: i64,
+    end_ns: i64,
+    selector: SeriesSelector,
+    volume_start_ns: i64,
+    volume_window_ns: i64,
+    buffered: Vec<DataPoint>,
+    buffered_rows: u64,
+    budget: usize,
+) -> crate::Result<Flat> {
+    scan_selectors_limited(
+        blocks,
+        metric,
+        start_ns,
+        end_ns,
+        vec![selector],
+        volume_start_ns,
+        volume_window_ns,
+        buffered,
+        buffered_rows,
+        budget,
+    )
+    .await
+}
+
+/// A block retired after the list was taken is counted, not silently skipped, so
+/// the caller can scan the current list: the merged block holds every row once.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_retired_source_is_rescanned_from_the_merged_block() {
-    let _guard = super::BETWEEN_PASSES_TEST.lock().await;
+async fn a_retired_source_is_reported_and_rescanned() {
+    let _guard = super::BEFORE_READ_TEST.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let a_path = dir.path().join("a.parquet");
     let b_path = dir.path().join("b.parquet");
     let merged_path = dir.path().join("merged.parquet");
     let a = small_block(&a_path, &["h1"], 5);
     let b = small_block(&b_path, &["h2"], 5);
-    // What the executor would hold: the merged block that replaces a and b.
     let merged = small_block(&merged_path, &["h1", "h2"], 5);
 
     let (ra, rb) = (a_path.clone(), b_path.clone());
-    super::super::set_between_passes(Some(Box::new(move |planned| {
-        if !planned.contains(&ra) {
+    super::super::set_before_read(Some(Box::new(move |blocks| {
+        if !blocks.contains(&ra) {
             return;
         }
         let _ = std::fs::remove_file(&ra);
         let _ = std::fs::remove_file(&rb);
     })));
-    let first = limited(vec![a.clone(), b.clone()]).await;
-    super::super::set_between_passes(None);
-    assert!(
-        matches!(first, Err(crate::Error::SourceChanged(_))),
-        "the stale list must be reported, not read: {first:?}"
-    );
+    let first = limited(vec![a, b]).await;
+    super::super::set_before_read(None);
+    assert_eq!(first.unwrap().missing_blocks, 2);
 
     let again = limited(vec![merged]).await.unwrap();
+    assert_eq!(again.missing_blocks, 0);
     assert_eq!(again.points.len(), 10, "h1 and h2, five samples each, once");
     assert_eq!(again.total_series, 2);
 }
 
-/// A cache refill rewrites the same bytes under a new modification time. That is
-/// the same block, not a changed one: the scan must read it, not report a change.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_refilled_cache_file_is_the_same_block() {
-    let _guard = super::BETWEEN_PASSES_TEST.lock().await;
+/// The searched path (ordered rows) and the grid keep what a row by row read
+/// keeps, for windows and steps that cut series anywhere.
+#[tokio::test]
+async fn a_grid_scan_keeps_the_newest_sample_of_each_step() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("a.parquet");
-    let a = small_block(&path, &["h1", "h2"], 5);
-    let before = limited(vec![a.clone()]).await.unwrap();
-
-    let hook_path = path.clone();
-    super::super::set_between_passes(Some(Box::new(move |planned| {
-        if !planned.contains(&hook_path) {
-            return;
+    let block = small_block(&dir.path().join("g.parquet"), &["h1", "h2"], 50);
+    for (start, end, step) in [(1, 50, 1), (7, 41, 6), (10, 10, 3), (0, 60, 100)] {
+        let grid = StepGrid {
+            start_ns: start,
+            step_ns: step,
+        };
+        let scan = Scanner::scan_series(
+            vec![block.clone()],
+            "scan.cpu".into(),
+            start - 5,
+            end,
+            vec![SeriesSelector::all()],
+            start,
+            1,
+            Vec::new(),
+            0,
+            usize::MAX,
+            Some(grid),
+        )
+        .await
+        .unwrap();
+        // Samples sit at 1..=50; the first is read from five before `start`.
+        let read: Vec<i64> = (1..=50).filter(|t| (start - 5..=end).contains(t)).collect();
+        let mut want = std::collections::BTreeMap::new();
+        for &t in &read {
+            want.insert(grid.slot_of(t), t);
         }
-        // Evict and refill: identical bytes, new inode, new modification time.
-        let bytes = std::fs::read(&hook_path).unwrap();
-        std::fs::remove_file(&hook_path).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(&hook_path, bytes).unwrap();
-    })));
-    let after = limited(vec![a]).await;
-    super::super::set_between_passes(None);
-    let after = after.unwrap();
-    assert_eq!(canonical(after.points), canonical(before.points));
-    assert_eq!(after.total_series, 2);
+        let want: Vec<i64> = want.into_values().collect();
+        assert_eq!(scan.series.len(), 2);
+        for series in &scan.series {
+            let times: Vec<i64> = series.samples.iter().map(|s| s.0).collect();
+            assert_eq!(times, want, "{start}..{end} step {step}");
+        }
+        assert_eq!(scan.rows_considered, 2 * read.len() as u64);
+        let visible = read.iter().filter(|&&t| t >= start).count() as u64;
+        assert_eq!(scan.volume.iter().sum::<u64>(), 2 * visible);
+    }
 }
 
 /// One scan for several selectors, against a separate scan per selector.
-async fn separate_and_together(
-    blocks: &[BlockMetadata],
-    picks: &[&str],
-) -> (Vec<LimitedMetricScan>, LimitedMetricScan) {
+async fn separate_and_together(blocks: &[BlockMetadata], picks: &[&str]) -> (Vec<Flat>, Flat) {
     let all = selectors();
     let chosen: Vec<SeriesSelector> = picks
         .iter()
         .map(|name| all.iter().find(|(n, _)| n == name).unwrap().1.clone())
         .collect();
     let scan = |selectors: Vec<SeriesSelector>| {
-        Scanner::scan_selectors_limited(
+        scan_selectors_limited(
             blocks.to_vec(),
             "scan.cpu".into(),
             0,
@@ -992,7 +1062,7 @@ async fn overlapping_selectors_are_charged_to_the_raw_budget_once() {
     let pick = |name: &str| all.iter().find(|(n, _)| *n == name).unwrap().1.clone();
     for (label, block) in [("plain", plain), ("indexed", indexed)] {
         let scan = |budget: usize| {
-            Scanner::scan_selectors_limited(
+            scan_selectors_limited(
                 vec![block.clone()],
                 "scan.cpu".into(),
                 0,
@@ -1015,7 +1085,7 @@ async fn overlapping_selectors_are_charged_to_the_raw_budget_once() {
 
 #[tokio::test]
 async fn a_scan_without_a_selector_is_refused() {
-    let scan = Scanner::scan_selectors_limited(
+    let scan = scan_selectors_limited(
         Vec::new(),
         "scan.cpu".into(),
         0,
