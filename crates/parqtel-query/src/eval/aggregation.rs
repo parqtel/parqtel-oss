@@ -380,7 +380,25 @@ impl<'a> Evaluator<'a> {
         // Groups with any member whose metric name a Drop node removed: their output keeps the marker.
         let mut drop_name_groups: ahash::AHashSet<u64> = ahash::AHashSet::new();
         let mut memos = self.member_memo.lock().unwrap_or_else(|e| e.into_inner());
-        let at = match memos.iter().position(|(g, _)| *g == grouping) {
+        // Aggregations that share a grouping, as in `sum(a) / sum(b)`, are told
+        // apart by their first series, so they do not overwrite each other's
+        // memo. Past a few the memos are shared, which only costs hashing.
+        const MAX_MEMOS: usize = 8;
+        let first = v.series.first().map(|(labels, _)| labels);
+        let same_input = |memo: &[(crate::ast::SharedLabels, u64, bool)]| {
+            let seen = memo.first().map(|m| &m.0);
+            seen.zip(first)
+                .is_some_and(|(a, b)| std::sync::Arc::ptr_eq(a, b))
+        };
+        let found = memos
+            .iter()
+            .position(|(g, m)| *g == grouping && same_input(m))
+            .or_else(|| {
+                let full = memos.len() >= MAX_MEMOS;
+                full.then(|| memos.iter().position(|(g, _)| *g == grouping))
+                    .flatten()
+            });
+        let at = match found {
             Some(at) => at,
             None => {
                 memos.push((grouping.clone(), Vec::new()));
