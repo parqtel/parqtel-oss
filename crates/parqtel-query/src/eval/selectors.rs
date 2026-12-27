@@ -103,13 +103,12 @@ impl<'a> Evaluator<'a> {
             };
             let lookback = ctx.range_ns.max(self.lookback_ns);
             let rolled = self.rolled.and_then(|r| r.get(name));
-            let kept = self.kept_series(sel, name);
             let mut cache = self.named_cache.lock().unwrap_or_else(|e| e.into_inner());
             let named = cache.entry(name.to_owned()).or_default();
             out.reserve(series.len());
             times.reserve(series.len());
             for (i, (labels, points)) in series.iter().enumerate() {
-                if !Self::selects(sel, kept, labels, name) {
+                if !crate::matcher::evaluate_matchers(&sel.matchers, labels, name) {
                     continue;
                 }
                 // Instant selector: last sample within lookback ending at ts.
@@ -196,11 +195,10 @@ impl<'a> Evaluator<'a> {
                     let Some(series) = self.data.get(name) else {
                         continue;
                     };
-                    let kept = self.kept_series(sel, name);
                     let mut cache = self.named_cache.lock().unwrap_or_else(|e| e.into_inner());
                     let named = cache.entry(name.to_owned()).or_default();
                     for (labels, points) in series {
-                        if !Self::selects(sel, kept, labels, name) {
+                        if !crate::matcher::evaluate_matchers(&sel.matchers, labels, name) {
                             continue;
                         }
                         let lo = points.partition_point(|(t, _)| *t <= window_start);

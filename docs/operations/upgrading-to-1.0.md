@@ -16,6 +16,10 @@ back.
 - **Summaries**: update rules and dashboards that read a summary by its bare
   name. That name now returns quantiles; use `_sum` and `_count`.
 - **OTLP senders**: server-side failures are now retryable.
+- **Aggregations over more than 1,000 series**: 0.6.3 summed only 1,000 of
+  them. Values change to the true ones, so check alert thresholds tuned on the
+  old numbers. A query that reads more than `query.max_raw_samples` samples now
+  fails with HTTP 400.
 
 ## Single node
 

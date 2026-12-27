@@ -120,7 +120,8 @@ fn explain_of(result: &parqtel_query::QueryResult) -> serde_json::Value {
 /// Renders a QueryResult as a Prometheus instant-vector response.
 fn render_vector_result(result: parqtel_query::QueryResult, explain: bool) -> Response {
     let explain = explain.then(|| explain_of(&result));
-    let warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
+    let mut warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
+    warnings.extend(result.warnings);
     let truncated = result.truncated_blocks;
     let mut res = Vec::new();
     for ts in result.series {
@@ -393,9 +394,10 @@ async fn instant_query(state: AppState, lang: QueryLanguage, params: InstantQuer
     }
     match result {
         Ok(result) => {
-            let warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
+            let mut warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
             let truncated = result.truncated_blocks;
             let explain = params.explain.then(|| explain_of(&result));
+            warnings.extend(result.warnings);
             let mut res = Vec::new();
             for ts in result.series {
                 let values: Vec<(f64, String)> = ts

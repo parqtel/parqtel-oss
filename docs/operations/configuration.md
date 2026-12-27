@@ -490,7 +490,7 @@ and traces.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `query.max_series` | Integer | `1000` | Maximum series returned. |
+| `query.max_series` | Integer | `1000` | Maximum series returned; a cut result carries a warning. Aggregations and joins still read every series, within `query.max_raw_samples`. |
 | `query.max_samples_per_series` | Integer | `10000` | Maximum points per series in a range response. A finer `step` is widened to `ceil((end - start) / max_samples_per_series)` and the response carries a `step widened` warning. Input samples are never dropped. |
 | `query.max_raw_samples` | Integer | `5000000` | Maximum raw samples one query may read from storage, summed over every metric it names (buffered points count). A query over the budget fails with HTTP 400 instead of returning a partial result; narrow the range or the selector. Must be greater than 0. |
 | `query.max_pipeline_rows` | Integer | `250000` | Maximum rows one ParqtelQL pipeline may materialize, and spans a `correlate traces` stage may load. A pipeline over the budget fails with HTTP 400 instead of aggregating a partial set; filter right after `fetch` or narrow the range. Must be greater than 0. |

@@ -81,14 +81,6 @@ pub fn selector_key(metric: &str, matchers: &[LabelMatcher]) -> SelectorKey {
     (metric.to_string(), parts)
 }
 
-/// The series each series-capped selector kept, by fingerprint.
-///
-/// Distinct selectors of one metric share a single copy of the series they read,
-/// so a selector that was cut to `query.max_series` would otherwise also see the
-/// series only another selector kept. A selector with no entry kept everything
-/// it matched.
-pub type SelectorMembers = std::collections::HashMap<SelectorKey, std::collections::HashSet<u64>>;
-
 /// Evaluates a list of matchers against a set of labels and a metric name.
 pub fn evaluate_matchers(matchers: &[LabelMatcher], labels: &LabelSet, metric_name: &str) -> bool {
     for m in matchers {

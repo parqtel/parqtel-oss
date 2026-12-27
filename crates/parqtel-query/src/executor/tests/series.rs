@@ -108,7 +108,6 @@ fn test_ast_result_keeps_metric_name_only_where_prometheus_does() {
             &data,
             &Default::default(),
             &Default::default(),
-            &Default::default(),
             300_000_000_000,
             (0, 1, 1, 1),
         )
@@ -177,7 +176,6 @@ fn fill_origin_marker_never_reaches_output_or_grouping() {
         evaluate_steps_to_series(
             &crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap(),
             &data,
-            &Default::default(),
             &Default::default(),
             &Default::default(),
             300_000_000_000,
@@ -249,7 +247,6 @@ fn runtime_step_reports_requested_step_when_longer_than_range() {
         &data,
         &Default::default(),
         &Default::default(),
-        &Default::default(),
         300_000_000_000,
         (0, span, span + 1, 30_000_000_000),
     )
@@ -279,7 +276,6 @@ fn test_ts_of_over_time_drops_the_metric_name() {
         evaluate_steps_to_series(
             &crate::parser::parse_expr(q).unwrap(),
             &data,
-            &Default::default(),
             &Default::default(),
             &Default::default(),
             300_000_000_000,

@@ -713,9 +713,8 @@ impl<'a> Evaluator<'a> {
             let Some(series) = hist.get(&name) else {
                 continue;
             };
-            let kept = self.kept_series(sel, &name);
             for (labels, samples) in series {
-                if !Self::selects(sel, kept, labels, &name) {
+                if !crate::matcher::evaluate_matchers(&sel.matchers, labels, &name) {
                     continue;
                 }
                 let lo = samples.partition_point(|s| s.timestamp_ns <= start);

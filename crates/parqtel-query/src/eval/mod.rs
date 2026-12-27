@@ -42,8 +42,6 @@ pub struct Evaluator<'a> {
     lookback_ns: i64,
     /// Rollup buckets parallel to `data`, for metrics read from rollup tiers.
     rolled: Option<&'a crate::ast::RollupData>,
-    /// Series each capped selector kept; see [`crate::matcher::SelectorMembers`].
-    members: Option<&'a crate::matcher::SelectorMembers>,
     /// Group label sets for aggregations, keyed by the grouping fingerprint.
     ///
     /// The *values* of an aggregation group change every step but its *labels*
@@ -70,7 +68,6 @@ impl<'a> Evaluator<'a> {
             data,
             hist_data: None,
             rolled: None,
-            members: None,
             group_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
             named_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
             drop_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
@@ -85,7 +82,6 @@ impl<'a> Evaluator<'a> {
             data,
             hist_data: None,
             rolled: None,
-            members: None,
             group_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
             named_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
             drop_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
@@ -116,35 +112,6 @@ impl<'a> Evaluator<'a> {
     pub fn with_rolled(mut self, rolled: &'a crate::ast::RollupData) -> Self {
         self.rolled = Some(rolled);
         self
-    }
-
-    /// Restrict capped selectors to the series they kept.
-    pub fn with_members(mut self, members: &'a crate::matcher::SelectorMembers) -> Self {
-        self.members = Some(members);
-        self
-    }
-
-    /// The series a series-capped selector kept, or `None` when it kept all it
-    /// matched. Looked up once per selector evaluation, not once per series.
-    pub(super) fn kept_series(
-        &self,
-        sel: &crate::ast::SelectorExpr,
-        metric: &str,
-    ) -> Option<&'a std::collections::HashSet<u64>> {
-        let members = self.members.filter(|m| !m.is_empty())?;
-        members.get(&crate::matcher::selector_key(metric, &sel.matchers))
-    }
-
-    /// Whether `sel` reads the series `labels` of `metric`: its matchers accept
-    /// it and, if the selector was series-capped, it is one of the kept ones.
-    pub(super) fn selects(
-        sel: &crate::ast::SelectorExpr,
-        kept: Option<&std::collections::HashSet<u64>>,
-        labels: &parqtel_core::LabelSet,
-        metric: &str,
-    ) -> bool {
-        crate::matcher::evaluate_matchers(&sel.matchers, labels, metric)
-            && kept.is_none_or(|k| k.contains(&labels.fingerprint()))
     }
 
     /// Attach native-histogram samples (explicit-bucket form) for the

@@ -34,6 +34,11 @@ build cannot reach a registry or the release page.
 - Log and metric blocks gain a small `.parquet.filter` file, used to skip
   blocks without opening them. Blocks without one still read as before, and
   a missing or damaged file is written again in the background at startup.
+- `query.max_series` now limits only the series a query returns, and a cut
+  result warns. Before, it also dropped input series, so `sum`, `count` and
+  joins over more than 1,000 series returned wrong values without a warning,
+  in dashboards and in alert rules. Such queries now read every series and fail
+  with HTTP 400 past `query.max_raw_samples` (5 million).
 - A query that times out, or whose client goes away, now stops reading
   blocks. Before, its reads ran to the end and kept their scan slots.
 - A query that could not find an indexed block now says so in the
