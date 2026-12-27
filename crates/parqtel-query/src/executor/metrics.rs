@@ -45,6 +45,23 @@ fn one_series_out_per_series_in(expr: &crate::ast::Expr) -> bool {
     }
 }
 
+/// Whether `expr` reads every series through a plain instant selector: no range
+/// or subquery, and no `offset`, `@` or modifier that moves what is read.
+fn instant_selectors_only(expr: &crate::ast::Expr) -> bool {
+    use crate::ast::Expr;
+    match expr {
+        Expr::Selector(s) => s.offset_ns.is_none() && s.at_ns.is_none() && s.modifier.is_none(),
+        Expr::Number(_) | Expr::Str(_) => true,
+        Expr::Paren(e) | Expr::Unary(_, e) => instant_selectors_only(e),
+        Expr::Call(c) => c.args.iter().all(instant_selectors_only),
+        Expr::Aggregation(a) => {
+            instant_selectors_only(&a.expr) && a.param.as_deref().is_none_or(instant_selectors_only)
+        }
+        Expr::Binary(b) => instant_selectors_only(&b.lhs) && instant_selectors_only(&b.rhs),
+        Expr::Range(_) => false,
+    }
+}
+
 /// Cuts a result to `query.max_series` series and says so. `cut` is the number of
 /// series matched when the scan already applied the limit.
 fn cap_series(
@@ -175,6 +192,15 @@ impl QueryExecutor {
         // legacy plan path does.
         let window_ns = (end_ns - start_ns) / 60;
         let mut volume_summary = vec![0u64; 60];
+        // A query of instant selectors alone sees one sample a series at each
+        // evaluation time, so the scan can leave the others out.
+        let grid = (!groups.is_empty() && instant_selectors_only(expr)).then(|| {
+            parqtel_core::storage::scanner::StepGrid {
+                start_ns,
+                // An instant query has one evaluation time.
+                step_ns: step_ns.unwrap_or(i64::MAX),
+            }
+        });
         if !groups.is_empty() {
             // Extend the scan range so range selectors reaching before `start`
             // still see samples (window lookback).
@@ -259,7 +285,9 @@ impl QueryExecutor {
                         .await;
                     let added = Self::merge_remote_points(&mut buffered, remote);
                     buffered_rows += added as u64;
-                    match Scanner::scan_selectors_limited(
+                    // A rollup may widen the step after an earlier metric was read.
+                    let on_grid = plan.is_none() && (groups.len() == 1 || self.rollups.is_none());
+                    match Scanner::scan_selectors_stepped(
                         blocks,
                         name.clone(),
                         scan_start,
@@ -271,6 +299,7 @@ impl QueryExecutor {
                         buffered,
                         buffered_rows,
                         self.max_raw_samples.saturating_sub(raw_read),
+                        grid.filter(|_| on_grid),
                     )
                     .await
                     {

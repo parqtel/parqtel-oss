@@ -179,6 +179,25 @@ const INDEXED_SCAN_COLUMNS: [&str; 4] =
     ["timestamp_ns", "value_float", "value_int", "value_complex"];
 const INDEXED_TIMESTAMP_COLUMN: [&str; 1] = ["timestamp_ns"];
 
+/// The times a query evaluates instant selectors at: `start_ns` and every
+/// `step_ns` after it. Such a selector reads only the newest sample at or before
+/// each, so a scan given the grid keeps one sample a series between two times.
+#[derive(Debug, Clone, Copy)]
+pub struct StepGrid {
+    pub start_ns: i64,
+    pub step_ns: i64,
+}
+
+impl StepGrid {
+    /// The first evaluation time, as a step number, that can see a sample at `t`.
+    fn step_of(&self, t: i64) -> i64 {
+        if t <= self.start_ns {
+            return 0;
+        }
+        t.saturating_sub(self.start_ns + 1) / self.step_ns.max(1) + 1
+    }
+}
+
 /// A metrics scan that has applied the per-query series limit before decoding values.
 #[derive(Debug)]
 pub struct LimitedMetricScan {
@@ -606,6 +625,42 @@ impl Scanner {
         buffered_rows: u64,
         max_raw_samples: usize,
     ) -> Result<LimitedMetricScan> {
+        Self::scan_selectors_stepped(
+            blocks,
+            metric_name,
+            start_ns,
+            end_ns,
+            selectors,
+            max_series,
+            volume_start_ns,
+            volume_window_ns,
+            buffered_points,
+            buffered_rows,
+            max_raw_samples,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::scan_selectors_limited`] for a query that reads these series
+    /// only through instant selectors evaluated on `grid`. Blocks with a series
+    /// table then return the samples such a selector can see, and only those are
+    /// charged to `max_raw_samples`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn scan_selectors_stepped(
+        blocks: Vec<BlockMetadata>,
+        metric_name: String,
+        start_ns: i64,
+        end_ns: i64,
+        selectors: Vec<SeriesSelector>,
+        max_series: usize,
+        volume_start_ns: i64,
+        volume_window_ns: i64,
+        buffered_points: Vec<DataPoint>,
+        buffered_rows: u64,
+        max_raw_samples: usize,
+        grid: Option<StepGrid>,
+    ) -> Result<LimitedMetricScan> {
         if selectors.is_empty() {
             return Err(Error::Validation("a scan takes a selector".into()));
         }
@@ -761,7 +816,7 @@ impl Scanner {
                 block_index,
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit.enter();
-                    Self::read_planned_block(&plan, &kept_ids, start_ns, end_ns, &budget)
+                    Self::read_planned_block(&plan, &kept_ids, start_ns, end_ns, &budget, grid)
                 }),
             ));
         }
@@ -980,7 +1035,7 @@ impl Scanner {
         let has_labels_column = opened.meta.schema().index_of("labels").is_ok();
         if let Some(index) = &opened.series {
             let ids = index.select(metric_name, selector, start_ns, end_ns);
-            match Self::scan_block_indexed(&opened, index, &ids, start_ns, end_ns, budget) {
+            match Self::scan_block_indexed(&opened, index, &ids, start_ns, end_ns, budget, None) {
                 Ok(scan) => return Ok(scan),
                 // A table that disagrees with its file costs speed, not
                 // correctness: the rows are still there to be scanned.
@@ -1211,6 +1266,7 @@ impl Scanner {
         start_ns: i64,
         end_ns: i64,
         budget: &RowBudget,
+        grid: Option<StepGrid>,
     ) -> Result<MetricScan> {
         if kept_ids.is_empty() {
             return Ok(MetricScan::default());
@@ -1231,7 +1287,15 @@ impl Scanner {
             .series
             .as_deref()
             .ok_or_else(|| Error::Internal("planned indexed block lost its series table".into()))?;
-        Self::scan_block_indexed(&opened, index, kept_ids, start_ns, end_ns, Some(budget))
+        Self::scan_block_indexed(
+            &opened,
+            index,
+            kept_ids,
+            start_ns,
+            end_ns,
+            Some(budget),
+            grid,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1440,6 +1504,7 @@ impl Scanner {
         start_ns: i64,
         end_ns: i64,
         budget: Option<&RowBudget>,
+        grid: Option<StepGrid>,
     ) -> Result<MetricScan> {
         if ids.is_empty() {
             return Ok(MetricScan::default());
@@ -1469,6 +1534,8 @@ impl Scanner {
         });
         let mut current = series.next().transpose()?;
         let mut left = current.as_ref().map_or(0, |(rows, _, _, _)| *rows);
+        // The grid step of the current series' last kept sample.
+        let mut kept_step = None;
         for batch in reader {
             check_cancelled()?;
             let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
@@ -1518,17 +1585,32 @@ impl Scanner {
                         continue;
                     }
                     out.rows_considered += 1;
-                    out.points.push(DataPoint {
+                    let step = grid.map(|g| g.step_of(t));
+                    let same_step = step.is_some() && step == kept_step;
+                    let replaced = match out.points.last_mut() {
+                        Some(last) if same_step => Some(last),
+                        _ => None,
+                    };
+                    if replaced.as_ref().is_some_and(|last| last.timestamp_ns > t) {
+                        continue;
+                    }
+                    let point = DataPoint {
                         timestamp_ns: t,
                         value: decode_value(Some(vf_arr), Some(vi_arr), vc_arr, r)?,
                         labels: labels.clone(),
-                    });
+                    };
+                    match replaced {
+                        Some(last) => *last = point,
+                        None => out.points.push(point),
+                    }
+                    kept_step = step;
                 }
                 row += take;
                 left -= take;
                 if left == 0 {
                     current = series.next().transpose()?;
                     left = current.as_ref().map_or(0, |(rows, _, _, _)| *rows);
+                    kept_step = None;
                 }
             }
             if let Some(budget) = budget {

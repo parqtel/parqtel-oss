@@ -41,6 +41,9 @@ build cannot reach a registry or the release page.
   with HTTP 400 past `query.max_raw_samples` (5 million), A query whose result
   holds more than `query.max_series` times `query.max_samples_per_series`
   points (10 million) fails the same way.
+- A query made only of instant selectors, such as `sum by (env) (x)` over a
+  day, reads one sample a series a step instead of all of them, and only those
+  count against `query.max_raw_samples`.
 - A query that times out, or whose client goes away, now stops reading
   blocks. Before, its reads ran to the end and kept their scan slots.
 - A query that could not find an indexed block now says so in the

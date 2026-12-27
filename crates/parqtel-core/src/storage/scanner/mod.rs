@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 use crate::models::storage::BlockMetadata;
 pub use logs::{LogColumnPrefilter, LogRowFilter, LogScanCost, LogScanStats};
 pub use metrics::{
-    metric_scan_indices, LimitedMetricScan, MetricScan, RowBudget, SeriesFilter,
+    metric_scan_indices, LimitedMetricScan, MetricScan, RowBudget, SeriesFilter, StepGrid,
     METRIC_SCAN_COLUMNS,
 };
 pub use pruning::{
