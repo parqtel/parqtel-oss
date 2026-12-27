@@ -59,28 +59,36 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Sets aside the blocks wholly inside the range that hold no word of `terms`:
 /// they add only their records and words to the corpus.
+///
+/// The scan reads at most `limit` of the others, the newest. A block set aside
+/// that is older than all of those is outside what was searched, so it does not
+/// count either.
 fn split(
     blocks: Vec<BlockMetadata>,
     start_ns: i64,
     end_ns: i64,
     terms: &[String],
+    limit: usize,
 ) -> (Vec<BlockMetadata>, (u64, u64)) {
-    let (mut docs, mut words) = (0, 0);
-    let read = blocks
+    let mut read = Vec::new();
+    // Records and words of a set-aside block, and how many are read before it.
+    let mut aside = Vec::new();
+    for block in blocks {
+        let inside = block.start_timestamp_ns >= start_ns && block.end_timestamp_ns <= end_ns;
+        let counted = inside
+            .then(|| parqtel_core::storage::block_filter::without_words(&block.path, terms))
+            .flatten();
+        match counted {
+            Some(counts) => aside.push((read.len(), counts)),
+            None => read.push(block),
+        }
+    }
+    let dropped = read.len().saturating_sub(limit);
+    let totals = aside
         .into_iter()
-        .filter(|b| {
-            let inside = b.start_timestamp_ns >= start_ns && b.end_timestamp_ns <= end_ns;
-            let counted = inside
-                .then(|| parqtel_core::storage::block_filter::without_words(&b.path, terms))
-                .flatten();
-            if let Some((records, body_words)) = counted {
-                docs += records;
-                words += body_words;
-            }
-            counted.is_none()
-        })
-        .collect();
-    (read, (docs, words))
+        .filter(|(before, _)| dropped == 0 || *before > dropped)
+        .fold((0, 0), |(docs, words), (_, (d, w))| (docs + d, words + w));
+    (read, totals)
 }
 
 impl QueryExecutor {
@@ -151,7 +159,8 @@ impl QueryExecutor {
             // can answer then.
             if clauses.is_empty() {
                 let terms = terms.clone();
-                tokio::task::spawn_blocking(move || split(all, start_ns, end_ns, &terms))
+                let limit = parqtel_core::Scanner::max_scan_blocks();
+                tokio::task::spawn_blocking(move || split(all, start_ns, end_ns, &terms, limit))
                     .await
                     .map_err(|e| Error::Internal(e.to_string()))?
             } else {
@@ -251,5 +260,50 @@ impl QueryExecutor {
         )
         .await?;
         Ok(stats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use parqtel_core::storage::LogIndexBuilder;
+
+    #[test]
+    fn blocks_older_than_the_searched_window_leave_the_corpus() {
+        let dir = tempfile::tempdir().unwrap();
+        let block = |name: &str, at: i64, body: &str| {
+            let path = dir.path().join(name);
+            let mut builder = LogIndexBuilder::new();
+            builder.push_row(at, 9, body, &Default::default(), &Default::default());
+            parqtel_core::storage::block_filter::write(&path, &builder.finish().block_filter);
+            BlockMetadata {
+                path,
+                start_timestamp_ns: at,
+                end_timestamp_ns: at,
+                row_count: 1,
+                size_bytes: 0,
+                metric_names: Default::default(),
+                label_names: Default::default(),
+                label_values: Default::default(),
+                signal_type: parqtel_core::models::storage::SignalType::Logs,
+                wal_range: None,
+                services: None,
+                log_counts: None,
+            }
+        };
+        let blocks = vec![
+            block("a", 1, "nothing here"),
+            block("b", 2, "timeout"),
+            block("c", 3, "one two three"),
+            block("d", 4, "timeout"),
+        ];
+        let terms = vec!["timeout".to_string()];
+        // Both matching blocks are read, so every other block counts.
+        let (read, corpus) = split(blocks.clone(), 0, 10, &terms, 2);
+        assert_eq!((read.len(), corpus), (2, (2, 5)));
+        // Only the newest is, so what lies before it does not.
+        let (_, corpus) = split(blocks, 0, 10, &terms, 1);
+        assert_eq!(corpus, (0, 0));
     }
 }

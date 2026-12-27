@@ -603,6 +603,11 @@ impl Scanner {
         reserve_scan_slots(1)
     }
 
+    /// Blocks one query may scan before it is truncated; the newest are kept.
+    pub fn max_scan_blocks() -> usize {
+        max_scan_blocks()
+    }
+
     /// Reserves the dedicated alert-evaluation slot without waiting. Alert
     /// evaluation must not consume the query pool, or a saturating dashboard
     /// load silently skips alert cycles.
