@@ -70,6 +70,7 @@ build cannot reach a registry or the release page.
 - stop evaluating a dropped query
 - bound what a wide query builds, not what it reads
 - one group memo per aggregation node
+- size series buffers from their runs and warn on lost blocks
 
 #### Performance
 
@@ -85,6 +86,7 @@ build cannot reach a registry or the release page.
 - do less per sample and per step on instant selectors
 - remember each series' position between steps
 - keep a group memo per aggregation input
+- read each metric block once, grouped by series
 
 #### Reverts
 
