@@ -7,7 +7,7 @@ use super::pruning::{
 };
 use super::Scanner;
 use super::{
-    acquire_scan_slot, max_scan_blocks, prefetch_block_footers, record_scan_block,
+    acquire_scan_slot, check_cancelled, max_scan_blocks, prefetch_block_footers, record_scan_block,
     record_scan_output, SCAN_BATCH_ROWS,
 };
 use super::{keep_newest_blocks, probe_blocks};
@@ -301,7 +301,7 @@ async fn prune_series_blocks(
     let metric = metric_name.to_string();
     let permit = acquire_scan_slot().await?;
     let (blocks, metric, selectors) = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+        let _permit = permit.enter();
         let mut blocks = blocks;
         blocks.retain(|b| {
             !crate::storage::block_filter::rules_out_series(&b.path, &metric, &selectors)
@@ -595,7 +595,7 @@ impl Scanner {
             let permit = acquire_scan_slot().await?;
             admission_wait += waiting.elapsed();
             tasks.push(tokio::task::spawn_blocking(move || {
-                let _permit = permit;
+                let _permit = permit.enter();
                 record_scan_block(&block.path);
                 Self::scan_block_budgeted(
                     block,
@@ -740,7 +740,7 @@ impl Scanner {
             let permit = acquire_scan_slot().await?;
             admission_wait += waiting.elapsed();
             tasks.push(tokio::task::spawn_blocking(move || {
-                let _permit = permit;
+                let _permit = permit.enter();
                 record_scan_block(&block.path);
                 Self::plan_limited_block(
                     block,
@@ -861,7 +861,7 @@ impl Scanner {
             read_tasks.push((
                 block_index,
                 tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
+                    let _permit = permit.enter();
                     Self::read_planned_block(&plan, &kept_ids, start_ns, end_ns, &budget)
                 }),
             ));
@@ -967,7 +967,7 @@ impl Scanner {
         for block in blocks {
             let permit = acquire_scan_slot().await?;
             tasks.push(tokio::task::spawn_blocking(move || {
-                let _permit = permit;
+                let _permit = permit.enter();
                 Self::metric_kinds(&block.path)
             }));
         }
@@ -1008,6 +1008,7 @@ impl Scanner {
             .map_err(|e| Error::Parquet(e.to_string()))?;
         let mut out = HashMap::new();
         for batch in reader {
+            check_cancelled()?;
             let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
             let schema = batch.schema();
             let (Ok(n), Ok(k)) = (
@@ -1160,6 +1161,7 @@ impl Scanner {
         let mut resolver = SeriesResolver::new(filter);
 
         for record_batch in reader {
+            check_cancelled()?;
             let record_batch = record_batch.map_err(|e| Error::Parquet(e.to_string()))?;
             let points_before = out.points.len();
 
@@ -1481,6 +1483,7 @@ impl Scanner {
         let mut left = current.as_ref().map_or(0, |(_, rows, _, _)| *rows);
         let mut current_matched = false;
         for batch in reader {
+            check_cancelled()?;
             let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
             let ts_idx = batch.schema().index_of("timestamp_ns").map_err(|_| {
                 Error::Arrow("metrics scan is missing the timestamp_ns column".into())
@@ -1577,6 +1580,7 @@ impl Scanner {
         let mut current = series.next().transpose()?;
         let mut left = current.as_ref().map_or(0, |(rows, _, _, _)| *rows);
         for batch in reader {
+            check_cancelled()?;
             let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
             let points_before = out.points.len();
             let schema = batch.schema();

@@ -67,7 +67,8 @@ async fn query_timeout(
     // shortcut: the count is process-wide, so a query running beside the one
     // that hit a missing block is marked too.
     let missing = parqtel_core::storage::scanner::missing_block_reads();
-    match tokio::time::timeout(Duration::from_secs(seconds.max(1)), next.run(req)).await {
+    let query = parqtel_core::storage::scanner::cancel_on_drop(next.run(req));
+    match tokio::time::timeout(Duration::from_secs(seconds.max(1)), query).await {
         Ok(mut response) => {
             if parqtel_core::storage::scanner::missing_block_reads() != missing {
                 response

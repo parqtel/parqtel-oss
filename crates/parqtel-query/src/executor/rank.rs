@@ -357,7 +357,7 @@ impl QueryExecutor {
                 let (words, corpus) = (words.clone(), corpus.clone());
                 let slot = Scanner::scan_slot().await?;
                 tokio::task::spawn_blocking(move || {
-                    let _slot = slot;
+                    let _slot = slot.enter();
                     measure_indexed(blocks, start_ns, end_ns, &words, &corpus)
                 })
                 .await
@@ -419,7 +419,7 @@ impl QueryExecutor {
         if let (Some(words), false) = (words, indexed.is_empty()) {
             let slot = Scanner::scan_slot().await?;
             let (found, top, indexed) = tokio::task::spawn_blocking(move || {
-                let _slot = slot;
+                let _slot = slot.enter();
                 rank_indexed(&indexed, &words, average, &idf, limit)
                     .map(|(found, top)| (found, top, indexed))
             })

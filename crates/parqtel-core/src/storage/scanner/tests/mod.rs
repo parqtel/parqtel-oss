@@ -145,3 +145,27 @@ fn background_scan_slot_is_dedicated_and_reports_skips() {
         "releasing the slot makes it available again"
     );
 }
+
+#[tokio::test]
+async fn a_dropped_query_cancels_its_running_reads() {
+    let (entered, has_entered) = tokio::sync::oneshot::channel();
+    let (stopped, has_stopped) = tokio::sync::oneshot::channel();
+    let query = cancel_on_drop(async move {
+        let permit = acquire_scan_slot().await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit.enter();
+            entered.send(check_cancelled().is_ok()).unwrap();
+            let give_up = std::time::Instant::now() + Duration::from_secs(10);
+            while check_cancelled().is_ok() && std::time::Instant::now() < give_up {
+                std::thread::yield_now();
+            }
+            stopped.send(check_cancelled().is_err()).unwrap();
+        })
+        .await
+    });
+    tokio::select! {
+        _ = query => panic!("the read outlives the query"),
+        running = has_entered => assert!(running.unwrap()),
+    }
+    assert!(has_stopped.await.unwrap());
+}

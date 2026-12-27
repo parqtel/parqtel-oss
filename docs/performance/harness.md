@@ -148,7 +148,7 @@ distinct words take more. Each word's position is stored, so proximity
 (`"a b"~N`) is answered from the files. A block with more than 16 million word
 occurrences gets no index, which bounds the memory used while writing one. A quoted phrase matches as an exact
 substring, spacing included, so the files narrow the rows and their bodies are
-then read: a phrase in 90% of records took 170 ms against 184 ms for a scan,
+then read: a phrase in 90% of records took 79 ms against 187 ms for a scan,
 one that no record can hold 2 ms against 67 ms. Wildcards still scan.
 
 ## Positional index: Tantivy against a minimal one

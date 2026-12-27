@@ -8,8 +8,8 @@ use super::pruning::{
 };
 use super::Scanner;
 use super::{
-    acquire_scan_slot, max_scan_blocks, prefetch_block_footers, probe_blocks, record_scan_block,
-    record_scan_output, scan_slot_limit, SCAN_BATCH_ROWS,
+    acquire_scan_slot, check_cancelled, max_scan_blocks, prefetch_block_footers, probe_blocks,
+    record_scan_block, record_scan_output, scan_slot_limit, ScanPermit, SCAN_BATCH_ROWS,
 };
 use crate::error::{Error, Result};
 use crate::models::logs::LogRecord;
@@ -46,7 +46,7 @@ async fn prune_blocks(
     let pre = pre.clone();
     let permit = acquire_scan_slot().await?;
     let (blocks, pre) = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+        let _permit = permit.enter();
         let mut blocks = blocks;
         blocks.retain(|b| !crate::storage::block_filter::rules_out(&b.path, &pre));
         (blocks, pre)
@@ -555,7 +555,7 @@ impl Scanner {
                     let permit = acquire_scan_slot().await?;
                     let waited = waiting.elapsed();
                     let found = tokio::task::spawn_blocking(move || {
-                        let _permit = permit;
+                        let _permit = permit.enter();
                         let mut cost = LogScanCost::default();
                         Self::scan_log_block_filtered(
                             block,
@@ -679,7 +679,7 @@ impl Scanner {
     pub async fn read_log_rows(meta: BlockMetadata, rows: Vec<u64>) -> Result<Vec<LogRecord>> {
         let permit = acquire_scan_slot().await?;
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _permit = permit.enter();
             Self::read_log_rows_blocking(&meta, &rows)
         })
         .await
@@ -702,6 +702,7 @@ impl Scanner {
             .map_err(|e| Error::Parquet(e.to_string()))?;
         let mut out = Vec::with_capacity(rows.len());
         for batch in reader {
+            check_cancelled()?;
             let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
             let (mut attributes, mut resources) = Default::default();
             for row in 0..batch.num_rows() {
@@ -717,7 +718,7 @@ impl Scanner {
     }
 
     /// A scan slot, held until dropped, for blocking work on block files.
-    pub async fn scan_slot() -> Result<impl Send> {
+    pub async fn scan_slot() -> Result<ScanPermit> {
         acquire_scan_slot().await
     }
 
@@ -742,6 +743,7 @@ impl Scanner {
             .map_err(|e| Error::Parquet(e.to_string()))?;
         let mut out = Vec::with_capacity(rows.len());
         for batch in reader {
+            check_cancelled()?;
             let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
             let bodies = batch
                 .column(0)
@@ -836,7 +838,7 @@ impl Scanner {
                     tasks.push((
                         (position, part),
                         tokio::task::spawn_blocking(move || {
-                            let _permit = permit;
+                            let _permit = permit.enter();
                             let mut cost = LogScanCost::default();
                             Self::scan_log_block_filtered(
                                 block,
@@ -971,6 +973,7 @@ impl Scanner {
         let mut matched = 0usize;
         let mut buckets = vec![0u64; 60];
         for record_batch in reader {
+            check_cancelled()?;
             let record_batch = record_batch.map_err(|e| Error::Parquet(e.to_string()))?;
 
             // Cache keys borrow from this chunk — recreate per chunk.
@@ -1081,6 +1084,7 @@ impl Scanner {
         let mut pos = 0u64;
         let mut group = 0usize;
         for batch in reader {
+            check_cancelled()?;
             let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
             let hits = log_prefilter_mask(&batch, pre, start_ns, end_ns)
                 .map_err(|e| Error::Arrow(e.to_string()))?;
@@ -1160,6 +1164,7 @@ impl Scanner {
             .map_err(|e| Error::Parquet(e.to_string()))?;
         let mut logs = Vec::with_capacity(rows.len());
         for batch in reader {
+            check_cancelled()?;
             let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
             let mut attr_cache: HashMap<&str, crate::LabelSet> = HashMap::new();
             let mut res_cache: HashMap<&str, crate::LabelSet> = HashMap::new();

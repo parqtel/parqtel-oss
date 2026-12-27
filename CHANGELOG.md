@@ -33,6 +33,8 @@ build cannot reach a registry or the release page.
 - `"a b"~N` searches for those words in order with at most `N` between them.
 - Log and metric blocks gain a small `.parquet.filter` file, used to skip
   blocks without opening them. Blocks without one still read as before.
+- A query that times out, or whose client goes away, now stops reading
+  blocks. Before, its reads ran to the end and kept their scan slots.
 - A query that could not find an indexed block now says so in the
   `x-parqtel-missing-blocks` header instead of returning less without a sign.
 - `/api/v1/query` and `query_range` accept `explain=true`.

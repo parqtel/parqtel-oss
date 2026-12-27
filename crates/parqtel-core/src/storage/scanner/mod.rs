@@ -23,7 +23,8 @@ pub use pruning::{
     project_present, row_groups_in_range, row_groups_matching_metric, row_groups_matching_trace_id,
     row_groups_matching_trace_ids, row_groups_matching_value,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 pub use traces::TraceSearch;
@@ -149,7 +150,7 @@ async fn probe_blocks(
             async move {
                 let permit = acquire_scan_slot().await?;
                 tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
+                    let _permit = permit.enter();
                     // Anything short of a clear "no" is left for the scan.
                     let ruled_out = matches!(
                         block::open_block(&block.path, block.size_bytes),
@@ -339,9 +340,66 @@ impl ScanMetricsSnapshot {
     pub const BLOCK_LEVELS: [&'static str; SCAN_BLOCK_LEVELS.len()] = SCAN_BLOCK_LEVELS;
 }
 
-pub(crate) struct ScanPermit {
+/// A query's scan slot. It carries the query's cancel flag to the blocking
+/// thread that does the work.
+pub struct ScanPermit {
     _permit: tokio::sync::OwnedSemaphorePermit,
     slots: u64,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+tokio::task_local! {
+    static QUERY_CANCEL: Arc<AtomicBool>;
+}
+
+thread_local! {
+    static THREAD_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Runs `query` so that dropping it, on a deadline or a client that went away,
+/// also stops the block reads it has running: they check between batches.
+pub async fn cancel_on_drop<F: std::future::Future>(query: F) -> F::Output {
+    struct Cancel(Arc<AtomicBool>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    let _cancel = Cancel(Arc::clone(&flag));
+    QUERY_CANCEL.scope(flag, query).await
+}
+
+/// Fails once the query this thread is reading for has been dropped.
+fn check_cancelled() -> Result<()> {
+    let cancelled = THREAD_CANCEL.with_borrow(|flag| {
+        flag.as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    });
+    if cancelled {
+        return Err(Error::Internal("query cancelled".into()));
+    }
+    Ok(())
+}
+
+impl ScanPermit {
+    /// Takes the slot onto the blocking thread that will do the reading.
+    pub fn enter(mut self) -> EnteredScan {
+        THREAD_CANCEL.set(self.cancel.take());
+        EnteredScan { _permit: self }
+    }
+}
+
+/// A [`ScanPermit`] on its blocking thread; dropping it frees the slot.
+pub struct EnteredScan {
+    _permit: ScanPermit,
+}
+
+impl Drop for EnteredScan {
+    fn drop(&mut self) {
+        // Blocking threads are reused.
+        THREAD_CANCEL.set(None);
+    }
 }
 
 impl Drop for ScanPermit {
@@ -396,6 +454,7 @@ async fn acquire_scan_slot() -> Result<ScanPermit> {
     Ok(ScanPermit {
         _permit: permit,
         slots: 1,
+        cancel: QUERY_CANCEL.try_with(Arc::clone).ok(),
     })
 }
 
@@ -419,6 +478,7 @@ fn reserve_scan_slots(count: usize) -> Option<ScanPermit> {
     Some(ScanPermit {
         _permit: permit,
         slots: u64::from(permits),
+        cancel: None,
     })
 }
 
