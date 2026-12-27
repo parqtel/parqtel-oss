@@ -49,6 +49,12 @@ enum PreparedSpanClause {
 
 #[derive(Debug, Clone)]
 enum PreparedSpanTerm {
+    /// Whole words in order within the name or one attribute value.
+    Near {
+        words: Vec<String>,
+        slop: u32,
+        negate: bool,
+    },
     Contains {
         needle_lower: String,
         negate: bool,
@@ -159,7 +165,13 @@ impl PreparedSpanClause {
 
 impl PreparedSpanTerm {
     pub(super) fn prepare(term: &SearchTerm) -> Self {
-        if term.wildcard {
+        if let Some(slop) = term.slop {
+            PreparedSpanTerm::Near {
+                words: super::prepared::near_words(&term.text),
+                slop,
+                negate: term.negate,
+            }
+        } else if term.wildcard {
             PreparedSpanTerm::Wildcard {
                 regex: wildcard_to_regex_ci(&term.text),
                 negate: term.negate,
@@ -174,6 +186,17 @@ impl PreparedSpanTerm {
 
     pub(super) fn matches(&self, s: &parqtel_core::Span) -> bool {
         match self {
+            PreparedSpanTerm::Near {
+                words,
+                slop,
+                negate,
+            } => {
+                let found = parqtel_core::text::within(&s.name, words, *slop)
+                    || s.attributes
+                        .iter()
+                        .any(|(_, v)| parqtel_core::text::within(v, words, *slop));
+                found != *negate
+            }
             PreparedSpanTerm::Contains {
                 needle_lower,
                 negate,

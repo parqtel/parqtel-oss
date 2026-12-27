@@ -61,6 +61,12 @@ pub(super) enum PreparedClause {
 pub(super) enum PreparedTerm {
     /// Substring of the raw body, case-insensitive.
     Contains { needle: CiNeedle, negate: bool },
+    /// Whole words in order, a few others allowed between them.
+    Near {
+        words: Vec<String>,
+        slop: u32,
+        negate: bool,
+    },
     /// `(?i)`-prefixed, so it matches the raw body without lowercasing it.
     Wildcard {
         regex: Option<regex::Regex>,
@@ -112,9 +118,21 @@ impl PreparedClause {
     }
 }
 
+/// The folded words of a proximity term.
+pub(super) fn near_words(text: &str) -> Vec<String> {
+    let folded = fold_case(text);
+    folded.split_whitespace().map(String::from).collect()
+}
+
 impl PreparedTerm {
     pub(super) fn prepare(term: &SearchTerm) -> Self {
-        if term.wildcard {
+        if let Some(slop) = term.slop {
+            PreparedTerm::Near {
+                words: near_words(&term.text),
+                slop,
+                negate: term.negate,
+            }
+        } else if term.wildcard {
             PreparedTerm::Wildcard {
                 regex: wildcard_to_regex_ci(&term.text),
                 negate: term.negate,
@@ -262,12 +280,17 @@ impl PrefilterBuilder for ColumnPrefilter {
     }
 
     fn add_term(&mut self, term: &PreparedTerm) {
-        if let PreparedTerm::Contains {
-            needle,
-            negate: false,
-        } = term
-        {
-            self.body_contains_lower.push(needle.as_str().to_string());
+        match term {
+            PreparedTerm::Contains {
+                needle,
+                negate: false,
+            } => self.body_contains_lower.push(needle.as_str().to_string()),
+            PreparedTerm::Near {
+                words,
+                negate: false,
+                ..
+            } => self.body_contains_lower.extend(words.iter().cloned()),
+            _ => {}
         }
     }
 }

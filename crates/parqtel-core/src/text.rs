@@ -93,6 +93,40 @@ pub fn fold_case(text: &str) -> String {
     text.chars().map(fold).collect()
 }
 
+/// Whether `words` occur in `text` in this order as whole words, with at most
+/// `slop` other words between the first and the last. `words` must be folded and
+/// `text` is folded here.
+pub fn within(text: &str, words: &[String], slop: u32) -> bool {
+    let folded = fold_case(text);
+    let tokens: Vec<&str> = folded.split_whitespace().collect();
+    let positions: Vec<Vec<u32>> = words
+        .iter()
+        .map(|w| {
+            let found = tokens.iter().enumerate().filter(|(_, t)| *t == w);
+            found.map(|(at, _)| at as u32).collect()
+        })
+        .collect();
+    ordered_within(
+        &positions.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        slop,
+    )
+}
+
+/// Whether one position can be taken from each ascending list, in increasing
+/// order, spanning at most `slop` positions more than there are lists.
+pub fn ordered_within(positions: &[&[u32]], slop: u32) -> bool {
+    let Some((first, rest)) = positions.split_first() else {
+        return false;
+    };
+    // The earliest next occurrence gives the narrowest span from each start.
+    first.iter().any(|&start| {
+        let end = rest.iter().try_fold(start, |last, list| {
+            list.get(list.partition_point(|&p| p <= last)).copied()
+        });
+        end.is_some_and(|end| end - start <= slop.saturating_add(rest.len() as u32))
+    })
+}
+
 /// The slow path for a needle with non-ASCII characters.
 fn find_folded(haystack: &str, needle: &str) -> bool {
     // ASCII text cannot hold a non-ASCII needle.

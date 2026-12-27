@@ -689,3 +689,23 @@ fn combined_clauses_and_terms() {
     let l2 = log("upstream timeout waiting", "ERROR", 17, "web");
     assert!(!log_matches(&q, &l2, &HashMap::new()));
 }
+
+#[test]
+fn proximity_needs_the_words_in_order_and_close() {
+    let q = parse_search("\"Connection  Refused\"~1");
+    assert_eq!(q.terms.len(), 1);
+    assert_eq!(q.terms[0].slop, Some(1));
+    let prepared = PreparedLogQuery::new(&q);
+    let matches = |body: &str| {
+        let record = log(body, "INFO", 9, "api");
+        prepared.matches(&record, &Default::default())
+    };
+    assert!(matches("connection refused"));
+    assert!(matches("CONNECTION was refused today"));
+    assert!(!matches("connection was then refused"));
+    assert!(!matches("refused connection"));
+    assert!(!matches("connections refused"), "whole words only");
+
+    let field = parse_search("body:\"refused\"~1");
+    assert_eq!(field.clauses.len(), 1, "a field value keeps its meaning");
+}

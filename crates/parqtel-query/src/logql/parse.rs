@@ -34,6 +34,7 @@ pub fn parse_search(query: &str) -> SearchQuery {
                         negate: false,
                         phrase: false,
                         wildcard: false,
+                        slop: None,
                     });
                 }
             }
@@ -124,11 +125,19 @@ impl TreeParser {
             }
             Some(Tok::Str(s)) => {
                 self.pos += 1;
+                let slop = match self.peek() {
+                    Some(&Tok::Slop(slop)) => {
+                        self.pos += 1;
+                        Some(slop)
+                    }
+                    _ => None,
+                };
                 Ok(Predicate::Atom(Atom::Term(SearchTerm {
                     text: fold_case(&s),
                     negate: false,
                     phrase: true,
                     wildcard: false,
+                    slop,
                 })))
             }
             Some(Tok::Term(t)) => {
@@ -211,6 +220,7 @@ fn build_term(t: &str, negate_hint: bool) -> Result<SearchTerm> {
         negate,
         phrase: false,
         wildcard,
+        slop: None,
     })
 }
 

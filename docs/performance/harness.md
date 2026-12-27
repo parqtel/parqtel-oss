@@ -143,10 +143,12 @@ it returns. The same check, 100,000 logs in 99 blocks:
 | a word in 101 records | 44 ms | 56 ms | 67 ms |
 | one record by two words | 30 ms | 55 ms | 79 ms |
 
-The files took 3.9 bytes a record against 23 for the blocks; messages with more
-distinct words take more. Quoted phrases and wildcards still read the blocks:
-a phrase matches as an exact substring, spacing included, so word positions
-could only narrow the rows to read, and none are stored.
+The files took 4.0 bytes a record against 23 for the blocks; messages with more
+distinct words take more. Each word's position is stored, so proximity
+(`"a b"~N`) is answered from the files. A quoted phrase matches as an exact
+substring, spacing included, so the files narrow the rows and their bodies are
+then read: a phrase in 90% of records took 170 ms against 184 ms for a scan,
+one that no record can hold 2 ms against 67 ms. Wildcards still scan.
 
 ## Positional index: Tantivy against a minimal one
 

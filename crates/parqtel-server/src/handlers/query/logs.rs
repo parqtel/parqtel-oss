@@ -180,6 +180,7 @@ pub async fn query_logs(
                 negate: false,
                 phrase: false,
                 wildcard: false,
+                slop: None,
             });
         }
         let result = state

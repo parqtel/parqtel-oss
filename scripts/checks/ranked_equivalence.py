@@ -43,6 +43,13 @@ def main():
         "zzz-not-there handled",
         "handled",
         "quest tatus=500",
+        '"handled status=200"',
+        '"andled  status"',
+        f'"request handled"~1 {COUNT // 3}',
+        '"request status=500"~2',
+        '"request status=500"~1',
+        'handled -"request status=500"~9',
+        'status=500 -"handled status=500"',
         f'"request {COUNT // 2} handled" status=200',
     ]
 

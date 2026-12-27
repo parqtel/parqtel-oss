@@ -680,35 +680,40 @@ impl Scanner {
         let permit = acquire_scan_slot().await?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let Some(opened) = open_block(&meta.path, meta.size_bytes)? else {
-                return Err(Error::SourceChanged(format!(
-                    "block {:?} disappeared while being searched",
-                    meta.path
-                )));
-            };
-            let ranges: Vec<(u64, u64)> = rows.iter().map(|&r| (r, r + 1)).collect();
-            let builder =
-                ParquetRecordBatchReaderBuilder::new_with_metadata(opened.source, opened.meta);
-            let reader = restrict_to_ranges(builder, &ranges)
-                .build()
-                .map_err(|e| Error::Parquet(e.to_string()))?;
-            let mut out = Vec::with_capacity(rows.len());
-            for batch in reader {
-                let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
-                let (mut attributes, mut resources) = Default::default();
-                for row in 0..batch.num_rows() {
-                    out.push(StorageModel::row_to_log(
-                        &batch,
-                        row,
-                        &mut attributes,
-                        &mut resources,
-                    )?);
-                }
-            }
-            Ok(out)
+            Self::read_log_rows_blocking(&meta, &rows)
         })
         .await
         .map_err(|e| Error::Internal(e.to_string()))?
+    }
+
+    /// [`Self::read_log_rows`] on the calling thread.
+    pub fn read_log_rows_blocking(meta: &BlockMetadata, rows: &[u64]) -> Result<Vec<LogRecord>> {
+        let Some(opened) = open_block(&meta.path, meta.size_bytes)? else {
+            return Err(Error::SourceChanged(format!(
+                "block {:?} disappeared while being searched",
+                meta.path
+            )));
+        };
+        let ranges: Vec<(u64, u64)> = rows.iter().map(|&r| (r, r + 1)).collect();
+        let builder =
+            ParquetRecordBatchReaderBuilder::new_with_metadata(opened.source, opened.meta);
+        let reader = restrict_to_ranges(builder, &ranges)
+            .build()
+            .map_err(|e| Error::Parquet(e.to_string()))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for batch in reader {
+            let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
+            let (mut attributes, mut resources) = Default::default();
+            for row in 0..batch.num_rows() {
+                out.push(StorageModel::row_to_log(
+                    &batch,
+                    row,
+                    &mut attributes,
+                    &mut resources,
+                )?);
+            }
+        }
+        Ok(out)
     }
 
     /// The `keep` newest (or oldest) matching rows, without counting matches.

@@ -286,6 +286,12 @@ query API returns) or `error`; one failing panel does not blank the dashboard.
 
 ---
 
+### Proximity
+
+`"connection refused"` matches that exact text. `"connection refused"~3` matches
+records holding those words in that order, as whole words, with at most three
+others between the first and the last; case is ignored.
+
 ## 3. PQL Pipeline — Cross-Signal Analytics
 
 The Grail-shaped command language, run via `POST /v1/search`:

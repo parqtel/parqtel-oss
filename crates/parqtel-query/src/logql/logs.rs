@@ -155,6 +155,11 @@ impl PreparedTerm {
                     found
                 }
             }
+            PreparedTerm::Near {
+                words,
+                slop,
+                negate,
+            } => parqtel_core::text::within(&row.log.body, words, *slop) != *negate,
             PreparedTerm::Wildcard { regex, negate } => {
                 let found = regex
                     .as_ref()

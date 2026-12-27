@@ -67,10 +67,32 @@ fn bm25(counts: impl Iterator<Item = f64>, idf: &[f64], length: f64, average: f6
         .sum()
 }
 
-/// The words of a query a word index can answer alone.
+/// The terms of a query a word index can answer.
 struct Words {
+    /// Terms every match contains, each scored.
     wanted: Arc<Vec<String>>,
     excluded: Vec<String>,
+    /// Proximity conditions: words, slop, and whether it must not hold.
+    near: Vec<(Vec<String>, u32, bool)>,
+}
+
+/// How often each row of the block contains `needle`. A phrase reads the bodies
+/// of the rows the index cannot rule out.
+// shortcut: a phrase is read once to measure and once to score.
+fn frequencies(block: &BlockMetadata, index: &TermIndex, needle: &str) -> Result<Vec<u32>> {
+    if !needle.contains(char::is_whitespace) {
+        return index.occurrences(needle);
+    }
+    let rows = index.phrase_candidates(needle)?;
+    let mut out = vec![0; index.timestamps.len()];
+    if !rows.is_empty() {
+        let records = Scanner::read_log_rows_blocking(block, &rows)?;
+        for (row, record) in rows.iter().zip(records) {
+            let body = parqtel_core::text::fold_case(&record.body);
+            out[*row as usize] = body.matches(needle).count() as u32;
+        }
+    }
+    Ok(out)
 }
 
 /// The index of a block wholly inside the range that agrees with its rows.
@@ -97,7 +119,10 @@ fn measure_indexed(
         let containing = words
             .wanted
             .iter()
-            .map(|w| Ok(index.occurrences(w)?.iter().filter(|n| **n > 0).count() as u64))
+            .map(|w| {
+                let found = frequencies(&block, &index, w)?;
+                Ok(found.iter().filter(|n| **n > 0).count() as u64)
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut corpus = lock(corpus);
         corpus.docs += index.lengths.len() as u64;
@@ -137,15 +162,23 @@ fn rank_indexed(
         let wanted = words
             .wanted
             .iter()
-            .map(|w| index.occurrences(w))
+            .map(|w| frequencies(block, &index, w))
             .collect::<Result<Vec<_>>>()?;
         let excluded = words
             .excluded
             .iter()
-            .map(|w| index.occurrences(w))
+            .map(|w| frequencies(block, &index, w))
+            .collect::<Result<Vec<_>>>()?;
+        let near = words
+            .near
+            .iter()
+            .map(|(w, slop, negate)| Ok((index.near(w, *slop)?, *negate)))
             .collect::<Result<Vec<_>>>()?;
         for row in 0..index.timestamps.len() {
-            if wanted.iter().any(|w| w[row] == 0) || excluded.iter().any(|w| w[row] != 0) {
+            if wanted.iter().any(|w| w[row] == 0)
+                || excluded.iter().any(|w| w[row] != 0)
+                || near.iter().any(|(holds, negate)| holds[row] == *negate)
+            {
                 continue;
             }
             matched += 1;
@@ -208,12 +241,20 @@ impl QueryExecutor {
     ) -> Result<(LogQueryResult, Vec<f64>)> {
         let started = Instant::now();
         let parsed = crate::logql::parse_search(query);
+        let fold = parqtel_core::text::fold_case;
+        // A proximity term is ranked by its words.
+        let near_words = |text: &str| -> Vec<String> {
+            fold(text).split_whitespace().map(String::from).collect()
+        };
         let terms: Arc<Vec<String>> = Arc::new(
             parsed
                 .terms
                 .iter()
                 .filter(|t| !t.negate && !t.wildcard)
-                .map(|t| parqtel_core::text::fold_case(&t.text))
+                .flat_map(|t| match t.slop {
+                    Some(_) => near_words(&t.text),
+                    None => vec![fold(&t.text)],
+                })
                 .filter(|t| !t.is_empty())
                 .collect(),
         );
@@ -223,18 +264,21 @@ impl QueryExecutor {
             ));
         }
         let full = Arc::new(PreparedLogQuery::new(&parsed));
-        // Words with no whitespace and no field clause can be answered from a
-        // block's word index.
+        // Without field clauses or wildcards a block's word index can answer.
         let words = (parsed.clauses.is_empty()
-            && parsed.terms.iter().all(|t| {
-                !t.wildcard && !t.text.is_empty() && !t.text.contains(char::is_whitespace)
-            }))
+            && parsed
+                .terms
+                .iter()
+                .all(|t| !t.wildcard && !t.text.trim().is_empty()))
         .then(|| {
-            let excluded = parsed.terms.iter().filter(|t| t.negate);
+            let plain = parsed.terms.iter().filter(|t| t.slop.is_none());
             Words {
                 wanted: terms.clone(),
-                excluded: excluded
-                    .map(|t| parqtel_core::text::fold_case(&t.text))
+                excluded: plain.filter(|t| t.negate).map(|t| fold(&t.text)).collect(),
+                near: parsed
+                    .terms
+                    .iter()
+                    .filter_map(|t| Some((near_words(&t.text), t.slop?, t.negate)))
                     .collect(),
             }
         })
