@@ -52,6 +52,8 @@ pub struct Evaluator<'a> {
     /// is uncontended and taken once per series per step, against the
     /// allocations it avoids.
     pub(super) group_cache: std::sync::Mutex<ahash::AHashMap<u64, crate::ast::SharedLabels>>,
+    /// What each aggregation worked out about its input at the last step.
+    pub(super) member_memo: std::sync::Mutex<aggregation::MemberMemo>,
     /// The `__name__`-stamped label set of each stored series, so a series is stamped once per query rather
     /// than once per evaluation step. See [`NamedCache`].
     pub(super) named_cache: std::sync::Mutex<NamedCache>,
@@ -69,6 +71,7 @@ impl<'a> Evaluator<'a> {
             hist_data: None,
             rolled: None,
             group_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
+            member_memo: Default::default(),
             named_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
             drop_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
             lookback_ns: 5 * 60 * 1_000_000_000,
@@ -83,6 +86,7 @@ impl<'a> Evaluator<'a> {
             hist_data: None,
             rolled: None,
             group_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
+            member_memo: Default::default(),
             named_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
             drop_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
             lookback_ns: lookback_ns.max(1),

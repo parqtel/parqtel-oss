@@ -61,10 +61,16 @@ fn build_series_data_with_summary(
     let mut groups: Vec<Group> = Vec::new();
     let mut by_addr: AHashMap<usize, usize> = AHashMap::new();
     let mut by_fp: AHashMap<u64, usize> = AHashMap::new();
+    // Scans return a series' points together, so most repeat the last one.
+    let mut last = None;
     for dp in raw {
         let addr = dp.labels.addr();
-        let idx = match by_addr.get(&addr) {
-            Some(i) => *i,
+        let known = match last {
+            Some((seen, i)) if seen == addr => Some(i),
+            _ => by_addr.get(&addr).copied(),
+        };
+        let idx = match known {
+            Some(i) => i,
             None => {
                 let fp = dp.labels.fingerprint();
                 let i = *by_fp.entry(fp).or_insert_with(|| {
@@ -79,6 +85,7 @@ fn build_series_data_with_summary(
                 i
             }
         };
+        last = Some((addr, idx));
         groups[idx].points.push((dp.timestamp_ns, dp.value));
     }
     groups.sort_by_key(|g| g.fp);

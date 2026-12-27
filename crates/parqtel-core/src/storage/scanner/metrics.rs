@@ -189,12 +189,15 @@ pub struct StepGrid {
 }
 
 impl StepGrid {
-    /// The first evaluation time, as a step number, that can see a sample at `t`.
-    fn step_of(&self, t: i64) -> i64 {
+    /// The samples that compete with one at `t`: those after the last
+    /// evaluation time before it, up to the first one that can see it.
+    fn slot_of(&self, t: i64) -> (i64, i64) {
         if t <= self.start_ns {
-            return 0;
+            return (i64::MIN, self.start_ns);
         }
-        t.saturating_sub(self.start_ns + 1) / self.step_ns.max(1) + 1
+        let step = self.step_ns.max(1);
+        let after = self.start_ns + (t.saturating_sub(self.start_ns + 1) / step) * step;
+        (after, after.saturating_add(step))
     }
 }
 
@@ -1509,8 +1512,9 @@ impl Scanner {
         });
         let mut current = series.next().transpose()?;
         let mut left = current.as_ref().map_or(0, |(rows, _, _, _)| *rows);
-        // The grid step of the current series' last kept sample.
-        let mut kept_step = None;
+        // The grid slot of the current series' last kept sample; empty at first.
+        const NO_SLOT: (i64, i64) = (i64::MAX, i64::MIN);
+        let mut slot = NO_SLOT;
         for batch in reader {
             check_cancelled()?;
             let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
@@ -1560,32 +1564,33 @@ impl Scanner {
                         continue;
                     }
                     out.rows_considered += 1;
-                    let step = grid.map(|g| g.step_of(t));
-                    let same_step = step.is_some() && step == kept_step;
-                    let replaced = match out.points.last_mut() {
-                        Some(last) if same_step => Some(last),
-                        _ => None,
-                    };
-                    if replaced.as_ref().is_some_and(|last| last.timestamp_ns > t) {
-                        continue;
+                    if let Some(grid) = grid {
+                        if t > slot.0 && t <= slot.1 {
+                            // The newest wins, rewritten in place: a new point
+                            // would touch the label set's shared count.
+                            if let Some(last) = out.points.last_mut() {
+                                if last.timestamp_ns <= t {
+                                    last.timestamp_ns = t;
+                                    last.value =
+                                        decode_value(Some(vf_arr), Some(vi_arr), vc_arr, r)?;
+                                }
+                                continue;
+                            }
+                        }
+                        slot = grid.slot_of(t);
                     }
-                    let point = DataPoint {
+                    out.points.push(DataPoint {
                         timestamp_ns: t,
                         value: decode_value(Some(vf_arr), Some(vi_arr), vc_arr, r)?,
                         labels: labels.clone(),
-                    };
-                    match replaced {
-                        Some(last) => *last = point,
-                        None => out.points.push(point),
-                    }
-                    kept_step = step;
+                    });
                 }
                 row += take;
                 left -= take;
                 if left == 0 {
                     current = series.next().transpose()?;
                     left = current.as_ref().map_or(0, |(rows, _, _, _)| *rows);
-                    kept_step = None;
+                    slot = NO_SLOT;
                 }
             }
             if let Some(budget) = budget {
