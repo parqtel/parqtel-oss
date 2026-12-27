@@ -370,7 +370,7 @@ impl QueryExecutor {
         let lookback_ns = self.lookback_ns;
         // What a result of `max_series` full series holds.
         let max_points = self.max_series.saturating_mul(self.max_samples_per_series);
-        let mut series_vec = tokio::task::spawn_blocking(move || {
+        let evaluate = parqtel_core::storage::scanner::carry_cancel(move || {
             evaluate_steps_to_series(
                 &eval_expr,
                 &data,
@@ -385,9 +385,8 @@ impl QueryExecutor {
                     None => (start_ns, start_ns, step, 0),
                 },
             )
-        })
-        .await
-        .map_err(|e| {
+        });
+        let mut series_vec = tokio::task::spawn_blocking(evaluate).await.map_err(|e| {
             parqtel_core::Error::Internal(format!("query evaluation task panicked: {e}"))
         })??;
 

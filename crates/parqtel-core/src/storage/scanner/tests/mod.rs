@@ -169,3 +169,20 @@ async fn a_dropped_query_cancels_its_running_reads() {
     }
     assert!(has_stopped.await.unwrap());
 }
+
+#[tokio::test]
+async fn work_sent_to_another_thread_sees_the_query_dropped() {
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (done, outcome) = tokio::sync::oneshot::channel();
+    let mut work = None;
+    cancel_on_drop(async {
+        work = Some(tokio::task::spawn_blocking(carry_cancel(move || {
+            wait.recv().unwrap();
+            done.send(check_cancelled().is_err()).unwrap();
+        })));
+    })
+    .await;
+    go.send(()).unwrap();
+    assert!(outcome.await.unwrap());
+    work.unwrap().await.unwrap();
+}

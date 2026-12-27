@@ -390,6 +390,7 @@ pub(super) fn evaluate_steps_to_series(
     let mut order: Vec<u64> = Vec::new();
     let mut points = 0usize;
     eval.eval_steps_into(expr, start_ns, end_ns, step, |ts, iv| {
+        parqtel_core::storage::scanner::check_cancelled()?;
         // Series times steps is bounded by neither input limit, and the result is
         // held in full before `query.max_series` cuts it.
         points = points.saturating_add(iv.series.len());

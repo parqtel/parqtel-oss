@@ -370,8 +370,21 @@ pub async fn cancel_on_drop<F: std::future::Future>(query: F) -> F::Output {
     QUERY_CANCEL.scope(flag, query).await
 }
 
-/// Fails once the query this thread is reading for has been dropped.
-fn check_cancelled() -> Result<()> {
+/// Makes `work`, about to run on another thread, see the current query's
+/// cancel flag: [`check_cancelled`] inside it fails once the query is dropped.
+pub fn carry_cancel<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let flag = QUERY_CANCEL.try_with(Arc::clone).ok();
+    move || {
+        THREAD_CANCEL.set(flag);
+        let done = work();
+        // Blocking threads are reused.
+        THREAD_CANCEL.set(None);
+        done
+    }
+}
+
+/// Fails once the query this thread is working for has been dropped.
+pub fn check_cancelled() -> Result<()> {
     let cancelled = THREAD_CANCEL.with_borrow(|flag| {
         flag.as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
