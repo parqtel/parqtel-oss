@@ -192,9 +192,33 @@ all three for 45 seconds nothing was refused, and a marker log sent meanwhile
 was searchable within 10 ms at p95 (60 samples). These are short runs: they do
 not show that a rate is sustained while blocks compact.
 
+## The qualification gates at 10 M
+
+`qualify.py` with 10 M logs, 10 M spans and 10 M metric points in 10,000 series,
+default settings, three runs of 200 requests per gate at concurrency 1 and 8, on
+the eight-core development machine (commit `9c184ba`):
+
+| Gate | Worst p95 |
+|---|---:|
+| trace lookup | 21 ms |
+| newest 100 filtered logs | 87 ms |
+| selective text | 43 ms |
+| exact indexed count | 116 ms |
+| exact metric selector | 4 ms |
+| one-hour rate over 100 series | 29 ms |
+| metric exemplar to trace to logs | 324 ms |
+| delay until searchable | 8 ms |
+| 24-hour sum over all series | failed |
+
+The last query reads all 10 M points, past `query.max_raw_samples` (5 M), so it
+is refused with HTTP 400. With the budget raised to 20 M its answers were correct,
+at about 2 s p95 for one client and about 20 s for eight (a run with debug
+logging on, so read the times as rough). Aggregating while scanning, or
+serving recent windows from pre-aggregated data, would be needed; neither exists.
+
 ## What has not been measured
 
-No run at 10 M, 100 M, 1 B or 10 B records exists. The development machine has
-about 8 GB of free disk, while the runner estimates 360 GB of data for 10 B of
-each signal (extrapolated from 1 M records), so the 10 B log and 10 B metric point latency targets
-are unverified, and nothing here extrapolates to them.
+No run at 100 M, 1 B or 10 B records exists. The development machine has about
+14 GB of free disk, while the runner estimates 360 GB of data for 10 B of each
+signal (extrapolated from 1 M records), so the 10 B log and 10 B metric point
+latency targets are unverified, and nothing here extrapolates to them.
