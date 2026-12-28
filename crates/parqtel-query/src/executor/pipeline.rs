@@ -2,6 +2,7 @@
 
 use super::QueryExecutor;
 use crate::pipeline_exec::{apply_stage, PreparedRowPredicate, Row, StageOutcome};
+use parqtel_core::storage::LogColumnPrefilter;
 use parqtel_core::{Error, Result, RowBudget, Scanner, SeriesSelector};
 use serde_json::json;
 
@@ -344,6 +345,10 @@ impl QueryExecutor {
             std::sync::Arc::new(move |l| filter.as_ref().is_none_or(|f| f.matches(&log_row(l))))
         };
         let max = self.max_pipeline_rows;
+        let mut pushed = LogColumnPrefilter::default();
+        if let Some(pred) = first_filter {
+            log_prefilter(pred, &mut pushed);
+        }
         let blocks = {
             let idx = self.log_index.read().await;
             idx.query(start_ns, end_ns, None)
@@ -363,13 +368,14 @@ impl QueryExecutor {
             Vec::new()
         } else {
             let room = max - live.len();
-            let (disk, stats) = Scanner::scan_logs_counted_filtered(
+            let (disk, stats) = Scanner::scan_logs_counted_prefiltered(
                 blocks,
                 start_ns,
                 end_ns,
                 room.saturating_add(1),
                 true,
                 Some(keep.clone()),
+                Some(pushed),
             )
             .await?;
             if stats.truncated_blocks > 0 {
@@ -507,11 +513,6 @@ impl QueryExecutor {
 /// The row form of a log record, which pipeline filters and stages read.
 fn log_row(l: &parqtel_core::LogRecord) -> Row {
     let mut fields = std::collections::BTreeMap::new();
-    fields.insert("timestamp_ns".to_string(), json!(l.timestamp_ns));
-    fields.insert("body".to_string(), json!(l.body));
-    fields.insert("severity".to_string(), json!(l.severity_text));
-    fields.insert("severity_number".to_string(), json!(l.severity_number));
-    fields.insert("trace_id".to_string(), json!(hex::encode(l.trace_id)));
     for (k, v) in l.attributes.iter() {
         fields.insert(format!("attr.{k}"), json!(v));
         fields.insert(k.to_string(), json!(v));
@@ -522,7 +523,40 @@ fn log_row(l: &parqtel_core::LogRecord) -> Row {
     if let Some(svc) = l.resource_attributes.get("service.name") {
         fields.insert("service".to_string(), json!(svc));
     }
+    // After the attributes: one of these names must not replace the record's own
+    // field, which the block scan's conditions are judged on.
+    fields.insert("timestamp_ns".to_string(), json!(l.timestamp_ns));
+    fields.insert("body".to_string(), json!(l.body));
+    fields.insert("severity".to_string(), json!(l.severity_text));
+    fields.insert("severity_number".to_string(), json!(l.severity_number));
+    fields.insert("trace_id".to_string(), json!(hex::encode(l.trace_id)));
     Row { fields }
+}
+
+/// Column conditions every log row kept by `pred` meets, so a block scan can
+/// skip rows before decoding them. Only body terms and a severity threshold:
+/// pipeline equality ignores case, which the other columns and indexes do not.
+fn log_prefilter(pred: &crate::logql::Predicate, pre: &mut LogColumnPrefilter) {
+    use crate::logql::{Atom, Clause, Predicate};
+    match pred {
+        Predicate::And(parts) => parts.iter().for_each(|p| log_prefilter(p, pre)),
+        Predicate::Atom(Atom::Term(term)) if !term.negate => {
+            let needle = parqtel_core::text::fold_case(&term.text);
+            match term.slop {
+                Some(_) => pre
+                    .body_contains_lower
+                    .extend(needle.split_whitespace().map(str::to_string)),
+                None => pre.body_contains_lower.push(needle),
+            }
+        }
+        Predicate::Atom(Atom::Clause(Clause::SeverityMin(severity))) => {
+            // The threshold the row predicate uses for an unknown name.
+            let min = crate::logql::severity_rank(severity).unwrap_or(9);
+            pre.min_severity = Some(pre.min_severity.map_or(min, |m| m.max(min)));
+        }
+        // An OR need not satisfy any one branch, and a NOT inverts it.
+        _ => {}
+    }
 }
 
 /// The metric name a filter requires of every row it keeps, if it states one.

@@ -39,6 +39,7 @@ build cannot reach a registry or the release page.
 - log search, cross-signal correlation and query correctness fixes (#145) **BREAKING**
 - report the work of a query on every route
 - explain log counts and fix the pipeline explain schema
+- report the work of a query on every route (#150)
 
 #### Bug Fixes
 
@@ -81,6 +82,7 @@ build cannot reach a registry or the release page.
 - bound pipeline loading and stop streamed and ranked reads (#149)
 - count unindexed blocks on every read path
 - stop block pruning and footer prefetch with their query
+- leave SQL ILIKE to DataFusion
 
 #### Performance
 
@@ -100,6 +102,7 @@ build cannot reach a registry or the release page.
 - thin buffered points on the step grid as they are read
 - join buffered series without an extra copy
 - read each metric block once, grouped by series (#146)
+- push conditions into pipeline and SQL log and trace scans
 
 #### Reverts
 
@@ -108,6 +111,9 @@ build cannot reach a registry or the release page.
 
 #### Upgrade notes
 
+- In log pipelines, `body`, `severity`, `severity_number`, `timestamp_ns` and
+  `trace_id` are always the record's own fields. An attribute of the same name
+  no longer replaces them; `attr.<name>` still reads it.
 - `GET /api/v1/logs/tail` now matches `body_contains` ignoring case, as
   `/api/v1/logs` does.
 - Each slice of `GET /api/v1/logs/stream` is now bounded by
