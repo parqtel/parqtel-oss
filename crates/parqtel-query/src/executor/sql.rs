@@ -656,8 +656,16 @@ impl SqlSources {
         let in_range = move |s: &Span| s.start_time_ns >= start_ns && s.start_time_ns < end_ns;
         let search = Scanner::search_traces_in(
             blocks,
-            SpanScan { start_ns, end_ns: last, trace_ids, want: remaining.saturating_add(1), examine_cap: 1_000_000, columns: // Every candidate is already inside the window.
-            None, keep: Arc::new(in_range) },
+            SpanScan {
+                start_ns,
+                end_ns: last,
+                trace_ids,
+                want: remaining.saturating_add(1),
+                examine_cap: 1_000_000,
+                // Every candidate is already inside the window.
+                columns: None,
+                keep: Arc::new(in_range),
+            },
         )
         .await?;
         if !search.complete {

@@ -473,6 +473,9 @@ impl Scanner {
     /// block that fails to read, or a panic leaves `complete = false`; the result
     /// is then the newest matches among what was read. Blocks skipped because
     /// they cannot hold a newer match do not make the scan incomplete.
+    ///
+    /// `keep` may read what [`SpanColumns::Attributes`] names and nothing else;
+    /// use [`Self::search_traces_in`] to choose.
     pub async fn search_traces<F>(
         blocks: Vec<BlockMetadata>,
         start_ns: i64,
