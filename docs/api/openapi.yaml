@@ -819,6 +819,10 @@ components:
       description: A PQL pipeline query.
       required: [query, start, end]
       properties:
+        explain:
+          type: boolean
+          default: false
+          description: Adds `data.explain`, a QueryCost object.
         query:
           type: string
           description: >
@@ -2580,6 +2584,12 @@ paths:
       summary: Count matching logs
       operationId: queryLogsCount
       parameters:
+        - name: explain
+          in: query
+          schema: {type: boolean, default: false}
+          description: >-
+            Adds a top-level `explain` object, beside the `data` array: the
+            log query counters and the QueryCost fields.
         - name: query
           in: query
           required: true
@@ -2603,6 +2613,8 @@ paths:
               schema:
                 type: object
                 properties:
+                  explain:
+                    $ref: "#/components/schemas/QueryCost"
                   status:
                     type: string
                   data:
@@ -3441,10 +3453,6 @@ paths:
               schema:
                 type: object
                 properties:
-                explain:
-                  type: boolean
-                  default: false
-                  description: Adds `data.explain`, a QueryCost object.
                   status: { type: string }
                   data:
                     type: object

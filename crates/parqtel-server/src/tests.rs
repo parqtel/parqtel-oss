@@ -4023,6 +4023,27 @@ async fn every_query_route_explains_its_work() {
         .add(block);
     let app = build_router(state);
 
+    // The count route's `data` is an array, so `explain` sits beside it.
+    for explain in [false, true] {
+        let req = Request::builder()
+            .uri(format!(
+                "/v1/logs/count?query=%7B%7D&start=0&end=10&explain={explain}"
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["data"].is_array(), "{body}");
+        assert_eq!(
+            body["explain"]["blocks_scanned"].is_u64(),
+            explain,
+            "{body}"
+        );
+    }
+
     // No span blocks here: trace search still answers with its counters.
     let req = Request::builder()
         .uri("/v1/traces/search?start=0&end=10&explain=true")
