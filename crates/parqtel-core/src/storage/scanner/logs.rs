@@ -6,6 +6,7 @@ use super::pruning::{
     page_ranges_in_time, plan_row_selection, project_present, restrict_to_ranges,
     row_groups_in_range,
 };
+use super::ScanRequest;
 use super::Scanner;
 use super::{
     acquire_scan_slot, check_cancelled, max_scan_blocks, prefetch_block_footers, probe_blocks,
@@ -214,13 +215,13 @@ pub(super) fn residual_predicate<R: 'static>(
     }))
 }
 
-/// One log scan: what to read, what to skip and how much to keep.
-pub struct LogScan {
-    pub start_ns: i64,
-    pub end_ns: i64,
-    /// Matching records returned; the counts still cover every match.
-    pub keep: usize,
-    /// Keep the newest `keep` rather than the oldest.
+/// A log scan. `limit` bounds the records returned; the counts still cover
+/// every match. Records are always decoded whole: every caller returns them.
+pub type LogScan = ScanRequest<LogParts>;
+
+/// The log side of a [`ScanRequest`].
+pub struct LogParts {
+    /// Keep the newest `limit` rather than the oldest.
     pub keep_newest: bool,
     /// Decides each row.
     pub filter: Option<LogRowFilter>,
@@ -539,10 +540,12 @@ impl Scanner {
             LogScan {
                 start_ns,
                 end_ns,
-                keep: usize::MAX,
-                keep_newest: true,
-                filter: None,
-                prefilter: None,
+                limit: usize::MAX,
+                signal: LogParts {
+                    keep_newest: true,
+                    filter: None,
+                    prefilter: None,
+                },
             },
         )
         .await?;
@@ -566,10 +569,13 @@ impl Scanner {
         let LogScan {
             start_ns,
             end_ns,
-            keep,
-            keep_newest,
-            filter,
-            prefilter,
+            limit: keep,
+            signal:
+                LogParts {
+                    keep_newest,
+                    filter,
+                    prefilter,
+                },
         } = scan;
         let window_ns = (end_ns - start_ns) / 60;
         // Severity and service alone can be counted from the block index.
@@ -695,10 +701,12 @@ impl Scanner {
             LogScan {
                 start_ns,
                 end_ns,
-                keep,
-                keep_newest,
-                filter: filter.clone(),
-                prefilter: prefilter.clone(),
+                limit: keep,
+                signal: LogParts {
+                    keep_newest,
+                    filter: filter.clone(),
+                    prefilter: prefilter.clone(),
+                },
             },
         )
         .await?;
@@ -709,10 +717,12 @@ impl Scanner {
             LogScan {
                 start_ns,
                 end_ns,
-                keep: 0,
-                keep_newest,
-                filter,
-                prefilter: prefilter.clone(),
+                limit: 0,
+                signal: LogParts {
+                    keep_newest,
+                    filter,
+                    prefilter: prefilter.clone(),
+                },
             },
         ))
         .await?;
@@ -850,10 +860,13 @@ impl Scanner {
         let LogScan {
             start_ns,
             end_ns,
-            keep,
-            keep_newest,
-            filter,
-            prefilter,
+            limit: keep,
+            signal:
+                LogParts {
+                    keep_newest,
+                    filter,
+                    prefilter,
+                },
         } = scan;
         let mut stats = LogScanStats {
             volume_buckets: vec![0; 60],

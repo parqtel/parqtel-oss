@@ -595,3 +595,84 @@ async fn sql_trace_id_or_skips_blocks_without_those_traces() {
     // The matches, counted once per pass, and none of the 500 other rows.
     assert!(cost.rows_decoded <= 6, "{cost:?}");
 }
+
+/// One flushed trace block holding `spans`, and nothing in the buffer.
+fn disk_spans(spans: &[parqtel_core::Span]) -> (QueryExecutor, tempfile::TempDir) {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.parquet");
+    let batch = parqtel_core::StorageModel::traces_to_chunk(spans).unwrap();
+    parqtel_core::storage::write_block_file(&path, batch, "none", None, 1024, None, None).unwrap();
+    let mut index = BlockIndex::new(&dir.path().join("traces"));
+    index.add(parqtel_core::models::storage::BlockMetadata {
+        path,
+        start_timestamp_ns: spans.iter().map(|s| s.start_time_ns).min().unwrap(),
+        end_timestamp_ns: spans.iter().map(|s| s.start_time_ns).max().unwrap(),
+        row_count: spans.len(),
+        size_bytes: 0,
+        metric_names: Default::default(),
+        label_names: Default::default(),
+        label_values: Default::default(),
+        signal_type: parqtel_core::models::storage::SignalType::Traces,
+        wal_range: None,
+        services: None,
+        log_counts: None,
+    });
+    let exec = QueryExecutor::with_trace_index(
+        Arc::new(RwLock::new(BlockIndex::new(dir.path()))),
+        Arc::new(RwLock::new(BlockIndex::new(&dir.path().join("logs")))),
+        Arc::new(RwLock::new(index)),
+        parqtel_core::MemoryBuffer::new(),
+        dir.path().join("traces"),
+    );
+    (exec, dir)
+}
+
+/// SQL reads only the span columns its projection needs. Every projection must
+/// give from disk what it gives from the buffer, which holds whole spans.
+#[tokio::test]
+async fn sql_span_projections_match_between_disk_and_buffer() {
+    let spans: Vec<_> = (1..=20i64)
+        .map(|i| {
+            parqtel_core::Span::new(
+                [i as u8; 16],
+                (i as u64).to_be_bytes(),
+                "state".into(),
+                format!("op{}", i % 4),
+                (i % 6) as i32,
+                i * SEC,
+                i * SEC + i,
+                LabelSet::try_from_iter([("service.name", "api"), ("k8s.pod.name", "p1")]).unwrap(),
+                Vec::new(),
+                Vec::new(),
+                parqtel_core::SpanStatus {
+                    code: (i % 3) as i32,
+                    message: "why".into(),
+                },
+                [(i % 3) as u8; 8],
+                1,
+            )
+        })
+        .collect();
+    let (disk, _dir) = disk_spans(&spans);
+    let (live, _other) = with_logs(Vec::new()).await;
+    live.buffer().push_spans(&spans).await;
+    for columns in [
+        "COUNT(*)",
+        "span_name, duration_ns, status_code",
+        "trace_id, span_id, parent_span_id, start_time_ns, end_time_ns",
+        "service_name",
+        "attributes",
+        "*",
+    ] {
+        let order = if columns == "COUNT(*)" {
+            ""
+        } else {
+            " ORDER BY start_time_ns"
+        };
+        let sql = format!("SELECT {columns} FROM traces{order}");
+        let from_disk = disk.execute_sql(&sql, 0, 100 * SEC).await.unwrap();
+        let from_buffer = live.execute_sql(&sql, 0, 100 * SEC).await.unwrap();
+        assert!(!from_disk.rows.is_empty(), "{sql}");
+        assert_eq!(from_disk.rows, from_buffer.rows, "{sql}");
+    }
+}

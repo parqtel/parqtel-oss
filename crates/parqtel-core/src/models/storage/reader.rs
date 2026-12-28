@@ -579,9 +579,9 @@ fn span_status(name: &str) -> i32 {
     }
 }
 
-/// A span holding what a filter may look at, read by column name: ids, name,
-/// kind, times, status code and, when `batch` has them, the attributes. Events,
-/// links, status message, trace state and parent stay empty.
+/// A span read from some of its columns, found by name: ids, name, kind, times,
+/// status code and, when `batch` has them, the attributes. Events, links, status
+/// message, trace state and flags stay empty.
 pub fn row_to_span_partial(batch: &RecordBatch, row: usize) -> Result<Span> {
     let column = |name: &str| {
         batch
@@ -632,6 +632,11 @@ pub fn row_to_span_partial(batch: &RecordBatch, row: usize) -> Result<Span> {
             },
         ),
     };
+    let mut parent_span_id = [0u8; 8];
+    let parent = column("parent_span_id")?;
+    if !parent.is_null(row) {
+        read_binary_field(parent.as_ref(), row, &mut parent_span_id)?;
+    }
     Ok(Span::new(
         trace_id,
         span_id,
@@ -647,7 +652,7 @@ pub fn row_to_span_partial(batch: &RecordBatch, row: usize) -> Result<Span> {
             code: span_status(text("status_code")?),
             message: String::new(),
         },
-        [0u8; 8],
+        parent_span_id,
         0,
     ))
 }

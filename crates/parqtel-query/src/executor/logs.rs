@@ -3,7 +3,7 @@
 use super::QueryExecutor;
 use crate::matcher::evaluate_matchers;
 use crate::models::LogQueryResult;
-use parqtel_core::storage::LogScan;
+use parqtel_core::storage::{LogParts, LogScan};
 use parqtel_core::{Result, Scanner};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
@@ -171,10 +171,12 @@ impl QueryExecutor {
                 LogScan {
                     start_ns,
                     end_ns,
-                    keep: limit,
-                    keep_newest: order_desc,
-                    filter: Some(filter),
-                    prefilter: Some(prefilter),
+                    limit,
+                    signal: LogParts {
+                        keep_newest: order_desc,
+                        filter: Some(filter),
+                        prefilter: Some(prefilter),
+                    },
                 },
             )
             .await?;
@@ -233,10 +235,12 @@ impl QueryExecutor {
             LogScan {
                 start_ns,
                 end_ns,
-                keep: limit,
-                keep_newest: order_desc,
-                filter: Some(std::sync::Arc::new(keep)),
-                prefilter: Some(prefilter),
+                limit,
+                signal: LogParts {
+                    keep_newest: order_desc,
+                    filter: Some(std::sync::Arc::new(keep)),
+                    prefilter: Some(prefilter),
+                },
             },
         )
         .await?;
@@ -311,10 +315,12 @@ impl QueryExecutor {
             LogScan {
                 start_ns,
                 end_ns,
-                keep: limit,
-                keep_newest: order_desc,
-                filter: Some(keep),
-                prefilter: Some(prefilter),
+                limit,
+                signal: LogParts {
+                    keep_newest: order_desc,
+                    filter: Some(keep),
+                    prefilter: Some(prefilter),
+                },
             },
         )
         .await?;
@@ -395,10 +401,12 @@ impl QueryExecutor {
                 LogScan {
                     start_ns,
                     end_ns,
-                    keep: limit,
-                    keep_newest: order_desc,
-                    filter: Some(pred_filter),
-                    prefilter: Some(prepared_pred.column_prefilter_without_extra()),
+                    limit,
+                    signal: LogParts {
+                        keep_newest: order_desc,
+                        filter: Some(pred_filter),
+                        prefilter: Some(prepared_pred.column_prefilter_without_extra()),
+                    },
                 },
             )
             .await?;
@@ -490,10 +498,12 @@ impl QueryExecutor {
                 LogScan {
                     start_ns,
                     end_ns,
-                    keep: limit,
-                    keep_newest: order_desc,
-                    filter: Some(search_filter),
-                    prefilter: Some(prepared_search.column_prefilter_without_extra()),
+                    limit,
+                    signal: LogParts {
+                        keep_newest: order_desc,
+                        filter: Some(search_filter),
+                        prefilter: Some(prepared_search.column_prefilter_without_extra()),
+                    },
                 },
             )
             .await?;

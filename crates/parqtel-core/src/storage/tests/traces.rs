@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 use crate::storage::SpanColumns;
-use crate::storage::SpanScan;
+use crate::storage::{SpanParts, SpanScan};
 
 #[tokio::test]
 async fn trace_id_filter_runs_before_span_limit() {
@@ -271,11 +271,14 @@ async fn trace_id_set_pruning_keeps_a_group_if_any_id_may_be_in_it() {
         SpanScan {
             start_ns: 0,
             end_ns: i64::MAX,
-            trace_ids: Some(vec![first, second]),
-            want: 1_000,
-            examine_cap: 1_000_000,
-            columns: Some(SpanColumns::Attributes),
-            keep: keep.clone(),
+            limit: 1_000,
+            signal: SpanParts {
+                trace_ids: Some(vec![first, second]),
+                examine_cap: 1_000_000,
+                residual: Some(SpanColumns::Attributes),
+                requested: None,
+                keep: keep.clone(),
+            },
         },
     )
     .await
@@ -299,11 +302,14 @@ async fn trace_id_set_pruning_keeps_a_group_if_any_id_may_be_in_it() {
         SpanScan {
             start_ns: 0,
             end_ns: i64::MAX,
-            trace_ids: Some(vec![[0x60; 16]]),
-            want: 1_000,
-            examine_cap: 1_000_000,
-            columns: Some(SpanColumns::Attributes),
-            keep,
+            limit: 1_000,
+            signal: SpanParts {
+                trace_ids: Some(vec![[0x60; 16]]),
+                examine_cap: 1_000_000,
+                residual: Some(SpanColumns::Attributes),
+                requested: None,
+                keep,
+            },
         },
     )
     .await
@@ -730,11 +736,14 @@ async fn span_search_on_a_few_columns_matches_whole_spans() {
                 SpanScan {
                     start_ns: 0,
                     end_ns: i64::MAX,
-                    trace_ids: None,
-                    want: 10_000,
-                    examine_cap: 1_000_000,
-                    columns,
-                    keep: std::sync::Arc::new(keep),
+                    limit: 10_000,
+                    signal: SpanParts {
+                        trace_ids: None,
+                        examine_cap: 1_000_000,
+                        residual: columns,
+                        requested: None,
+                        keep: std::sync::Arc::new(keep),
+                    },
                 },
             )
             .await

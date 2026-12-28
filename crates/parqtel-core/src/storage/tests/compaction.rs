@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 use crate::models::storage::MetricRun;
-use crate::storage::LogScan;
+use crate::storage::{LogParts, LogScan};
 
 fn trace_meta(path: &std::path::Path, spans: &[Span]) -> BlockMetadata {
     BlockMetadata {
@@ -1068,10 +1068,12 @@ async fn log_compaction_merges_in_time_order_and_keeps_scans_equal() {
         LogScan {
             start_ns: 0,
             end_ns: i64::MAX,
-            keep: usize::MAX,
-            keep_newest: false,
-            filter: Some(filter.clone()),
-            prefilter: Some(prefilter.clone()),
+            limit: usize::MAX,
+            signal: LogParts {
+                keep_newest: false,
+                filter: Some(filter.clone()),
+                prefilter: Some(prefilter.clone()),
+            },
         },
     )
     .await
@@ -1081,10 +1083,12 @@ async fn log_compaction_merges_in_time_order_and_keeps_scans_equal() {
         LogScan {
             start_ns: 0,
             end_ns: i64::MAX,
-            keep: usize::MAX,
-            keep_newest: false,
-            filter: Some(filter),
-            prefilter: Some(prefilter),
+            limit: usize::MAX,
+            signal: LogParts {
+                keep_newest: false,
+                filter: Some(filter),
+                prefilter: Some(prefilter),
+            },
         },
     )
     .await

@@ -4,6 +4,7 @@ use super::pruning::{
     page_ranges_in_time, project_present, restrict_to_ranges, row_groups_in_range,
     row_groups_matching_trace_ids,
 };
+use super::ScanRequest;
 use super::Scanner;
 use super::{
     acquire_scan_slot, check_cancelled, record_scan_block, record_scan_output, scan_slot_limit,
@@ -16,6 +17,7 @@ use futures::{stream, StreamExt};
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowFilter,
 };
+use parquet::arrow::ProjectionMask;
 use parquet::file::metadata::PageIndexPolicy;
 
 /// A span search's row filter.
@@ -31,7 +33,8 @@ struct TracePhaseOne {
 }
 
 /// The columns a span filter may look at without the attributes.
-const SPAN_CORE_COLUMNS: [&str; 7] = [
+const SPAN_CORE_COLUMNS: [&str; 8] = [
+    "parent_span_id",
     "span_id",
     "span_name",
     "span_kind",
@@ -41,12 +44,12 @@ const SPAN_CORE_COLUMNS: [&str; 7] = [
     "trace_id",
 ];
 
-/// What a span search's filter looks at. It runs on these first, and only the
-/// spans it passes are decoded in full. No filter sees events, links, the status
-/// message, trace state or parent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Span columns short of the whole row, for filters and for callers that read
+/// only part of a span. Neither includes events, links, the status message,
+/// trace state or flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SpanColumns {
-    /// Ids, name, kind, times and status code.
+    /// Ids (parent included), name, kind, times and status code.
     Core,
     /// The above and the attributes.
     Attributes,
@@ -390,7 +393,7 @@ impl Scanner {
         let selected_ranges = row_ranges(&selected);
 
         let mut spans =
-            Self::decode_trace_rows(meta, file, metadata, options, &selected_ranges, None)?;
+            Self::decode_trace_rows(meta, file, metadata, options, &selected_ranges, None, None)?;
         spans.sort_by_key(|s| s.start_time_ns);
         if (trace_id_filter.is_some() || !time_sorted) && spans.len() > limit {
             spans.truncate(limit);
@@ -406,6 +409,7 @@ impl Scanner {
         options: ArrowReaderOptions,
         selected_ranges: &[(u64, u64)],
         filter: Option<(SpanColumns, SpanFilter)>,
+        requested: Option<SpanColumns>,
     ) -> Result<Vec<Span>> {
         let arrow_meta = ArrowReaderMetadata::try_new(metadata, options)
             .map_err(|e| Error::Parquet(e.to_string()))?;
@@ -427,6 +431,20 @@ impl Scanner {
             Some(predicate) => builder.with_row_filter(RowFilter::new(vec![Box::new(predicate)])),
             None => builder,
         };
+        // A block lacking a requested column is read whole.
+        let projected = requested.and_then(|columns| {
+            let names = columns.names();
+            let found = project_present(builder.parquet_schema(), &names);
+            (found.len() == names.len())
+                .then(|| ProjectionMask::leaves(builder.parquet_schema(), found))
+        });
+        let (builder, decode): (_, fn(&_, usize) -> Result<Span>) = match projected {
+            Some(mask) => (
+                builder.with_projection(mask),
+                StorageModel::row_to_span_partial,
+            ),
+            None => (builder, StorageModel::row_to_span),
+        };
         let reader = builder.build().map_err(|e| Error::Parquet(e.to_string()))?;
 
         let mut spans = Vec::new();
@@ -444,7 +462,7 @@ impl Scanner {
                 record_batch.num_rows() as u64,
             );
             for row in 0..record_batch.num_rows() {
-                match StorageModel::row_to_span(&record_batch, row) {
+                match decode(&record_batch, row) {
                     Ok(span) => spans.push(span),
                     Err(e) => {
                         tracing::debug!("Skipping malformed span row in {:?}: {}", meta.path, e);
@@ -495,11 +513,14 @@ impl Scanner {
             SpanScan {
                 start_ns,
                 end_ns,
-                trace_ids: ids,
-                want,
-                examine_cap,
-                columns,
-                keep,
+                limit: want,
+                signal: SpanParts {
+                    trace_ids: ids,
+                    examine_cap,
+                    residual: columns,
+                    requested: None,
+                    keep,
+                },
             },
         )
         .await
@@ -519,11 +540,15 @@ impl Scanner {
         let SpanScan {
             start_ns,
             end_ns,
-            trace_ids,
-            want,
-            examine_cap,
-            columns,
-            keep,
+            limit: want,
+            signal:
+                SpanParts {
+                    trace_ids,
+                    examine_cap,
+                    residual,
+                    requested,
+                    keep,
+                },
         } = scan;
         const CHUNK_ROWS: usize = 4096;
         if want == 0 {
@@ -613,6 +638,7 @@ impl Scanner {
             let found = tokio::task::spawn_blocking(move || {
                 let _permit = permit.enter();
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let columns = (residual, requested);
                     Self::search_planned_block(
                         &block, plan, want, CHUNK_ROWS, spend, columns, &keep,
                     )
@@ -656,7 +682,7 @@ impl Scanner {
         want: usize,
         chunk_rows: usize,
         budget: usize,
-        columns: Option<SpanColumns>,
+        (residual, requested): (Option<SpanColumns>, Option<SpanColumns>),
         keep: &SpanFilter,
     ) -> Result<BlockSearch> {
         let TracePhaseOne {
@@ -685,9 +711,11 @@ impl Scanner {
                 metadata.clone(),
                 options.clone(),
                 &row_ranges(&rows),
-                columns
+                residual
                     .filter(|_| found.matched * 2 <= found.examined)
                     .map(|columns| (columns, keep.clone())),
+                // The full decode carries what `keep` judges again.
+                requested.map(|columns| columns.max(residual.unwrap_or(columns))),
             )?;
             found.examined += take;
             for span in spans.into_iter().filter(|s| keep(s)) {
@@ -724,21 +752,24 @@ struct BlockSearch {
     exhausted: bool,
 }
 
-/// One span search: what to read, what to skip and how much to keep.
-pub struct SpanScan<F> {
-    pub start_ns: i64,
-    pub end_ns: i64,
+/// A span search. `limit` is the newest matching spans returned.
+pub type SpanScan<F> = ScanRequest<SpanParts<F>>;
+
+/// The span side of a [`ScanRequest`].
+pub struct SpanParts<F> {
     /// Only spans of these traces; `None` means no id restriction. Keep the set
     /// small (the pipeline caps it): each row group's bloom check costs one
     /// lookup per id.
     pub trace_ids: Option<Vec<[u8; 16]>>,
-    /// The newest matching spans returned.
-    pub want: usize,
     /// Spans decoded and tested across all blocks, at most.
     pub examine_cap: usize,
     /// What `keep` looks at, so it can run before the other columns are read.
-    /// `None` reads whole spans straight away.
-    pub columns: Option<SpanColumns>,
+    /// `None` skips that pass.
+    pub residual: Option<SpanColumns>,
+    /// What the caller reads from the spans returned; the rest stays empty.
+    /// `None` returns whole spans. `keep` sees no more than this and
+    /// `residual` name.
+    pub requested: Option<SpanColumns>,
     /// Decides each span.
     pub keep: std::sync::Arc<F>,
 }

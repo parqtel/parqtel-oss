@@ -3,7 +3,7 @@
 use super::QueryExecutor;
 use crate::pipeline_exec::Row;
 use parqtel_core::storage::SpanColumns;
-use parqtel_core::storage::SpanScan;
+use parqtel_core::storage::{SpanParts, SpanScan};
 use parqtel_core::{Result, Scanner};
 use std::time::Instant;
 
@@ -200,11 +200,14 @@ impl QueryExecutor {
                 SpanScan {
                     start_ns,
                     end_ns,
-                    trace_ids: trace_ids.clone(),
-                    want,
-                    examine_cap: MAX_SPANS_EXAMINED,
-                    columns,
-                    keep: std::sync::Arc::new(keep.clone()),
+                    limit: want,
+                    signal: SpanParts {
+                        trace_ids: trace_ids.clone(),
+                        examine_cap: MAX_SPANS_EXAMINED,
+                        residual: columns,
+                        requested: None,
+                        keep: std::sync::Arc::new(keep.clone()),
+                    },
                 },
             )
             .await?

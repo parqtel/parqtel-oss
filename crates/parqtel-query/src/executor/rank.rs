@@ -15,8 +15,8 @@ use crate::models::LogQueryResult;
 use parqtel_core::models::storage::BlockMetadata;
 use parqtel_core::storage::scanner::check_cancelled;
 use parqtel_core::storage::term_index::TermIndex;
-use parqtel_core::storage::LogScan;
 use parqtel_core::storage::{LogColumnPrefilter, LogRowFilter};
+use parqtel_core::storage::{LogParts, LogScan};
 use parqtel_core::{Error, LogRecord, Result, Scanner};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
@@ -516,10 +516,12 @@ impl QueryExecutor {
             LogScan {
                 start_ns,
                 end_ns,
-                keep: 0,
-                keep_newest: true,
-                filter: Some(visit),
-                prefilter: Some(prefilter),
+                limit: 0,
+                signal: LogParts {
+                    keep_newest: true,
+                    filter: Some(visit),
+                    prefilter: Some(prefilter),
+                },
             },
         )
         .await?;

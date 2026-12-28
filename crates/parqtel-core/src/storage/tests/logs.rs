@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
-use crate::storage::LogScan;
+use crate::storage::{LogParts, LogScan};
 
 #[tokio::test]
 async fn test_scanner_logs_missing_file() {
@@ -95,10 +95,12 @@ async fn test_log_prefilter_does_not_change_scan_results() {
             LogScan {
                 start_ns: start,
                 end_ns: end,
-                keep,
-                keep_newest: newest,
-                filter: Some(filter.clone()),
-                prefilter: None,
+                limit: keep,
+                signal: LogParts {
+                    keep_newest: newest,
+                    filter: Some(filter.clone()),
+                    prefilter: None,
+                },
             },
         )
         .await
@@ -108,10 +110,12 @@ async fn test_log_prefilter_does_not_change_scan_results() {
             LogScan {
                 start_ns: start,
                 end_ns: end,
-                keep,
-                keep_newest: newest,
-                filter: Some(filter.clone()),
-                prefilter: Some(pre.clone()),
+                limit: keep,
+                signal: LogParts {
+                    keep_newest: newest,
+                    filter: Some(filter.clone()),
+                    prefilter: Some(pre.clone()),
+                },
             },
         )
         .await
@@ -235,10 +239,12 @@ async fn test_exact_log_prefilter_matches_row_by_row_scan() {
             LogScan {
                 start_ns: start,
                 end_ns: end,
-                keep,
-                keep_newest: newest,
-                filter: Some(filter.clone()),
-                prefilter: None,
+                limit: keep,
+                signal: LogParts {
+                    keep_newest: newest,
+                    filter: Some(filter.clone()),
+                    prefilter: None,
+                },
             },
         )
         .await
@@ -248,10 +254,12 @@ async fn test_exact_log_prefilter_matches_row_by_row_scan() {
             LogScan {
                 start_ns: start,
                 end_ns: end,
-                keep,
-                keep_newest: newest,
-                filter: Some(filter.clone()),
-                prefilter: Some(exact.clone()),
+                limit: keep,
+                signal: LogParts {
+                    keep_newest: newest,
+                    filter: Some(filter.clone()),
+                    prefilter: Some(exact.clone()),
+                },
             },
         )
         .await
@@ -439,10 +447,12 @@ async fn test_log_skip_index_does_not_change_scan_results() {
                 LogScan {
                     start_ns: start,
                     end_ns: end,
-                    keep,
-                    keep_newest: newest,
-                    filter: Some(filter.clone()),
-                    prefilter: None,
+                    limit: keep,
+                    signal: LogParts {
+                        keep_newest: newest,
+                        filter: Some(filter.clone()),
+                        prefilter: None,
+                    },
                 },
             )
             .await
@@ -452,10 +462,12 @@ async fn test_log_skip_index_does_not_change_scan_results() {
                 LogScan {
                     start_ns: start,
                     end_ns: end,
-                    keep,
-                    keep_newest: newest,
-                    filter: Some(filter.clone()),
-                    prefilter: Some(pre.clone()),
+                    limit: keep,
+                    signal: LogParts {
+                        keep_newest: newest,
+                        filter: Some(filter.clone()),
+                        prefilter: Some(pre.clone()),
+                    },
                 },
             )
             .await
@@ -568,10 +580,12 @@ async fn test_latest_scan_matches_counted_scan_and_stops_early() {
             LogScan {
                 start_ns: 0,
                 end_ns: end,
-                keep,
-                keep_newest: newest,
-                filter: Some(errors.clone()),
-                prefilter: None,
+                limit: keep,
+                signal: LogParts {
+                    keep_newest: newest,
+                    filter: Some(errors.clone()),
+                    prefilter: None,
+                },
             },
         )
         .await
@@ -581,10 +595,12 @@ async fn test_latest_scan_matches_counted_scan_and_stops_early() {
             LogScan {
                 start_ns: 0,
                 end_ns: end,
-                keep,
-                keep_newest: newest,
-                filter: Some(errors.clone()),
-                prefilter: None,
+                limit: keep,
+                signal: LogParts {
+                    keep_newest: newest,
+                    filter: Some(errors.clone()),
+                    prefilter: None,
+                },
             },
         )
         .await
@@ -670,10 +686,12 @@ async fn test_counts_from_the_block_index_match_the_rows() {
             LogScan {
                 start_ns: start,
                 end_ns: end,
-                keep,
-                keep_newest: true,
-                filter: Some(filter.clone()),
-                prefilter: None,
+                limit: keep,
+                signal: LogParts {
+                    keep_newest: true,
+                    filter: Some(filter.clone()),
+                    prefilter: None,
+                },
             },
         )
         .await
@@ -683,10 +701,12 @@ async fn test_counts_from_the_block_index_match_the_rows() {
             LogScan {
                 start_ns: start,
                 end_ns: end,
-                keep,
-                keep_newest: true,
-                filter: Some(filter.clone()),
-                prefilter: Some(exact.clone()),
+                limit: keep,
+                signal: LogParts {
+                    keep_newest: true,
+                    filter: Some(filter.clone()),
+                    prefilter: Some(exact.clone()),
+                },
             },
         )
         .await

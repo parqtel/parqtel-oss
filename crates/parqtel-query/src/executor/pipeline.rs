@@ -2,9 +2,9 @@
 
 use super::QueryExecutor;
 use crate::pipeline_exec::{apply_stage, PreparedRowPredicate, Row, StageOutcome};
-use parqtel_core::storage::LogScan;
 use parqtel_core::storage::Pushdown;
 use parqtel_core::storage::SpanColumns;
+use parqtel_core::storage::{LogParts, LogScan};
 use parqtel_core::{Error, Result, RowBudget, Scanner, SeriesSelector};
 use serde_json::json;
 
@@ -399,10 +399,12 @@ impl QueryExecutor {
                 LogScan {
                     start_ns,
                     end_ns,
-                    keep: room.saturating_add(1),
-                    keep_newest: true,
-                    filter: Some(keep.clone()),
-                    prefilter: Some(pushed),
+                    limit: room.saturating_add(1),
+                    signal: LogParts {
+                        keep_newest: true,
+                        filter: Some(keep.clone()),
+                        prefilter: Some(pushed),
+                    },
                 },
             )
             .await?;
