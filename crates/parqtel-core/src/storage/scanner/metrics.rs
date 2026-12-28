@@ -247,20 +247,8 @@ impl BufferedSeries {
         }
     }
 
-    /// The same shape a block read returns, so one join serves both.
-    fn into_block(self) -> BlockSeries {
-        let len = self.set.series.iter().map(|s| s.samples.len()).sum();
-        let mut block = BlockSeries {
-            runs: Vec::with_capacity(self.set.series.len()),
-            samples: Vec::with_capacity(len),
-            volume: self.volume,
-            rows_considered: self.rows_considered,
-        };
-        for series in self.set.series {
-            block.runs.push((series.labels, series.samples.len()));
-            block.samples.extend(series.samples);
-        }
-        block
+    fn len(&self) -> usize {
+        self.set.series.iter().map(|s| s.samples.len()).sum()
     }
 }
 
@@ -365,6 +353,21 @@ impl SeriesSet {
             self.series[at]
                 .samples
                 .push((point.timestamp_ns, point.value));
+        }
+    }
+
+    /// Adds another set's samples after this one's, moving whole series that are
+    /// new here.
+    fn append(&mut self, other: SeriesSet) {
+        for series in other.series {
+            let at = self.slot(&series.labels);
+            let samples = &mut self.series[at].samples;
+            if samples.is_empty() {
+                *samples = series.samples;
+            } else {
+                samples.reserve_exact(series.samples.len());
+                samples.extend(series.samples);
+            }
         }
     }
 
@@ -704,9 +707,8 @@ impl Scanner {
         let scan_started = std::time::Instant::now();
         // Buffered and remote points are already in memory; they use the budget
         // first, and an over-budget query fails here rather than half-answers.
-        let buffered = buffered.into_block();
         let disk_budget = (max_raw_samples as u64)
-            .checked_sub(buffered.samples.len() as u64)
+            .checked_sub(buffered.len() as u64)
             .ok_or_else(|| {
                 Error::Validation(format!(
                     "query reads more than {max_raw_samples} raw samples \
@@ -781,9 +783,9 @@ impl Scanner {
             *total += count;
         }
         let rows_considered = disk_rows + buffered.rows_considered;
-        blocks.push(buffered);
         let mut set = SeriesSet::default();
         set.push_blocks(blocks);
+        set.append(buffered.set);
         let series = set.finish();
 
         record_scan_output(disk_rows, disk_points);
