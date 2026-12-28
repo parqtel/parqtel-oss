@@ -87,6 +87,8 @@ build cannot reach a registry or the release page.
 - remember each series' position between steps
 - keep a group memo per aggregation input
 - read each metric block once, grouped by series
+- thin buffered points on the step grid as they are read
+- join buffered series without an extra copy
 
 #### Reverts
 
