@@ -348,6 +348,7 @@ impl QueryExecutor {
         let mut pushed = LogColumnPrefilter::default();
         if let Some(pred) = first_filter {
             log_prefilter(pred, &mut pushed);
+            filter_columns(pred, &mut pushed.residual);
         }
         let blocks = {
             let idx = self.log_index.read().await;
@@ -531,6 +532,48 @@ fn log_row(l: &parqtel_core::LogRecord) -> Row {
     fields.insert("severity_number".to_string(), json!(l.severity_number));
     fields.insert("trace_id".to_string(), json!(hex::encode(l.trace_id)));
     Row { fields }
+}
+
+/// The block columns the fields `pred` names come from in [`log_row`].
+fn filter_columns(pred: &crate::logql::Predicate, columns: &mut Vec<&'static str>) {
+    use crate::logql::{Atom, Clause, Predicate};
+    let mut add = |wanted: &[&'static str]| {
+        for column in wanted {
+            if !columns.contains(column) {
+                columns.push(column);
+            }
+        }
+    };
+    let clause = match pred {
+        Predicate::And(parts) | Predicate::Or(parts) => {
+            return parts.iter().for_each(|p| filter_columns(p, columns));
+        }
+        Predicate::Not(inner) => return filter_columns(inner, columns),
+        Predicate::Atom(Atom::Term(_)) => return add(&["body"]),
+        Predicate::Atom(Atom::Clause(clause)) => clause,
+    };
+    let field = match clause {
+        Clause::Not(inner) => {
+            let inner = Predicate::Atom(Atom::Clause((**inner).clone()));
+            return filter_columns(&inner, columns);
+        }
+        Clause::SeverityMin(_) => return add(&["severity_number"]),
+        Clause::Eq { field, .. }
+        | Clause::Ne { field, .. }
+        | Clause::Re { field, .. }
+        | Clause::Cmp { field, .. }
+        | Clause::Range { field, .. }
+        | Clause::Exists { field } => field,
+    };
+    match field.as_str() {
+        "body" => add(&["body"]),
+        "severity" => add(&["severity_text"]),
+        "severity_number" => add(&["severity_number"]),
+        "trace_id" => add(&["trace_id"]),
+        // Always read.
+        "timestamp_ns" => add(&["timestamp_ns"]),
+        _ => add(&parqtel_core::storage::LOG_LABEL_COLUMNS),
+    }
 }
 
 /// Column conditions every log row kept by `pred` meets, so a block scan can

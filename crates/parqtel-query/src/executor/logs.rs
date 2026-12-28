@@ -73,6 +73,15 @@ fn matcher_prefilter(
         // With no label matchers the row predicate is exactly the two
         // column conditions.
         exact: matchers.is_empty(),
+        // What `matcher_filter` reads when it has matchers to judge.
+        residual: if matchers.is_empty() {
+            Vec::new()
+        } else {
+            let mut columns = parqtel_core::storage::LOG_LABEL_COLUMNS.to_vec();
+            columns.extend(severity_min.map(|_| "severity_number"));
+            columns.extend(search.map(|_| "body"));
+            columns
+        },
     }
 }
 

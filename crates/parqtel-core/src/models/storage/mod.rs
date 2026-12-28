@@ -84,6 +84,14 @@ impl StorageModel {
     ) -> Result<LogRecord> {
         reader::row_to_log(batch, row, attr_cache, res_cache)
     }
+    /// See [`reader::row_to_log_partial`].
+    pub fn row_to_log_partial(
+        batch: &RecordBatch,
+        row: usize,
+        cache: &mut std::collections::HashMap<String, LabelSet>,
+    ) -> Result<LogRecord> {
+        reader::row_to_log_partial(batch, row, cache)
+    }
     pub fn row_to_span(batch: &RecordBatch, row: usize) -> Result<Span> {
         reader::row_to_span(batch, row)
     }

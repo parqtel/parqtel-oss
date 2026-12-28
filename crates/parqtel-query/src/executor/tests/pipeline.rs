@@ -518,6 +518,14 @@ async fn pushed_log_filters_keep_the_rows_an_unpushed_filter_keeps() {
         "severity >= ERROR",
         "severity >= ERROR payment",
         "service = API",
+        "k8s_namespace = PROD",
+        "attr.body = payment",
+        "attr.severity_number = 21 or ok",
+        "service != web",
+        "not service = web",
+        "k8s_namespace:* severity = INFO",
+        "body = \"payment ok\"",
+        "trace_id = 00000000000000000000000000000000 api",
     ] {
         let pushed = rows(&exec, &format!("fetch logs | filter {filter}")).await;
         let unpushed = rows(&exec, &format!("fetch logs | limit 100 | filter {filter}")).await;
@@ -534,6 +542,22 @@ async fn a_pushed_body_term_decodes_fewer_rows() {
     let (exec, _dir) = with_logs(records).await;
     let cost = parqtel_core::storage::scanner::cancel_on_drop(async {
         assert_eq!(rows(&exec, "fetch logs | filter needle").await, ["needle"]);
+        parqtel_core::storage::scanner::query_cost().unwrap()
+    })
+    .await;
+    assert_eq!(cost.rows_decoded, 1, "{cost:?}");
+}
+
+/// A filter on a label reads the label columns first and decodes only matches.
+#[tokio::test]
+async fn a_label_filter_decodes_only_its_matches() {
+    let records = (0..50)
+        .map(|i| log(i, "hay", if i == 7 { "api" } else { "web" }))
+        .collect();
+    let (exec, _dir) = with_logs(records).await;
+    let cost = parqtel_core::storage::scanner::cancel_on_drop(async {
+        let q = "fetch logs | filter service = api";
+        assert_eq!(rows(&exec, q).await, ["hay"]);
         parqtel_core::storage::scanner::query_cost().unwrap()
     })
     .await;

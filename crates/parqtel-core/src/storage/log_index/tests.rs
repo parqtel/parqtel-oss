@@ -46,6 +46,7 @@ fn pre(needles: &[&str], pairs: &[(&str, &str)], sev: Option<i32>) -> LogColumnP
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
         exact: false,
+        residual: Vec::new(),
     }
 }
 
