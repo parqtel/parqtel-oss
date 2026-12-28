@@ -228,11 +228,12 @@ fn split(
     end_ns: i64,
     terms: &[String],
     limit: usize,
-) -> (Vec<BlockMetadata>, (u64, u64)) {
+) -> Result<(Vec<BlockMetadata>, (u64, u64))> {
     let mut read = Vec::new();
     // Records and words of a set-aside block, and how many are read before it.
     let mut aside = Vec::new();
     for block in blocks {
+        check_cancelled()?;
         let inside = block.start_timestamp_ns >= start_ns && block.end_timestamp_ns <= end_ns;
         let counted = inside
             .then(|| parqtel_core::storage::block_filter::without_words(&block.path, terms))
@@ -247,7 +248,7 @@ fn split(
         .into_iter()
         .filter(|(before, _)| dropped == 0 || *before > dropped)
         .fold((0, 0), |(docs, words), (_, (d, w))| (docs + d, words + w));
-    (read, totals)
+    Ok((read, totals))
 }
 
 impl QueryExecutor {
@@ -360,9 +361,11 @@ impl QueryExecutor {
             if clauses.is_empty() {
                 let terms = terms.clone();
                 let limit = parqtel_core::Scanner::max_scan_blocks();
-                tokio::task::spawn_blocking(move || split(all, start_ns, end_ns, &terms, limit))
-                    .await
-                    .map_err(|e| Error::Internal(e.to_string()))?
+                tokio::task::spawn_blocking(parqtel_core::storage::scanner::carry_cancel(
+                    move || split(all, start_ns, end_ns, &terms, limit),
+                ))
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))??
             } else {
                 (all, (0, 0))
             }
@@ -568,10 +571,10 @@ mod tests {
         ];
         let terms = vec!["timeout".to_string()];
         // Both matching blocks are read, so every other block counts.
-        let (read, corpus) = split(blocks.clone(), 0, 10, &terms, 2);
+        let (read, corpus) = split(blocks.clone(), 0, 10, &terms, 2).unwrap();
         assert_eq!((read.len(), corpus), (2, (2, 5)));
         // Only the newest is, so what lies before it does not.
-        let (_, corpus) = split(blocks, 0, 10, &terms, 1);
+        let (_, corpus) = split(blocks, 0, 10, &terms, 1).unwrap();
         assert_eq!(corpus, (0, 0));
     }
 

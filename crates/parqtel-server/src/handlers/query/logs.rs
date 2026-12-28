@@ -33,6 +33,9 @@ pub struct LogCountQuery {
     pub query: String,
     pub start: f64,
     pub end: f64,
+    /// Adds `explain`: the work the query did.
+    #[serde(default)]
+    pub explain: bool,
 }
 
 #[derive(Serialize)]
@@ -55,11 +58,17 @@ pub struct LogCountResponse {
     /// Truncation warnings; omitted when the whole range was scanned.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Beside `data` rather than in it, which is an array.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explain: Option<serde_json::Value>,
 }
 
 /// The `data.explain` object: counts and timings, never query or log values.
 fn explain(result: &parqtel_query::LogQueryResult) -> serde_json::Value {
-    let mut out = json!(result.cost);
+    let mut out = json!(parqtel_core::storage::scanner::query_cost().unwrap_or_default());
+    for (key, value) in json!(result.cost).as_object().into_iter().flatten() {
+        out[key] = value.clone();
+    }
     out["scanned_blocks"] = json!(result.scanned_blocks);
     out["truncated_blocks"] = json!(result.truncated_blocks);
     out["execution_us"] = json!(result.execution_time.as_micros() as u64);
@@ -387,6 +396,7 @@ pub async fn query_logs_count(
             let warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
             let truncated = result.truncated_blocks;
             let win = (end_ns - start_ns) / 60;
+            let explain = params.explain.then(|| explain(&result));
             let buckets = result
                 .volume_summary
                 .into_iter()
@@ -403,6 +413,7 @@ pub async fn query_logs_count(
                     status: "success".into(),
                     data: buckets,
                     warnings,
+                    explain,
                 }),
             )
                 .into_response();

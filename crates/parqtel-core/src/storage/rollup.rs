@@ -454,6 +454,7 @@ pub fn read_tier(
     let mut by_series: BTreeMap<u64, RollupSeries> = BTreeMap::new();
     for block in blocks {
         crate::storage::scanner::check_cancelled()?;
+        crate::storage::scanner::count(crate::storage::scanner::Count::BlocksScanned, 1);
         let window = (block.start_timestamp_ns, block.end_timestamp_ns + 1);
         if !overlaps(window, segments) {
             continue;
@@ -850,6 +851,7 @@ static COUNTERS: Counters = Counters {
 
 /// Records that a query read `rows` buckets from `tier`.
 pub fn record_rollup_read(tier: Tier, rows: u64) {
+    crate::storage::scanner::count(crate::storage::scanner::Count::RowsDecoded, rows);
     COUNTERS.queries[tier.index()].fetch_add(1, Ordering::Relaxed);
     COUNTERS.rows_read[tier.index()].fetch_add(rows, Ordering::Relaxed);
 }

@@ -18,6 +18,9 @@ pub struct PipelineRequest {
     pub query: String,
     pub start: f64,
     pub end: f64,
+    /// Adds `data.explain`: the work the query did.
+    #[serde(default)]
+    pub explain: bool,
 }
 
 pub async fn run_pipeline_search(
@@ -44,7 +47,7 @@ pub async fn run_pipeline_search(
         .await
     {
         Ok(result) => {
-            let body = match result {
+            let mut body = match result {
                 parqtel_query::pipeline_exec::PipelineResult::Rows(rows) => json!({
                     "type": "rows",
                     "rows": rows
@@ -83,6 +86,7 @@ pub async fn run_pipeline_search(
                     obj
                 }
             };
+            super::common::add_explain(&mut body, req.explain);
             (
                 StatusCode::OK,
                 Json(json!({ "status": "success", "data": body })),

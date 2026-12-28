@@ -250,6 +250,10 @@ impl Scanner {
                 }
                 None => None,
             };
+            crate::storage::scanner::count(
+                crate::storage::scanner::Count::RowsDecoded,
+                record_batch.num_rows() as u64,
+            );
             for row in 0..record_batch.num_rows() {
                 while source_idx + 1 < source_ranges.len()
                     && next_row >= source_ranges[source_idx].1
@@ -380,6 +384,10 @@ impl Scanner {
                     continue;
                 }
             };
+            crate::storage::scanner::count(
+                crate::storage::scanner::Count::RowsDecoded,
+                record_batch.num_rows() as u64,
+            );
             for row in 0..record_batch.num_rows() {
                 match StorageModel::row_to_span(&record_batch, row) {
                     Ok(span) => spans.push(span),

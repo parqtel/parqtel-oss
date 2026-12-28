@@ -33,6 +33,14 @@ pub(crate) fn truncation_warnings(scanned_blocks: usize, truncated_blocks: usize
     )]
 }
 
+/// Adds `data.explain` to a response body when asked for: the work the query
+/// did, in counts and times, never values.
+pub(super) fn add_explain(data: &mut serde_json::Value, explain: bool) {
+    if explain {
+        data["explain"] = json!(parqtel_core::storage::scanner::query_cost().unwrap_or_default());
+    }
+}
+
 /// The step a range query runs at, plus a warning when it was widened to keep
 /// the response within `query.max_samples_per_series` points per series.
 pub(super) fn effective_step(

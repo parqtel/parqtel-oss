@@ -38,6 +38,20 @@ tags:
 
 components:
   schemas:
+    QueryCost:
+      type: object
+      description: >-
+        The block scan work behind one query, returned as `data.explain`.
+        Counts and times only, never values. Buffered rows and rows fetched
+        from writers are not block work and are not counted.
+      properties:
+        blocks_scanned: {type: integer, description: "Block reads dispatched; a block read by two passes counts twice."}
+        blocks_pruned: {type: integer, description: Blocks ruled out by filter files or footers before the scan.}
+        blocks_unindexed: {type: integer, description: Scanned blocks read without a series table or log skip index.}
+        rows_decoded: {type: integer, description: "Rows decoded from blocks or rollup buckets, once per pass: a two-pass read counts the rows it keeps twice."}
+        rows_returned: {type: integer, description: Rows the block scans handed back.}
+        slot_wait_us: {type: integer, description: Time spent waiting for scan slots.}
+        scan_us: {type: integer, description: Time scan threads held a slot, summed over threads.}
     # @generated:promql-functions begin
     PromQLFunction:
       type: string
@@ -805,6 +819,10 @@ components:
       description: A PQL pipeline query.
       required: [query, start, end]
       properties:
+        explain:
+          type: boolean
+          default: false
+          description: Adds `data.explain`, a QueryCost object.
         query:
           type: string
           description: >
@@ -1649,8 +1667,9 @@ paths:
             type: boolean
             default: false
           description: >-
-            Adds `data.explain`: blocks scanned and truncated, points read,
-            matching series and execution time.
+            Adds `data.explain`: `scanned_blocks`, `truncated_blocks`,
+            `points_scanned`, `series`, `execution_us` and the block scan
+            counters in the QueryCost schema.
         - name: query
           in: query
           required: true
@@ -1741,8 +1760,9 @@ paths:
             type: boolean
             default: false
           description: >-
-            Adds `data.explain`: blocks scanned and truncated, points read,
-            matching series and execution time.
+            Adds `data.explain`: `scanned_blocks`, `truncated_blocks`,
+            `points_scanned`, `series`, `execution_us` and the block scan
+            counters in the QueryCost schema.
         - name: query
           in: query
           required: true
@@ -1975,6 +1995,10 @@ paths:
               type: object
               required: [query, start, end]
               properties:
+                explain:
+                  type: boolean
+                  default: false
+                  description: Adds `data.explain`, a QueryCost object.
                 query:
                   type: string
                   maxLength: 32768
@@ -2515,7 +2539,8 @@ paths:
             Adds `data.explain`: `block_rows`, `candidate_rows` (left after time
             statistics and the skip index), `decoded_rows`, `parts`,
             `column_path_parts`, `summarised_blocks`, `pruned_blocks`, `scanned_blocks`, `truncated_blocks`,
-            `slot_wait_us` and `execution_us`. `data.explain` is null otherwise.
+            `slot_wait_us`, `execution_us` and the block scan counters in the
+            QueryCost schema. `data.explain` is null otherwise.
       responses:
         "200":
           description: Log query result
@@ -2559,6 +2584,12 @@ paths:
       summary: Count matching logs
       operationId: queryLogsCount
       parameters:
+        - name: explain
+          in: query
+          schema: {type: boolean, default: false}
+          description: >-
+            Adds a top-level `explain` object, beside the `data` array: the
+            log query counters and the QueryCost fields.
         - name: query
           in: query
           required: true
@@ -2582,6 +2613,8 @@ paths:
               schema:
                 type: object
                 properties:
+                  explain:
+                    $ref: "#/components/schemas/QueryCost"
                   status:
                     type: string
                   data:
@@ -4078,6 +4111,10 @@ paths:
         `inferred: true`. `truncated: true` means more records matched than returned.
       operationId: correlate
       parameters:
+        - name: explain
+          in: query
+          schema: {type: boolean, default: false}
+          description: Adds `data.explain`, a QueryCost object.
         - name: anchor_signal
           in: query
           required: true
@@ -4146,6 +4183,10 @@ paths:
       summary: Search traces
       operationId: searchTraces
       parameters:
+        - name: explain
+          in: query
+          schema: {type: boolean, default: false}
+          description: Adds `data.explain`, a QueryCost object.
         - name: trace_id
           in: query
           schema:

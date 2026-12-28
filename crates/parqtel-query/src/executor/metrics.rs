@@ -284,14 +284,15 @@ impl QueryExecutor {
                 let volume = scan.volume;
                 let mut fingerprints: Vec<u64> =
                     scan.series.iter().map(|s| s.labels.fingerprint()).collect();
-                let built =
-                    tokio::task::spawn_blocking(move || build_scanned_series(scan.series, volume))
-                        .await
-                        .map_err(|e| {
-                            parqtel_core::Error::Internal(format!(
-                                "series conversion task panicked: {e}"
-                            ))
-                        })?;
+                let built = tokio::task::spawn_blocking(
+                    parqtel_core::storage::scanner::carry_cancel(move || {
+                        build_scanned_series(scan.series, volume)
+                    }),
+                )
+                .await
+                .map_err(|e| {
+                    parqtel_core::Error::Internal(format!("series conversion task panicked: {e}"))
+                })?;
                 let mut numeric = built.numeric;
                 let mut metric_total = built.total_series;
                 let mut buckets: Option<(i64, Vec<Vec<crate::ast::RolledBucket>>)> = None;

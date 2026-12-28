@@ -171,6 +171,37 @@ async fn a_dropped_query_cancels_its_running_reads() {
 }
 
 #[tokio::test]
+async fn a_dropped_query_stops_pruning_blocks() {
+    let (entered, has_entered) = tokio::sync::oneshot::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (done, outcome) = tokio::sync::oneshot::channel();
+    let query = cancel_on_drop(async move {
+        let permit = acquire_scan_slot().await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit.enter();
+            let mut entered = Some(entered);
+            let mut read = 0;
+            let kept = retain_blocks(vec![1, 2, 3], |_| {
+                read += 1;
+                if let Some(entered) = entered.take() {
+                    entered.send(()).unwrap();
+                    wait.recv().unwrap();
+                }
+                true
+            });
+            done.send((kept.is_err(), read)).unwrap();
+        })
+        .await
+    });
+    tokio::select! {
+        _ = query => panic!("the pruning outlives the query"),
+        running = has_entered => running.unwrap(),
+    }
+    go.send(()).unwrap();
+    assert_eq!(outcome.await.unwrap(), (true, 1));
+}
+
+#[tokio::test]
 async fn work_sent_to_another_thread_sees_the_query_dropped() {
     let (go, wait) = std::sync::mpsc::channel::<()>();
     let (done, outcome) = tokio::sync::oneshot::channel();

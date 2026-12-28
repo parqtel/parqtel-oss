@@ -198,6 +198,12 @@ impl QueryExecutor {
         (self.log_index.clone(), self.trace_index.clone())
     }
 
+    /// The log block index this executor reads.
+    #[must_use]
+    pub fn log_blocks(&self) -> Arc<RwLock<BlockIndex>> {
+        self.log_index.clone()
+    }
+
     /// Returns a clone of the memory buffer for use by ingestion services.
     pub fn memory_buffer(&self) -> MemoryBuffer {
         self.buffer.clone()
