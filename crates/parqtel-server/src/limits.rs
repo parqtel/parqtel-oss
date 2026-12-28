@@ -16,7 +16,8 @@ impl ScanShares {
     /// `per_principal` of 0 sets no limit.
     pub fn new(per_principal: usize) -> Self {
         Self {
-            per_principal,
+            // `Semaphore::new` panics above this; no process has that many slots.
+            per_principal: per_principal.min(Semaphore::MAX_PERMITS),
             held: Mutex::default(),
         }
     }
@@ -64,5 +65,6 @@ mod tests {
         assert_eq!(held.keys().collect::<Vec<_>>(), ["b"]);
         drop(held);
         assert!(ScanShares::new(0).of("a").is_none());
+        assert!(ScanShares::new(usize::MAX).of("a").is_some());
     }
 }
