@@ -555,8 +555,14 @@ async fn bounded_scans_refuse_more_than_max() {
         .collect();
     buf.push_metrics("m", &points).await;
 
-    assert_eq!(buf.scan_logs_bounded(0, 100, 3).await.unwrap().len(), 3);
-    assert!(buf.scan_logs_bounded(0, 100, 2).await.is_none());
+    assert_eq!(
+        buf.scan_logs_bounded(0, 100, 3, |_| true)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(buf.scan_logs_bounded(0, 100, 2, |_| true).await.is_none());
     // Four spans start in range, so a bound of three refuses and four is served.
     assert!(buf.scan_spans_started_bounded(0, 100, 3).await.is_none());
     assert_eq!(

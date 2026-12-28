@@ -470,21 +470,23 @@ async fn prune_series_blocks(
 ) -> Result<Vec<BlockMetadata>> {
     // The filter files first: a few bytes each, where a footer is a parse.
     let metric = metric_name.to_string();
+    let total = blocks.len();
     let permit = acquire_scan_slot().await?;
     let (blocks, metric, selectors) = tokio::task::spawn_blocking(move || {
         let _permit = permit.enter();
-        let mut blocks = blocks;
-        blocks.retain(|b| {
-            !crate::storage::block_filter::rules_out_series(&b.path, &metric, &selectors)
+        let blocks = super::retain_blocks(blocks, |b| {
+            crate::storage::block_filter::rules_out_series(&b.path, &metric, &selectors)
         });
         (blocks, metric, selectors)
     })
     .await
     .map_err(|e| Error::Internal(e.to_string()))?;
+    let blocks = blocks?;
+    super::count(super::Count::BlocksPruned, (total - blocks.len()) as u64);
     if blocks.len() <= limit {
         return Ok(blocks);
     }
-    let (blocks, _) = probe_blocks(blocks, limit, move |opened| {
+    let (blocks, probed) = probe_blocks(blocks, limit, move |opened| {
         opened.series.as_ref().is_some_and(|index| {
             selectors
                 .iter()
@@ -492,6 +494,7 @@ async fn prune_series_blocks(
         })
     })
     .await?;
+    super::count(super::Count::BlocksPruned, probed as u64);
     Ok(blocks)
 }
 
@@ -995,6 +998,7 @@ impl Scanner {
                 Err(e) => return Err(e),
             }
         }
+        super::count(super::Count::BlocksUnindexed, 1);
         if !has_labels_column {
             return Err(Error::Arrow(
                 "metrics block without a labels column requires a valid series index".into(),
@@ -1144,6 +1148,10 @@ impl Scanner {
             }
             let mut plain_cache: HashMap<(&str, &str), Option<crate::LabelSet>> = HashMap::new();
 
+            crate::storage::scanner::count(
+                crate::storage::scanner::Count::RowsDecoded,
+                record_batch.num_rows() as u64,
+            );
             for row in 0..record_batch.num_rows() {
                 // Cheap filters first: no allocations unless the row matches.
                 let t = ts_arr.value(row);
@@ -1384,6 +1392,10 @@ impl Scanner {
             };
             let value = |row| decode_value(Some(vf_arr), vi_arr, vc_arr, row);
 
+            crate::storage::scanner::count(
+                crate::storage::scanner::Count::RowsDecoded,
+                batch.num_rows() as u64,
+            );
             let mut row = 0;
             let filled = out.samples.len();
             while row < batch.num_rows() {

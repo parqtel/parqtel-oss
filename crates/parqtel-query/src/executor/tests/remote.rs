@@ -125,3 +125,45 @@ async fn remote_points_are_merged_into_the_ast_result() {
         .iter()
         .all(|sample| (0..=4000).contains(&sample.timestamp_ns)));
 }
+
+/// A pipeline that is over its row budget fails before it asks the writers for
+/// anything. Loading every source first and counting afterwards did not.
+#[tokio::test]
+async fn a_log_pipeline_over_budget_stops_before_the_writers() {
+    let remote = Arc::new(FakeRemote::new(Vec::new()));
+    let (exec, _dir) = reader(remote.clone());
+    let logs: Vec<_> = (1..=5)
+        .map(|i| {
+            parqtel_core::LogRecord::new(
+                i,
+                i,
+                9,
+                "INFO".into(),
+                if i == 1 { "needle" } else { "hay" }.into(),
+                labels(&[]),
+                labels(&[]),
+                [0; 16],
+                [0; 8],
+                0,
+                "".into(),
+                "".into(),
+            )
+        })
+        .collect();
+    exec.memory_buffer().push_logs(&logs).await;
+    let exec = exec.with_max_pipeline_rows(3);
+    let run = |q: &'static str| {
+        let exec = &exec;
+        async move {
+            let p = crate::pipeline::parse_pipeline(q).unwrap();
+            exec.execute_pipeline(&p, 0, 100).await
+        }
+    };
+
+    let error = run("fetch logs").await.unwrap_err().to_string();
+    assert!(error.contains("query.max_pipeline_rows"), "{error}");
+    assert!(remote.requests.lock().unwrap().is_empty());
+
+    run("fetch logs | filter needle").await.unwrap();
+    assert_eq!(remote.requests.lock().unwrap().len(), 1);
+}

@@ -413,3 +413,129 @@ async fn correlate_logs_work_bound_fails_the_pipeline() {
         .await
         .is_ok());
 }
+
+/// A leading `__name__` filter reads only that metric, so another metric's size
+/// cannot fail the query. Reading every name did.
+#[tokio::test]
+async fn a_metric_name_filter_reads_only_that_metric() {
+    let (exec, _dir) = with_logs(vec![log(1, "unused", "web")]).await;
+    let exec = exec.with_max_raw_samples(3);
+    let point = |ts: i64| {
+        parqtel_core::DataPoint::new(
+            ts,
+            parqtel_core::MetricValue::Int(ts),
+            LabelSet::try_from_iter(vec![("service.name", "web")]).unwrap(),
+        )
+        .unwrap()
+    };
+    let wide: Vec<_> = (1..=10).map(point).collect();
+    exec.memory_buffer().push_metrics("wide", &wide).await;
+    exec.memory_buffer()
+        .push_metrics("narrow", &[point(1), point(2)])
+        .await;
+    let run = |q: &'static str| {
+        let exec = &exec;
+        async move {
+            let p = parse_pipeline(q).unwrap();
+            exec.execute_pipeline(&p, 0, i64::MAX).await
+        }
+    };
+
+    match run("fetch metrics | filter __name__=narrow").await.unwrap() {
+        PipelineResult::Rows(rows) => assert_eq!(rows.len(), 2),
+        other => panic!("expected rows, got {other:?}"),
+    }
+    let error = run("fetch metrics").await.unwrap_err().to_string();
+    assert!(error.contains("query.max_raw_samples"), "{error}");
+}
+
+/// Stored and buffered records count against one budget, and the leading filter
+/// applies to both before they are kept.
+#[tokio::test]
+async fn stored_and_buffered_logs_share_the_row_budget() {
+    let stored: Vec<_> = (1..=6).map(|i| log(i, "needle", "web")).collect();
+    let (exec, _dir) = with_logs(stored).await;
+    let live: Vec<_> = (7..=20)
+        .map(|i| log(i, if i > 18 { "needle" } else { "hay" }, "web"))
+        .collect();
+    exec.memory_buffer().push_logs(&live).await;
+    let exec = exec.with_max_pipeline_rows(8);
+
+    assert_eq!(rows(&exec, "fetch logs | filter needle").await.len(), 8);
+    let p = parse_pipeline("fetch logs").unwrap();
+    let error = exec
+        .execute_pipeline(&p, 0, i64::MAX)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("query.max_pipeline_rows"), "{error}");
+}
+
+/// An attribute called `__name__` does not rename its metric.
+#[tokio::test]
+async fn a_name_attribute_does_not_rename_the_metric() {
+    let (exec, _dir) = with_logs(vec![log(1, "unused", "web")]).await;
+    let point = parqtel_core::DataPoint::new(
+        1,
+        parqtel_core::MetricValue::Int(1),
+        LabelSet::try_from_iter(vec![("__name__", "alias")]).unwrap(),
+    )
+    .unwrap();
+    exec.memory_buffer().push_metrics("actual", &[point]).await;
+    for (name, expected) in [("actual", 1), ("alias", 0)] {
+        let q = format!("fetch metrics | filter __name__={name}");
+        let p = parse_pipeline(&q).unwrap();
+        match exec.execute_pipeline(&p, 0, i64::MAX).await.unwrap() {
+            PipelineResult::Rows(rows) => assert_eq!(rows.len(), expected, "{name}"),
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+}
+
+/// Each leading filter must keep the rows the same filter keeps after `limit`,
+/// where nothing is pushed into the block scan.
+#[tokio::test]
+async fn pushed_log_filters_keep_the_rows_an_unpushed_filter_keeps() {
+    let mut records = vec![
+        log(1, "Payment FAILED for order", "web"),
+        log(2, "payment ok", "web"),
+        log(3, "Überfällig: zahlung", "web"),
+        log(4, "quiet", "api"),
+    ];
+    records[1].severity_number = 17;
+    // Attributes named like the record's own fields.
+    records[3].attributes =
+        LabelSet::try_from_iter(vec![("body", "payment"), ("severity_number", "21")]).unwrap();
+    let (exec, _dir) = with_logs(records).await;
+    for filter in [
+        "payment",
+        "PAYMENT failed",
+        "überfällig",
+        "ok",
+        "-payment",
+        "payment or quiet",
+        "\"payment order\"~3",
+        "severity >= ERROR",
+        "severity >= ERROR payment",
+        "service = API",
+    ] {
+        let pushed = rows(&exec, &format!("fetch logs | filter {filter}")).await;
+        let unpushed = rows(&exec, &format!("fetch logs | limit 100 | filter {filter}")).await;
+        assert_eq!(pushed, unpushed, "{filter}");
+    }
+}
+
+/// A selective filter decodes only its matches.
+#[tokio::test]
+async fn a_pushed_body_term_decodes_fewer_rows() {
+    let records = (0..50)
+        .map(|i| log(i, if i == 7 { "needle" } else { "hay" }, "web"))
+        .collect();
+    let (exec, _dir) = with_logs(records).await;
+    let cost = parqtel_core::storage::scanner::cancel_on_drop(async {
+        assert_eq!(rows(&exec, "fetch logs | filter needle").await, ["needle"]);
+        parqtel_core::storage::scanner::query_cost().unwrap()
+    })
+    .await;
+    assert_eq!(cost.rows_decoded, 1, "{cost:?}");
+}

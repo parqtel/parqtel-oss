@@ -37,6 +37,9 @@ build cannot reach a registry or the release page.
 - add an optional word index for ranked search
 - add positions to the word index, and proximity search
 - log search, cross-signal correlation and query correctness fixes (#145) **BREAKING**
+- report the work of a query on every route
+- explain log counts and fix the pipeline explain schema
+- report the work of a query on every route (#150)
 
 #### Bug Fixes
 
@@ -73,6 +76,13 @@ build cannot reach a registry or the release page.
 - one group memo per aggregation node
 - size series buffers from their runs and warn on lost blocks
 - thin only plain numbers on the step grid
+- bound pipeline loading and stop streamed and ranked reads
+- read the buffer before scanning pipeline blocks
+- keep a metric's name over a __name__ attribute
+- bound pipeline loading and stop streamed and ranked reads (#149)
+- count unindexed blocks on every read path
+- stop block pruning and footer prefetch with their query
+- leave SQL ILIKE to DataFusion
 
 #### Performance
 
@@ -91,6 +101,8 @@ build cannot reach a registry or the release page.
 - read each metric block once, grouped by series
 - thin buffered points on the step grid as they are read
 - join buffered series without an extra copy
+- read each metric block once, grouped by series (#146)
+- push conditions into pipeline and SQL log and trace scans
 
 #### Reverts
 
@@ -99,6 +111,17 @@ build cannot reach a registry or the release page.
 
 #### Upgrade notes
 
+- In log pipelines, `body`, `severity`, `severity_number`, `timestamp_ns` and
+  `trace_id` are always the record's own fields. An attribute of the same name
+  no longer replaces them; `attr.<name>` still reads it.
+- `GET /api/v1/logs/tail` now matches `body_contains` ignoring case, as
+  `/api/v1/logs` does.
+- Each slice of `GET /api/v1/logs/stream` is now bounded by
+  `query.timeout_secs`; a slice over it ends the stream with an error line.
+- In metric pipelines `__name__` is always the metric's name; a label or
+  attribute called `__name__` no longer replaces it.
+- Log and metric pipelines over more blocks than `query.max_scan_blocks` now fail instead
+  of answering from part of the range.
 - `logs.term_index = true` (off by default) writes a word index beside each log
   block, which speeds up ranked, phrase and proximity search.
 - `"a b"~N` searches for those words in order with at most `N` between them.

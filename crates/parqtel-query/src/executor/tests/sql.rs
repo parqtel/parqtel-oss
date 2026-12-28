@@ -417,3 +417,92 @@ async fn sql_over_budget_fails_instead_of_partial_count() {
         .unwrap();
     assert_eq!(ok.rows, vec![vec![serde_json::json!(300)]]);
 }
+
+/// A condition pushed into the block scan must keep the rows the same condition
+/// keeps when wrapped in an expression the scan cannot see through.
+#[tokio::test]
+async fn pushed_sql_conditions_keep_the_rows_unpushed_ones_keep() {
+    let mut records = vec![
+        log(101 * SEC, "Payment FAILED", "web"),
+        log(102 * SEC, "payment ok", "api"),
+        log(103 * SEC, "100% done_now", "api"),
+    ];
+    records[1].severity_number = 17;
+    let (exec, _dir) = with_logs(records).await;
+    for (pushed, plain) in [
+        ("service_name = 'api'", "concat(service_name, '') = 'api'"),
+        ("severity_number >= 17", "severity_number + 0 >= 17"),
+        ("severity_number > 9", "severity_number + 0 > 9"),
+        ("severity_number = 9", "severity_number + 0 = 9"),
+        ("body LIKE '%payment%'", "concat(body, '') LIKE '%payment%'"),
+        ("body LIKE 'Pay%ED'", "concat(body, '') LIKE 'Pay%ED'"),
+        (
+            "body ILIKE '%PAYMENT%'",
+            "concat(body, '') ILIKE '%PAYMENT%'",
+        ),
+        ("body LIKE '%done_now'", "concat(body, '') LIKE '%done_now'"),
+        ("body NOT LIKE '%ok%'", "concat(body, '') NOT LIKE '%ok%'"),
+    ] {
+        let count = |filter: &str| {
+            let sql = format!("SELECT body FROM logs WHERE {filter} ORDER BY body");
+            let exec = &exec;
+            async move {
+                let result = exec.execute_sql(&sql, 100 * SEC, 200 * SEC).await;
+                format!("{:?}", result.unwrap().rows)
+            }
+        };
+        assert_eq!(count(pushed).await, count(plain).await, "{pushed}");
+    }
+}
+
+#[tokio::test]
+async fn sql_trace_id_equality_selects_that_trace() {
+    let (exec, _dir) = with_logs(vec![]).await;
+    let span = |trace: u8, span: u8| {
+        parqtel_core::Span::new(
+            [trace; 16],
+            [span; 8],
+            String::new(),
+            "op".into(),
+            1,
+            150 * SEC,
+            151 * SEC,
+            LabelSet::try_from_iter(Vec::<(&str, &str)>::new()).unwrap(),
+            Vec::new(),
+            Vec::new(),
+            parqtel_core::SpanStatus {
+                code: 0,
+                message: String::new(),
+            },
+            [0u8; 8],
+            0,
+        )
+    };
+    exec.buffer()
+        .push_spans(&[span(7, 1), span(7, 2), span(8, 3)])
+        .await;
+    for (filter, want) in [
+        (format!("trace_id = '{}'", "07".repeat(16)), 2),
+        (format!("trace_id = '{}'", "09".repeat(16)), 0),
+        ("trace_id = 'not hex'".to_string(), 0),
+    ] {
+        let sql = format!("SELECT span_id FROM traces WHERE {filter}");
+        let result = exec.execute_sql(&sql, 100 * SEC, 200 * SEC).await.unwrap();
+        assert_eq!(result.rows.len(), want, "{filter}");
+    }
+}
+
+/// `ILIKE` folds characters the block scan keeps apart, such as the Kelvin sign.
+#[tokio::test]
+async fn sql_ilike_keeps_unicode_case_matches() {
+    let (exec, _dir) = with_logs(vec![
+        log(101 * SEC, "temp 300 \u{212A}elvin", "web"),
+        log(102 * SEC, "me\u{17F}\u{17F}age lost", "web"),
+    ])
+    .await;
+    for pattern in ["%kelvin%", "%message%"] {
+        let sql = format!("SELECT body FROM logs WHERE body ILIKE '{pattern}'");
+        let result = exec.execute_sql(&sql, 100 * SEC, 200 * SEC).await.unwrap();
+        assert_eq!(result.rows.len(), 1, "{pattern}");
+    }
+}

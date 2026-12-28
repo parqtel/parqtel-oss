@@ -16,6 +16,25 @@ use axum::{
     Json,
 };
 use serde_json::json;
+use std::time::Duration;
+
+/// Runs one slice under the query deadline. The body outlives the request's
+/// timeout layer, so without this a slice could run, and keep its block reads
+/// running, for as long as it liked.
+async fn bounded_slice(
+    deadline: Duration,
+    query: impl std::future::Future<Output = Response>,
+) -> Response {
+    let query = parqtel_core::storage::scanner::cancel_on_drop(query);
+    match tokio::time::timeout(deadline, query).await {
+        Ok(response) => response,
+        Err(_) => (
+            StatusCode::REQUEST_TIMEOUT,
+            "{\"error\":\"query timed out\"}\n",
+        )
+            .into_response(),
+    }
+}
 
 pub async fn stream_logs(
     State(state): State<AppState>,
@@ -44,6 +63,7 @@ pub async fn stream_logs(
     // stream's working set is bounded.
     let slice_secs = 300.0_f64.min((end - start).max(0.001));
     let per_slice = params.limit.unwrap_or(1000).clamp(1, 10_000);
+    let deadline = Duration::from_secs(state.inner.config.query.timeout_secs.max(1));
     let stream = stream! {
         let mut cursor = start;
         while cursor < end {
@@ -59,7 +79,8 @@ pub async fn stream_logs(
                 explain: false,
                 count: None,
             };
-            let response = query_logs(State(state.clone()), Ok(Query(chunk))).await;
+            let slice = query_logs(State(state.clone()), Ok(Query(chunk)));
+            let response = bounded_slice(deadline, slice).await;
             let status = response.status();
             if !status.is_success() {
                 let body = axum::body::to_bytes(response.into_body(), 1 << 20)
@@ -94,4 +115,32 @@ pub async fn stream_logs(
         header::HeaderValue::from_static("application/x-ndjson"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use parqtel_core::storage::scanner::{carry_cancel, check_cancelled};
+
+    #[tokio::test]
+    async fn a_slice_past_its_deadline_stops_its_block_reads() {
+        let (stopped, seen) = tokio::sync::oneshot::channel();
+        let slice = async move {
+            let read = carry_cancel(move || {
+                while check_cancelled().is_ok() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let _ = stopped.send(());
+            });
+            let _ = tokio::task::spawn_blocking(read).await;
+            StatusCode::OK.into_response()
+        };
+        let response = bounded_slice(Duration::from_millis(20), slice).await;
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        tokio::time::timeout(Duration::from_secs(5), seen)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }

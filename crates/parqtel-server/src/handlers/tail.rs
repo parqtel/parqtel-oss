@@ -10,6 +10,8 @@ use axum::{
     response::sse::{Event, KeepAlive, Sse},
 };
 use futures::Stream;
+use parqtel_core::text::{fold_case, CiNeedle};
+use parqtel_core::LogRecord;
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::time::Duration;
@@ -26,6 +28,11 @@ pub async fn tail_logs(
     Query(params): Query<TailParams>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let limit = params.limit.unwrap_or(100).clamp(1, 1000);
+    // Ignores case, as `/api/v1/logs` does.
+    let needle = params
+        .body_contains
+        .as_deref()
+        .map(|n| CiNeedle::new(&fold_case(n)));
     let stream = stream! {
         let mut last_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         loop {
@@ -43,20 +50,8 @@ pub async fn tail_logs(
                 if sent >= limit {
                     break;
                 }
-                if let Some(service) = &params.service_name {
-                    let actual = log
-                        .resource_attributes
-                        .get("service.name")
-                        .or_else(|| log.attributes.get("service.name"))
-                        .unwrap_or("");
-                    if actual != service {
-                        continue;
-                    }
-                }
-                if let Some(needle) = &params.body_contains {
-                    if !log.body.contains(needle) {
-                        continue;
-                    }
+                if !tail_matches(&log, params.service_name.as_deref(), needle.as_ref()) {
+                    continue;
                 }
                 if let Ok(json) = serde_json::to_string(&log) {
                     sent += 1;
@@ -66,4 +61,45 @@ pub async fn tail_logs(
         }
     };
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+fn tail_matches(log: &LogRecord, service: Option<&str>, needle: Option<&CiNeedle>) -> bool {
+    let wanted = service.is_none_or(|service| {
+        log.resource_attributes
+            .get("service.name")
+            .or_else(|| log.attributes.get("service.name"))
+            .unwrap_or("")
+            == service
+    });
+    wanted && needle.is_none_or(|needle| needle.is_in(&log.body))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use parqtel_core::LabelSet;
+
+    #[test]
+    fn the_body_match_ignores_case_and_the_service_match_does_not() {
+        let log = LogRecord::new(
+            1,
+            1,
+            9,
+            "INFO".into(),
+            "Upstream TIMEOUT in Straße".into(),
+            LabelSet::try_from_iter(Vec::<(&str, &str)>::new()).unwrap(),
+            LabelSet::try_from_iter(vec![("service.name", "Web")]).unwrap(),
+            [0; 16],
+            [0; 8],
+            0,
+            "".into(),
+            "".into(),
+        );
+        let needle = |n: &str| CiNeedle::new(&fold_case(n));
+        assert!(tail_matches(&log, None, Some(&needle("timeout"))));
+        assert!(tail_matches(&log, Some("Web"), Some(&needle("STRAẞE"))));
+        assert!(!tail_matches(&log, None, Some(&needle("refused"))));
+        assert!(!tail_matches(&log, Some("web"), None));
+    }
 }
