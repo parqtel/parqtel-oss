@@ -800,20 +800,22 @@ impl MemoryBuffer {
             .collect()
     }
 
-    /// As [`Self::scan_logs`], but refuses (`None`) once more than `max` rows match.
+    /// As [`Self::scan_logs`] for the rows meeting `keep`, but refuses (`None`)
+    /// once more than `max` of them match.
     /// Clones only the first `max` matches, so a large window cannot exhaust memory.
     pub async fn scan_logs_bounded(
         &self,
         start_ns: i64,
         end_ns: i64,
         max: usize,
+        keep: impl Fn(&LogRecord) -> bool,
     ) -> Option<Vec<LogRecord>> {
         let buf = self.logs.read().await;
         let mut out = Vec::new();
         for l in buf
             .rows
             .iter()
-            .filter(|l| l.timestamp_ns >= start_ns && l.timestamp_ns <= end_ns)
+            .filter(|l| l.timestamp_ns >= start_ns && l.timestamp_ns <= end_ns && keep(l))
         {
             if out.len() == max {
                 return None;

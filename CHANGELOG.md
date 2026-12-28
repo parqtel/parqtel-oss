@@ -73,6 +73,9 @@ build cannot reach a registry or the release page.
 - one group memo per aggregation node
 - size series buffers from their runs and warn on lost blocks
 - thin only plain numbers on the step grid
+- bound pipeline loading and stop streamed and ranked reads
+- read the buffer before scanning pipeline blocks
+- keep a metric's name over a __name__ attribute
 
 #### Performance
 
@@ -100,6 +103,14 @@ build cannot reach a registry or the release page.
 
 #### Upgrade notes
 
+- `GET /api/v1/logs/tail` now matches `body_contains` ignoring case, as
+  `/api/v1/logs` does.
+- Each slice of `GET /api/v1/logs/stream` is now bounded by
+  `query.timeout_secs`; a slice over it ends the stream with an error line.
+- In metric pipelines `__name__` is always the metric's name; a label or
+  attribute called `__name__` no longer replaces it.
+- Log and metric pipelines over more blocks than `query.max_scan_blocks` now fail instead
+  of answering from part of the range.
 - `logs.term_index = true` (off by default) writes a word index beside each log
   block, which speeds up ranked, phrase and proximity search.
 - `"a b"~N` searches for those words in order with at most `N` between them.

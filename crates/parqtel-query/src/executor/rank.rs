@@ -13,6 +13,7 @@ use super::QueryExecutor;
 use crate::logql::{PreparedLogQuery, SearchQuery};
 use crate::models::LogQueryResult;
 use parqtel_core::models::storage::BlockMetadata;
+use parqtel_core::storage::scanner::check_cancelled;
 use parqtel_core::storage::term_index::TermIndex;
 use parqtel_core::storage::{LogColumnPrefilter, LogRowFilter};
 use parqtel_core::{Error, LogRecord, Result, Scanner};
@@ -133,6 +134,7 @@ fn measure_indexed(
 ) -> Result<(Vec<BlockMetadata>, Vec<BlockMetadata>)> {
     let (mut indexed, mut others) = (Vec::new(), Vec::new());
     for block in blocks {
+        check_cancelled()?;
         let Some(index) = usable(&block, start_ns, end_ns) else {
             others.push(block);
             continue;
@@ -174,6 +176,7 @@ fn rank_indexed(
     let mut matched = 0;
     let mut best: Vec<Ranked> = Vec::new();
     for (number, block) in blocks.iter().enumerate() {
+        check_cancelled()?;
         let Some(index) = TermIndex::load(&block.path) else {
             return Err(Error::SourceChanged(format!(
                 "block {:?} changed while being searched",
@@ -522,6 +525,7 @@ impl QueryExecutor {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use parqtel_core::storage::scanner::{cancel_on_drop, carry_cancel};
     use parqtel_core::storage::LogIndexBuilder;
 
     #[test]
@@ -569,5 +573,48 @@ mod tests {
         // Only the newest is, so what lies before it does not.
         let (_, corpus) = split(blocks, 0, 10, &terms, 1);
         assert_eq!(corpus, (0, 0));
+    }
+
+    /// Both passes over the word index stop once their query is gone.
+    #[tokio::test]
+    async fn a_dropped_query_stops_ranked_scoring() {
+        let block = BlockMetadata {
+            path: "no-such-block".into(),
+            start_timestamp_ns: 1,
+            end_timestamp_ns: 1,
+            row_count: 1,
+            size_bytes: 0,
+            metric_names: Default::default(),
+            label_names: Default::default(),
+            label_values: Default::default(),
+            services: Default::default(),
+            signal_type: parqtel_core::models::storage::SignalType::Logs,
+            wal_range: None,
+            log_counts: None,
+        };
+        // The flag is set as soon as this scope ends, as on a deadline.
+        let (measure, rank) = cancel_on_drop(async {
+            let words = Words {
+                wanted: Arc::new(vec!["x".into()]),
+                excluded: Vec::new(),
+                near: Vec::new(),
+            };
+            let blocks = vec![block.clone()];
+            let measure = carry_cancel(move || {
+                measure_indexed(blocks, 0, 2, &words, &Mutex::new(Corpus::default()))
+            });
+            let blocks = vec![block.clone()];
+            let words = Words {
+                wanted: Arc::new(vec!["x".into()]),
+                excluded: Vec::new(),
+                near: Vec::new(),
+            };
+            let rank = carry_cancel(move || rank_indexed(&blocks, &words, 1.0, &[1.0], 1));
+            (measure, rank)
+        })
+        .await;
+        for error in [measure().err(), rank().err()] {
+            assert!(error.unwrap().to_string().contains("query cancelled"));
+        }
     }
 }
