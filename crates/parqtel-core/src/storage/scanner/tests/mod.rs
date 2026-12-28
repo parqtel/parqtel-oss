@@ -217,3 +217,19 @@ async fn work_sent_to_another_thread_sees_the_query_dropped() {
     assert!(outcome.await.unwrap());
     work.unwrap().await.unwrap();
 }
+
+#[test]
+fn volume_buckets_cover_the_window_and_nothing_outside_it() {
+    // A window that does not divide evenly: the remainder joins the last bucket.
+    let (start, end) = (100, 100 + 6_030);
+    let width = volume_width(start, end);
+    let bucket = |t| volume_bucket(t, start, width);
+    assert_eq!(width, 100);
+    assert_eq!(bucket(99), None);
+    assert_eq!(bucket(100), Some(0));
+    assert_eq!(bucket(199), Some(0));
+    assert_eq!(bucket(200), Some(1));
+    assert_eq!(bucket(end), Some(VOLUME_BUCKETS - 1));
+    // Narrower than the bucket count: there is no width to divide by.
+    assert_eq!(volume_bucket(5, 0, volume_width(0, 59)), None);
+}

@@ -263,13 +263,13 @@ impl QueryExecutor {
         dimension: &Arc<Dimension>,
     ) -> Result<(Vec<LogRecord>, bool)> {
         let wanted = dimension.clone();
-        let keep = move |log: &LogRecord| {
+        let keep: parqtel_core::storage::LogRowFilter = Arc::new(move |log: &LogRecord| {
             trace_id.is_none_or(|id| log.trace_id == id)
                 && wanted.holds(|keys| {
                     value_of(&log.attributes, keys)
                         .or_else(|| value_of(&log.resource_attributes, keys))
                 })
-        };
+        });
         // The block index narrows a trace lookup to the granules that hold it.
         let lookup = trace_id.map_or(Pushdown::Opaque, |id| {
             Pushdown::Pair("trace_id".to_string(), hex::encode(id))

@@ -395,7 +395,7 @@ pub async fn query_logs_count(
         Ok(result) => {
             let warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
             let truncated = result.truncated_blocks;
-            let win = (end_ns - start_ns) / 60;
+            let win = parqtel_core::storage::volume_width(start_ns, end_ns);
             let explain = params.explain.then(|| explain(&result));
             let buckets = result
                 .volume_summary
