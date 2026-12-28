@@ -1515,6 +1515,8 @@ impl Scanner {
         // The grid slot of the current series' last kept sample; empty at first.
         const NO_SLOT: (i64, i64) = (i64::MAX, i64::MIN);
         let mut slot = NO_SLOT;
+        // Where that sample sits in `out.points`.
+        let mut kept = 0;
         for batch in reader {
             check_cancelled()?;
             let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
@@ -1564,11 +1566,14 @@ impl Scanner {
                         continue;
                     }
                     out.rows_considered += 1;
-                    if let Some(grid) = grid {
+                    // Only plain numbers are thinned. Histograms are read as a
+                    // separate channel, so one must not replace a number.
+                    let number = !vf_arr.is_null(r) || !vi_arr.is_null(r);
+                    if let Some(grid) = grid.filter(|_| number) {
                         if t > slot.0 && t <= slot.1 {
                             // The newest wins, rewritten in place: a new point
                             // would touch the label set's shared count.
-                            if let Some(last) = out.points.last_mut() {
+                            if let Some(last) = out.points.get_mut(kept) {
                                 if last.timestamp_ns <= t {
                                     last.timestamp_ns = t;
                                     last.value =
@@ -1578,6 +1583,7 @@ impl Scanner {
                             }
                         }
                         slot = grid.slot_of(t);
+                        kept = out.points.len();
                     }
                     out.points.push(DataPoint {
                         timestamp_ns: t,

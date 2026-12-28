@@ -730,22 +730,27 @@ async fn limited_scan_fails_over_the_raw_sample_budget() {
 
 /// A block written as one file of `hosts`, each host with `rows` samples.
 fn small_block(path: &std::path::Path, hosts: &[&str], rows: i64) -> BlockMetadata {
+    let points = hosts
+        .iter()
+        .flat_map(|h| {
+            (1..=rows).map(move |i| {
+                DataPoint::new(
+                    i,
+                    MetricValue::Double(i as f64),
+                    LabelSet::try_from_iter(vec![("host", *h)]).unwrap(),
+                )
+                .unwrap()
+            })
+        })
+        .collect();
+    block_of(path, points)
+}
+
+fn block_of(path: &std::path::Path, data_points: Vec<DataPoint>) -> BlockMetadata {
     let ms = [Metric {
         name: "scan.cpu".into(),
         kind: MetricKind::Gauge,
-        data_points: hosts
-            .iter()
-            .flat_map(|h| {
-                (1..=rows).map(move |i| {
-                    DataPoint::new(
-                        i,
-                        MetricValue::Double(i as f64),
-                        LabelSet::try_from_iter(vec![("host", *h)]).unwrap(),
-                    )
-                    .unwrap()
-                })
-            })
-            .collect(),
+        data_points,
         ..Default::default()
     }];
     let runs: Vec<MetricRun<'_>> = ms
@@ -778,9 +783,71 @@ fn small_block(path: &std::path::Path, hosts: &[&str], rows: i64) -> BlockMetada
     )
     .unwrap();
     let mut meta = block_meta(path.to_path_buf());
-    meta.end_timestamp_ns = rows;
-    meta.row_count = hosts.len() * rows as usize;
+    let points = &ms[0].data_points;
+    meta.end_timestamp_ns = points.iter().map(|p| p.timestamp_ns).max().unwrap();
+    meta.row_count = points.len();
     meta
+}
+
+/// Numbers and histograms of one series are read as separate channels, so a
+/// later histogram in a step must not stand in for the number before it.
+#[tokio::test]
+async fn a_grid_scan_thins_numbers_and_histograms_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let labels = LabelSet::try_from_iter([("host", "a")]).unwrap();
+    let histogram = || MetricValue::histogram(1, 1.0, None, None, vec![1.0], vec![1, 0]);
+    let points = [
+        (8, MetricValue::Double(1.0)),
+        (9, MetricValue::Double(2.0)),
+        (10, histogram()),
+        (12, MetricValue::Double(3.0)),
+        (14, histogram()),
+        (16, MetricValue::Double(4.0)),
+        (18, histogram()),
+    ]
+    .map(|(t, v)| DataPoint::new(t, v, labels.clone()).unwrap());
+    let block = block_of(&dir.path().join("mixed.parquet"), points.to_vec());
+    let grid = StepGrid {
+        start_ns: 10,
+        step_ns: 10,
+    };
+    // What a selector sees at each grid time, and every histogram.
+    let seen = |points: &[DataPoint]| {
+        let number = |upto| {
+            points
+                .iter()
+                .filter(|p| p.timestamp_ns <= upto && matches!(p.value, MetricValue::Double(_)))
+                .max_by_key(|p| p.timestamp_ns)
+                .map(|p| (p.timestamp_ns, p.value.clone()))
+        };
+        let histograms: Vec<i64> = points
+            .iter()
+            .filter(|p| matches!(p.value, MetricValue::Histogram(_)))
+            .map(|p| p.timestamp_ns)
+            .collect();
+        (number(10), number(20), histograms)
+    };
+    let mut scans = Vec::new();
+    for grid in [None, Some(grid)] {
+        let scan = Scanner::scan_selectors_stepped(
+            vec![block.clone()],
+            "scan.cpu".into(),
+            0,
+            20,
+            vec![SeriesSelector::all()],
+            0,
+            0,
+            Vec::new(),
+            0,
+            usize::MAX,
+            grid,
+        )
+        .await
+        .unwrap();
+        scans.push(scan.points);
+    }
+    assert_eq!(seen(&scans[1]), seen(&scans[0]));
+    assert!(scans[1].len() < scans[0].len(), "numbers are still thinned");
 }
 
 async fn limited(blocks: Vec<BlockMetadata>) -> crate::Result<LimitedMetricScan> {
