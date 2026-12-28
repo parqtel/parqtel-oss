@@ -473,9 +473,8 @@ impl SqlSources {
     /// Metric points for `[start_ns, end_ns)`, buffer and disk merged.
     ///
     /// The buffer is read before the block index: a flush between the two reads
-    /// duplicates rows (removed below), never drops them. `only` narrows the read
-    /// to one metric name and `service` to one `service.name`; both are hints,
-    /// because DataFusion still applies the full predicate.
+    /// duplicates rows (removed below), never drops them. `pushed` narrows the
+    /// block read; DataFusion still applies the full predicate.
     async fn sql_metric_rows(
         &self,
         start_ns: i64,
