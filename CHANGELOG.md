@@ -91,6 +91,7 @@ build cannot reach a registry or the release page.
 - read each metric block once, grouped by series
 - thin buffered points on the step grid as they are read
 - join buffered series without an extra copy
+- read each metric block once, grouped by series (#146)
 
 #### Reverts
 
