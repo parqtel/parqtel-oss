@@ -584,7 +584,7 @@ impl SqlSources {
         let last = end_ns - 1;
         let live = self
             .buffer
-            .scan_logs_bounded(start_ns, last, budget.remaining())
+            .scan_logs_bounded(start_ns, last, budget.remaining(), |_| true)
             .await
             .ok_or_else(|| budget.exceeded())?;
         budget.charge(live.len())?;

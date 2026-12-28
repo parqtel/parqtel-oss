@@ -453,6 +453,7 @@ pub fn read_tier(
     let mut out = TierRead::default();
     let mut by_series: BTreeMap<u64, RollupSeries> = BTreeMap::new();
     for block in blocks {
+        crate::storage::scanner::check_cancelled()?;
         let window = (block.start_timestamp_ns, block.end_timestamp_ns + 1);
         if !overlaps(window, segments) {
             continue;
@@ -1339,4 +1340,35 @@ pub fn start_rollups(
         tasks,
         shutdown_tx,
     })
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::storage::scanner::{cancel_on_drop, carry_cancel};
+
+    #[tokio::test]
+    async fn a_dropped_query_stops_a_rollup_read() {
+        let block = BlockMetadata {
+            path: "no-such-block".into(),
+            start_timestamp_ns: 1,
+            end_timestamp_ns: 1,
+            row_count: 1,
+            size_bytes: 0,
+            metric_names: Default::default(),
+            label_names: Default::default(),
+            label_values: Default::default(),
+            services: Default::default(),
+            signal_type: crate::models::storage::SignalType::Metrics,
+            wal_range: None,
+            log_counts: None,
+        };
+        let read = cancel_on_drop(async {
+            carry_cancel(move || read_tier(&[block], "up", &[(0, 2)], None, &RowBudget::new(10)))
+        })
+        .await;
+        let error = read().err().unwrap();
+        assert!(error.to_string().contains("query cancelled"), "{error}");
+    }
 }

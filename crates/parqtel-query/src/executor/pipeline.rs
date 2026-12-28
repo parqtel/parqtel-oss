@@ -2,7 +2,7 @@
 
 use super::QueryExecutor;
 use crate::pipeline_exec::{apply_stage, PreparedRowPredicate, Row, StageOutcome};
-use parqtel_core::{Error, Result, Scanner};
+use parqtel_core::{Error, Result, RowBudget, Scanner, SeriesSelector};
 use serde_json::json;
 
 /// Most distinct trace ids sent to the scanner's row-group pruning in one
@@ -324,54 +324,67 @@ impl QueryExecutor {
         Ok(())
     }
 
-    /// Logs → rows (leading filters pushed into materialization).
+    /// Logs → rows. The leading filter runs while scanning and only matches are
+    /// kept, so memory is bounded by the row budget rather than by the range.
     async fn fetch_log_rows(
         &self,
         start_ns: i64,
         end_ns: i64,
         first_filter: &Option<crate::logql::Predicate>,
     ) -> Result<Vec<Row>> {
+        let filter = first_filter
+            .as_ref()
+            .map(|f| std::sync::Arc::new(PreparedRowPredicate::new(f)));
+        let keep: parqtel_core::storage::scanner::LogRowFilter = {
+            let filter = filter.clone();
+            std::sync::Arc::new(move |l| filter.as_ref().is_none_or(|f| f.matches(&log_row(l))))
+        };
+        let max = self.max_pipeline_rows;
+        let over = || self.check_pipeline_rows(max.saturating_add(1));
+
         let blocks = {
             let idx = self.log_index.read().await;
             idx.query(start_ns, end_ns, None)
         };
-        let mut buffered = self.buffer.scan_logs(start_ns, end_ns).await;
-        buffered.extend(self.remote_logs(start_ns, end_ns).await);
-        let logs = if blocks.is_empty() {
-            buffered
+        let mut logs = if blocks.is_empty() {
+            Vec::new()
         } else {
-            let disk = Scanner::scan_logs(blocks, start_ns, end_ns).await?;
-            let mut all = disk;
-            all.extend(buffered);
-            all
+            let (disk, stats) = Scanner::scan_logs_counted_filtered(
+                blocks,
+                start_ns,
+                end_ns,
+                max.saturating_add(1),
+                true,
+                Some(keep.clone()),
+            )
+            .await?;
+            if stats.truncated_blocks > 0 {
+                return Err(Error::Validation(
+                    "pipeline range holds more log blocks than one scan reads \
+                     (query.max_scan_blocks); narrow the time range"
+                        .into(),
+                ));
+            }
+            self.check_pipeline_rows(stats.total_matched)?;
+            disk
         };
-
-        let filter = first_filter.as_ref().map(PreparedRowPredicate::new);
-        let mut rows = Vec::new();
-        for l in logs {
-            let mut fields = std::collections::BTreeMap::new();
-            fields.insert("timestamp_ns".to_string(), json!(l.timestamp_ns));
-            fields.insert("body".to_string(), json!(l.body));
-            fields.insert("severity".to_string(), json!(l.severity_text));
-            fields.insert("severity_number".to_string(), json!(l.severity_number));
-            fields.insert("trace_id".to_string(), json!(hex::encode(l.trace_id)));
-            for (k, v) in l.attributes.iter() {
-                fields.insert(format!("attr.{k}"), json!(v));
-                fields.insert(k.to_string(), json!(v));
-            }
-            for (k, v) in l.resource_attributes.iter() {
-                fields.insert(k.to_string(), json!(v));
-            }
-            if let Some(svc) = l.resource_attributes.get("service.name") {
-                fields.insert("service".to_string(), json!(svc));
-            }
-            let row = Row { fields };
-            if filter.as_ref().is_none_or(|f| f.matches(&row)) {
-                rows.push(row);
-                self.check_pipeline_rows(rows.len())?;
-            }
+        let room = max - logs.len();
+        match self
+            .buffer
+            .scan_logs_bounded(start_ns, end_ns, room, |l| keep(l))
+            .await
+        {
+            Some(live) => logs.extend(live),
+            None => over()?,
         }
-        Ok(rows)
+        logs.extend(
+            self.remote_logs(start_ns, end_ns)
+                .await
+                .into_iter()
+                .filter(|l| keep(l)),
+        );
+        self.check_pipeline_rows(logs.len())?;
+        Ok(logs.iter().map(log_row).collect())
     }
 
     /// Metrics → rows: one row per data point (G9a).
@@ -390,11 +403,23 @@ impl QueryExecutor {
         names.extend(self.buffer.metric_names().await);
         names.sort();
         names.dedup();
+        // Row equality ignores ASCII case, so the narrowing does too.
+        if let Some(wanted) = first_filter.as_ref().and_then(required_metric_name) {
+            names.retain(|n| n.eq_ignore_ascii_case(wanted));
+        }
         let filter = first_filter.as_ref().map(PreparedRowPredicate::new);
         let mut rows = Vec::new();
         // Raw points read across every metric name, charged to the same budget a
-        // PromQL query uses: the points are decoded before the filter sees them.
+        // PromQL query uses, as they are decoded and before the filter sees them.
+        let budget = std::sync::Arc::new(RowBudget::new(self.max_raw_samples as u64));
         let mut read = 0usize;
+        let over = || {
+            Error::Validation(format!(
+                "pipeline reads more than {} raw samples (query.max_raw_samples); \
+                 narrow the time range",
+                self.max_raw_samples
+            ))
+        };
         for name in names {
             let blocks = {
                 let idx = self.index.read().await;
@@ -403,21 +428,41 @@ impl QueryExecutor {
             let mut points: Vec<parqtel_core::DataPoint> = if blocks.is_empty() {
                 Vec::new()
             } else {
-                // This loop enriches a correlate result across every metric
-                // name, so there is no single selector and nothing to narrow
-                // the service on.
-                Scanner::scan(blocks, name.clone(), start_ns, end_ns, None).await?
+                let scan = Scanner::scan_filtered_budgeted(
+                    blocks,
+                    name.clone(),
+                    start_ns,
+                    end_ns,
+                    SeriesSelector::all(),
+                    Some(budget.clone()),
+                )
+                .await?;
+                if scan.truncated_blocks > 0 {
+                    return Err(Error::Validation(
+                        "pipeline range holds more metric blocks than one scan reads \
+                         (query.max_scan_blocks); narrow the time range"
+                            .into(),
+                    ));
+                }
+                let mut points = scan.points;
+                read = read.saturating_add(points.len());
+                points.sort_by_key(|p| p.timestamp_ns);
+                points
             };
-            points.extend(self.buffer.scan_metrics(&name, start_ns, end_ns).await);
-            points.extend(self.remote_points_for(&name, start_ns, end_ns, None).await);
-            read = read.saturating_add(points.len());
+            let room = self.max_raw_samples.saturating_sub(read);
+            let mut live = self
+                .buffer
+                .scan_metrics_bounded(&name, start_ns, end_ns, room)
+                .await
+                .ok_or_else(over)?;
+            live.extend(self.remote_points_for(&name, start_ns, end_ns, None).await);
+            read = read.saturating_add(live.len());
+            // Charged too, so later blocks have only what is really left.
+            budget.take(live.len())?;
             if read > self.max_raw_samples {
-                return Err(Error::Validation(format!(
-                    "pipeline reads more than {} raw samples (query.max_raw_samples); \
-                     narrow the time range",
-                    self.max_raw_samples
-                )));
+                return Err(over());
             }
+            points.append(&mut live);
             for p in points {
                 let mut fields = std::collections::BTreeMap::new();
                 fields.insert("timestamp_ns".to_string(), json!(p.timestamp_ns));
@@ -444,5 +489,38 @@ impl QueryExecutor {
             }
         }
         Ok(rows)
+    }
+}
+
+/// The row form of a log record, which pipeline filters and stages read.
+fn log_row(l: &parqtel_core::LogRecord) -> Row {
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert("timestamp_ns".to_string(), json!(l.timestamp_ns));
+    fields.insert("body".to_string(), json!(l.body));
+    fields.insert("severity".to_string(), json!(l.severity_text));
+    fields.insert("severity_number".to_string(), json!(l.severity_number));
+    fields.insert("trace_id".to_string(), json!(hex::encode(l.trace_id)));
+    for (k, v) in l.attributes.iter() {
+        fields.insert(format!("attr.{k}"), json!(v));
+        fields.insert(k.to_string(), json!(v));
+    }
+    for (k, v) in l.resource_attributes.iter() {
+        fields.insert(k.to_string(), json!(v));
+    }
+    if let Some(svc) = l.resource_attributes.get("service.name") {
+        fields.insert("service".to_string(), json!(svc));
+    }
+    Row { fields }
+}
+
+/// The metric name a filter requires of every row it keeps, if it states one.
+fn required_metric_name(pred: &crate::logql::Predicate) -> Option<&str> {
+    use crate::logql::{Atom, Clause, Predicate};
+    match pred {
+        Predicate::And(parts) => parts.iter().find_map(required_metric_name),
+        Predicate::Atom(Atom::Clause(Clause::Eq { field, value })) if field == "__name__" => {
+            Some(value)
+        }
+        _ => None,
     }
 }

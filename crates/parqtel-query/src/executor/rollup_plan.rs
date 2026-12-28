@@ -13,6 +13,7 @@ use super::QueryExecutor;
 use crate::ast::RolledBucket;
 use parqtel_core::storage::rollup::{read_tier, record_rollup_read, Tier};
 use parqtel_core::storage::scanner::{RowBudget, SeriesFilter};
+use parqtel_core::Scanner;
 use parqtel_core::{Error, LabelSet, Result};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -137,7 +138,9 @@ impl QueryExecutor {
             let tier_index = if tier == Tier::FiveMin { five } else { hour };
             let blocks = tier_index.read().await.query(start, end - 1, None);
             let (metric, keep, b) = (name.to_string(), filter.clone(), budget.clone());
+            let slot = Scanner::scan_slot().await?;
             let read = tokio::task::spawn_blocking(move || {
+                let _slot = slot.enter();
                 read_tier(&blocks, &metric, &[(start, end)], keep.as_ref(), &b)
             })
             .await

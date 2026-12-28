@@ -413,3 +413,60 @@ async fn correlate_logs_work_bound_fails_the_pipeline() {
         .await
         .is_ok());
 }
+
+/// A leading `__name__` filter reads only that metric, so another metric's size
+/// cannot fail the query. Reading every name did.
+#[tokio::test]
+async fn a_metric_name_filter_reads_only_that_metric() {
+    let (exec, _dir) = with_logs(vec![log(1, "unused", "web")]).await;
+    let exec = exec.with_max_raw_samples(3);
+    let point = |ts: i64| {
+        parqtel_core::DataPoint::new(
+            ts,
+            parqtel_core::MetricValue::Int(ts),
+            LabelSet::try_from_iter(vec![("service.name", "web")]).unwrap(),
+        )
+        .unwrap()
+    };
+    let wide: Vec<_> = (1..=10).map(point).collect();
+    exec.memory_buffer().push_metrics("wide", &wide).await;
+    exec.memory_buffer()
+        .push_metrics("narrow", &[point(1), point(2)])
+        .await;
+    let run = |q: &'static str| {
+        let exec = &exec;
+        async move {
+            let p = parse_pipeline(q).unwrap();
+            exec.execute_pipeline(&p, 0, i64::MAX).await
+        }
+    };
+
+    match run("fetch metrics | filter __name__=narrow").await.unwrap() {
+        PipelineResult::Rows(rows) => assert_eq!(rows.len(), 2),
+        other => panic!("expected rows, got {other:?}"),
+    }
+    let error = run("fetch metrics").await.unwrap_err().to_string();
+    assert!(error.contains("query.max_raw_samples"), "{error}");
+}
+
+/// Stored and buffered records count against one budget, and the leading filter
+/// applies to both before they are kept.
+#[tokio::test]
+async fn stored_and_buffered_logs_share_the_row_budget() {
+    let stored: Vec<_> = (1..=6).map(|i| log(i, "needle", "web")).collect();
+    let (exec, _dir) = with_logs(stored).await;
+    let live: Vec<_> = (7..=20)
+        .map(|i| log(i, if i > 18 { "needle" } else { "hay" }, "web"))
+        .collect();
+    exec.memory_buffer().push_logs(&live).await;
+    let exec = exec.with_max_pipeline_rows(8);
+
+    assert_eq!(rows(&exec, "fetch logs | filter needle").await.len(), 8);
+    let p = parse_pipeline("fetch logs").unwrap();
+    let error = exec
+        .execute_pipeline(&p, 0, i64::MAX)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("query.max_pipeline_rows"), "{error}");
+}
