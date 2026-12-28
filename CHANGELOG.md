@@ -107,6 +107,7 @@ build cannot reach a registry or the release page.
 - push conditions into pipeline and SQL log and trace scans (#151)
 - filter logs on their label columns before decoding the rest (#152)
 - judge spans on a few columns and pass scans one request
+- read only the span columns SQL projects
 
 #### Refactoring
 
