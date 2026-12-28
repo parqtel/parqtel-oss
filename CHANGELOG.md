@@ -37,6 +37,7 @@ build cannot reach a registry or the release page.
 - add an optional word index for ranked search
 - add positions to the word index, and proximity search
 - log search, cross-signal correlation and query correctness fixes (#145) **BREAKING**
+- report the work of a query on every route
 
 #### Bug Fixes
 
@@ -76,6 +77,7 @@ build cannot reach a registry or the release page.
 - bound pipeline loading and stop streamed and ranked reads
 - read the buffer before scanning pipeline blocks
 - keep a metric's name over a __name__ attribute
+- bound pipeline loading and stop streamed and ranked reads (#149)
 
 #### Performance
 
