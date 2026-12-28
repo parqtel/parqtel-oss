@@ -470,3 +470,24 @@ async fn stored_and_buffered_logs_share_the_row_budget() {
         .to_string();
     assert!(error.contains("query.max_pipeline_rows"), "{error}");
 }
+
+/// An attribute called `__name__` does not rename its metric.
+#[tokio::test]
+async fn a_name_attribute_does_not_rename_the_metric() {
+    let (exec, _dir) = with_logs(vec![log(1, "unused", "web")]).await;
+    let point = parqtel_core::DataPoint::new(
+        1,
+        parqtel_core::MetricValue::Int(1),
+        LabelSet::try_from_iter(vec![("__name__", "alias")]).unwrap(),
+    )
+    .unwrap();
+    exec.memory_buffer().push_metrics("actual", &[point]).await;
+    for (name, expected) in [("actual", 1), ("alias", 0)] {
+        let q = format!("fetch metrics | filter __name__={name}");
+        let p = parse_pipeline(&q).unwrap();
+        match exec.execute_pipeline(&p, 0, i64::MAX).await.unwrap() {
+            PipelineResult::Rows(rows) => assert_eq!(rows.len(), expected, "{name}"),
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+}

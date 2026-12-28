@@ -476,7 +476,6 @@ impl QueryExecutor {
             for p in points {
                 let mut fields = std::collections::BTreeMap::new();
                 fields.insert("timestamp_ns".to_string(), json!(p.timestamp_ns));
-                fields.insert("__name__".to_string(), json!(name));
                 let value = match &p.value {
                     parqtel_core::MetricValue::Double(v) => *v,
                     parqtel_core::MetricValue::Int(v) => *v as f64,
@@ -491,6 +490,9 @@ impl QueryExecutor {
                 if let Some(svc) = p.labels.get("service.name") {
                     fields.insert("service".to_string(), json!(svc));
                 }
+                // After the labels: an OTLP attribute of this name must not
+                // rename the metric, and the name narrowing above relies on it.
+                fields.insert("__name__".to_string(), json!(name));
                 let row = Row { fields };
                 if filter.as_ref().is_none_or(|f| f.matches(&row)) {
                     rows.push(row);
