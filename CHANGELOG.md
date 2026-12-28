@@ -103,6 +103,8 @@ build cannot reach a registry or the release page.
 - join buffered series without an extra copy
 - read each metric block once, grouped by series (#146)
 - push conditions into pipeline and SQL log and trace scans
+- filter logs on their label columns before decoding the rest
+- push conditions into pipeline and SQL log and trace scans (#151)
 
 #### Reverts
 
