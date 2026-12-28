@@ -70,6 +70,7 @@ build cannot reach a registry or the release page.
 - stop evaluating a dropped query
 - bound what a wide query builds, not what it reads
 - one group memo per aggregation node
+- thin only plain numbers on the step grid
 
 #### Performance
 
