@@ -485,6 +485,22 @@ async fn sql_trace_id_equality_selects_that_trace() {
         (format!("trace_id = '{}'", "07".repeat(16)), 2),
         (format!("trace_id = '{}'", "09".repeat(16)), 0),
         ("trace_id = 'not hex'".to_string(), 0),
+        (
+            format!(
+                "trace_id = '{}' OR trace_id = '{}'",
+                "07".repeat(16),
+                "08".repeat(16)
+            ),
+            3,
+        ),
+        (
+            format!(
+                "trace_id = '{}' OR span_id = '{}'",
+                "07".repeat(16),
+                "03".repeat(8)
+            ),
+            3,
+        ),
     ] {
         let sql = format!("SELECT span_id FROM traces WHERE {filter}");
         let result = exec.execute_sql(&sql, 100 * SEC, 200 * SEC).await.unwrap();
@@ -505,4 +521,77 @@ async fn sql_ilike_keeps_unicode_case_matches() {
         let result = exec.execute_sql(&sql, 100 * SEC, 200 * SEC).await.unwrap();
         assert_eq!(result.rows.len(), 1, "{pattern}");
     }
+}
+
+/// DataFusion may rewrite an OR of equalities before the scan sees it, so the
+/// narrowing is checked on flushed blocks by what was decoded.
+#[tokio::test]
+async fn sql_trace_id_or_skips_blocks_without_those_traces() {
+    let dir = tempdir().unwrap();
+    let mut index = BlockIndex::new(&dir.path().join("traces"));
+    for (trace, rows) in [(5u8, 500usize), (7, 2), (8, 1)] {
+        let spans: Vec<_> = (0..rows)
+            .map(|i| {
+                parqtel_core::Span::new(
+                    [trace; 16],
+                    (i as u64 + 1).to_be_bytes(),
+                    String::new(),
+                    "op".into(),
+                    1,
+                    150 * SEC,
+                    151 * SEC,
+                    LabelSet::try_from_iter(Vec::<(&str, &str)>::new()).unwrap(),
+                    Vec::new(),
+                    Vec::new(),
+                    parqtel_core::SpanStatus {
+                        code: 0,
+                        message: String::new(),
+                    },
+                    [0u8; 8],
+                    0,
+                )
+            })
+            .collect();
+        let path = dir.path().join(format!("t{trace}.parquet"));
+        let batch = parqtel_core::StorageModel::traces_to_chunk(&spans).unwrap();
+        parqtel_core::storage::write_block_file(&path, batch, "none", None, 1024, None, None)
+            .unwrap();
+        index.add(parqtel_core::models::storage::BlockMetadata {
+            path,
+            start_timestamp_ns: 150 * SEC,
+            end_timestamp_ns: 150 * SEC,
+            row_count: rows,
+            size_bytes: 0,
+            metric_names: Default::default(),
+            label_names: Default::default(),
+            label_values: Default::default(),
+            signal_type: parqtel_core::models::storage::SignalType::Traces,
+            wal_range: None,
+            services: None,
+            log_counts: None,
+        });
+    }
+    let exec = QueryExecutor::with_trace_index(
+        Arc::new(RwLock::new(BlockIndex::new(dir.path()))),
+        Arc::new(RwLock::new(BlockIndex::new(&dir.path().join("logs")))),
+        Arc::new(RwLock::new(index)),
+        parqtel_core::MemoryBuffer::new(),
+        dir.path().join("traces"),
+    );
+    let sql = format!(
+        "SELECT span_id FROM traces WHERE trace_id = '{}' OR trace_id = '{}'",
+        "07".repeat(16),
+        "08".repeat(16)
+    );
+    let (rows, cost) = parqtel_core::storage::scanner::cancel_on_drop(async {
+        let result = exec.execute_sql(&sql, 100 * SEC, 200 * SEC).await.unwrap();
+        (
+            result.rows.len(),
+            parqtel_core::storage::scanner::query_cost().unwrap(),
+        )
+    })
+    .await;
+    assert_eq!(rows, 3);
+    // The matches, counted once per pass, and none of the 500 other rows.
+    assert!(cost.rows_decoded <= 6, "{cost:?}");
 }

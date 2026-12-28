@@ -13,6 +13,7 @@ use super::logs::{wildcard_to_regex_ci, LogRow};
 use super::parse::severity_rank;
 use std::collections::HashMap;
 
+use parqtel_core::storage::Pushdown;
 pub use parqtel_core::text::contains_ci;
 use parqtel_core::text::{fold_case, CiNeedle};
 
@@ -188,10 +189,7 @@ impl PreparedPredicate {
     }
 
     pub(super) fn prefilter(&self, bare_ok: bool) -> ColumnPrefilter {
-        let mut pre = ColumnPrefilter::default();
-        self.0.collect_prefilter(&mut pre, bare_ok);
-        pre.exact = self.0.is_prefilter_exact();
-        pre
+        self.0.pushdown(bare_ok).log_columns()
     }
 
     /// Evaluates against one log record.
@@ -207,13 +205,12 @@ pub type ColumnPrefilter = parqtel_core::storage::LogColumnPrefilter;
 /// The name under which a record carries the value an equality on `field` looks
 /// at, if the block's skip index records it.
 ///
-/// `service`, `attr.K`, `res.K`, `trace_id` and `span_id` name their source
+/// `attr.K`, `res.K`, `trace_id` and `span_id` name their source
 /// outright. A bare name is looked up in the attributes, then the resource
 /// attributes, then pipeline-enriched fields; only when the caller has no such
 /// fields (`bare_ok`) is the record's own pair a necessary condition.
 fn indexed_pair_name(field: &str, bare_ok: bool) -> Option<String> {
     match field {
-        "service" | "service.name" => Some("service.name".to_string()),
         "trace_id" | "span_id" => Some(field.to_string()),
         // Columns of their own, or not indexed.
         "body" | "severity" | "severity_text" => None,
@@ -232,94 +229,66 @@ fn indexed_pair_name(field: &str, bare_ok: bool) -> Option<String> {
     }
 }
 
-/// Clauses [`PrefilterBuilder::add_clause`] captures completely.
-pub(super) fn prefilter_clause_is_exact(clause: &PreparedClause) -> bool {
-    match clause {
-        PreparedClause::SeverityMin(_) | PreparedClause::BodyContains { negate: false, .. } => true,
-        PreparedClause::Eq { field, .. } => is_service_field(field),
-        _ => false,
-    }
-}
-
 /// The names [`LogRow`] resolves to the `service.name` resource attribute.
 fn is_service_field(field: &str) -> bool {
     matches!(field, "service" | "service.name")
 }
 
-/// Terms [`PrefilterBuilder::add_term`] captures completely.
-pub(super) fn prefilter_term_is_exact(term: &PreparedTerm) -> bool {
-    matches!(term, PreparedTerm::Contains { negate: false, .. })
-}
-
-pub(super) trait PrefilterBuilder {
-    fn add_clause(&mut self, clause: &PreparedClause, bare_ok: bool);
-    fn add_term(&mut self, term: &PreparedTerm);
-}
-
-impl PrefilterBuilder for ColumnPrefilter {
-    fn add_clause(&mut self, clause: &PreparedClause, bare_ok: bool) {
-        match clause {
-            PreparedClause::SeverityMin(min) => {
-                self.min_severity = Some(self.min_severity.map_or(*min, |m| m.max(*min)));
-            }
+impl PreparedClause {
+    pub(super) fn pushdown(&self, bare_ok: bool) -> Pushdown {
+        match self {
+            PreparedClause::SeverityMin(min) => Pushdown::MinSeverity(*min),
             PreparedClause::BodyContains {
                 needle,
                 negate: false,
-            } => self.body_contains_lower.push(needle.as_str().to_string()),
+            } => Pushdown::BodyContains(needle.as_str().to_string()),
             // An equality can only hold if the record carries that exact pair.
-            PreparedClause::Eq { field, value } => {
-                if is_service_field(field) {
-                    self.service_equals.push(value.clone());
-                }
-                if let Some(name) = indexed_pair_name(field, bare_ok) {
-                    self.attr_equals.push((name, value.clone()));
-                }
-            }
-            _ => {}
+            PreparedClause::Eq { field, value } if is_service_field(field) => Pushdown::Service {
+                value: value.clone(),
+                indexed: true,
+            },
+            PreparedClause::Eq { field, value } => indexed_pair_name(field, bare_ok)
+                .map_or(Pushdown::Opaque, |name| Pushdown::Pair(name, value.clone())),
+            _ => Pushdown::Opaque,
         }
     }
+}
 
-    fn add_term(&mut self, term: &PreparedTerm) {
-        match term {
+impl PreparedTerm {
+    pub(super) fn pushdown(&self) -> Pushdown {
+        match self {
             PreparedTerm::Contains {
                 needle,
                 negate: false,
-            } => self.body_contains_lower.push(needle.as_str().to_string()),
+            } => Pushdown::BodyContains(needle.as_str().to_string()),
+            // The words are necessary; their distance is left to the row.
             PreparedTerm::Near {
                 words,
                 negate: false,
                 ..
-            } => self.body_contains_lower.extend(words.iter().cloned()),
-            _ => {}
+            } => Pushdown::And(
+                words
+                    .iter()
+                    .map(|w| Pushdown::BodyContains(w.clone()))
+                    .chain([Pushdown::Opaque])
+                    .collect(),
+            ),
+            _ => Pushdown::Opaque,
         }
     }
 }
 
 impl PreparedPredicateKind {
-    /// Whether the predicate is nothing but conjuncts that
-    /// [`Self::collect_prefilter`] turns into column conditions, so the prefilter
-    /// accepts exactly the rows the predicate does.
-    fn is_prefilter_exact(&self) -> bool {
-        match self {
-            PreparedPredicateKind::And(parts) => parts.iter().all(|p| p.0.is_prefilter_exact()),
-            PreparedPredicateKind::Clause(c) => prefilter_clause_is_exact(c),
-            PreparedPredicateKind::Term(t) => prefilter_term_is_exact(t),
-            PreparedPredicateKind::Or(_) | PreparedPredicateKind::Not(_) => false,
-        }
-    }
-
-    fn collect_prefilter(&self, pre: &mut ColumnPrefilter, bare_ok: bool) {
+    fn pushdown(&self, bare_ok: bool) -> Pushdown {
         match self {
             PreparedPredicateKind::And(parts) => {
-                for part in parts {
-                    part.0.collect_prefilter(pre, bare_ok);
-                }
+                Pushdown::And(parts.iter().map(|p| p.0.pushdown(bare_ok)).collect())
             }
-            PreparedPredicateKind::Clause(c) => pre.add_clause(c, bare_ok),
-            PreparedPredicateKind::Term(t) => pre.add_term(t),
+            PreparedPredicateKind::Clause(c) => c.pushdown(bare_ok),
+            PreparedPredicateKind::Term(t) => t.pushdown(),
             // An OR need not satisfy any one branch, and a NOT inverts its
             // requirement: neither yields a necessary condition.
-            PreparedPredicateKind::Or(_) | PreparedPredicateKind::Not(_) => {}
+            PreparedPredicateKind::Or(_) | PreparedPredicateKind::Not(_) => Pushdown::Opaque,
         }
     }
 }

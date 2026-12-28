@@ -1,10 +1,8 @@
 //! Matching prepared queries against log records.
 
 use super::ast::{Clause, CmpOp, Predicate, SearchQuery};
-use super::prepared::{
-    prefilter_clause_is_exact, prefilter_term_is_exact, ColumnPrefilter, PrefilterBuilder,
-    PreparedClause, PreparedPredicate, PreparedTerm,
-};
+use super::prepared::{ColumnPrefilter, PreparedClause, PreparedPredicate, PreparedTerm};
+use parqtel_core::storage::Pushdown;
 use parqtel_core::Result;
 use std::collections::HashMap;
 
@@ -72,16 +70,9 @@ impl PreparedLogQuery {
     }
 
     pub(super) fn prefilter(&self, bare_ok: bool) -> ColumnPrefilter {
-        let mut pre = ColumnPrefilter::default();
-        for clause in &self.clauses {
-            pre.add_clause(clause, bare_ok);
-        }
-        for term in &self.terms {
-            pre.add_term(term);
-        }
-        pre.exact = self.clauses.iter().all(prefilter_clause_is_exact)
-            && self.terms.iter().all(prefilter_term_is_exact);
-        pre
+        let clauses = self.clauses.iter().map(|c| c.pushdown(bare_ok));
+        let terms = self.terms.iter().map(|t| t.pushdown());
+        Pushdown::And(clauses.chain(terms).collect()).log_columns()
     }
 
     /// Evaluates against one log record.

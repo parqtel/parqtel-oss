@@ -4,7 +4,7 @@ use super::QueryExecutor;
 use crate::matcher::LabelMatcher;
 use crate::models::{CorrelatedEvent, CorrelationResult};
 use crate::plan::QueryPlan;
-use parqtel_core::storage::LogColumnPrefilter;
+use parqtel_core::storage::Pushdown;
 use parqtel_core::{LabelSet, LogRecord, Result, Span};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -269,15 +269,13 @@ impl QueryExecutor {
                 })
         };
         // The block index narrows a trace lookup to the granules that hold it.
-        let prefilter = LogColumnPrefilter {
-            attr_equals: trace_id
-                .map(|id| ("trace_id".to_string(), hex::encode(id)))
-                .into_iter()
-                .collect(),
-            // What `keep` reads.
-            residual: [&parqtel_core::storage::LOG_LABEL_COLUMNS[..], &["trace_id"]].concat(),
-            ..Default::default()
-        };
+        let lookup = trace_id.map_or(Pushdown::Opaque, |id| {
+            Pushdown::Pair("trace_id".to_string(), hex::encode(id))
+        });
+        let mut prefilter = Pushdown::And(vec![Pushdown::Opaque, lookup]).log_columns();
+        // What `keep` reads.
+        prefilter.residual =
+            [&parqtel_core::storage::LOG_LABEL_COLUMNS[..], &["trace_id"]].concat();
         let before = self
             .logs_matching(
                 start_ns,

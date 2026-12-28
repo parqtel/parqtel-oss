@@ -167,14 +167,14 @@ pub(super) fn series_selector(
     metric: &str,
 ) -> parqtel_core::storage::SeriesSelector {
     use crate::matcher::MatchOp;
-    use parqtel_core::storage::{SeriesSelector, ValueTest};
-    let mut selector = SeriesSelector::all().with_filter(series_filter(matchers, metric));
-    // An empty `service.name` matches series that have none, so it cannot be a
-    // posting lookup; it still prunes row groups in blocks without a table.
-    selector.service = service_of(matchers).map(|s| s.to_string());
-    if let Some(svc) = selector.service.clone().filter(|s| !s.is_empty()) {
-        selector.equals.push(("service.name".to_string(), svc));
-    }
+    use parqtel_core::storage::{Pushdown, ValueTest};
+    let mut pushed: Vec<Pushdown> = service_of(matchers)
+        .map(|value| Pushdown::Service {
+            value: value.to_string(),
+            indexed: false,
+        })
+        .into_iter()
+        .collect();
     for m in matchers {
         // `__name__` is the metric, not a label of any series.
         if m.name == "__name__" {
@@ -182,11 +182,11 @@ pub(super) fn series_selector(
         }
         match (m.op, &m.regex) {
             (MatchOp::Equal, _) if !m.value.is_empty() && m.name != "service.name" => {
-                selector.equals.push((m.name.clone(), m.value.clone()));
+                pushed.push(Pushdown::Pair(m.name.clone(), m.value.clone()));
             }
             (MatchOp::RegexMatch, Some(re)) if !re.is_match("") => {
                 let re = re.clone();
-                selector.value_tests.push((
+                pushed.push(Pushdown::LabelTest(
                     m.name.clone(),
                     Arc::new(move |v: &str| re.is_match(v)) as ValueTest,
                 ));
@@ -194,7 +194,9 @@ pub(super) fn series_selector(
             _ => {}
         }
     }
-    selector
+    Pushdown::And(pushed)
+        .series()
+        .with_filter(series_filter(matchers, metric))
 }
 
 pub(super) fn v_to_f64(v: &MetricValue) -> f64 {
