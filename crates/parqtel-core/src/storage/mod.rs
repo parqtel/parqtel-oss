@@ -40,7 +40,7 @@ pub use rollup::{
 };
 pub use scanner::{
     block_level, LogColumnPrefilter, LogRowFilter, LogScanCost, LogScanStats, RowBudget,
-    ScanMetricsSnapshot, ScanPermit, Scanner, TraceSearch, SCAN_BLOCK_LEVELS,
+    ScanMetricsSnapshot, ScanPermit, Scanner, TraceSearch, LOG_LABEL_COLUMNS, SCAN_BLOCK_LEVELS,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use scanner::{set_before_read, BeforeRead};

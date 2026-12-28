@@ -328,6 +328,88 @@ pub fn row_to_log<'a>(
     ))
 }
 
+/// A record holding only the columns `batch` was read with, found by name; the
+/// other fields are left empty. For filters that declare what they look at.
+pub fn row_to_log_partial(
+    batch: &RecordBatch,
+    row: usize,
+    cache: &mut HashMap<String, LabelSet>,
+) -> Result<LogRecord> {
+    let column = |name: &str| batch.column_by_name(name);
+    let text = |name: &str| {
+        column(name)
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+            .map(|a| a.value(row))
+    };
+    let dict = |name: &str| {
+        let array = column(name)?
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int32Type>>()?;
+        if array.is_null(row) {
+            return None;
+        }
+        let values = array.values().as_any().downcast_ref::<StringArray>()?;
+        Some(values.value(array.keys().value(row) as usize).to_string())
+    };
+    let mut labels = |name: &str| -> Result<LabelSet> {
+        let Some(json) = text(name) else {
+            return Ok(LabelSet::default());
+        };
+        if let Some(found) = cache.get(json) {
+            return Ok(found.clone());
+        }
+        let parsed = LabelSet::from_json(json)?;
+        // Bounded: attributes that never repeat only fill it once.
+        if cache.len() < 1024 {
+            cache.insert(json.to_string(), parsed.clone());
+        }
+        Ok(parsed)
+    };
+    let timestamp_ns = column("timestamp_ns")
+        .and_then(|c| c.as_any().downcast_ref::<TimestampNanosecondArray>())
+        .ok_or_else(|| Error::Arrow("Invalid timestamp column".into()))?
+        .value(row);
+    let severity_number = column("severity_number")
+        .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
+        .map_or(0, |a| a.value(row));
+    let resource_attributes = inject_correlation(
+        labels("resource_attributes")?,
+        CorrelationLabels {
+            service_name: dict("service_name"),
+            service_version: dict("service_version"),
+            k8s_namespace: dict("k8s_namespace"),
+            k8s_pod_name: dict("k8s_pod_name"),
+            k8s_pod_uid: dict("k8s_pod_uid"),
+            k8s_container_name: dict("k8s_container_name"),
+            k8s_node_name: dict("k8s_node_name"),
+        },
+    );
+    let mut trace_id = [0u8; 16];
+    if let Some(array) =
+        column("trace_id").and_then(|c| c.as_any().downcast_ref::<FixedSizeBinaryArray>())
+    {
+        if !array.is_null(row) {
+            let value = array.value(row);
+            let len = value.len().min(16);
+            trace_id[..len].copy_from_slice(&value[..len]);
+        }
+    }
+    Ok(LogRecord::new(
+        timestamp_ns,
+        timestamp_ns,
+        severity_number,
+        dict("severity_text").unwrap_or_default(),
+        text("body").unwrap_or_default().to_string(),
+        labels("attributes")?,
+        resource_attributes,
+        trace_id,
+        [0u8; 8],
+        0,
+        String::new(),
+        String::new(),
+    ))
+}
+
 /// Reads a single row from an Arrow [RecordBatch] back into a [Span].
 pub fn row_to_span(batch: &RecordBatch, row: usize) -> Result<Span> {
     // Column 1: span_id (FixedSizeBinary(8) or Binary)

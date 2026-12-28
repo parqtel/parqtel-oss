@@ -274,6 +274,8 @@ impl QueryExecutor {
                 .map(|id| ("trace_id".to_string(), hex::encode(id)))
                 .into_iter()
                 .collect(),
+            // What `keep` reads.
+            residual: [&parqtel_core::storage::LOG_LABEL_COLUMNS[..], &["trace_id"]].concat(),
             ..Default::default()
         };
         let before = self

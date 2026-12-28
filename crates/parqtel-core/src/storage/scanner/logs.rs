@@ -16,7 +16,9 @@ use crate::models::logs::LogRecord;
 use crate::models::storage::{BlockMetadata, StorageModel};
 use arrow_array::{Array, TimestampNanosecondArray};
 use futures::{stream, StreamExt};
-use parquet::arrow::arrow_reader::{ArrowPredicateFn, ParquetRecordBatchReaderBuilder, RowFilter};
+use parquet::arrow::arrow_reader::{
+    ArrowPredicate, ArrowPredicateFn, ParquetRecordBatchReaderBuilder, RowFilter,
+};
 use parquet::arrow::ProjectionMask;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -122,6 +124,11 @@ pub struct LogColumnPrefilter {
     /// columns only for the rows it returns. Set it only when nothing else
     /// constrains a row.
     pub exact: bool,
+    /// Every column the row filter looks at, besides the time. When set, the
+    /// filter first runs on these alone and only passing rows are decoded in
+    /// full. A column left out reads as empty there, so list all of them.
+    /// Empty runs the filter on whole records only.
+    pub residual: Vec<&'static str>,
 }
 
 impl LogColumnPrefilter {
@@ -148,6 +155,67 @@ impl LogColumnPrefilter {
         }
         columns
     }
+}
+
+/// The columns that make up a record's attributes and resource attributes.
+pub const LOG_LABEL_COLUMNS: [&str; 9] = [
+    "attributes",
+    "resource_attributes",
+    "service_name",
+    "service_version",
+    "k8s_namespace",
+    "k8s_pod_name",
+    "k8s_pod_uid",
+    "k8s_container_name",
+    "k8s_node_name",
+];
+
+/// Runs the row filter on the columns it declared, so only the rows it passes
+/// are decoded in full. `None` when the block lacks one of them.
+///
+/// Once most rows of the block pass, checking them twice costs more than it
+/// saves, so the rest are let through for the filter to judge after decoding.
+fn residual_predicate(
+    schema: &parquet::schema::types::SchemaDescriptor,
+    residual: &[&'static str],
+    filter: LogRowFilter,
+) -> Option<
+    ArrowPredicateFn<
+        impl FnMut(
+                arrow_array::RecordBatch,
+            )
+                -> std::result::Result<arrow_array::BooleanArray, arrow_schema::ArrowError>
+            + Send
+            + 'static,
+    >,
+> {
+    if residual.is_empty() {
+        return None;
+    }
+    let mut names = vec!["timestamp_ns"];
+    names.extend(residual.iter().filter(|c| **c != "timestamp_ns"));
+    let cols = project_present(schema, &names);
+    if cols.len() != names.len() {
+        return None;
+    }
+    let mask = ProjectionMask::leaves(schema, cols);
+    let mut cache = HashMap::new();
+    let (mut seen, mut passed) = (0usize, 0usize);
+    Some(ArrowPredicateFn::new(mask, move |batch| {
+        if passed * 2 > seen {
+            return Ok(vec![true; batch.num_rows()].into());
+        }
+        let mask = (0..batch.num_rows())
+            .map(|row| {
+                StorageModel::row_to_log_partial(&batch, row, &mut cache)
+                    .map(|log| Some(filter(&log)))
+                    .map_err(|e| arrow_schema::ArrowError::ExternalError(Box::new(e)))
+            })
+            .collect::<std::result::Result<arrow_array::BooleanArray, _>>()?;
+        seen += mask.len();
+        passed += mask.true_count();
+        Ok(mask)
+    }))
 }
 
 /// Aggregate statistics for a counted log scan: the true match count
@@ -955,25 +1023,34 @@ impl Scanner {
             ParquetRecordBatchReaderBuilder::new_with_metadata(opened.source, opened.meta);
         let reader_builder = restrict_to_ranges(reader_builder, &ranges);
 
-        // Late materialisation: decide from the prefilter columns alone,
-        // and let the reader decode the other columns only for the rows (and
-        // pages) that pass.
-        let reader_builder = match prefilter.filter(|p| !p.is_empty()) {
-            Some(pre) => {
-                let schema = reader_builder.parquet_schema();
+        // Late materialisation: decide from the prefilter columns alone, then
+        // from whatever else the filter reads, and let the reader decode the
+        // other columns only for the rows (and pages) that pass.
+        let mut predicates: Vec<Box<dyn ArrowPredicate>> = Vec::new();
+        if let Some(mut pre) = prefilter {
+            let schema = reader_builder.parquet_schema();
+            let residual = std::mem::take(&mut pre.residual);
+            let after = filter
+                .as_ref()
+                .and_then(|f| residual_predicate(schema, &residual, f.clone()));
+            if !pre.is_empty() {
                 let names = pre.columns();
                 let cols = project_present(schema, &names);
                 if cols.len() == names.len() {
                     let mask = ProjectionMask::leaves(schema, cols);
-                    let predicate = ArrowPredicateFn::new(mask, move |batch| {
+                    predicates.push(Box::new(ArrowPredicateFn::new(mask, move |batch| {
                         log_prefilter_mask(&batch, &pre, start_ns, end_ns)
-                    });
-                    reader_builder.with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
-                } else {
-                    reader_builder
+                    })));
                 }
             }
-            None => reader_builder,
+            if let Some(after) = after {
+                predicates.push(Box::new(after));
+            }
+        }
+        let reader_builder = if predicates.is_empty() {
+            reader_builder
+        } else {
+            reader_builder.with_row_filter(RowFilter::new(predicates))
         };
 
         let reader = reader_builder
