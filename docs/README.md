@@ -56,6 +56,7 @@ Documentation for Parqtel, an open-source SRE telemetry store.
 | [CI/CD](development/ci-cd.md) | Pipelines, gates, workflow layout |
 | [Release process](development/release.md) | Semver policy, cutting and verifying a release, changelog automation |
 | [Efficiency plan](development/efficiency-plan.md) | Measured engine performance and optimisation backlog |
+| [Query planner design](development/query-planner-design.md) | Proposed shared pushdown, explain and execution bounds |
 | [R3 findings and Phase 2b design](development/r3-findings.md) | R3 probe evidence, memory conclusion and gated binary-footer design |
 | [Memory backlog](development/memory-backlog.md) | Measured query and ingest memory findings |
 | [HA pair design record](development/ha-pair-plan.md) | Design and UAT record for the two-replica mode (shipped) |
