@@ -41,6 +41,7 @@ build cannot reach a registry or the release page.
 - explain log counts and fix the pipeline explain schema
 - report the work of a query on every route (#150)
 - limit the scan slots one principal may hold
+- limit the scan slots one principal may hold (#156)
 
 #### Bug Fixes
 
@@ -111,6 +112,7 @@ build cannot reach a registry or the release page.
 - judge spans on a few columns and pass scans one request
 - read only the span columns SQL projects
 - judge spans on a few columns and pass scans one request (#154)
+- bound allocator memory and cheapen step volume counting
 
 #### Refactoring
 
