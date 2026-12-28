@@ -58,6 +58,36 @@ The row evaluators are not merged. Missing labels, case folding, regex anchoring
 and SQL null logic differ between the languages, so one evaluator would change
 results.
 
+### One scan contract
+
+A scan request names the signal, the time range, the pushdown tree, two column
+sets and an order with an optional limit:
+
+- **requested**: the columns the caller returns or aggregates;
+- **residual**: the columns its row evaluator reads.
+
+Each block then runs in three steps:
+
+1. Indexes and statistics give block-local candidate row ranges. They may only
+   over-select.
+2. Only residual columns are read for those ranges, and the language's
+   evaluator produces a selection vector.
+3. Only requested columns are read for the selected rows.
+
+Row numbers and selection vectors belong to one open block and never outlive it.
+Buffered and remote rows go through the same evaluator without step 1.
+
+The log scan already does a form of this for severity and body conditions, the
+metric scan selects rows by series, and the trace scan prunes by trace id. The
+work is to move them behind one request type, not to write three new readers.
+
+### Shared physical operators
+
+Over the selected rows: newest-K by time, count and time bucketing, and grouped
+aggregation. Logs, traces, pipelines and correlate use these. PromQL functions
+keep their own evaluator, and SQL keeps DataFusion's operators and takes only
+the scan contract.
+
 ### DataFusion stays for SQL only
 
 [ADR 0002](adr-0002-sql-surface.md) measured SQL at 1.97 times the PromQL median
@@ -86,9 +116,10 @@ One pull request each, in this order.
 |---|---|---|
 | 1 | The six defects above | A test per defect fails before and passes after |
 | 2 | Query context and explain everywhere | Every blocking scan task is cancellable; each route reports its counters |
-| 3 | Shared pushdown | Results equal an unpruned scan on every route, including negation, missing fields, short and non-ASCII needles |
-| 4 | Per-principal query limits, off by default | One saturating client does not push another's p95 past a stated bound during ingest |
-| 5 | Choosing between indexes and a plain scan by measured cost | Only if phase 2 counters show a route missing its latency target |
+| 3 | Shared pushdown and the scan contract | Every route's results equal a full read of all columns and rows, including negation, missing fields, short and non-ASCII needles and buffered rows; selective queries decode fewer rows and bytes |
+| 4 | Shared operators | Same parity against the current operators, with no p95 regression above 5% |
+| 5 | Per-principal query limits, off by default | One saturating client does not push another's p95 past a stated bound during ingest |
+| 6 | Choosing between indexes and a plain scan by measured cost | Only if phase 2 counters show a route missing its latency target |
 
 A cost-based choice comes last because there is no measurement yet showing that
 the fixed order (footer statistics, filters, indexes, scan) is wrong.
@@ -97,5 +128,5 @@ the fixed order (footer statistics, filters, indexes, scan) is wrong.
 
 - Make tail matching case-insensitive? It changes results for existing clients.
 - Is a "tenant" the auth token's principal? Parqtel has no tenant model, and
-  phase 4 depends on this.
-- Stop after phase 4 unless measurements call for phase 5?
+  phase 5 depends on this.
+- Stop after phase 5 unless measurements call for phase 6?
