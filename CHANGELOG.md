@@ -73,6 +73,8 @@ build cannot reach a registry or the release page.
 - one group memo per aggregation node
 - size series buffers from their runs and warn on lost blocks
 - thin only plain numbers on the step grid
+- bound pipeline loading and stop streamed and ranked reads
+- read the buffer before scanning pipeline blocks
 
 #### Performance
 
