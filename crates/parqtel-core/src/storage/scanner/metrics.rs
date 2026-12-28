@@ -998,6 +998,7 @@ impl Scanner {
                 Err(e) => return Err(e),
             }
         }
+        super::count(super::Count::BlocksUnindexed, 1);
         if !has_labels_column {
             return Err(Error::Arrow(
                 "metrics block without a labels column requires a valid series index".into(),
@@ -1254,7 +1255,6 @@ impl Scanner {
         }
         // A block without a usable series table: one selector that accepts what
         // any of them does, and every row.
-        super::count(super::Count::BlocksUnindexed, 1);
         let selector = union_selector(selectors);
         let scan = Self::scan_block_budgeted(
             meta,

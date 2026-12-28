@@ -45,10 +45,10 @@ components:
         Counts and times only, never values. Buffered rows and rows fetched
         from writers are not block work and are not counted.
       properties:
-        blocks_scanned: {type: integer, description: Block reads dispatched.}
+        blocks_scanned: {type: integer, description: "Block reads dispatched; a block read by two passes counts twice."}
         blocks_pruned: {type: integer, description: Blocks ruled out by filter files or footers before the scan.}
         blocks_unindexed: {type: integer, description: Scanned blocks read without a series table or log skip index.}
-        rows_decoded: {type: integer, description: Rows decoded from blocks or rollup buckets.}
+        rows_decoded: {type: integer, description: "Rows decoded from blocks or rollup buckets, once per pass: a two-pass read counts the rows it keeps twice."}
         rows_returned: {type: integer, description: Rows the block scans handed back.}
         slot_wait_us: {type: integer, description: Time spent waiting for scan slots.}
         scan_us: {type: integer, description: Time scan threads held a slot, summed over threads.}

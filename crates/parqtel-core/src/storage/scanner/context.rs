@@ -16,7 +16,8 @@ pub struct QueryCost {
     pub blocks_pruned: u64,
     /// Scanned blocks read without a series table or log skip index.
     pub blocks_unindexed: u64,
-    /// Rows decoded from blocks.
+    /// Rows decoded from blocks, once per pass: a read that filters first and
+    /// then decodes the rows it keeps counts those twice.
     pub rows_decoded: u64,
     /// Rows the block scans handed back.
     pub rows_returned: u64,

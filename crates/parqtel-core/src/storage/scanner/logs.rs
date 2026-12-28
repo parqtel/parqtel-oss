@@ -924,6 +924,10 @@ impl Scanner {
         let Some(opened) = open_block(&meta.path, meta.size_bytes)? else {
             return Ok((Vec::new(), 0, vec![0; 60]));
         };
+        if opened.log_index.is_none() && window.0 == 0 {
+            // Counted once per block, on its first part.
+            super::count(super::Count::BlocksUnindexed, 1);
+        }
         if let Some(pre) = prefilter.as_ref().filter(|p| p.exact && !p.is_empty()) {
             if let Some(found) = Self::scan_log_block_exact(
                 &opened,
@@ -939,10 +943,6 @@ impl Scanner {
                 cost.column_path_parts += 1;
                 return Ok(found);
             }
-        }
-        if opened.log_index.is_none() && window.0 == 0 {
-            // Counted once per block, on its first part.
-            super::count(super::Count::BlocksUnindexed, 1);
         }
         let ranges = log_row_ranges(&opened, window, start_ns, end_ns, prefilter.as_ref());
         cost.candidate_rows += ranges.iter().map(|(a, b)| b - a).sum::<u64>();
