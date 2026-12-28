@@ -577,7 +577,7 @@ impl Scanner {
                     prefilter,
                 },
         } = scan;
-        let window_ns = (end_ns - start_ns) / 60;
+        let window_ns = super::volume_width(start_ns, end_ns);
         // Severity and service alone can be counted from the block index.
         let summarisable = prefilter.as_ref().is_some_and(|p| {
             p.exact && p.body_contains_lower.is_empty() && keep <= MAX_SUMMARY_KEEP
@@ -726,7 +726,7 @@ impl Scanner {
             },
         ))
         .await?;
-        let window_ns = (end_ns - start_ns) / 60;
+        let window_ns = super::volume_width(start_ns, end_ns);
         let pre = prefilter.unwrap_or_default();
         for block in &summarised {
             let matched: u64 = block
@@ -743,9 +743,10 @@ impl Scanner {
                 .map(|c| c.rows)
                 .sum();
             stats.total_matched += matched as usize;
-            if window_ns > 0 {
-                let bucket = ((block.start_timestamp_ns - start_ns) / window_ns).clamp(0, 59);
-                stats.volume_buckets[bucket as usize] += matched;
+            if let Some(bucket) =
+                super::volume_bucket(block.start_timestamp_ns, start_ns, window_ns)
+            {
+                stats.volume_buckets[bucket] += matched;
             }
         }
         // Both runs may read the same block, so their figures are not summed
@@ -1122,8 +1123,7 @@ impl Scanner {
                     }
                 }
                 matched += 1;
-                if window_ns > 0 {
-                    let bucket = ((log.timestamp_ns - start_ns) / window_ns).clamp(0, 59) as usize;
+                if let Some(bucket) = super::volume_bucket(log.timestamp_ns, start_ns, window_ns) {
                     buckets[bucket] += 1;
                 }
                 if keep > 0 {
@@ -1230,8 +1230,8 @@ impl Scanner {
                 }
                 let t = ts.value(row);
                 matched += 1;
-                if window_ns > 0 {
-                    buckets[((t - start_ns) / window_ns).clamp(0, 59) as usize] += 1;
+                if let Some(bucket) = super::volume_bucket(t, start_ns, window_ns) {
+                    buckets[bucket] += 1;
                 }
                 if keep == 0 {
                     continue;

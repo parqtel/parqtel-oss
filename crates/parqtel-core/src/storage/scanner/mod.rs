@@ -570,6 +570,21 @@ fn record_scan_output(rows_considered: u64, rows_returned: usize) {
         .fetch_add(rows_returned as u64, Ordering::Relaxed);
 }
 
+/// Buckets of a query's volume summary.
+pub const VOLUME_BUCKETS: usize = 60;
+
+/// Width of one volume bucket over `[start_ns, end_ns]`.
+pub fn volume_width(start_ns: i64, end_ns: i64) -> i64 {
+    (end_ns - start_ns) / VOLUME_BUCKETS as i64
+}
+
+/// The volume bucket a sample counts into: none before the window, or when the
+/// window is narrower than the bucket count. The window's end lands in the last.
+pub fn volume_bucket(timestamp_ns: i64, start_ns: i64, width_ns: i64) -> Option<usize> {
+    (width_ns > 0 && timestamp_ns >= start_ns)
+        .then(|| ((timestamp_ns - start_ns) / width_ns).min(VOLUME_BUCKETS as i64 - 1) as usize)
+}
+
 /// Reads and filters data points from Parquet files.
 pub struct Scanner;
 

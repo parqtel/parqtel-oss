@@ -47,6 +47,7 @@ pub use scanner::{
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use scanner::{set_before_read, BeforeRead};
+pub use scanner::{volume_bucket, volume_width, VOLUME_BUCKETS};
 pub use series_index::{
     SeriesIndex, SeriesSelector, SeriesTable, SeriesTableBuilder, SeriesTableRun, ValueTest,
     SERIES_INDEX_FOOTER_KEY,

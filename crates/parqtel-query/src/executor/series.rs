@@ -100,8 +100,10 @@ pub(super) fn build_series_data(
     let mut grouped = std::collections::BTreeMap::new();
     for dp in raw {
         // Lookback samples before `start_ns` are not part of the timeline.
-        if window_ns > 0 && dp.timestamp_ns >= start_ns {
-            volume[((dp.timestamp_ns - start_ns) / window_ns).clamp(0, 59) as usize] += 1;
+        if let Some(bucket) =
+            parqtel_core::storage::volume_bucket(dp.timestamp_ns, start_ns, window_ns)
+        {
+            volume[bucket] += 1;
         }
         grouped
             .entry(dp.labels.fingerprint())

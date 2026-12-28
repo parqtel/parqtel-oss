@@ -154,7 +154,7 @@ impl QueryExecutor {
         // samples that survive series truncation — so the UI volume bars
         // show complete event counts for any timeline, exactly like the
         // legacy plan path does.
-        let window_ns = (end_ns - start_ns) / 60;
+        let window_ns = parqtel_core::storage::volume_width(start_ns, end_ns);
         let mut volume_summary = vec![0u64; 60];
         // A query of instant selectors alone sees one sample a series at each
         // evaluation time, so the scan can leave the others out.
@@ -437,7 +437,7 @@ impl QueryExecutor {
         }
 
         let filter = series_filter(&plan.matchers, &plan.metric_name);
-        let window_ns = (plan.end_ns - plan.start_ns) / 60;
+        let window_ns = parqtel_core::storage::volume_width(plan.start_ns, plan.end_ns);
         // A block planned and then retired or replaced fails the scan with
         // `SourceChanged`; the block list and the buffered rows are read again and
         // the scan repeated once.

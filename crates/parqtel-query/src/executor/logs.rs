@@ -3,7 +3,10 @@
 use super::QueryExecutor;
 use crate::matcher::evaluate_matchers;
 use crate::models::LogQueryResult;
-use parqtel_core::storage::{LogParts, LogScan};
+use parqtel_core::storage::{
+    volume_bucket, volume_width, LogColumnPrefilter, LogParts, LogRowFilter, LogScan,
+    VOLUME_BUCKETS,
+};
 use parqtel_core::{Result, Scanner};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
@@ -76,6 +79,17 @@ fn matcher_prefilter(
     pre
 }
 
+/// Orders matches from the scan and the live sources and keeps the first `limit`.
+/// The sort is stable, so equal timestamps keep disk rows ahead of live ones.
+fn order_and_limit(logs: &mut Vec<parqtel_core::LogRecord>, order_desc: bool, limit: usize) {
+    if order_desc {
+        logs.sort_by_key(|l| std::cmp::Reverse(l.timestamp_ns));
+    } else {
+        logs.sort_by_key(|l| l.timestamp_ns);
+    }
+    logs.truncate(limit);
+}
+
 impl QueryExecutor {
     pub(super) async fn live_logs(
         &self,
@@ -85,13 +99,13 @@ impl QueryExecutor {
         order_desc: bool,
         keep: impl Fn(&parqtel_core::LogRecord) -> bool,
     ) -> LiveLogs {
-        let window_ns = (end_ns - start_ns) / 60;
+        let window_ns = volume_width(start_ns, end_ns);
         let mut matched = 0usize;
-        let mut buckets = vec![0u64; 60];
+        let mut buckets = vec![0u64; VOLUME_BUCKETS];
         let mut count = |timestamp_ns: i64| {
             matched += 1;
-            if window_ns > 0 {
-                buckets[((timestamp_ns - start_ns) / window_ns).clamp(0, 59) as usize] += 1;
+            if let Some(bucket) = volume_bucket(timestamp_ns, start_ns, window_ns) {
+                buckets[bucket] += 1;
             }
         };
         let mut logs = self
@@ -124,49 +138,53 @@ impl QueryExecutor {
         severity_min: Option<i32>,
         search: Option<String>,
     ) -> Result<LogQueryResult> {
+        let prefilter = matcher_prefilter(&matchers, severity_min, search.as_deref());
+        self.logs_matching(
+            start_ns,
+            end_ns,
+            limit,
+            order_desc,
+            matcher_filter(matchers, severity_min, search),
+            prefilter,
+        )
+        .await
+    }
+
+    /// The first `limit` logs `keep` accepts, newest first when `order_desc`,
+    /// else oldest first, with the count and volume of every match.
+    /// `prefilter` must hold for every row `keep` accepts.
+    pub(super) async fn logs_matching(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        limit: usize,
+        order_desc: bool,
+        keep: LogRowFilter,
+        prefilter: LogColumnPrefilter,
+    ) -> Result<LogQueryResult> {
         let start_time = Instant::now();
         let blocks = {
             let idx = self.log_index.read().await;
             idx.query(start_ns, end_ns, None)
         };
-
-        // The predicate is pushed down INTO the block scan (runs inside the
-        // blocking task), so only matching rows materialize, bounded by
-        // `limit`, while the scan still counts every match and buckets volume.
         // Unflushed logs: only the rows that can be returned are copied out.
-        let live = {
-            let keep = matcher_filter(matchers.clone(), severity_min, search.clone());
-            self.live_logs(start_ns, end_ns, limit, order_desc, |l| keep(l))
-                .await
+        let live = self
+            .live_logs(start_ns, end_ns, limit, order_desc, |l| keep(l))
+            .await;
+        let mut result = LogQueryResult {
+            logs: live.logs,
+            execution_time: Default::default(),
+            total_logs_count: live.matched,
+            volume_summary: live.buckets,
+            scanned_blocks: 0,
+            truncated_blocks: 0,
+            cost: Default::default(),
         };
-        if blocks.is_empty() && live.matched == 0 {
-            return Ok(LogQueryResult {
-                logs: Vec::new(),
-                execution_time: start_time.elapsed(),
-                total_logs_count: 0,
-                volume_summary: live.buckets,
-                scanned_blocks: 0,
-                truncated_blocks: 0,
-                cost: Default::default(),
-            });
-        }
-
-        let prefilter = matcher_prefilter(&matchers, severity_min, search.as_deref());
-
-        let mut total_logs_count = live.matched;
-        let mut volume_summary = live.buckets;
-        let mut scanned_blocks = 0usize;
-        let mut truncated_blocks = 0usize;
-        let mut cost = parqtel_core::storage::LogScanCost::default();
-
-        let mut filtered = if blocks.is_empty() {
-            live.logs
-        } else {
-            let filter = matcher_filter(matchers, severity_min, search);
-            // keep_newest follows the ordering contract: `desc` (the UI's
-            // logs view) returns the newest `limit` matches — Loki-style
-            // "last N logs" — while `asc` keeps the oldest.
-            let (disk_logs, stats) = Scanner::scan_logs_counted_prefiltered(
+        if !blocks.is_empty() {
+            // The predicate runs inside the scan, so only matching rows
+            // materialize, bounded by `limit`, while every match is counted.
+            // `desc` keeps the newest `limit` ("last N logs"), `asc` the oldest.
+            let (mut logs, stats) = Scanner::scan_logs_counted_prefiltered(
                 blocks,
                 LogScan {
                     start_ns,
@@ -174,92 +192,25 @@ impl QueryExecutor {
                     limit,
                     signal: LogParts {
                         keep_newest: order_desc,
-                        filter: Some(filter),
+                        filter: Some(keep),
                         prefilter: Some(prefilter),
                     },
                 },
             )
             .await?;
-            total_logs_count += stats.total_matched;
-            scanned_blocks += stats.scanned_blocks;
-            truncated_blocks += stats.truncated_blocks;
-            cost = stats.cost;
-            for (acc, b) in volume_summary.iter_mut().zip(stats.volume_buckets) {
-                *acc += b;
+            logs.append(&mut result.logs);
+            result.logs = logs;
+            result.total_logs_count += stats.total_matched;
+            for (total, disk) in result.volume_summary.iter_mut().zip(stats.volume_buckets) {
+                *total += disk;
             }
-            let mut logs = disk_logs;
-            logs.extend(live.logs);
-            logs
-        };
-
-        // Apply ordering to the (much smaller) merged set.
-        if order_desc {
-            filtered.sort_by_key(|b| std::cmp::Reverse(b.timestamp_ns));
-        } else {
-            filtered.sort_by_key(|a| a.timestamp_ns);
+            result.scanned_blocks = stats.scanned_blocks;
+            result.truncated_blocks = stats.truncated_blocks;
+            result.cost = stats.cost;
         }
-        filtered.truncate(limit);
-
-        Ok(LogQueryResult {
-            logs: filtered,
-            execution_time: start_time.elapsed(),
-            total_logs_count,
-            volume_summary,
-            scanned_blocks,
-            truncated_blocks,
-            cost,
-        })
-    }
-
-    /// Logs of one range that meet `keep`: the newest `limit` when `order_desc`,
-    /// else the oldest. `prefilter` must hold for every row `keep` accepts.
-    pub(super) async fn logs_matching(
-        &self,
-        start_ns: i64,
-        end_ns: i64,
-        limit: usize,
-        order_desc: bool,
-        keep: impl Fn(&parqtel_core::LogRecord) -> bool + Clone + Send + Sync + 'static,
-        prefilter: parqtel_core::storage::LogColumnPrefilter,
-    ) -> Result<LogQueryResult> {
-        let start_time = Instant::now();
-        let blocks = {
-            let idx = self.log_index.read().await;
-            idx.query(start_ns, end_ns, None)
-        };
-        let live = self
-            .live_logs(start_ns, end_ns, limit, order_desc, &keep)
-            .await;
-        let (mut logs, stats) = Scanner::scan_logs_counted_prefiltered(
-            blocks,
-            LogScan {
-                start_ns,
-                end_ns,
-                limit,
-                signal: LogParts {
-                    keep_newest: order_desc,
-                    filter: Some(std::sync::Arc::new(keep)),
-                    prefilter: Some(prefilter),
-                },
-            },
-        )
-        .await?;
-        logs.extend(live.logs);
-        if order_desc {
-            logs.sort_by_key(|l| std::cmp::Reverse(l.timestamp_ns));
-        } else {
-            logs.sort_by_key(|l| l.timestamp_ns);
-        }
-        logs.truncate(limit);
-        Ok(LogQueryResult {
-            logs,
-            execution_time: start_time.elapsed(),
-            total_logs_count: stats.total_matched + live.matched,
-            volume_summary: Vec::new(),
-            scanned_blocks: stats.scanned_blocks,
-            truncated_blocks: stats.truncated_blocks,
-            cost: stats.cost,
-        })
+        order_and_limit(&mut result.logs, order_desc, limit);
+        result.execution_time = start_time.elapsed();
+        Ok(result)
     }
 
     /// The newest (or oldest) `limit` matches of a query, without
@@ -325,12 +276,7 @@ impl QueryExecutor {
         )
         .await?;
         logs.extend(live.logs);
-        if order_desc {
-            logs.sort_by_key(|l| std::cmp::Reverse(l.timestamp_ns));
-        } else {
-            logs.sort_by_key(|l| l.timestamp_ns);
-        }
-        logs.truncate(limit);
+        order_and_limit(&mut logs, order_desc, limit);
         Ok(LogQueryResult {
             logs,
             execution_time: start_time.elapsed(),
@@ -342,10 +288,6 @@ impl QueryExecutor {
         })
     }
 
-    /// Executes a trace query and returns matching spans.
-    /// At petabyte scale, caps the number of blocks scanned and pushes limit down.
-    /// ParqtelQL search over logs: reuses the scan/windowing of query_logs
-    /// and applies the parsed SearchQuery clauses + terms post-scan.
     /// ParqtelQL search with a boolean predicate tree (OR support).
     /// AND-only shapes use the flat SearchQuery path via search_logs.
     pub async fn search_logs_predicate(
@@ -356,88 +298,25 @@ impl QueryExecutor {
         limit: usize,
         order_desc: bool,
     ) -> Result<LogQueryResult> {
-        let start_time = Instant::now();
-        let blocks = {
-            let idx = self.log_index.read().await;
-            idx.query(start_ns, end_ns, None)
-        };
-
-        let extra = std::collections::HashMap::new();
-        // Predicate pushed down into the scan (see query_logs): only
-        // matching rows materialize, bounded by `limit`; totals and volume
-        // buckets still cover every match.
         // Prepared once, then applied to every row: compiling the query's
-        // regexes and lowercasing its needles inside the row loop cost a
-        // regex compilation per clause per row.
-        let prepared_pred = crate::logql::PreparedPredicate::new(pred);
-        let prepared_pred = std::sync::Arc::new(prepared_pred);
-        let pred_filter = {
-            let prepared_pred = prepared_pred.clone();
-            let extra = extra.clone();
-            std::sync::Arc::new(move |log: &parqtel_core::LogRecord| {
-                prepared_pred.matches(log, &extra)
-            }) as std::sync::Arc<dyn Fn(&parqtel_core::LogRecord) -> bool + Send + Sync>
-        };
-        let apply_pred = {
-            let prepared_pred = prepared_pred.clone();
-            let extra = extra.clone();
-            move |log: &parqtel_core::LogRecord| prepared_pred.matches(log, &extra)
-        };
-
-        let live = self
-            .live_logs(start_ns, end_ns, limit, order_desc, &apply_pred)
-            .await;
-        let mut total_logs_count = live.matched;
-        let mut volume_summary = live.buckets;
-        let mut scanned_blocks = 0usize;
-        let mut truncated_blocks = 0usize;
-        let mut cost = parqtel_core::storage::LogScanCost::default();
-
-        let mut filtered = if blocks.is_empty() {
-            live.logs
-        } else {
-            let (disk, stats) = Scanner::scan_logs_counted_prefiltered(
-                blocks,
-                LogScan {
-                    start_ns,
-                    end_ns,
-                    limit,
-                    signal: LogParts {
-                        keep_newest: order_desc,
-                        filter: Some(pred_filter),
-                        prefilter: Some(prepared_pred.column_prefilter_without_extra()),
-                    },
-                },
-            )
-            .await?;
-            total_logs_count += stats.total_matched;
-            scanned_blocks += stats.scanned_blocks;
-            truncated_blocks += stats.truncated_blocks;
-            cost = stats.cost;
-            for (acc, b) in volume_summary.iter_mut().zip(stats.volume_buckets) {
-                *acc += b;
-            }
-            let mut all = disk;
-            all.extend(live.logs);
-            all
-        };
-        if order_desc {
-            filtered.sort_by_key(|b| std::cmp::Reverse(b.timestamp_ns));
-        } else {
-            filtered.sort_by_key(|a| a.timestamp_ns);
-        }
-        filtered.truncate(limit);
-        Ok(LogQueryResult {
-            logs: filtered,
-            execution_time: start_time.elapsed(),
-            total_logs_count,
-            volume_summary,
-            scanned_blocks,
-            truncated_blocks,
-            cost,
-        })
+        // regexes and lowercasing its needles in the row loop costs a regex
+        // compilation per clause per row.
+        let prepared = crate::logql::PreparedPredicate::new(pred);
+        let prefilter = prepared.column_prefilter_without_extra();
+        let extra = std::collections::HashMap::new();
+        let keep = move |log: &parqtel_core::LogRecord| prepared.matches(log, &extra);
+        self.logs_matching(
+            start_ns,
+            end_ns,
+            limit,
+            order_desc,
+            std::sync::Arc::new(keep),
+            prefilter,
+        )
+        .await
     }
 
+    /// ParqtelQL search over logs: the parsed clauses and terms.
     pub async fn search_logs(
         &self,
         start_ns: i64,
@@ -446,95 +325,20 @@ impl QueryExecutor {
         limit: usize,
         order_desc: bool,
     ) -> Result<LogQueryResult> {
-        let start_time = Instant::now();
-        let blocks = {
-            let idx = self.log_index.read().await;
-            idx.query(start_ns, end_ns, None)
-        };
-
+        // Prepared once for the same reason as the predicate search.
+        let prepared = crate::logql::PreparedLogQuery::new(search);
+        let prefilter = prepared.column_prefilter_without_extra();
         let extra = std::collections::HashMap::new();
-        // Search pushed down into the scan (see query_logs).
-        // Prepared once for the same reason as the predicate path above.
-        let prepared_search = std::sync::Arc::new(crate::logql::PreparedLogQuery::new(search));
-        let search_filter = {
-            let prepared_search = prepared_search.clone();
-            let extra = extra.clone();
-            std::sync::Arc::new(move |log: &parqtel_core::LogRecord| {
-                prepared_search.matches(log, &extra)
-            }) as std::sync::Arc<dyn Fn(&parqtel_core::LogRecord) -> bool + Send + Sync>
-        };
-        let apply_search = {
-            let prepared_search = prepared_search.clone();
-            let extra = extra.clone();
-            move |log: &parqtel_core::LogRecord| prepared_search.matches(log, &extra)
-        };
-
-        let live = self
-            .live_logs(start_ns, end_ns, limit, order_desc, &apply_search)
-            .await;
-        if blocks.is_empty() && live.matched == 0 {
-            return Ok(LogQueryResult {
-                logs: Vec::new(),
-                execution_time: start_time.elapsed(),
-                total_logs_count: 0,
-                volume_summary: live.buckets,
-                scanned_blocks: 0,
-                truncated_blocks: 0,
-                cost: Default::default(),
-            });
-        }
-
-        let mut total_logs_count = live.matched;
-        let mut volume_summary = live.buckets;
-        let mut scanned_blocks = 0usize;
-        let mut truncated_blocks = 0usize;
-        let mut cost = parqtel_core::storage::LogScanCost::default();
-
-        let mut filtered = if blocks.is_empty() {
-            live.logs
-        } else {
-            let (disk, stats) = Scanner::scan_logs_counted_prefiltered(
-                blocks,
-                LogScan {
-                    start_ns,
-                    end_ns,
-                    limit,
-                    signal: LogParts {
-                        keep_newest: order_desc,
-                        filter: Some(search_filter),
-                        prefilter: Some(prepared_search.column_prefilter_without_extra()),
-                    },
-                },
-            )
-            .await?;
-            total_logs_count += stats.total_matched;
-            scanned_blocks += stats.scanned_blocks;
-            truncated_blocks += stats.truncated_blocks;
-            cost = stats.cost;
-            for (acc, b) in volume_summary.iter_mut().zip(stats.volume_buckets) {
-                *acc += b;
-            }
-            let mut all = disk;
-            all.extend(live.logs);
-            all
-        };
-
-        if order_desc {
-            filtered.sort_by_key(|b| std::cmp::Reverse(b.timestamp_ns));
-        } else {
-            filtered.sort_by_key(|a| a.timestamp_ns);
-        }
-        filtered.truncate(limit);
-
-        Ok(LogQueryResult {
-            logs: filtered,
-            execution_time: start_time.elapsed(),
-            total_logs_count,
-            volume_summary,
-            scanned_blocks,
-            truncated_blocks,
-            cost,
-        })
+        let keep = move |log: &parqtel_core::LogRecord| prepared.matches(log, &extra);
+        self.logs_matching(
+            start_ns,
+            end_ns,
+            limit,
+            order_desc,
+            std::sync::Arc::new(keep),
+            prefilter,
+        )
+        .await
     }
 
     /// Returns all known field names across the log schema.

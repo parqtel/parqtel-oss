@@ -108,11 +108,13 @@ build cannot reach a registry or the release page.
 - filter logs on their label columns before decoding the rest (#152)
 - judge spans on a few columns and pass scans one request
 - read only the span columns SQL projects
+- judge spans on a few columns and pass scans one request (#154)
 
 #### Refactoring
 
 - derive every scan condition from one pushdown tree
 - derive every scan condition from one pushdown tree (#153)
+- run every counted log query through one path
 
 #### Reverts
 

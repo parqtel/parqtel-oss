@@ -451,8 +451,7 @@ fn keep_newest_in_slot(
 }
 
 fn add_volume(volume: &mut [u64; 60], timestamp_ns: i64, start_ns: i64, window_ns: i64) {
-    if window_ns > 0 && timestamp_ns >= start_ns {
-        let bucket = ((timestamp_ns - start_ns) / window_ns).clamp(0, 59) as usize;
+    if let Some(bucket) = super::volume_bucket(timestamp_ns, start_ns, window_ns) {
         volume[bucket] += 1;
     }
 }
