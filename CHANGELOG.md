@@ -108,6 +108,9 @@ build cannot reach a registry or the release page.
 
 #### Upgrade notes
 
+- In log pipelines, `body`, `severity`, `severity_number`, `timestamp_ns` and
+  `trace_id` are always the record's own fields. An attribute of the same name
+  no longer replaces them; `attr.<name>` still reads it.
 - `GET /api/v1/logs/tail` now matches `body_contains` ignoring case, as
   `/api/v1/logs` does.
 - Each slice of `GET /api/v1/logs/stream` is now bounded by

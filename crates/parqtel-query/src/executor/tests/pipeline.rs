@@ -491,3 +491,51 @@ async fn a_name_attribute_does_not_rename_the_metric() {
         }
     }
 }
+
+/// Each leading filter must keep the rows the same filter keeps after `limit`,
+/// where nothing is pushed into the block scan.
+#[tokio::test]
+async fn pushed_log_filters_keep_the_rows_an_unpushed_filter_keeps() {
+    let mut records = vec![
+        log(1, "Payment FAILED for order", "web"),
+        log(2, "payment ok", "web"),
+        log(3, "Überfällig: zahlung", "web"),
+        log(4, "quiet", "api"),
+    ];
+    records[1].severity_number = 17;
+    // Attributes named like the record's own fields.
+    records[3].attributes =
+        LabelSet::try_from_iter(vec![("body", "payment"), ("severity_number", "21")]).unwrap();
+    let (exec, _dir) = with_logs(records).await;
+    for filter in [
+        "payment",
+        "PAYMENT failed",
+        "überfällig",
+        "ok",
+        "-payment",
+        "payment or quiet",
+        "\"payment order\"~3",
+        "severity >= ERROR",
+        "severity >= ERROR payment",
+        "service = API",
+    ] {
+        let pushed = rows(&exec, &format!("fetch logs | filter {filter}")).await;
+        let unpushed = rows(&exec, &format!("fetch logs | limit 100 | filter {filter}")).await;
+        assert_eq!(pushed, unpushed, "{filter}");
+    }
+}
+
+/// A selective filter decodes only its matches.
+#[tokio::test]
+async fn a_pushed_body_term_decodes_fewer_rows() {
+    let records = (0..50)
+        .map(|i| log(i, if i == 7 { "needle" } else { "hay" }, "web"))
+        .collect();
+    let (exec, _dir) = with_logs(records).await;
+    let cost = parqtel_core::storage::scanner::cancel_on_drop(async {
+        assert_eq!(rows(&exec, "fetch logs | filter needle").await, ["needle"]);
+        parqtel_core::storage::scanner::query_cost().unwrap()
+    })
+    .await;
+    assert_eq!(cost.rows_decoded, 1, "{cost:?}");
+}

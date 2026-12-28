@@ -23,6 +23,8 @@ use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
+use parqtel_core::storage::LogColumnPrefilter;
+use parqtel_core::text::fold_case;
 use parqtel_core::{
     DataPoint, Error, LabelSet, LogRecord, MetricValue, Result, RowBudget, Scanner, SeriesSelector,
     Span,
@@ -579,6 +581,7 @@ impl SqlSources {
         &self,
         start_ns: i64,
         end_ns: i64,
+        pushed: LogColumnPrefilter,
         budget: &mut Budget,
     ) -> Result<Vec<LogRecord>> {
         let last = end_ns - 1;
@@ -597,13 +600,16 @@ impl SqlSources {
         let remaining = budget.remaining();
         // One row past the allowance: enough to prove the budget is exceeded
         // without holding more matches than that in memory.
-        let (disk, stats) = Scanner::scan_logs_counted_filtered(
+        // Blocks are narrowed by the pushed conditions, the buffer is not:
+        // DataFusion filters both, and the merge keeps one copy of each row.
+        let (disk, stats) = Scanner::scan_logs_counted_prefiltered(
             blocks,
             start_ns,
             last,
             remaining.saturating_add(1),
             false,
             None,
+            Some(pushed),
         )
         .await?;
         if stats.truncated_blocks > 0 {
@@ -629,6 +635,7 @@ impl SqlSources {
         &self,
         start_ns: i64,
         end_ns: i64,
+        trace_id: Option<[u8; 16]>,
         budget: &mut Budget,
     ) -> Result<Vec<Span>> {
         let last = end_ns - 1;
@@ -650,7 +657,7 @@ impl SqlSources {
             blocks,
             start_ns,
             last,
-            None,
+            trace_id.map(|id| vec![id]),
             remaining.saturating_add(1),
             1_000_000,
             Arc::new(in_range),
@@ -728,6 +735,74 @@ fn string_equality<'a>(expr: &'a Expr, column: &str) -> Option<&'a str> {
     }
 }
 
+/// Column conditions every log row passing all of `filters` meets.
+fn log_prefilter(filters: &[Expr]) -> LogColumnPrefilter {
+    let mut pre = LogColumnPrefilter::default();
+    for filter in filters {
+        if let Some(service) = string_equality(filter, "service_name") {
+            pre.service_equals.push(service.to_string());
+        }
+        if let Some(min) = min_severity(filter) {
+            pre.min_severity = Some(pre.min_severity.map_or(min, |m| m.max(min)));
+        }
+        if let Some(text) = body_literal(filter) {
+            pre.body_contains_lower.push(fold_case(text));
+        }
+    }
+    pre
+}
+
+/// `severity_number` compared with a literal it must be at least.
+fn min_severity(expr: &Expr) -> Option<i32> {
+    let Expr::BinaryExpr(b) = expr else {
+        return None;
+    };
+    let (Expr::Column(c), Expr::Literal(v, _)) = (b.left.as_ref(), b.right.as_ref()) else {
+        return None;
+    };
+    let value = match v {
+        ScalarValue::Int32(Some(v)) => *v,
+        ScalarValue::Int64(Some(v)) => i32::try_from(*v).ok()?,
+        _ => return None,
+    };
+    match b.op {
+        Operator::Eq | Operator::GtEq if c.name == "severity_number" => Some(value),
+        Operator::Gt if c.name == "severity_number" => value.checked_add(1),
+        _ => None,
+    }
+}
+
+/// The longest run of plain text a `body LIKE` pattern requires.
+fn body_literal(expr: &Expr) -> Option<&str> {
+    let Expr::Like(like) = expr else {
+        return None;
+    };
+    let (Expr::Column(c), Expr::Literal(v, _)) = (like.expr.as_ref(), like.pattern.as_ref()) else {
+        return None;
+    };
+    let pattern = match v {
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => s,
+        _ => return None,
+    };
+    // A backslash escapes the next character: push nothing rather than parse it.
+    if like.negated || like.escape_char.is_some() || c.name != "body" || pattern.contains('\\') {
+        return None;
+    }
+    pattern
+        .split(['%', '_'])
+        .max_by_key(|run| run.len())
+        .filter(|run| !run.is_empty())
+}
+
+/// `trace_id = '<32 hex digits>'`.
+fn trace_id_equality(expr: &Expr) -> Option<[u8; 16]> {
+    let mut id = [0u8; 16];
+    hex::decode_to_slice(string_equality(expr, "trace_id")?, &mut id).ok()?;
+    Some(id)
+}
+
 impl std::fmt::Debug for SignalTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SignalTable")
@@ -748,8 +823,8 @@ impl TableProvider for SignalTable {
         TableType::Base
     }
 
-    /// Metric name and service equality narrow the source read. DataFusion still
-    /// applies every predicate, so the hint is `Inexact`.
+    /// Some conditions narrow the source read. DataFusion still applies every
+    /// predicate, so the hint is `Inexact`.
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
@@ -757,9 +832,14 @@ impl TableProvider for SignalTable {
         Ok(filters
             .iter()
             .map(|f| {
-                let narrows = self.view == View::Metrics
-                    && (string_equality(f, "metric_name").is_some()
-                        || string_equality(f, "service_name").is_some());
+                let narrows = match self.view {
+                    View::Metrics => {
+                        string_equality(f, "metric_name").is_some()
+                            || string_equality(f, "service_name").is_some()
+                    }
+                    View::Logs => !log_prefilter(std::slice::from_ref(*f)).is_empty(),
+                    View::Traces => trace_id_equality(f).is_some(),
+                };
                 if narrows {
                     TableProviderFilterPushDown::Inexact
                 } else {
@@ -825,14 +905,24 @@ impl SignalTable {
             View::Logs => {
                 let rows = self
                     .sources
-                    .sql_log_rows(self.start_ns, self.end_ns, &mut budget)
+                    .sql_log_rows(
+                        self.start_ns,
+                        self.end_ns,
+                        log_prefilter(filters),
+                        &mut budget,
+                    )
                     .await?;
                 project_batch(&self.schema, cols, rows.len(), |c| log_column(&rows, c))?
             }
             View::Traces => {
                 let rows = self
                     .sources
-                    .sql_span_rows(self.start_ns, self.end_ns, &mut budget)
+                    .sql_span_rows(
+                        self.start_ns,
+                        self.end_ns,
+                        filters.iter().find_map(trace_id_equality),
+                        &mut budget,
+                    )
                     .await?;
                 project_batch(&self.schema, cols, rows.len(), |c| trace_column(&rows, c))?
             }
