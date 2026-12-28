@@ -6,6 +6,9 @@
 //! - `metrics`, `logs` and `traces` hold the scans themselves, as methods
 //!   of [`Scanner`].
 
+mod context;
+pub use context::{cancel_on_drop, carry_cancel, check_cancelled, query_cost, QueryCost};
+pub(crate) use context::{count, Count};
 mod block;
 mod logs;
 mod metrics;
@@ -23,8 +26,7 @@ pub use pruning::{
     project_present, row_groups_in_range, row_groups_matching_metric, row_groups_matching_trace_id,
     row_groups_matching_trace_ids, row_groups_matching_value,
 };
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 pub use traces::TraceSearch;
@@ -345,78 +347,30 @@ impl ScanMetricsSnapshot {
 pub struct ScanPermit {
     _permit: tokio::sync::OwnedSemaphorePermit,
     slots: u64,
-    cancel: Option<Arc<AtomicBool>>,
-}
-
-tokio::task_local! {
-    static QUERY_CANCEL: Arc<AtomicBool>;
-}
-
-thread_local! {
-    static THREAD_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
-}
-
-/// Runs `query` so that dropping it, on a deadline or a client that went away,
-/// also stops the block reads it has running: they check between batches.
-pub async fn cancel_on_drop<F: std::future::Future>(query: F) -> F::Output {
-    struct Cancel(Arc<AtomicBool>);
-    impl Drop for Cancel {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-    let flag = Arc::new(AtomicBool::new(false));
-    let _cancel = Cancel(Arc::clone(&flag));
-    QUERY_CANCEL.scope(flag, query).await
-}
-
-/// Makes `work`, about to run on another thread, see the current query's
-/// cancel flag: [`check_cancelled`] inside it fails once the query is dropped.
-pub fn carry_cancel<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
-    let flag = QUERY_CANCEL.try_with(Arc::clone).ok();
-    move || {
-        // Blocking threads are reused, and `work` may panic.
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                THREAD_CANCEL.set(None);
-            }
-        }
-        let _reset = Reset;
-        THREAD_CANCEL.set(flag);
-        work()
-    }
-}
-
-/// Fails once the query this thread is working for has been dropped.
-pub fn check_cancelled() -> Result<()> {
-    let cancelled = THREAD_CANCEL.with_borrow(|flag| {
-        flag.as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
-    });
-    if cancelled {
-        return Err(Error::Internal("query cancelled".into()));
-    }
-    Ok(())
+    context: Option<Arc<context::QueryContext>>,
 }
 
 impl ScanPermit {
     /// Takes the slot onto the blocking thread that will do the reading.
     pub fn enter(mut self) -> EnteredScan {
-        THREAD_CANCEL.set(self.cancel.take());
-        EnteredScan { _permit: self }
+        context::enter(self.context.take());
+        EnteredScan {
+            _permit: self,
+            entered: std::time::Instant::now(),
+        }
     }
 }
 
 /// A [`ScanPermit`] on its blocking thread; dropping it frees the slot.
 pub struct EnteredScan {
     _permit: ScanPermit,
+    entered: std::time::Instant,
 }
 
 impl Drop for EnteredScan {
     fn drop(&mut self) {
-        // Blocking threads are reused.
-        THREAD_CANCEL.set(None);
+        context::count(context::Count::ScanUs, micros(self.entered.elapsed()));
+        context::leave();
     }
 }
 
@@ -465,14 +419,16 @@ async fn acquire_scan_slot() -> Result<ScanPermit> {
         .await
         .map_err(|e| Error::Internal(e.to_string()))?;
     let metrics = scan_metrics();
+    let waited = started.elapsed();
+    context::count(context::Count::SlotWaitUs, micros(waited));
     metrics
         .admission_wait_ns
-        .fetch_add(duration_ns(started.elapsed()), Ordering::Relaxed);
+        .fetch_add(duration_ns(waited), Ordering::Relaxed);
     metrics.active_slots.fetch_add(1, Ordering::Relaxed);
     Ok(ScanPermit {
         _permit: permit,
         slots: 1,
-        cancel: QUERY_CANCEL.try_with(Arc::clone).ok(),
+        context: context::current(),
     })
 }
 
@@ -496,7 +452,7 @@ fn reserve_scan_slots(count: usize) -> Option<ScanPermit> {
     Some(ScanPermit {
         _permit: permit,
         slots: u64::from(permits),
-        cancel: None,
+        context: None,
     })
 }
 
@@ -541,6 +497,7 @@ fn record_missing_block(path: &std::path::Path) {
 }
 
 fn record_scan_block(path: &std::path::Path) {
+    context::count(context::Count::BlocksScanned, 1);
     let metrics = scan_metrics();
     metrics.blocks.fetch_add(1, Ordering::Relaxed);
     metrics.blocks_by_level[block_level_index(path)].fetch_add(1, Ordering::Relaxed);
@@ -575,7 +532,12 @@ fn record_footer_load(path: &std::path::Path, elapsed: Duration, estimated_bytes
         .fetch_add(estimated_bytes as u64, Ordering::Relaxed);
 }
 
+fn micros(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+}
+
 fn record_scan_output(rows_considered: u64, rows_returned: usize) {
+    context::count(context::Count::RowsReturned, rows_returned as u64);
     let metrics = scan_metrics();
     metrics
         .rows_considered

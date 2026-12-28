@@ -59,7 +59,10 @@ pub struct LogCountResponse {
 
 /// The `data.explain` object: counts and timings, never query or log values.
 fn explain(result: &parqtel_query::LogQueryResult) -> serde_json::Value {
-    let mut out = json!(result.cost);
+    let mut out = json!(parqtel_core::storage::scanner::query_cost().unwrap_or_default());
+    for (key, value) in json!(result.cost).as_object().into_iter().flatten() {
+        out[key] = value.clone();
+    }
     out["scanned_blocks"] = json!(result.scanned_blocks);
     out["truncated_blocks"] = json!(result.truncated_blocks);
     out["execution_us"] = json!(result.execution_time.as_micros() as u64);

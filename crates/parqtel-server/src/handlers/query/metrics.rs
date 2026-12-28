@@ -108,13 +108,13 @@ fn render_scalar_result(result: parqtel_query::QueryResult) -> Response {
 
 /// The `data.explain` object: counts and timings, never query or label values.
 fn explain_of(result: &parqtel_query::QueryResult) -> serde_json::Value {
-    json!({
-        "scanned_blocks": result.scanned_blocks,
-        "truncated_blocks": result.truncated_blocks,
-        "points_scanned": result.points_scanned,
-        "series": result.total_series_count,
-        "execution_us": result.execution_time.as_micros() as u64,
-    })
+    let mut out = json!(parqtel_core::storage::scanner::query_cost().unwrap_or_default());
+    out["scanned_blocks"] = json!(result.scanned_blocks);
+    out["truncated_blocks"] = json!(result.truncated_blocks);
+    out["points_scanned"] = json!(result.points_scanned);
+    out["series"] = json!(result.total_series_count);
+    out["execution_us"] = json!(result.execution_time.as_micros() as u64);
+    out
 }
 
 /// Renders a QueryResult as a Prometheus instant-vector response.

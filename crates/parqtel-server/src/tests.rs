@@ -3987,3 +3987,81 @@ async fn test_metadata_reports_stored_kind_per_metric() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
     assert_eq!(bad["errorType"], "bad_data", "{bad}");
 }
+
+/// Every query route reports the work its block scans did.
+#[tokio::test]
+async fn every_query_route_explains_its_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::default_for_tests().await;
+    // The test server drops flushed log blocks, so write one and index it.
+    let mut writer = parqtel_ingest::writer::LogWriter::new(parqtel_core::config::LogBlockConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..state.inner.config.logs.clone()
+    });
+    let log = parqtel_core::LogRecord::new(
+        1_000_000_000,
+        1_000_000_000,
+        17,
+        "ERROR".into(),
+        "upstream timeout".into(),
+        Default::default(),
+        parqtel_core::LabelSet::try_from_iter(vec![("service.name", "web")]).unwrap(),
+        [0; 16],
+        [0; 8],
+        0,
+        String::new(),
+        String::new(),
+    );
+    assert!(writer.push(log).unwrap().is_none());
+    let block = writer.flush().unwrap();
+    state
+        .inner
+        .query_executor
+        .log_blocks()
+        .write()
+        .await
+        .add(block);
+    let app = build_router(state);
+
+    // No span blocks here: trace search still answers with its counters.
+    let req = Request::builder()
+        .uri("/v1/traces/search?start=0&end=10&explain=true")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["data"]["explain"]["blocks_scanned"], 0, "{body}");
+
+    for (request, explained) in [
+        (("/api/v1/logs?query=timeout&start=0&end=10", None), false),
+        (("/api/v1/logs?query=timeout&start=0&end=10&explain=true", None), true),
+        (("/v1/correlate?anchor_signal=logs&anchor_timestamp_ns=1000000000&anchor_labels=%7B%22service.name%22%3A%22web%22%7D&target_signal=logs&explain=true", None), true),
+        #[cfg(feature = "sql")]
+        (("/api/v1/sql", Some(r#"{"query":"SELECT body FROM logs","start":0,"end":10,"explain":true}"#)), true),
+        (("/v1/search", Some(r#"{"query":"fetch logs","start":0,"end":10,"explain":true}"#)), true),
+    ] {
+        let (uri, body) = request;
+        let req = match body {
+            None => Request::builder().uri(uri).body(Body::empty()).unwrap(),
+            Some(body) => Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        };
+        let res = app.clone().oneshot(req).await.unwrap();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let explain = &body["data"]["explain"];
+        assert_eq!(!explain.is_null(), explained, "{uri}: {body}");
+        if explained {
+            assert_eq!(explain["blocks_scanned"], 1, "{uri}: {body}");
+            assert!(explain["rows_decoded"].as_u64() >= Some(1), "{uri}: {body}");
+            assert!(explain["rows_returned"].as_u64() >= Some(1), "{uri}: {body}");
+        }
+    }
+}

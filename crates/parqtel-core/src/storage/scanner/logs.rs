@@ -54,6 +54,7 @@ async fn prune_blocks(
     .await
     .map_err(|e| Error::Internal(e.to_string()))?;
     let filtered = total - blocks.len();
+    super::count(super::Count::BlocksPruned, filtered as u64);
     if blocks.len() <= limit {
         return Ok((blocks, filtered));
     }
@@ -61,6 +62,7 @@ async fn prune_blocks(
         log_row_ranges(opened, (0, u64::MAX), start_ns, end_ns, Some(&pre)).is_empty()
     })
     .await?;
+    super::count(super::Count::BlocksPruned, probed as u64);
     Ok((blocks, filtered + probed))
 }
 
@@ -705,6 +707,10 @@ impl Scanner {
             check_cancelled()?;
             let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
             let (mut attributes, mut resources) = Default::default();
+            crate::storage::scanner::count(
+                crate::storage::scanner::Count::RowsDecoded,
+                batch.num_rows() as u64,
+            );
             for row in 0..batch.num_rows() {
                 out.push(StorageModel::row_to_log(
                     &batch,
@@ -934,6 +940,10 @@ impl Scanner {
                 return Ok(found);
             }
         }
+        if opened.log_index.is_none() && window.0 == 0 {
+            // Counted once per block, on its first part.
+            super::count(super::Count::BlocksUnindexed, 1);
+        }
         let ranges = log_row_ranges(&opened, window, start_ns, end_ns, prefilter.as_ref());
         cost.candidate_rows += ranges.iter().map(|(a, b)| b - a).sum::<u64>();
         if ranges.is_empty() {
@@ -988,6 +998,10 @@ impl Scanner {
                 .ok_or_else(|| Error::Arrow("Invalid timestamp column".into()))?;
             // Rows the row filter rejected never arrive here.
             cost.decoded_rows += record_batch.num_rows() as u64;
+            crate::storage::scanner::count(
+                crate::storage::scanner::Count::RowsDecoded,
+                record_batch.num_rows() as u64,
+            );
             for row in 0..record_batch.num_rows() {
                 let timestamp_ns = ts_arr.value(row);
                 if timestamp_ns < start_ns || timestamp_ns > end_ns {
@@ -1098,6 +1112,10 @@ impl Scanner {
                 .as_any()
                 .downcast_ref::<TimestampNanosecondArray>()
                 .ok_or_else(|| Error::Arrow("Invalid timestamp column".into()))?;
+            crate::storage::scanner::count(
+                crate::storage::scanner::Count::RowsDecoded,
+                batch.num_rows() as u64,
+            );
             for row in 0..batch.num_rows() {
                 let here = pos + row as u64;
                 if !hits.value(row) {
@@ -1168,6 +1186,10 @@ impl Scanner {
             let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
             let mut attr_cache: HashMap<&str, crate::LabelSet> = HashMap::new();
             let mut res_cache: HashMap<&str, crate::LabelSet> = HashMap::new();
+            crate::storage::scanner::count(
+                crate::storage::scanner::Count::RowsDecoded,
+                batch.num_rows() as u64,
+            );
             for row in 0..batch.num_rows() {
                 logs.push(StorageModel::row_to_log(
                     &batch,

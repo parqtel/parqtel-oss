@@ -21,6 +21,9 @@ pub struct SqlRequest {
     pub query: String,
     pub start: i64,
     pub end: i64,
+    /// Adds `data.explain`: the work the query did.
+    #[serde(default)]
+    pub explain: bool,
 }
 
 fn error_response(status: StatusCode, error_type: &str, message: impl Into<String>) -> Response {
@@ -73,11 +76,15 @@ pub async fn run_sql(
         .execute_sql(&req.query, start_ns, end_ns)
         .await
     {
-        Ok(result) => (
-            StatusCode::OK,
-            Json(json!({"status": "success", "data": result})),
-        )
-            .into_response(),
+        Ok(result) => {
+            let mut data = json!(result);
+            super::common::add_explain(&mut data, req.explain);
+            (
+                StatusCode::OK,
+                Json(json!({"status": "success", "data": data})),
+            )
+                .into_response()
+        }
         Err(e @ parqtel_core::Error::Overloaded(_)) => {
             let mut response =
                 error_response(StatusCode::TOO_MANY_REQUESTS, "unavailable", e.to_string());

@@ -1,6 +1,6 @@
 //! Trace search and cross-signal correlation endpoints.
 
-use super::common::{map_error, with_truncation_header};
+use super::common::{add_explain, map_error, with_truncation_header};
 use crate::state::AppState;
 use axum::{
     extract::{rejection::QueryRejection, Query, State},
@@ -23,6 +23,9 @@ pub struct CorrelateQuery {
     pub target_signal: String,
     pub window_ns: Option<i64>,
     pub limit: Option<usize>,
+    /// Adds `data.explain`: the work the query did.
+    #[serde(default)]
+    pub explain: bool,
 }
 
 /// Handler for GET /v1/correlate.
@@ -72,11 +75,15 @@ pub async fn correlate(
         )
         .await
     {
-        Ok(res) => (
-            StatusCode::OK,
-            Json(json!({ "status": "success", "data": res })),
-        )
-            .into_response(),
+        Ok(res) => {
+            let mut data = json!(res);
+            add_explain(&mut data, params.explain);
+            (
+                StatusCode::OK,
+                Json(json!({ "status": "success", "data": data })),
+            )
+                .into_response()
+        }
         Err(e) => map_error(e),
     }
 }
@@ -182,21 +189,26 @@ pub async fn search_traces(
                     result.spans_examined
                 )]
             };
+            let mut data = json!({
+                "trace_id": tid,
+                "spans": span_json,
+                "total_spans_in_range": result.total_spans_in_range,
+                "spans_matched": result.spans_matched,
+                "truncated": result.truncated,
+                "scan_complete": result.scan_complete,
+                "spans_examined": result.spans_examined,
+                "limit": limit,
+            });
+            let explain = params
+                .get("explain")
+                .is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
+            add_explain(&mut data, explain);
             let response = (
                 StatusCode::OK,
                 Json(json!({
                     "status": "success",
                     "warnings": warnings,
-                    "data": {
-                        "trace_id": tid,
-                        "spans": span_json,
-                        "total_spans_in_range": result.total_spans_in_range,
-                        "spans_matched": result.spans_matched,
-                        "truncated": result.truncated,
-                        "scan_complete": result.scan_complete,
-                        "spans_examined": result.spans_examined,
-                        "limit": limit,
-                    }
+                    "data": data,
                 })),
             )
                 .into_response();
