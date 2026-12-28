@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
+use crate::storage::SpanColumns;
+use crate::storage::SpanScan;
 
 #[tokio::test]
 async fn trace_id_filter_runs_before_span_limit() {
@@ -266,12 +268,15 @@ async fn trace_id_set_pruning_keeps_a_group_if_any_id_may_be_in_it() {
     let keep = std::sync::Arc::new(|_: &Span| true);
     let found = Scanner::search_traces_in(
         vec![meta.clone()],
-        0,
-        i64::MAX,
-        Some(vec![first, second]),
-        1_000,
-        1_000_000,
-        keep.clone(),
+        SpanScan {
+            start_ns: 0,
+            end_ns: i64::MAX,
+            trace_ids: Some(vec![first, second]),
+            want: 1_000,
+            examine_cap: 1_000_000,
+            columns: Some(SpanColumns::Attributes),
+            keep: keep.clone(),
+        },
     )
     .await
     .unwrap();
@@ -291,12 +296,15 @@ async fn trace_id_set_pruning_keeps_a_group_if_any_id_may_be_in_it() {
 
     let none = Scanner::search_traces_in(
         vec![meta],
-        0,
-        i64::MAX,
-        Some(vec![[0x60; 16]]),
-        1_000,
-        1_000_000,
-        keep,
+        SpanScan {
+            start_ns: 0,
+            end_ns: i64::MAX,
+            trace_ids: Some(vec![[0x60; 16]]),
+            want: 1_000,
+            examine_cap: 1_000_000,
+            columns: Some(SpanColumns::Attributes),
+            keep,
+        },
     )
     .await
     .unwrap();
@@ -674,5 +682,66 @@ async fn trace_by_id_over_retention() {
             blocks.len(),
             started.elapsed().as_millis()
         );
+    }
+}
+
+/// Judging a span on a few columns first finds the same spans, byte for byte,
+/// as judging the whole span.
+#[tokio::test]
+async fn span_search_on_a_few_columns_matches_whole_spans() {
+    let dir = tempdir().unwrap();
+    let spans: Vec<Span> = (1..=6_000i64)
+        .map(|i| {
+            let mut span = test_span(i);
+            span.name = if i % 7 == 0 { "rare" } else { "common" }.to_string();
+            span.status.code = (i % 3) as i32;
+            span.kind = (i % 6) as i32;
+            span.attributes = LabelSet::try_from_iter([
+                ("service.name", if i % 5 == 0 { "api" } else { "web" }),
+                ("http.route", "/a"),
+            ])
+            .unwrap();
+            span
+        })
+        .collect();
+    let path = dir.path().join("p.parquet");
+    write_traces_parquet(&path, &spans);
+    let block = BlockMetadata {
+        path,
+        row_count: spans.len(),
+        ..trace_block(dir.path(), "meta.parquet", 1..=6_000)
+    };
+    type Keep = fn(&Span) -> bool;
+    let filters: [(SpanColumns, Keep); 4] = [
+        (SpanColumns::Core, |s| {
+            s.name == "rare" && s.status.code == 2
+        }),
+        (SpanColumns::Core, |s| s.kind == 2 && s.duration_ns() >= 0),
+        (SpanColumns::Attributes, |s| {
+            s.attributes.get("service.name") == Some("api")
+        }),
+        (SpanColumns::Core, |_| false),
+    ];
+    for (columns, keep) in filters {
+        let mut found = Vec::new();
+        for columns in [None, Some(columns)] {
+            let search = Scanner::search_traces_in(
+                vec![block.clone()],
+                SpanScan {
+                    start_ns: 0,
+                    end_ns: i64::MAX,
+                    trace_ids: None,
+                    want: 10_000,
+                    examine_cap: 1_000_000,
+                    columns,
+                    keep: std::sync::Arc::new(keep),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(search.examined, spans.len());
+            found.push((search.matched, search.spans));
+        }
+        assert_eq!(found[0], found[1], "{columns:?}");
     }
 }

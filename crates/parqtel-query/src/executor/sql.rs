@@ -24,6 +24,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
 use parqtel_core::storage::{LogColumnPrefilter, Pushdown};
+use parqtel_core::storage::{LogScan, SpanScan};
 use parqtel_core::text::fold_case;
 use parqtel_core::{
     DataPoint, Error, LabelSet, LogRecord, MetricValue, Result, RowBudget, Scanner, Span,
@@ -602,12 +603,14 @@ impl SqlSources {
         // DataFusion filters both, and the merge keeps one copy of each row.
         let (disk, stats) = Scanner::scan_logs_counted_prefiltered(
             blocks,
-            start_ns,
-            last,
-            remaining.saturating_add(1),
-            false,
-            None,
-            Some(pushed),
+            LogScan {
+                start_ns,
+                end_ns: last,
+                keep: remaining.saturating_add(1),
+                keep_newest: false,
+                filter: None,
+                prefilter: Some(pushed),
+            },
         )
         .await?;
         if stats.truncated_blocks > 0 {
@@ -653,12 +656,8 @@ impl SqlSources {
         let in_range = move |s: &Span| s.start_time_ns >= start_ns && s.start_time_ns < end_ns;
         let search = Scanner::search_traces_in(
             blocks,
-            start_ns,
-            last,
-            trace_ids,
-            remaining.saturating_add(1),
-            1_000_000,
-            Arc::new(in_range),
+            SpanScan { start_ns, end_ns: last, trace_ids, want: remaining.saturating_add(1), examine_cap: 1_000_000, columns: // Every candidate is already inside the window.
+            None, keep: Arc::new(in_range) },
         )
         .await?;
         if !search.complete {

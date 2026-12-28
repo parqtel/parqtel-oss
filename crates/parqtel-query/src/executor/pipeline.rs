@@ -2,7 +2,9 @@
 
 use super::QueryExecutor;
 use crate::pipeline_exec::{apply_stage, PreparedRowPredicate, Row, StageOutcome};
+use parqtel_core::storage::LogScan;
 use parqtel_core::storage::Pushdown;
+use parqtel_core::storage::SpanColumns;
 use parqtel_core::{Error, Result, RowBudget, Scanner, SeriesSelector};
 use serde_json::json;
 
@@ -99,9 +101,12 @@ impl QueryExecutor {
         end_ns: i64,
         filter: Option<std::sync::Arc<PreparedRowPredicate>>,
     ) -> Result<Vec<parqtel_core::Span>> {
+        // A span's row for the predicate is built from its attributes too.
+        let columns = filter.as_ref().map(|_| SpanColumns::Attributes);
         self.pipeline_spans_where(
             start_ns,
             end_ns,
+            columns,
             move |span: &parqtel_core::Span| match &filter {
                 Some(f) => f.matches(&super::traces::span_row(span)),
                 None => true,
@@ -117,10 +122,18 @@ impl QueryExecutor {
         &self,
         start_ns: i64,
         end_ns: i64,
+        columns: Option<SpanColumns>,
         keep: impl Fn(&parqtel_core::Span) -> bool + Clone + Send + Sync + 'static,
     ) -> Result<Vec<parqtel_core::Span>> {
         let found = self
-            .search_spans(start_ns, end_ns, None, self.max_pipeline_rows, keep)
+            .search_spans(
+                start_ns,
+                end_ns,
+                None,
+                self.max_pipeline_rows,
+                columns,
+                keep,
+            )
             .await?;
         if found.truncated || !found.scan_complete {
             return Err(Error::Validation(format!(
@@ -164,7 +177,8 @@ impl QueryExecutor {
                     // Each row group's bloom check costs one lookup per id, so a
                     // large set is matched row by row with no pruning.
                     let ids: std::collections::HashSet<[u8; 16]> = trace_ids.into_iter().collect();
-                    self.pipeline_spans_where(start_ns, end_ns, move |span| {
+                    let by_id = Some(SpanColumns::Core);
+                    self.pipeline_spans_where(start_ns, end_ns, by_id, move |span| {
                         ids.contains(&span.trace_id)
                     })
                     .await?
@@ -186,11 +200,16 @@ impl QueryExecutor {
                     .collect();
                 if !unmatched_services.is_empty() {
                     let by_service = self
-                        .pipeline_spans_where(start_ns, end_ns, move |span| {
-                            span.attributes
-                                .get("service.name")
-                                .is_some_and(|svc| unmatched_services.contains(svc))
-                        })
+                        .pipeline_spans_where(
+                            start_ns,
+                            end_ns,
+                            Some(SpanColumns::Attributes),
+                            move |span| {
+                                span.attributes
+                                    .get("service.name")
+                                    .is_some_and(|svc| unmatched_services.contains(svc))
+                            },
+                        )
                         .await?;
                     let seen: std::collections::HashSet<_> =
                         spans.iter().map(|s| (s.trace_id, s.span_id)).collect();
@@ -377,12 +396,14 @@ impl QueryExecutor {
             let room = max - live.len();
             let (disk, stats) = Scanner::scan_logs_counted_prefiltered(
                 blocks,
-                start_ns,
-                end_ns,
-                room.saturating_add(1),
-                true,
-                Some(keep.clone()),
-                Some(pushed),
+                LogScan {
+                    start_ns,
+                    end_ns,
+                    keep: room.saturating_add(1),
+                    keep_newest: true,
+                    filter: Some(keep.clone()),
+                    prefilter: Some(pushed),
+                },
             )
             .await?;
             if stats.truncated_blocks > 0 {

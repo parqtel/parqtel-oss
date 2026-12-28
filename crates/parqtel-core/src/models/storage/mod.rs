@@ -92,6 +92,11 @@ impl StorageModel {
     ) -> Result<LogRecord> {
         reader::row_to_log_partial(batch, row, cache)
     }
+    /// See [`reader::row_to_span_partial`].
+    pub fn row_to_span_partial(batch: &RecordBatch, row: usize) -> Result<Span> {
+        reader::row_to_span_partial(batch, row)
+    }
+
     pub fn row_to_span(batch: &RecordBatch, row: usize) -> Result<Span> {
         reader::row_to_span(batch, row)
     }

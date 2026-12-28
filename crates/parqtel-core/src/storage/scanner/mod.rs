@@ -17,7 +17,9 @@ mod traces;
 
 use crate::error::{Error, Result};
 use crate::models::storage::BlockMetadata;
-pub use logs::{LogColumnPrefilter, LogRowFilter, LogScanCost, LogScanStats, LOG_LABEL_COLUMNS};
+pub use logs::{
+    LogColumnPrefilter, LogRowFilter, LogScan, LogScanCost, LogScanStats, LOG_LABEL_COLUMNS,
+};
 pub use metrics::{
     metric_scan_indices, BufferedSeries, MetricScan, RowBudget, ScannedSeries, SeriesFilter,
     SeriesScan, StepGrid, METRIC_SCAN_COLUMNS,
@@ -29,7 +31,7 @@ pub use pruning::{
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
-pub use traces::TraceSearch;
+pub use traces::{SpanColumns, SpanScan, TraceSearch};
 
 pub const SCAN_BLOCK_LEVELS: [&str; 7] =
     ["l0", "l1", "l2", "normalized", "other", "logs", "traces"];
