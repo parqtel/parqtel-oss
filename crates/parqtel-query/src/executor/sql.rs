@@ -24,6 +24,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
 use parqtel_core::storage::{LogColumnPrefilter, Pushdown};
+use parqtel_core::storage::{LogParts, LogScan, SpanColumns, SpanParts, SpanScan};
 use parqtel_core::text::fold_case;
 use parqtel_core::{
     DataPoint, Error, LabelSet, LogRecord, MetricValue, Result, RowBudget, Scanner, Span,
@@ -602,12 +603,16 @@ impl SqlSources {
         // DataFusion filters both, and the merge keeps one copy of each row.
         let (disk, stats) = Scanner::scan_logs_counted_prefiltered(
             blocks,
-            start_ns,
-            last,
-            remaining.saturating_add(1),
-            false,
-            None,
-            Some(pushed),
+            LogScan {
+                start_ns,
+                end_ns: last,
+                limit: remaining.saturating_add(1),
+                signal: LogParts {
+                    keep_newest: false,
+                    filter: None,
+                    prefilter: Some(pushed),
+                },
+            },
         )
         .await?;
         if stats.truncated_blocks > 0 {
@@ -634,6 +639,7 @@ impl SqlSources {
         start_ns: i64,
         end_ns: i64,
         trace_ids: Option<Vec<[u8; 16]>>,
+        requested: SpanColumns,
         budget: &mut Budget,
     ) -> Result<Vec<Span>> {
         let last = end_ns - 1;
@@ -653,12 +659,18 @@ impl SqlSources {
         let in_range = move |s: &Span| s.start_time_ns >= start_ns && s.start_time_ns < end_ns;
         let search = Scanner::search_traces_in(
             blocks,
-            start_ns,
-            last,
-            trace_ids,
-            remaining.saturating_add(1),
-            1_000_000,
-            Arc::new(in_range),
+            SpanScan {
+                start_ns,
+                end_ns: last,
+                limit: remaining.saturating_add(1),
+                signal: SpanParts {
+                    trace_ids,
+                    examine_cap: 1_000_000, // Every candidate is already inside the window.
+                    residual: None,
+                    requested: Some(requested),
+                    keep: Arc::new(in_range),
+                },
+            },
         )
         .await?;
         if !search.complete {
@@ -931,9 +943,22 @@ impl SignalTable {
                 project_batch(&self.schema, cols, rows.len(), |c| log_column(&rows, c))?
             }
             View::Traces => {
+                // `service_name` and `attributes` come from the attributes;
+                // every other column of the view is a core one.
+                let requested = if cols.iter().any(|c| matches!(c, 7 | 9)) {
+                    SpanColumns::Attributes
+                } else {
+                    SpanColumns::Core
+                };
                 let rows = self
                     .sources
-                    .sql_span_rows(self.start_ns, self.end_ns, pushed.trace_ids(), &mut budget)
+                    .sql_span_rows(
+                        self.start_ns,
+                        self.end_ns,
+                        pushed.trace_ids(),
+                        requested,
+                        &mut budget,
+                    )
                     .await?;
                 project_batch(&self.schema, cols, rows.len(), |c| trace_column(&rows, c))?
             }

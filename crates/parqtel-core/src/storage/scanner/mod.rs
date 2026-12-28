@@ -17,7 +17,10 @@ mod traces;
 
 use crate::error::{Error, Result};
 use crate::models::storage::BlockMetadata;
-pub use logs::{LogColumnPrefilter, LogRowFilter, LogScanCost, LogScanStats, LOG_LABEL_COLUMNS};
+pub use logs::{
+    LogColumnPrefilter, LogParts, LogRowFilter, LogScan, LogScanCost, LogScanStats,
+    LOG_LABEL_COLUMNS,
+};
 pub use metrics::{
     metric_scan_indices, BufferedSeries, MetricScan, RowBudget, ScannedSeries, SeriesFilter,
     SeriesScan, StepGrid, METRIC_SCAN_COLUMNS,
@@ -29,7 +32,17 @@ pub use pruning::{
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
-pub use traces::TraceSearch;
+pub use traces::{SpanColumns, SpanParts, SpanScan, TraceSearch};
+
+/// What every row scan names: the window, how many rows it returns, and the
+/// signal's own conditions and columns.
+pub struct ScanRequest<S> {
+    pub start_ns: i64,
+    pub end_ns: i64,
+    /// Rows returned at most.
+    pub limit: usize,
+    pub signal: S,
+}
 
 pub const SCAN_BLOCK_LEVELS: [&str; 7] =
     ["l0", "l1", "l2", "normalized", "other", "logs", "traces"];

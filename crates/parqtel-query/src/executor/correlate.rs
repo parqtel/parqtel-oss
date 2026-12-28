@@ -5,6 +5,7 @@ use crate::matcher::LabelMatcher;
 use crate::models::{CorrelatedEvent, CorrelationResult};
 use crate::plan::QueryPlan;
 use parqtel_core::storage::Pushdown;
+use parqtel_core::storage::SpanColumns;
 use parqtel_core::{LabelSet, LogRecord, Result, Span};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -164,6 +165,7 @@ impl QueryExecutor {
                         end_ns,
                         id_hex.as_deref(),
                         limit,
+                        Some(SpanColumns::Attributes),
                         move |s: &Span| wanted.holds(|keys| value_of(&s.attributes, keys)),
                     )
                     .await?;

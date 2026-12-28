@@ -6,6 +6,7 @@ use super::pruning::{
     page_ranges_in_time, plan_row_selection, project_present, restrict_to_ranges,
     row_groups_in_range,
 };
+use super::ScanRequest;
 use super::Scanner;
 use super::{
     acquire_scan_slot, check_cancelled, max_scan_blocks, prefetch_block_footers, probe_blocks,
@@ -170,15 +171,17 @@ pub const LOG_LABEL_COLUMNS: [&str; 9] = [
     "k8s_node_name",
 ];
 
-/// Runs the row filter on the columns it declared, so only the rows it passes
-/// are decoded in full. `None` when the block lacks one of them.
+/// Runs a row filter on a few columns first, so only the rows it passes are
+/// decoded in full. `decode` builds the record the filter sees from `names`.
+/// `None` when the block lacks one of them.
 ///
 /// Once most rows of the block pass, checking them twice costs more than it
 /// saves, so the rest are let through for the filter to judge after decoding.
-fn residual_predicate(
+pub(super) fn residual_predicate<R: 'static>(
     schema: &parquet::schema::types::SchemaDescriptor,
-    residual: &[&'static str],
-    filter: LogRowFilter,
+    names: &[&'static str],
+    mut decode: impl FnMut(&arrow_array::RecordBatch, usize) -> Result<R> + Send + 'static,
+    filter: std::sync::Arc<dyn Fn(&R) -> bool + Send + Sync>,
 ) -> Option<
     ArrowPredicateFn<
         impl FnMut(
@@ -189,17 +192,11 @@ fn residual_predicate(
             + 'static,
     >,
 > {
-    if residual.is_empty() {
-        return None;
-    }
-    let mut names = vec!["timestamp_ns"];
-    names.extend(residual.iter().filter(|c| **c != "timestamp_ns"));
-    let cols = project_present(schema, &names);
+    let cols = project_present(schema, names);
     if cols.len() != names.len() {
         return None;
     }
     let mask = ProjectionMask::leaves(schema, cols);
-    let mut cache = HashMap::new();
     let (mut seen, mut passed) = (0usize, 0usize);
     Some(ArrowPredicateFn::new(mask, move |batch| {
         if passed * 2 > seen {
@@ -207,15 +204,29 @@ fn residual_predicate(
         }
         let mask = (0..batch.num_rows())
             .map(|row| {
-                StorageModel::row_to_log_partial(&batch, row, &mut cache)
-                    .map(|log| Some(filter(&log)))
-                    .map_err(|e| arrow_schema::ArrowError::ExternalError(Box::new(e)))
+                // A row that will not decode is let through, for the full
+                // decode to report.
+                Some(decode(&batch, row).map_or(true, |record| filter(&record)))
             })
-            .collect::<std::result::Result<arrow_array::BooleanArray, _>>()?;
+            .collect::<arrow_array::BooleanArray>();
         seen += mask.len();
         passed += mask.true_count();
         Ok(mask)
     }))
+}
+
+/// A log scan. `limit` bounds the records returned; the counts still cover
+/// every match. Records are always decoded whole: every caller returns them.
+pub type LogScan = ScanRequest<LogParts>;
+
+/// The log side of a [`ScanRequest`].
+pub struct LogParts {
+    /// Keep the newest `limit` rather than the oldest.
+    pub keep_newest: bool,
+    /// Decides each row.
+    pub filter: Option<LogRowFilter>,
+    /// Conditions every matching row meets, used to skip data.
+    pub prefilter: Option<LogColumnPrefilter>,
 }
 
 /// Aggregate statistics for a counted log scan: the true match count
@@ -524,56 +535,48 @@ impl Scanner {
         end_ns: i64,
     ) -> Result<Vec<LogRecord>> {
         // Full-materialization path (pipelines/correlate need every row).
-        let (logs, _) =
-            Self::scan_logs_counted_filtered(blocks, start_ns, end_ns, usize::MAX, true, None)
-                .await?;
+        let (logs, _) = Self::scan_logs_counted_prefiltered(
+            blocks,
+            LogScan {
+                start_ns,
+                end_ns,
+                limit: usize::MAX,
+                signal: LogParts {
+                    keep_newest: true,
+                    filter: None,
+                    prefilter: None,
+                },
+            },
+        )
+        .await?;
         Ok(logs)
     }
 
-    /// Scans blocks for logs with a pre-filter pushed down into the scan so
-    /// non-matching rows never materialize, while still counting every
-    /// matching row and bucketing it for volume summaries. `keep` bounds
-    /// how many records are retained in memory: with `keep_newest` the
-    /// NEWEST `keep` matches are kept (Loki-style "last N logs"), otherwise
-    /// the OLDEST `keep` — rows inside a flushed block are stored in
-    /// timestamp order (both flush and compaction sort before writing).
+    /// Scans blocks for logs, pushing the request's conditions into the scan so
+    /// non-matching rows never materialize, while still counting every matching
+    /// row and bucketing it for volume summaries. `keep` bounds how many records
+    /// are retained in memory: with `keep_newest` the NEWEST `keep` matches are
+    /// kept (Loki-style "last N logs"), otherwise the OLDEST `keep` - rows
+    /// inside a flushed block are stored in timestamp order (both flush and
+    /// compaction sort before writing).
     ///
-    /// The filter runs inside each blocking task; it must be cheap
-    /// (label-equality checks over already-decoded rows).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn scan_logs_counted_filtered(
-        blocks: Vec<BlockMetadata>,
-        start_ns: i64,
-        end_ns: i64,
-        keep: usize,
-        keep_newest: bool,
-        filter: Option<LogRowFilter>,
-    ) -> Result<(Vec<LogRecord>, LogScanStats)> {
-        Self::scan_logs_counted_prefiltered(
-            blocks,
-            start_ns,
-            end_ns,
-            keep,
-            keep_newest,
-            filter,
-            None,
-        )
-        .await
-    }
-
-    /// As [`Self::scan_logs_counted_filtered`], also rejecting rows on
-    /// `prefilter` from the time, severity, body and service columns alone, so only rows
-    /// that can match are fully decoded. `filter` still has the last word.
-    #[allow(clippy::too_many_arguments)]
+    /// The filter runs inside each blocking task and has the last word; it must
+    /// be cheap (label-equality checks over already-decoded rows).
     pub async fn scan_logs_counted_prefiltered(
         blocks: Vec<BlockMetadata>,
-        start_ns: i64,
-        end_ns: i64,
-        keep: usize,
-        keep_newest: bool,
-        filter: Option<LogRowFilter>,
-        prefilter: Option<LogColumnPrefilter>,
+        scan: LogScan,
     ) -> Result<(Vec<LogRecord>, LogScanStats)> {
+        let LogScan {
+            start_ns,
+            end_ns,
+            limit: keep,
+            signal:
+                LogParts {
+                    keep_newest,
+                    filter,
+                    prefilter,
+                },
+        } = scan;
         let window_ns = (end_ns - start_ns) / 60;
         // Severity and service alone can be counted from the block index.
         let summarisable = prefilter.as_ref().is_some_and(|p| {
@@ -695,24 +698,32 @@ impl Scanner {
     ) -> Result<(Vec<LogRecord>, LogScanStats)> {
         let (logs, rows) = Self::scan_logs_latest(
             blocks.clone(),
-            start_ns,
-            end_ns,
-            keep,
-            keep_newest,
-            filter.clone(),
-            prefilter.clone(),
+            LogScan {
+                start_ns,
+                end_ns,
+                limit: keep,
+                signal: LogParts {
+                    keep_newest,
+                    filter: filter.clone(),
+                    prefilter: prefilter.clone(),
+                },
+            },
         )
         .await?;
         let total_blocks = blocks.len();
         let (summarised, others): (Vec<_>, Vec<_>) = blocks.into_iter().partition(|b| covered(b));
         let (_, mut stats) = Box::pin(Self::scan_logs_counted_prefiltered(
             others,
-            start_ns,
-            end_ns,
-            0,
-            keep_newest,
-            filter,
-            prefilter.clone(),
+            LogScan {
+                start_ns,
+                end_ns,
+                limit: 0,
+                signal: LogParts {
+                    keep_newest,
+                    filter,
+                    prefilter: prefilter.clone(),
+                },
+            },
         ))
         .await?;
         let window_ns = (end_ns - start_ns) / 60;
@@ -844,13 +855,19 @@ impl Scanner {
     /// returned stats are left empty.
     pub async fn scan_logs_latest(
         blocks: Vec<BlockMetadata>,
-        start_ns: i64,
-        end_ns: i64,
-        keep: usize,
-        keep_newest: bool,
-        filter: Option<LogRowFilter>,
-        prefilter: Option<LogColumnPrefilter>,
+        scan: LogScan,
     ) -> Result<(Vec<LogRecord>, LogScanStats)> {
+        let LogScan {
+            start_ns,
+            end_ns,
+            limit: keep,
+            signal:
+                LogParts {
+                    keep_newest,
+                    filter,
+                    prefilter,
+                },
+        } = scan;
         let mut stats = LogScanStats {
             volume_buckets: vec![0; 60],
             ..Default::default()
@@ -1032,7 +1049,18 @@ impl Scanner {
             let residual = std::mem::take(&mut pre.residual);
             let after = filter
                 .as_ref()
-                .and_then(|f| residual_predicate(schema, &residual, f.clone()));
+                .filter(|_| !residual.is_empty())
+                .and_then(|f| {
+                    let mut names = vec!["timestamp_ns"];
+                    names.extend(residual.iter().filter(|c| **c != "timestamp_ns"));
+                    let mut cache = HashMap::new();
+                    residual_predicate(
+                        schema,
+                        &names,
+                        move |batch, row| StorageModel::row_to_log_partial(batch, row, &mut cache),
+                        f.clone(),
+                    )
+                });
             if !pre.is_empty() {
                 let names = pre.columns();
                 let cols = project_present(schema, &names);

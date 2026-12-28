@@ -3,6 +3,7 @@
 use super::QueryExecutor;
 use crate::matcher::evaluate_matchers;
 use crate::models::LogQueryResult;
+use parqtel_core::storage::{LogParts, LogScan};
 use parqtel_core::{Result, Scanner};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
@@ -167,12 +168,16 @@ impl QueryExecutor {
             // "last N logs" — while `asc` keeps the oldest.
             let (disk_logs, stats) = Scanner::scan_logs_counted_prefiltered(
                 blocks,
-                start_ns,
-                end_ns,
-                limit,
-                order_desc,
-                Some(filter),
-                Some(prefilter),
+                LogScan {
+                    start_ns,
+                    end_ns,
+                    limit,
+                    signal: LogParts {
+                        keep_newest: order_desc,
+                        filter: Some(filter),
+                        prefilter: Some(prefilter),
+                    },
+                },
             )
             .await?;
             total_logs_count += stats.total_matched;
@@ -227,12 +232,16 @@ impl QueryExecutor {
             .await;
         let (mut logs, stats) = Scanner::scan_logs_counted_prefiltered(
             blocks,
-            start_ns,
-            end_ns,
-            limit,
-            order_desc,
-            Some(std::sync::Arc::new(keep)),
-            Some(prefilter),
+            LogScan {
+                start_ns,
+                end_ns,
+                limit,
+                signal: LogParts {
+                    keep_newest: order_desc,
+                    filter: Some(std::sync::Arc::new(keep)),
+                    prefilter: Some(prefilter),
+                },
+            },
         )
         .await?;
         logs.extend(live.logs);
@@ -303,12 +312,16 @@ impl QueryExecutor {
             .await;
         let (mut logs, stats) = Scanner::scan_logs_latest(
             blocks,
-            start_ns,
-            end_ns,
-            limit,
-            order_desc,
-            Some(keep),
-            Some(prefilter),
+            LogScan {
+                start_ns,
+                end_ns,
+                limit,
+                signal: LogParts {
+                    keep_newest: order_desc,
+                    filter: Some(keep),
+                    prefilter: Some(prefilter),
+                },
+            },
         )
         .await?;
         logs.extend(live.logs);
@@ -385,12 +398,16 @@ impl QueryExecutor {
         } else {
             let (disk, stats) = Scanner::scan_logs_counted_prefiltered(
                 blocks,
-                start_ns,
-                end_ns,
-                limit,
-                order_desc,
-                Some(pred_filter),
-                Some(prepared_pred.column_prefilter_without_extra()),
+                LogScan {
+                    start_ns,
+                    end_ns,
+                    limit,
+                    signal: LogParts {
+                        keep_newest: order_desc,
+                        filter: Some(pred_filter),
+                        prefilter: Some(prepared_pred.column_prefilter_without_extra()),
+                    },
+                },
             )
             .await?;
             total_logs_count += stats.total_matched;
@@ -478,12 +495,16 @@ impl QueryExecutor {
         } else {
             let (disk, stats) = Scanner::scan_logs_counted_prefiltered(
                 blocks,
-                start_ns,
-                end_ns,
-                limit,
-                order_desc,
-                Some(search_filter),
-                Some(prepared_search.column_prefilter_without_extra()),
+                LogScan {
+                    start_ns,
+                    end_ns,
+                    limit,
+                    signal: LogParts {
+                        keep_newest: order_desc,
+                        filter: Some(search_filter),
+                        prefilter: Some(prepared_search.column_prefilter_without_extra()),
+                    },
+                },
             )
             .await?;
             total_logs_count += stats.total_matched;

@@ -16,6 +16,7 @@ use parqtel_core::models::storage::BlockMetadata;
 use parqtel_core::storage::scanner::check_cancelled;
 use parqtel_core::storage::term_index::TermIndex;
 use parqtel_core::storage::{LogColumnPrefilter, LogRowFilter};
+use parqtel_core::storage::{LogParts, LogScan};
 use parqtel_core::{Error, LogRecord, Result, Scanner};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
@@ -512,12 +513,16 @@ impl QueryExecutor {
             .await;
         let (_, stats) = Scanner::scan_logs_counted_prefiltered(
             blocks,
-            start_ns,
-            end_ns,
-            0,
-            true,
-            Some(visit),
-            Some(prefilter),
+            LogScan {
+                start_ns,
+                end_ns,
+                limit: 0,
+                signal: LogParts {
+                    keep_newest: true,
+                    filter: Some(visit),
+                    prefilter: Some(prefilter),
+                },
+            },
         )
         .await?;
         Ok(stats)

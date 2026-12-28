@@ -2,6 +2,8 @@
 
 use super::QueryExecutor;
 use crate::pipeline_exec::Row;
+use parqtel_core::storage::SpanColumns;
+use parqtel_core::storage::{SpanParts, SpanScan};
 use parqtel_core::{Result, Scanner};
 use std::time::Instant;
 
@@ -68,11 +70,12 @@ impl QueryExecutor {
         filter: Option<&crate::logql::SearchQuery>,
     ) -> Result<crate::models::TraceQueryResult> {
         let prepared = std::sync::Arc::new(filter.map(crate::logql::PreparedSpanQuery::new));
+        let columns = prepared.as_ref().as_ref().map(|p| p.columns());
         let keep = move |span: &parqtel_core::Span| match prepared.as_ref() {
             Some(p) => p.matches(span),
             None => true,
         };
-        self.search_spans(start_ns, end_ns, trace_id_filter, limit, keep)
+        self.search_spans(start_ns, end_ns, trace_id_filter, limit, columns, keep)
             .await
     }
 
@@ -93,6 +96,7 @@ impl QueryExecutor {
                 end_ns,
                 Some(trace_ids),
                 self.max_pipeline_rows,
+                None,
                 |_| true,
             )
             .await?;
@@ -108,12 +112,15 @@ impl QueryExecutor {
 
     /// The trace search over any span predicate: it runs on every candidate span
     /// on disk, in the live buffer and from remote writers, before the limit.
+    /// `columns` names what `keep` looks at (`None` if it keeps everything), so
+    /// disk rows it rejects are not decoded in full.
     pub(super) async fn search_spans(
         &self,
         start_ns: i64,
         end_ns: i64,
         trace_id_filter: Option<&str>,
         limit: usize,
+        columns: Option<SpanColumns>,
         keep: impl Fn(&parqtel_core::Span) -> bool + Clone + Send + Sync + 'static,
     ) -> Result<crate::models::TraceQueryResult> {
         let ids = match trace_id_filter {
@@ -140,7 +147,7 @@ impl QueryExecutor {
             },
             None => None,
         };
-        self.search_spans_in(start_ns, end_ns, ids, limit, keep)
+        self.search_spans_in(start_ns, end_ns, ids, limit, columns, keep)
             .await
     }
 
@@ -151,6 +158,7 @@ impl QueryExecutor {
         end_ns: i64,
         trace_ids: Option<Vec<[u8; 16]>>,
         limit: usize,
+        columns: Option<SpanColumns>,
         keep: impl Fn(&parqtel_core::Span) -> bool + Clone + Send + Sync + 'static,
     ) -> Result<crate::models::TraceQueryResult> {
         let start_time = Instant::now();
@@ -189,12 +197,18 @@ impl QueryExecutor {
         } else {
             Scanner::search_traces_in(
                 blocks,
-                start_ns,
-                end_ns,
-                trace_ids.clone(),
-                want,
-                MAX_SPANS_EXAMINED,
-                std::sync::Arc::new(keep.clone()),
+                SpanScan {
+                    start_ns,
+                    end_ns,
+                    limit: want,
+                    signal: SpanParts {
+                        trace_ids: trace_ids.clone(),
+                        examine_cap: MAX_SPANS_EXAMINED,
+                        residual: columns,
+                        requested: None,
+                        keep: std::sync::Arc::new(keep.clone()),
+                    },
+                },
             )
             .await?
         };

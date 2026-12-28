@@ -437,14 +437,7 @@ pub fn row_to_span(batch: &RecordBatch, row: usize) -> Result<Span> {
         .downcast_ref::<StringArray>()
         .ok_or_else(|| Error::Arrow("Invalid span_kind column".into()))?
         .value(row);
-    let kind = match kind_str {
-        "SPAN_KIND_INTERNAL" => 1,
-        "SPAN_KIND_SERVER" => 2,
-        "SPAN_KIND_CLIENT" => 3,
-        "SPAN_KIND_PRODUCER" => 4,
-        "SPAN_KIND_CONSUMER" => 5,
-        _ => 0,
-    };
+    let kind = span_kind(kind_str);
 
     // Columns 4,5: start_time_ns, end_time_ns
     let start_time_ns = batch
@@ -467,11 +460,7 @@ pub fn row_to_span(batch: &RecordBatch, row: usize) -> Result<Span> {
         .downcast_ref::<StringArray>()
         .ok_or_else(|| Error::Arrow("Invalid status_code column".into()))?
         .value(row);
-    let status_code = match status_code_str {
-        "STATUS_CODE_OK" => 1,
-        "STATUS_CODE_ERROR" => 2,
-        _ => 0,
-    };
+    let status_code = span_status(status_code_str);
 
     // Column 8: status_message (Utf8, nullable)
     let status_message = batch
@@ -568,6 +557,103 @@ pub fn row_to_span(batch: &RecordBatch, row: usize) -> Result<Span> {
         },
         parent_span_id,
         flags,
+    ))
+}
+
+fn span_kind(name: &str) -> i32 {
+    match name {
+        "SPAN_KIND_INTERNAL" => 1,
+        "SPAN_KIND_SERVER" => 2,
+        "SPAN_KIND_CLIENT" => 3,
+        "SPAN_KIND_PRODUCER" => 4,
+        "SPAN_KIND_CONSUMER" => 5,
+        _ => 0,
+    }
+}
+
+fn span_status(name: &str) -> i32 {
+    match name {
+        "STATUS_CODE_OK" => 1,
+        "STATUS_CODE_ERROR" => 2,
+        _ => 0,
+    }
+}
+
+/// A span read from some of its columns, found by name: ids, name, kind, times,
+/// status code and, when `batch` has them, the attributes. Events, links, status
+/// message, trace state and flags stay empty.
+pub fn row_to_span_partial(batch: &RecordBatch, row: usize) -> Result<Span> {
+    let column = |name: &str| {
+        batch
+            .column_by_name(name)
+            .ok_or_else(|| Error::Arrow(format!("Missing {name} column")))
+    };
+    let text = |name: &str| -> Result<&str> {
+        column(name)?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .map(|a| a.value(row))
+            .ok_or_else(|| Error::Arrow(format!("Invalid {name} column")))
+    };
+    let time = |name: &str| -> Result<i64> {
+        column(name)?
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .map(|a| a.value(row))
+            .ok_or_else(|| Error::Arrow(format!("Invalid {name} column")))
+    };
+    let dict = |name: &str| -> Option<String> {
+        let array = batch
+            .column_by_name(name)?
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int32Type>>()?;
+        if array.is_null(row) {
+            return None;
+        }
+        let values = array.values().as_any().downcast_ref::<StringArray>()?;
+        Some(values.value(array.keys().value(row) as usize).to_string())
+    };
+    let mut span_id = [0u8; 8];
+    read_binary_field(column("span_id")?.as_ref(), row, &mut span_id)?;
+    let mut trace_id = [0u8; 16];
+    read_binary_field(column("trace_id")?.as_ref(), row, &mut trace_id)?;
+    let attributes = match batch.column_by_name("attributes") {
+        None => LabelSet::default(),
+        Some(_) => inject_correlation(
+            LabelSet::from_json(text("attributes")?)?,
+            CorrelationLabels {
+                service_name: dict("service_name"),
+                service_version: dict("service_version"),
+                k8s_namespace: dict("k8s_namespace"),
+                k8s_pod_name: dict("k8s_pod_name"),
+                k8s_pod_uid: dict("k8s_pod_uid"),
+                k8s_container_name: dict("k8s_container_name"),
+                k8s_node_name: dict("k8s_node_name"),
+            },
+        ),
+    };
+    let mut parent_span_id = [0u8; 8];
+    let parent = column("parent_span_id")?;
+    if !parent.is_null(row) {
+        read_binary_field(parent.as_ref(), row, &mut parent_span_id)?;
+    }
+    Ok(Span::new(
+        trace_id,
+        span_id,
+        String::new(),
+        dict("span_name").ok_or_else(|| Error::Arrow("Invalid span_name column".into()))?,
+        span_kind(text("span_kind")?),
+        time("start_time_ns")?,
+        time("end_time_ns")?,
+        attributes,
+        Vec::new(),
+        Vec::new(),
+        SpanStatus {
+            code: span_status(text("status_code")?),
+            message: String::new(),
+        },
+        parent_span_id,
+        0,
     ))
 }
 

@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
+use crate::storage::{LogParts, LogScan};
 
 #[tokio::test]
 async fn test_scanner_logs_missing_file() {
@@ -89,24 +90,33 @@ async fn test_log_prefilter_does_not_change_scan_results() {
         (5_000, 15_000, 50, false),
         (19_990, 40_000, 10, true),
     ] {
-        let (plain, plain_stats) = Scanner::scan_logs_counted_filtered(
+        let (plain, plain_stats) = Scanner::scan_logs_counted_prefiltered(
             vec![meta.clone()],
-            start,
-            end,
-            keep,
-            newest,
-            Some(filter.clone()),
+            LogScan {
+                start_ns: start,
+                end_ns: end,
+                limit: keep,
+                signal: LogParts {
+                    keep_newest: newest,
+                    filter: Some(filter.clone()),
+                    prefilter: None,
+                },
+            },
         )
         .await
         .unwrap();
         let (fast, fast_stats) = Scanner::scan_logs_counted_prefiltered(
             vec![meta.clone()],
-            start,
-            end,
-            keep,
-            newest,
-            Some(filter.clone()),
-            Some(pre.clone()),
+            LogScan {
+                start_ns: start,
+                end_ns: end,
+                limit: keep,
+                signal: LogParts {
+                    keep_newest: newest,
+                    filter: Some(filter.clone()),
+                    prefilter: Some(pre.clone()),
+                },
+            },
         )
         .await
         .unwrap();
@@ -224,24 +234,33 @@ async fn test_exact_log_prefilter_matches_row_by_row_scan() {
         .iter()
         .flat_map(|c| windows.iter().map(move |w| (c, *w)))
     {
-        let (plain, plain_stats) = Scanner::scan_logs_counted_filtered(
+        let (plain, plain_stats) = Scanner::scan_logs_counted_prefiltered(
             vec![meta.clone()],
-            start,
-            end,
-            keep,
-            newest,
-            Some(filter.clone()),
+            LogScan {
+                start_ns: start,
+                end_ns: end,
+                limit: keep,
+                signal: LogParts {
+                    keep_newest: newest,
+                    filter: Some(filter.clone()),
+                    prefilter: None,
+                },
+            },
         )
         .await
         .unwrap();
         let (fast, fast_stats) = Scanner::scan_logs_counted_prefiltered(
             vec![meta.clone()],
-            start,
-            end,
-            keep,
-            newest,
-            Some(filter.clone()),
-            Some(exact.clone()),
+            LogScan {
+                start_ns: start,
+                end_ns: end,
+                limit: keep,
+                signal: LogParts {
+                    keep_newest: newest,
+                    filter: Some(filter.clone()),
+                    prefilter: Some(exact.clone()),
+                },
+            },
         )
         .await
         .unwrap();
@@ -423,24 +442,33 @@ async fn test_log_skip_index_does_not_change_scan_results() {
             (21_000, 22_000, 10, false),
             (40_000, 50_000, 10, true),
         ] {
-            let (want, want_stats) = Scanner::scan_logs_counted_filtered(
+            let (want, want_stats) = Scanner::scan_logs_counted_prefiltered(
                 vec![plain.clone()],
-                start,
-                end,
-                keep,
-                newest,
-                Some(filter.clone()),
+                LogScan {
+                    start_ns: start,
+                    end_ns: end,
+                    limit: keep,
+                    signal: LogParts {
+                        keep_newest: newest,
+                        filter: Some(filter.clone()),
+                        prefilter: None,
+                    },
+                },
             )
             .await
             .unwrap();
             let (got, got_stats) = Scanner::scan_logs_counted_prefiltered(
                 vec![indexed.clone()],
-                start,
-                end,
-                keep,
-                newest,
-                Some(filter.clone()),
-                Some(pre.clone()),
+                LogScan {
+                    start_ns: start,
+                    end_ns: end,
+                    limit: keep,
+                    signal: LogParts {
+                        keep_newest: newest,
+                        filter: Some(filter.clone()),
+                        prefilter: Some(pre.clone()),
+                    },
+                },
             )
             .await
             .unwrap();
@@ -547,24 +575,33 @@ async fn test_latest_scan_matches_counted_scan_and_stops_early() {
         (100, false, i64::MAX),
         (10_000, true, i64::MAX),
     ] {
-        let (want, _) = Scanner::scan_logs_counted_filtered(
+        let (want, _) = Scanner::scan_logs_counted_prefiltered(
             blocks.clone(),
-            0,
-            end,
-            keep,
-            newest,
-            Some(errors.clone()),
+            LogScan {
+                start_ns: 0,
+                end_ns: end,
+                limit: keep,
+                signal: LogParts {
+                    keep_newest: newest,
+                    filter: Some(errors.clone()),
+                    prefilter: None,
+                },
+            },
         )
         .await
         .unwrap();
         let (got, stats) = Scanner::scan_logs_latest(
             blocks.clone(),
-            0,
-            end,
-            keep,
-            newest,
-            Some(errors.clone()),
-            None,
+            LogScan {
+                start_ns: 0,
+                end_ns: end,
+                limit: keep,
+                signal: LogParts {
+                    keep_newest: newest,
+                    filter: Some(errors.clone()),
+                    prefilter: None,
+                },
+            },
         )
         .await
         .unwrap();
@@ -644,24 +681,33 @@ async fn test_counts_from_the_block_index_match_the_rows() {
         (0, 12_000_000, 0),
         (3_000_040, 9_000_000, 7),
     ] {
-        let (want, want_stats) = Scanner::scan_logs_counted_filtered(
+        let (want, want_stats) = Scanner::scan_logs_counted_prefiltered(
             blocks.clone(),
-            start,
-            end,
-            keep,
-            true,
-            Some(filter.clone()),
+            LogScan {
+                start_ns: start,
+                end_ns: end,
+                limit: keep,
+                signal: LogParts {
+                    keep_newest: true,
+                    filter: Some(filter.clone()),
+                    prefilter: None,
+                },
+            },
         )
         .await
         .unwrap();
         let (got, got_stats) = Scanner::scan_logs_counted_prefiltered(
             blocks.clone(),
-            start,
-            end,
-            keep,
-            true,
-            Some(filter.clone()),
-            Some(exact.clone()),
+            LogScan {
+                start_ns: start,
+                end_ns: end,
+                limit: keep,
+                signal: LogParts {
+                    keep_newest: true,
+                    filter: Some(filter.clone()),
+                    prefilter: Some(exact.clone()),
+                },
+            },
         )
         .await
         .unwrap();

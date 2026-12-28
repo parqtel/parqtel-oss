@@ -368,3 +368,58 @@ async fn correlate_traces_over_the_id_cap_and_with_zero_ids_still_enriches() {
         "every traced row joined; the ghost did not"
     );
 }
+
+/// A search reads only the columns its filter looks at before decoding a span.
+/// Every filter shape must find on disk exactly what it finds on the same spans
+/// in the buffer, which are always whole.
+#[tokio::test]
+async fn every_span_filter_finds_on_disk_what_it_finds_in_the_buffer() {
+    let dir = tempdir().unwrap();
+    let spans: Vec<Span> = (1..=60)
+        .map(|i| {
+            let mut s = span(i, (i % 4) as u8, if i % 5 == 0 { "api" } else { "web" });
+            s.name = if i % 7 == 0 { "rare op" } else { "op" }.into();
+            s.status.code = (i % 3) as i32;
+            s.kind = (i % 6) as i32;
+            s.end_time_ns = i + i * 1_000_000;
+            s.attributes = s
+                .attributes
+                .with("code", if i % 11 == 0 { "503" } else { "200" });
+            s
+        })
+        .collect();
+    let disk = executor(vec![block(dir.path(), "t.parquet", &spans)], dir.path());
+    let live = executor(Vec::new(), dir.path());
+    live.buffer.push_spans(&spans).await;
+    for q in [
+        "name=\"rare op\"",
+        "operation!=op",
+        "status=ERROR",
+        "kind=server",
+        "duration>30",
+        "duration:[10..20]",
+        "NOT status=OK",
+        "status=ERROR AND kind=server",
+        "service=api",
+        "service.name=api AND name=op",
+        "code>500",
+        "attr.code=503",
+        "NOT code=200",
+        "trace_id=03030303030303030303030303030303",
+        "rare",
+        "503",
+        "-503 status=OK",
+    ] {
+        let parsed = search(q);
+        let mut found = Vec::new();
+        for exec in [&disk, &live] {
+            let res = exec
+                .query_traces_filtered_counted(0, i64::MAX, None, 100, Some(&parsed))
+                .await
+                .unwrap();
+            found.push((res.spans_matched, res.spans));
+        }
+        assert!(found[1].0 > 0, "{q} matches nothing, so proves nothing");
+        assert_eq!(found[0], found[1], "{q}");
+    }
+}

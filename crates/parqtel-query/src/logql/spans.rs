@@ -79,6 +79,17 @@ impl PreparedSpanQuery {
         self.clauses.is_empty() && self.terms.is_empty()
     }
 
+    /// What [`Self::matches`] looks at.
+    pub(crate) fn columns(&self) -> parqtel_core::storage::SpanColumns {
+        use parqtel_core::storage::SpanColumns;
+        // Terms search the attributes as well as the name.
+        if self.terms.is_empty() && self.clauses.iter().all(PreparedSpanClause::core_only) {
+            SpanColumns::Core
+        } else {
+            SpanColumns::Attributes
+        }
+    }
+
     /// Evaluates against one span.
     pub fn matches(&self, s: &parqtel_core::Span) -> bool {
         self.clauses.iter().all(|c| c.matches(s)) && self.terms.iter().all(|t| t.matches(s))
@@ -117,6 +128,28 @@ impl PreparedSpanClause {
             Clause::Not(inner) => {
                 PreparedSpanClause::Not(Box::new(PreparedSpanClause::prepare(inner)))
             }
+        }
+    }
+
+    /// Whether this is decided without the span's attributes; see
+    /// [`span_field`] for the fields that are.
+    fn core_only(&self) -> bool {
+        let core = |field: &str| {
+            matches!(
+                field,
+                "name" | "operation" | "operation_name" | "status" | "kind" | "trace_id"
+            )
+        };
+        let duration = |field: &str| matches!(field, "duration" | "duration_ms");
+        match self {
+            Self::Eq { field, .. }
+            | Self::Ne { field, .. }
+            | Self::Re { field, .. }
+            | Self::Exists { field } => core(field),
+            Self::Cmp { field, .. } => duration(field) || core(field),
+            // A range on anything but the duration matches no span.
+            Self::Range { .. } | Self::AlwaysTrue => true,
+            Self::Not(inner) => inner.core_only(),
         }
     }
 
