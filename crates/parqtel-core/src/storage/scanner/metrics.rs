@@ -211,6 +211,8 @@ pub struct ScannedSeries {
 /// thinned like disk rows when the query has a [`StepGrid`].
 pub struct BufferedSeries {
     set: SeriesSet,
+    /// Per series of `set`, where its last thinned sample sits.
+    kept: Vec<usize>,
     grid: Option<StepGrid>,
     volume_window: (i64, i64),
     volume: [u64; 60],
@@ -222,6 +224,7 @@ impl BufferedSeries {
     pub fn new(grid: Option<StepGrid>, volume_start_ns: i64, volume_window_ns: i64) -> Self {
         Self {
             set: SeriesSet::default(),
+            kept: Vec::new(),
             grid,
             volume_window: (volume_start_ns, volume_window_ns),
             volume: [0; 60],
@@ -236,14 +239,26 @@ impl BufferedSeries {
         add_volume(&mut self.volume, t, volume_start_ns, window_ns);
         let at = self.set.slot(&point.labels);
         let samples = &mut self.set.series[at].samples;
-        let slot = self.grid.map(|grid| grid.slot_of(t));
-        match (slot, samples.last_mut()) {
-            (Some((after, upto)), Some(last)) if last.0 > after && last.0 <= upto => {
+        // Histograms are read as a separate channel and are never thinned.
+        let number = matches!(
+            point.value,
+            crate::MetricValue::Double(_) | crate::MetricValue::Int(_)
+        );
+        let Some((after, upto)) = self.grid.filter(|_| number).map(|grid| grid.slot_of(t)) else {
+            samples.push((t, point.value.clone()));
+            return;
+        };
+        self.kept.resize(self.kept.len().max(at + 1), usize::MAX);
+        match samples.get_mut(self.kept[at]) {
+            Some(last) if last.0 > after && last.0 <= upto => {
                 if last.0 <= t {
                     *last = (t, point.value.clone());
                 }
             }
-            _ => samples.push((t, point.value.clone())),
+            _ => {
+                self.kept[at] = samples.len();
+                samples.push((t, point.value.clone()));
+            }
         }
     }
 
@@ -411,21 +426,26 @@ fn leading(values: &[i64], keep: impl Fn(i64) -> bool) -> usize {
 }
 
 /// Appends a sample that competes with the ones in `slot`: of those the newest
-/// wins, the later row on a tie. Samples before `run` belong to other series.
+/// wins, the later row on a tie. `kept` is where the last thinned sample sits;
+/// histograms may follow it. Samples before `run` belong to other series.
 fn keep_newest_in_slot(
     samples: &mut Vec<(i64, crate::MetricValue)>,
+    kept: &mut usize,
     run: usize,
     slot: (i64, i64),
     t: i64,
     value: impl FnOnce() -> Result<crate::MetricValue>,
 ) -> Result<()> {
-    match samples[run..].last_mut() {
+    match samples.get_mut(*kept).filter(|_| *kept >= run) {
         Some(last) if last.0 > slot.0 && last.0 <= slot.1 => {
             if last.0 <= t {
                 *last = (t, value()?);
             }
         }
-        _ => samples.push((t, value()?)),
+        _ => {
+            *kept = samples.len();
+            samples.push((t, value()?));
+        }
     }
     Ok(())
 }
@@ -1318,8 +1338,10 @@ impl Scanner {
         });
         let mut current = series.next().transpose()?;
         let mut left = current.as_ref().map_or(0, |(rows, _)| *rows);
-        // Where the current series' samples start.
+        // Where the current series' samples start, and where its last thinned
+        // one sits.
         let mut start = 0;
+        let mut kept = usize::MAX;
         for batch in reader {
             check_cancelled()?;
             let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
@@ -1374,7 +1396,11 @@ impl Scanner {
                 let times = &ts_arr.values()[row..row + take];
                 // The writer orders a series by time. Ordered rows are found by
                 // searching; anything else is read row by row.
-                if times.windows(2).fold(true, |ok, w| ok & (w[0] <= w[1])) {
+                // Skipping to the last row of a step needs every row to be a
+                // plain number: histograms are a separate channel.
+                let numbers_only =
+                    grid.is_none() || vc_arr.is_none_or(|vc| vc.null_count() == vc.len());
+                if numbers_only && times.windows(2).fold(true, |ok, w| ok & (w[0] <= w[1])) {
                     let low = times.partition_point(|&t| t < start_ns);
                     let high = low + times[low..].partition_point(|&t| t <= end_ns);
                     out.rows_considered += (high - low) as u64;
@@ -1405,6 +1431,7 @@ impl Scanner {
                             let last = next - 1;
                             keep_newest_in_slot(
                                 &mut out.samples,
+                                &mut kept,
                                 start,
                                 slot,
                                 times[last],
@@ -1425,9 +1452,12 @@ impl Scanner {
                         }
                         out.rows_considered += 1;
                         add_volume(&mut out.volume, t, volume_start_ns, volume_window_ns);
-                        match grid {
+                        let number = !vf_arr.is_null(row + at)
+                            || vi_arr.is_some_and(|vi| !vi.is_null(row + at));
+                        match grid.filter(|_| number) {
                             Some(grid) => keep_newest_in_slot(
                                 &mut out.samples,
+                                &mut kept,
                                 start,
                                 grid.slot_of(t),
                                 t,
