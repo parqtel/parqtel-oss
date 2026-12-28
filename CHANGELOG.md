@@ -75,6 +75,7 @@ build cannot reach a registry or the release page.
 - thin only plain numbers on the step grid
 - bound pipeline loading and stop streamed and ranked reads
 - read the buffer before scanning pipeline blocks
+- keep a metric's name over a __name__ attribute
 
 #### Performance
 
