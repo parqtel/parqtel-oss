@@ -286,6 +286,12 @@ query API returns) or `error`; one failing panel does not blank the dashboard.
 
 ---
 
+### Proximity
+
+`"connection refused"` matches that exact text. `"connection refused"~3` matches
+records holding those words in that order, as whole words, with at most three
+others between the first and the last; case is ignored.
+
 ## 3. PQL Pipeline — Cross-Signal Analytics
 
 The Grail-shaped command language, run via `POST /v1/search`:
@@ -392,6 +398,34 @@ field argument. Percentiles interpolate between sorted values.
   per-group `series`
 
 ---
+
+## Correlation endpoint
+
+`GET /v1/correlate` returns the records of one signal near an anchor in another.
+
+| Parameter | Meaning |
+|---|---|
+| `anchor_signal`, `target_signal` | `logs`, `metrics` or `traces` |
+| `anchor_timestamp_ns` | Centre of the time window |
+| `anchor_labels` | JSON object; `trace_id` links exactly, otherwise resource names link |
+| `window_ns` | Half-width of the window, default 5 s |
+| `limit` | Default 50 |
+
+`data.inferred` is true when no trace id linked the records, so they are only
+near in time on a shared resource; namespace and environment must then match.
+`data.truncated` is true when records were left out.
+
+```bash
+curl -sG localhost:8080/v1/correlate \
+  --data-urlencode anchor_signal=traces --data-urlencode target_signal=logs \
+  --data-urlencode anchor_timestamp_ns=1791000000000000000 \
+  --data-urlencode 'anchor_labels={"service.name":"checkout","deployment.environment.name":"prod"}' \
+  --data-urlencode window_ns=500000000
+```
+
+`scripts/demo/correlation_workflows.py` runs three investigations over data with
+a known answer: error logs to slow spans to service rate, a metric exemplar to
+its trace to the error logs, and a slow service to nearby errors with no ids.
 
 ## 4. Configuration
 

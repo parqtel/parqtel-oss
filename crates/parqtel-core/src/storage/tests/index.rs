@@ -126,6 +126,7 @@ fn reconcile_drops_entries_whose_file_vanished() {
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     });
     assert_eq!(index.total_blocks(), 1);
 
@@ -211,6 +212,7 @@ async fn test_index_persistence() {
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     });
 
     // `add` is in-memory only; persistence is the store's job.
@@ -239,6 +241,7 @@ async fn test_index_query_time_range() {
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     });
     index.add(BlockMetadata {
         path: dir.path().join("b2.parquet"),
@@ -252,6 +255,7 @@ async fn test_index_query_time_range() {
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     });
 
     assert_eq!(index.query(150, 250, None).len(), 1);
@@ -276,6 +280,7 @@ async fn test_index_remove() {
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     });
     assert_eq!(index.total_blocks(), 1);
     index.remove(&path);
@@ -298,6 +303,7 @@ async fn test_index_stats() {
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     });
     assert_eq!(index.total_rows(), 10);
     assert_eq!(index.total_bytes(), 500);
@@ -352,6 +358,7 @@ async fn reconcile_recovers_services_from_the_series_table() {
             signal_type: SignalType::Metrics,
             wal_range: None,
             services: Some(BTreeSet::from([service.to_string()])),
+            log_counts: None,
         });
     }
     let source = Arc::new(RwLock::new(source));
@@ -394,6 +401,7 @@ fn span_block(name: &str, start: i64, end: i64) -> BlockMetadata {
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     }
 }
 

@@ -9,7 +9,7 @@
 
 use crate::state::AppState;
 use parqtel_core::config::IngestConfig;
-use parqtel_core::{LogRecord, Metric, Span};
+use parqtel_core::{LogRecord, Span};
 use parqtel_ingest::decode::OtlpDecoder;
 use parqtel_ingest::otel::collector::logs::v1::ExportLogsServiceRequest;
 use parqtel_ingest::otel::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -25,7 +25,7 @@ use tokio::runtime::Handle;
 /// One decoded Kafka message, tagged with the signal its topic carries.
 #[derive(Debug)]
 enum KafkaBatch {
-    Metrics(Vec<Metric>),
+    Metrics(Box<ExportMetricsServiceRequest>),
     Logs(Vec<LogRecord>),
     Traces(Vec<Span>),
 }
@@ -227,9 +227,9 @@ struct ServiceSink<'a> {
 impl BatchSink for ServiceSink<'_> {
     fn ingest(&self, batch: KafkaBatch) -> Result<(), String> {
         let result = match batch {
-            KafkaBatch::Metrics(metrics) => self
+            KafkaBatch::Metrics(request) => self
                 .runtime
-                .block_on(self.state.inner.ingestion_service.ingest_metrics(metrics)),
+                .block_on(self.state.inner.ingestion_service.ingest_request(*request)),
             KafkaBatch::Logs(logs) => self
                 .runtime
                 .block_on(self.state.inner.log_ingestion_service.ingest_logs(logs)),
@@ -247,9 +247,7 @@ impl BatchSink for ServiceSink<'_> {
 fn decode_metrics_payload(payload: &[u8]) -> Result<KafkaBatch, String> {
     let request = ExportMetricsServiceRequest::decode(payload)
         .map_err(|e| format!("Protobuf decode error: {e}"))?;
-    OtlpDecoder::decode_metrics(request)
-        .map(KafkaBatch::Metrics)
-        .map_err(|e| e.to_string())
+    Ok(KafkaBatch::Metrics(Box::new(request)))
 }
 
 fn decode_logs_payload(payload: &[u8]) -> Result<KafkaBatch, String> {
@@ -413,7 +411,8 @@ mod tests {
         assert_eq!(committed.get(), 1);
         let batches = sink.batches.lock().unwrap();
         match &batches[0] {
-            KafkaBatch::Metrics(metrics) => {
+            KafkaBatch::Metrics(request) => {
+                let metrics = OtlpDecoder::decode_metrics((**request).clone()).unwrap();
                 assert_eq!(metrics.len(), 1);
                 assert_eq!(metrics[0].name, "cpu");
             }

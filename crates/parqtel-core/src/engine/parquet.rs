@@ -175,6 +175,7 @@ impl ParquetStorageEngine {
             signal_type: SignalType::Metrics,
             wal_range: None,
             services: None,
+            log_counts: None,
         })
     }
 
@@ -237,6 +238,7 @@ impl ParquetStorageEngine {
             signal_type: SignalType::Logs,
             wal_range: None,
             services: None,
+            log_counts: BlockMetadata::count_logs(logs),
         })
     }
 }

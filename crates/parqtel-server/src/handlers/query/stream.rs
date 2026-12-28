@@ -56,6 +56,8 @@ pub async fn stream_logs(
                 order: params.order.clone(),
                 severity_min: params.severity_min,
                 search: params.search.clone(),
+                explain: false,
+                count: None,
             };
             let response = query_logs(State(state.clone()), Ok(Query(chunk))).await;
             let status = response.status();

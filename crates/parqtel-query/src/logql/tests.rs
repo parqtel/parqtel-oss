@@ -518,6 +518,7 @@ fn contains_ci_matches_lowercase_contains() {
         ("MiXeD", "mixed"),
         ("MiXeD", "mIxEd"),
         ("MiXeD", "mixedx"),
+        ("Disk ÜBERLAUF", "überlauf"),
     ];
     for (hay, needle) in cases {
         let via_lower = hay.to_lowercase().contains(&needle.to_lowercase());
@@ -554,14 +555,16 @@ fn column_prefilter_takes_only_conjuncts() {
     assert!(prefilter_of("-nope").is_empty());
     assert!(prefilter_of("NOT alpha").is_empty());
 
-    // A field equality never decides a row by itself: it only names a pair
-    // the record must carry, and the predicate stays the judge.
+    // The service has a column of its own, so it decides a row alone.
     let pre = prefilter_of("service=api");
+    assert_eq!(pre.service_equals, vec!["api".to_string()]);
     assert_eq!(
         pre.attr_equals,
         vec![("service.name".to_string(), "api".to_string())]
     );
-    assert!(!pre.exact);
+    assert!(pre.exact);
+    // Any other field equality only names a pair the record must carry.
+    assert!(!prefilter_of("service=api attr.zone=z").exact);
     assert!(pre.body_contains_lower.is_empty() && pre.min_severity.is_none());
     // A bare name could be a pipeline-enriched field, so it is left out
     // unless the caller says there are none.
@@ -685,4 +688,24 @@ fn combined_clauses_and_terms() {
     assert!(log_matches(&q, &l, &HashMap::new()));
     let l2 = log("upstream timeout waiting", "ERROR", 17, "web");
     assert!(!log_matches(&q, &l2, &HashMap::new()));
+}
+
+#[test]
+fn proximity_needs_the_words_in_order_and_close() {
+    let q = parse_search("\"Connection  Refused\"~1");
+    assert_eq!(q.terms.len(), 1);
+    assert_eq!(q.terms[0].slop, Some(1));
+    let prepared = PreparedLogQuery::new(&q);
+    let matches = |body: &str| {
+        let record = log(body, "INFO", 9, "api");
+        prepared.matches(&record, &Default::default())
+    };
+    assert!(matches("connection refused"));
+    assert!(matches("CONNECTION was refused today"));
+    assert!(!matches("connection was then refused"));
+    assert!(!matches("refused connection"));
+    assert!(!matches("connections refused"), "whole words only");
+
+    let field = parse_search("body:\"refused\"~1");
+    assert_eq!(field.clauses.len(), 1, "a field value keeps its meaning");
 }

@@ -1,4 +1,5 @@
 pub mod block_file;
+pub mod block_filter;
 pub mod block_source;
 pub mod block_store;
 pub mod compactor;
@@ -15,6 +16,7 @@ pub mod rollup;
 pub mod scanner;
 pub mod series_index;
 mod stream_compactor;
+pub mod term_index;
 
 pub use block_file::{write_block_file, FooterIndex};
 pub use block_store::{BlockObject, BlockStore, LocalBlockStore};
@@ -37,8 +39,8 @@ pub use rollup::{
     RollupMetricsSnapshot, RollupService, Tier, TierRead,
 };
 pub use scanner::{
-    block_level, LogColumnPrefilter, LogRowFilter, LogScanStats, RowBudget, ScanMetricsSnapshot,
-    Scanner, TraceSearch, SCAN_BLOCK_LEVELS,
+    block_level, LogColumnPrefilter, LogRowFilter, LogScanCost, LogScanStats, RowBudget,
+    ScanMetricsSnapshot, ScanPermit, Scanner, TraceSearch, SCAN_BLOCK_LEVELS,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use scanner::{set_between_passes, BetweenPasses};

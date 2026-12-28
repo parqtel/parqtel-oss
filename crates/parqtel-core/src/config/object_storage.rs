@@ -3,17 +3,35 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Which object storage service holds the bucket.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ObjectStoreProvider {
+    /// Amazon S3 and S3-compatible services (MinIO, Ceph RGW).
+    #[default]
+    S3,
+    /// Azure Blob Storage. `bucket` names the container.
+    Azure,
+    /// Google Cloud Storage.
+    Gcs,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ObjectStoreConfig {
+    pub provider: ObjectStoreProvider,
     /// Upload blocks to the configured bucket. Local files remain the read
     /// cache and WAL staging area.
     pub enabled: bool,
     pub bucket: String,
     pub region: String,
-    /// Custom endpoint for MinIO or another S3-compatible service.
+    /// Custom endpoint: an S3-compatible service, Azurite or a private Azure
+    /// endpoint, or a GCS emulator.
     pub endpoint: Option<String>,
+    /// S3 access key id, or the Azure storage account name. Unset means the
+    /// provider's environment variables and workload identity.
     pub access_key: Option<String>,
+    /// S3 secret key, or the Azure account key.
     pub secret_key: Option<String>,
     /// Key prefix inside the bucket.
     pub prefix: String,
@@ -28,6 +46,7 @@ pub struct ObjectStoreConfig {
 impl Default for ObjectStoreConfig {
     fn default() -> Self {
         Self {
+            provider: ObjectStoreProvider::S3,
             enabled: false,
             bucket: String::new(),
             region: "us-east-1".into(),
@@ -50,8 +69,17 @@ impl ObjectStoreConfig {
         if self.bucket.trim().is_empty() {
             errors.push("object_store.bucket is required when enabled".into());
         }
-        if self.region.trim().is_empty() {
+        if self.provider == ObjectStoreProvider::S3 && self.region.trim().is_empty() {
             errors.push("object_store.region is required when enabled".into());
+        }
+        if self.provider == ObjectStoreProvider::Gcs
+            && (self.access_key.is_some() || self.secret_key.is_some())
+        {
+            errors.push(
+                "object_store.access_key and secret_key are not used by gcs; set \
+                 GOOGLE_APPLICATION_CREDENTIALS or use workload identity"
+                    .into(),
+            );
         }
         if self.cache_bytes == 0 {
             errors.push("object_store.cache_bytes must be greater than 0".into());

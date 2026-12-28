@@ -64,8 +64,19 @@ async fn query_timeout(
     if !is_query_path(req.uri().path()) {
         return next.run(req).await;
     }
-    match tokio::time::timeout(Duration::from_secs(seconds.max(1)), next.run(req)).await {
-        Ok(response) => response,
+    // shortcut: the count is process-wide, so a query running beside the one
+    // that hit a missing block is marked too.
+    let missing = parqtel_core::storage::scanner::missing_block_reads();
+    let query = parqtel_core::storage::scanner::cancel_on_drop(next.run(req));
+    match tokio::time::timeout(Duration::from_secs(seconds.max(1)), query).await {
+        Ok(mut response) => {
+            if parqtel_core::storage::scanner::missing_block_reads() != missing {
+                response
+                    .headers_mut()
+                    .insert("x-parqtel-missing-blocks", HeaderValue::from_static("true"));
+            }
+            response
+        }
         Err(_) => (StatusCode::REQUEST_TIMEOUT, "query timed out").into_response(),
     }
 }
@@ -175,6 +186,10 @@ pub fn build_router(state: AppState) -> Router {
             // Prometheus API v1
             .route("/api/v1/query", get(handlers::query::query_instant))
             .route("/api/v1/query_range", get(handlers::query::query_range))
+            .route(
+                "/api/v1/query_exemplars",
+                get(handlers::query::query_exemplars),
+            )
             .route(
                 "/promql/api/v1/query",
                 get(handlers::query::query_instant_promql),

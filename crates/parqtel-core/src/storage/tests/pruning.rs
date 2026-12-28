@@ -353,6 +353,7 @@ async fn test_pruned_scan_matches_full_scan() {
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     };
 
     let all = Scanner::scan(vec![meta.clone()], "prune.cpu".into(), 0, i64::MAX, None)

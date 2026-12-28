@@ -255,20 +255,22 @@ async fn ingest_traces(state: AppState, body: Bytes, protobuf: bool) -> Response
     }
 }
 
+/// OTLP clients retry 429 and 503 and drop the batch on 400 or 500, so only a
+/// bad payload may answer with one of those.
 fn map_error(e: parqtel_core::Error) -> Response {
     let status = match &e {
         parqtel_core::Error::Validation(_) | parqtel_core::Error::InvalidOtlp(_) => {
             StatusCode::BAD_REQUEST
         }
         parqtel_core::Error::Overloaded(_) => StatusCode::TOO_MANY_REQUESTS,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
     };
     let mut response = (
         status,
         Json(json!({"status": "error", "error": e.to_string()})),
     )
         .into_response();
-    if status == StatusCode::TOO_MANY_REQUESTS {
+    if status != StatusCode::BAD_REQUEST {
         response.headers_mut().insert(
             axum::http::header::RETRY_AFTER,
             axum::http::HeaderValue::from_static("1"),
@@ -503,6 +505,8 @@ mod tests {
                 .unwrap(),
             "1"
         );
+        let disk = map_error(parqtel_core::Error::Io(std::io::Error::other("disk full")));
+        assert_eq!(disk.status(), StatusCode::SERVICE_UNAVAILABLE);
         let bad = map_error(parqtel_core::Error::Validation("bad".into()));
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
         assert!(bad.headers().get(axum::http::header::RETRY_AFTER).is_none());

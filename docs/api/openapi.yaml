@@ -1643,6 +1643,14 @@ paths:
       summary: Instant query
       operationId: queryInstant
       parameters:
+        - name: explain
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: >-
+            Adds `data.explain`: blocks scanned and truncated, points read,
+            matching series and execution time.
         - name: query
           in: query
           required: true
@@ -1677,12 +1685,64 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/query_exemplars:
+    get:
+      tags: [Query]
+      summary: Exemplars of the series a query selects
+      description: >-
+        Returns the trace-linked sample values OTLP senders attached to matching
+        series. An explicit-bucket histogram's exemplars are filed under its
+        `_bucket` series. Each ingest node answers from the newest
+        `ingest.max_exemplars` it received; readers keep none.
+      operationId: queryExemplars
+      parameters:
+        - name: query
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: start
+          in: query
+          required: true
+          schema:
+            type: number
+          description: Unix seconds
+        - name: end
+          in: query
+          required: true
+          schema:
+            type: number
+          description: Unix seconds
+      responses:
+        "200":
+          description: Series with their exemplars
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                  data:
+                    type: array
+                    items:
+                      type: object
+        "400":
+          description: Invalid query
   /api/v1/query_range:
     get:
       tags: [Query]
       summary: Range query
       operationId: queryRange
       parameters:
+        - name: explain
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: >-
+            Adds `data.explain`: blocks scanned and truncated, points read,
+            matching series and execution time.
         - name: query
           in: query
           required: true
@@ -2419,8 +2479,12 @@ paths:
           in: query
           schema:
             type: string
-            enum: [asc, desc]
+            enum: [asc, desc, score]
             default: desc
+          description: >-
+            `score` ranks a ParqtelQL AND search by BM25 over its words and
+            phrases and adds `data.scores`. It reads every record in the range
+            that meets the field clauses; `volume_summary` is null.
         - name: severity_min
           in: query
           schema:
@@ -2431,6 +2495,27 @@ paths:
           schema:
             type: string
           description: Full-text search in log body
+        - name: count
+          in: query
+          schema:
+            type: boolean
+            default: true
+          description: >-
+            `false` returns the newest (or oldest) `limit` matches without
+            counting the rest: `total_matched` and `volume_summary` are null and
+            the scan stops once no unread block can hold a better row, so a range
+            wider than `query.max_scan_blocks` can still be answered in full.
+            Not combinable with `severity_min` or `search`.
+        - name: explain
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: >-
+            Adds `data.explain`: `block_rows`, `candidate_rows` (left after time
+            statistics and the skip index), `decoded_rows`, `parts`,
+            `column_path_parts`, `summarised_blocks`, `pruned_blocks`, `scanned_blocks`, `truncated_blocks`,
+            `slot_wait_us` and `execution_us`. `data.explain` is null otherwise.
       responses:
         "200":
           description: Log query result
@@ -3985,6 +4070,12 @@ paths:
     get:
       tags: [Correlation]
       summary: Cross-signal correlation
+      description: >-
+        Logs and traces join on `trace_id` when `anchor_labels` has one. Otherwise,
+        and for metrics, records are associated by `k8s.pod.uid`, pod and namespace,
+        `service.name` or namespace (dotted or underscored names), constrained by
+        namespace and `deployment.environment` when given. Such results carry
+        `inferred: true`. `truncated: true` means more records matched than returned.
       operationId: correlate
       parameters:
         - name: anchor_signal

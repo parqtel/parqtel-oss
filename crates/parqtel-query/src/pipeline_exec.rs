@@ -117,7 +117,16 @@ enum PreparedRowPredicateKind {
     And(Vec<PreparedRowPredicate>),
     Or(Vec<PreparedRowPredicate>),
     Not(Box<PreparedRowPredicate>),
-    Term { needle_lower: String, negate: bool },
+    Term {
+        needle_lower: String,
+        negate: bool,
+    },
+    /// `"a b"~N`: folded words in order with at most `slop` between them.
+    Near {
+        words: Vec<String>,
+        slop: u32,
+        negate: bool,
+    },
     Clause(PreparedRowClause),
 }
 
@@ -173,10 +182,20 @@ impl PreparedRowPredicate {
             Predicate::Not(inner) => {
                 PreparedRowPredicateKind::Not(Box::new(PreparedRowPredicate::new(inner)))
             }
-            Predicate::Atom(Atom::Term(term)) => PreparedRowPredicateKind::Term {
-                needle_lower: term.text.to_lowercase(),
-                negate: term.negate,
-            },
+            Predicate::Atom(Atom::Term(term)) => {
+                let folded = parqtel_core::text::fold_case(&term.text);
+                match term.slop {
+                    Some(slop) => PreparedRowPredicateKind::Near {
+                        words: folded.split_whitespace().map(str::to_string).collect(),
+                        slop,
+                        negate: term.negate,
+                    },
+                    None => PreparedRowPredicateKind::Term {
+                        needle_lower: folded,
+                        negate: term.negate,
+                    },
+                }
+            }
             Predicate::Atom(Atom::Clause(clause)) => {
                 PreparedRowPredicateKind::Clause(PreparedRowClause::prepare(clause))
             }
@@ -219,6 +238,18 @@ impl PreparedRowPredicateKind {
                 } else {
                     found
                 }
+            }
+            PreparedRowPredicateKind::Near {
+                words,
+                slop,
+                negate,
+            } => {
+                let hay = row
+                    .fields
+                    .get("body")
+                    .and_then(|b| b.as_str())
+                    .unwrap_or("");
+                parqtel_core::text::within(hay, words, *slop) != *negate
             }
             PreparedRowPredicateKind::Clause(c) => c.matches(row),
         }
@@ -596,6 +627,22 @@ mod equality_tests {
         let mut row = Row::default();
         row.fields.insert("n".into(), value);
         row_matches_pred(&row, pred)
+    }
+
+    #[test]
+    fn a_proximity_filter_allows_words_between() {
+        let p = parse_pipeline(r#"fetch logs | filter "connection refused"~1"#).unwrap();
+        let Stage::Filter { pred } = &p.stages[1] else {
+            unreachable!("second stage is the filter")
+        };
+        let matches = |body: &str| {
+            let mut row = Row::default();
+            row.fields.insert("body".into(), json!(body));
+            row_matches_pred(&row, pred)
+        };
+        assert!(matches("connection was refused"));
+        assert!(!matches("connection was then refused"));
+        assert!(!matches("refused connection"));
     }
 
     /// A number a `parse` stage extracted is a float; equality against the

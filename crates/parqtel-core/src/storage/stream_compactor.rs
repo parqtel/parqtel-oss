@@ -1010,6 +1010,8 @@ fn compact_metric_blocks(
     fs::rename(&temp_path, &final_path)?;
     sync_parent_dir(&final_path)?;
     crate::storage::block_store::store().publish(&final_path)?;
+    let filter = crate::storage::block_filter::of_series(&plan.table);
+    crate::storage::block_filter::write(&final_path, &filter);
     let size_bytes = fs::metadata(&final_path)?.len();
     let row_count = usize::try_from(plan.total_rows)
         .map_err(|_| Error::Internal("compacted row count exceeds usize".into()))?;
@@ -1025,6 +1027,7 @@ fn compact_metric_blocks(
         signal_type: SignalType::Metrics,
         wal_range,
         services: plan.services,
+        log_counts: None,
     })
 }
 
@@ -1651,9 +1654,13 @@ fn prune_compacted_sources(data_dir: &Path) -> Result<usize> {
     let mut deleted = 0usize;
     for entry in fs::read_dir(data_dir)? {
         let path = entry?.path();
-        if !(is_levelled_metric_path(&path)
-            || is_levelled_log_path(&path)
-            || is_levelled_trace_path(&path))
+        // The level tests read the name's prefix, which a block's filter file
+        // shares.
+        let is_block = path.extension().is_some_and(|e| e == "parquet");
+        if !is_block
+            || !(is_levelled_metric_path(&path)
+                || is_levelled_log_path(&path)
+                || is_levelled_trace_path(&path))
         {
             continue;
         }
@@ -2077,10 +2084,8 @@ fn compact_log_blocks(
     }
     let mut writer =
         writer.ok_or_else(|| Error::Internal("log compaction produced no rows".into()))?;
-    writer.append_index(
-        LOG_INDEX_FOOTER_KEY,
-        index_builder.finish().to_footer_value()?,
-    );
+    let index = index_builder.finish();
+    writer.append_index(LOG_INDEX_FOOTER_KEY, index.to_footer_value()?);
     writer.close_and_sync()?;
 
     let final_path =
@@ -2094,6 +2099,7 @@ fn compact_log_blocks(
     fs::rename(&temp_path, &final_path)?;
     sync_parent_dir(&final_path)?;
     crate::storage::block_store::store().publish(&final_path)?;
+    crate::storage::block_filter::write_log(&final_path, &index);
     let size_bytes = fs::metadata(&final_path)?.len();
     let owned: Vec<BlockMetadata> = blocks.to_vec();
     Ok(BlockMetadata {
@@ -2112,6 +2118,7 @@ fn compact_log_blocks(
         signal_type: SignalType::Logs,
         wal_range,
         services: BlockMetadata::union_services(&owned),
+        log_counts: None,
     })
 }
 
@@ -2316,6 +2323,7 @@ fn compact_trace_blocks(
         signal_type: SignalType::Traces,
         wal_range,
         services: BlockMetadata::union_services(blocks),
+        log_counts: None,
     })
 }
 
@@ -2418,7 +2426,23 @@ mod tests {
             signal_type: SignalType::Metrics,
             wal_range: Some(wal_range),
             services: None,
+            log_counts: None,
         }
+    }
+
+    #[test]
+    fn an_aged_filter_beside_a_compacted_block_does_not_stop_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = dir.path().join("logs_l1_1_2_x.parquet.filter");
+        std::fs::write(&sidecar, b"PQF1").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&sidecar)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - SOURCE_DELETE_GRACE * 2)
+            .unwrap();
+        assert_eq!(prune_compacted_sources(dir.path()).unwrap(), 0);
+        assert!(sidecar.exists());
     }
 
     #[test]
@@ -2606,6 +2630,7 @@ mod tests {
             signal_type: SignalType::Metrics,
             wal_range,
             services: None,
+            log_counts: None,
         };
 
         let error = compact_metric_blocks(
@@ -2673,6 +2698,7 @@ mod tests {
             signal_type: SignalType::Metrics,
             wal_range: None,
             services: None,
+            log_counts: None,
         };
 
         let error = normalize_legacy_metric_block(&block, &config).unwrap_err();

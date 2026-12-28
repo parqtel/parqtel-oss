@@ -39,6 +39,19 @@ OTLP JSON attributes are arrays of `{key, value}` objects, not plain maps.
 Request bodies may be gzip-compressed; `ingest.max_body_size` applies to the
 decompressed size.
 
+### Temporality
+
+Delta sums and histograms are added into cumulative ones as they
+arrive, so `rate()` and `increase()` work on them. The running totals are kept
+in memory:
+
+- a restart starts them again from zero, which queries see as a counter reset;
+- a point no newer than the last one of its series is dropped as a retry, so
+  out-of-order delta points are lost;
+- send each series to one node, or each node keeps its own partial total.
+
+Start times are not stored.
+
 ## Generic JSON logs
 
 `POST /api/v1/ingest` accepts an object or an array. The service name comes from
@@ -139,6 +152,10 @@ Counters: `parqtel_ingest_rejected_total`,
 
 Ingest is not wrapped in `query.timeout_secs`; a slow ingest is backpressure,
 not a query timeout.
+
+A retryable answer (gRPC `UNAVAILABLE`, HTTP 503) can follow a batch that was
+partly stored, for example when the disk fills midway. The retry stores those
+rows again: delivery is at-least-once.
 
 ## Verify ingestion
 

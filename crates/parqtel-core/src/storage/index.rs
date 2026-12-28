@@ -626,6 +626,7 @@ fn read_block_metadata(path: &Path, signal: SignalType) -> Result<Option<BlockMe
                     .and_then(|e| e.value.as_deref())
             })
             .and_then(crate::wal::decode_wal_range),
+        log_counts: None,
     };
 
     let columns = schema.columns();

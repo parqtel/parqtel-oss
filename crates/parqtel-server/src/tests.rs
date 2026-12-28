@@ -414,10 +414,10 @@ async fn internal_buffer_endpoint_is_closed_without_a_configured_token() {
 }
 
 /// With a token configured the endpoint answers only authenticated calls and
-/// returns the buffered rows newer than the caller's watermark.
+/// returns every buffered row in the window.
 #[cfg(test)]
 #[tokio::test(flavor = "current_thread")]
-async fn internal_buffer_endpoint_requires_the_token_and_respects_the_watermark() {
+async fn internal_buffer_endpoint_requires_the_token_and_returns_late_rows() {
     use parqtel_query::remote::{RemoteBufferRequest, RemoteSignal};
 
     let mut config = temp_config();
@@ -436,24 +436,16 @@ async fn internal_buffer_endpoint_requires_the_token_and_respects_the_watermark(
             }],
         )
         .await;
-    // A writer clamps the caller's watermark to its own newest local flush,
-    // so the watermark is only honoured once this node has a block of its own.
-    let flushed = state
-        .inner
-        .config
-        .storage
-        .data_dir
-        .join("flushed-at-1000.parquet");
-    std::fs::write(&flushed, b"").unwrap();
+    // A published block newer than the buffered point: late data stays visible.
     state
         .inner
         .index
         .write()
         .await
         .add(parqtel_core::models::storage::BlockMetadata {
-            path: flushed,
-            start_timestamp_ns: 0,
-            end_timestamp_ns: 1_000,
+            path: state.inner.config.storage.data_dir.join("newer.parquet"),
+            start_timestamp_ns: 2_000,
+            end_timestamp_ns: 9_000,
             row_count: 1,
             size_bytes: 1,
             metric_names: Default::default(),
@@ -462,14 +454,15 @@ async fn internal_buffer_endpoint_requires_the_token_and_respects_the_watermark(
             signal_type: parqtel_core::models::storage::SignalType::Metrics,
             wal_range: None,
             services: None,
+            log_counts: None,
         });
     let app = build_router(state);
 
-    let request = |since_ns: i64, token: Option<&'static str>| {
+    let request = |token: Option<&'static str>| {
         let body = serde_json::to_vec(&RemoteBufferRequest {
             signal: RemoteSignal::Metrics,
             metric: Some("cpu".into()),
-            since_ns,
+            since_ns: 0,
             start_ns: 0,
             end_ns: 5_000,
             limit: 100,
@@ -485,38 +478,16 @@ async fn internal_buffer_endpoint_requires_the_token_and_respects_the_watermark(
         builder.body(Body::from(body)).unwrap()
     };
 
-    let unauthorized = app.clone().oneshot(request(0, None)).await.unwrap();
+    let unauthorized = app.clone().oneshot(request(None)).await.unwrap();
     assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
-    let wrong = app
-        .clone()
-        .oneshot(request(0, Some("wrong")))
-        .await
-        .unwrap();
+    let wrong = app.clone().oneshot(request(Some("wrong"))).await.unwrap();
     assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
 
-    let ok = app
-        .clone()
-        .oneshot(request(0, Some("s3cret")))
-        .await
-        .unwrap();
+    let ok = app.clone().oneshot(request(Some("s3cret"))).await.unwrap();
     assert_eq!(ok.status(), StatusCode::OK);
     let body = to_bytes(ok.into_body(), usize::MAX).await.unwrap();
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["points"].as_array().unwrap().len(), 1);
-    assert_eq!(value["watermark_ns"], 1_000);
-
-    // Past the watermark the writer has nothing new to offer.
-    let empty = app
-        .clone()
-        .oneshot(request(1_000, Some("s3cret")))
-        .await
-        .unwrap();
-    assert_eq!(empty.status(), StatusCode::OK);
-    let body = to_bytes(empty.into_body(), usize::MAX).await.unwrap();
-    let value: Value = serde_json::from_slice(&body).unwrap();
-    // Empty vectors are omitted on the wire, so an absent field is empty.
-    assert_eq!(value["points"].as_array().map(Vec::len).unwrap_or(0), 0);
-    assert!(value["watermark_ns"].is_null());
 }
 
 /// Writes a real `cpu` block (one series, `host="r1"`) so the reader can decode
@@ -567,6 +538,7 @@ fn write_cpu_block(
         signal_type: parqtel_core::SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     }
 }
 
@@ -602,10 +574,8 @@ async fn instant_cpu_samples(app: &axum::Router) -> Vec<(i64, f64)> {
 }
 
 /// Two writers flush on skewed schedules: writer-0 flushed through ts=1000,
-/// writer-1 still holds 300/600/900 in its buffer. The reader sees writer-0's
-/// block, so its global watermark is 1000; without the per-writer clamp,
-/// writer-1 would drop every buffered row below the watermark and the answer
-/// would silently lose them. Once writer-1 flushes, the same rows must arrive
+/// writer-1 still holds the older 300/600/900 in its buffer. They must reach the
+/// answer although the reader already sees a newer block. Once writer-1 flushes, the same rows must arrive
 /// through block storage with no duplicate.
 #[tokio::test(flavor = "current_thread")]
 async fn skewed_writers_lose_no_buffered_rows_and_do_not_duplicate_them() {
@@ -709,12 +679,17 @@ async fn skewed_writers_lose_no_buffered_rows_and_do_not_duplicate_them() {
         );
     }
 
-    // Writer-1 flushes the same rows: a block ending at 1000 lands in its own
-    // index and in the reader's published view. Its clamp now hides the
-    // buffered copy, so no row is served twice.
+    // Writer-1 flushes the same rows: the block lands in its own index and in the
+    // reader's view, and the rows leave its buffer, so none is served twice.
     let writer1_block = write_cpu_block(&writer1_dir, "w1-flushed.parquet", buffered);
     writer1.inner.index.write().await.add(writer1_block.clone());
     reader_index.write().await.add(writer1_block);
+    writer1
+        .inner
+        .query_executor
+        .memory_buffer()
+        .take_metrics()
+        .await;
 
     let second = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -855,6 +830,7 @@ async fn trace_index_is_persisted_like_every_other_signal() {
         signal_type: parqtel_core::SignalType::Traces,
         wal_range: None,
         services: None,
+        log_counts: None,
     });
 
     // persist_blocking does filesystem I/O, so it belongs off the runtime thread.
@@ -1087,6 +1063,185 @@ async fn test_query_logs() {
         .unwrap();
     let res = app.clone().oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn count_false_matches_selectors_like_a_counted_query() {
+    let state = AppState::default_for_tests().await;
+    let record = |level: &str, t: u64| {
+        serde_json::json!({"timeUnixNano": t.to_string(), "body": {"stringValue": level},
+            "attributes": [{"key": "level", "value": {"stringValue": level}}]})
+    };
+    let payload = serde_json::json!({"resourceLogs": [{"scopeLogs": [{"logRecords": [
+        record("debug", 1_000_000_000), record("error", 2_000_000_000)]}]}]});
+    state
+        .inner
+        .log_ingestion_service
+        .ingest_json(bytes::Bytes::from(payload.to_string()))
+        .await
+        .unwrap();
+    let app = build_router(state);
+
+    // {level!="debug"} and {level=~"err.*"}
+    for query in ["%7Blevel!%3D%22debug%22%7D", "%7Blevel%3D~%22err.*%22%7D"] {
+        for count in [true, false] {
+            let uri = format!("/api/v1/logs?query={query}&start=0&end=100&count={count}");
+            let req = Request::builder().uri(&uri).body(Body::empty()).unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let logs = body["data"]["logs"].as_array().unwrap();
+            assert_eq!(logs.len(), 1, "{uri}: {body}");
+            assert_eq!(logs[0]["body"], "error", "{uri}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn order_score_ranks_by_term_weight() {
+    let state = AppState::default_for_tests().await;
+    let records: Vec<_> = [
+        "timeout in a long line with many other words about the request and its caller",
+        "pool exhausted",
+        "timeout timeout upstream",
+        "timeout upstream",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, body)| {
+        serde_json::json!({"timeUnixNano": ((i as u64 + 1) * 1_000_000_000).to_string(),
+            "body": {"stringValue": body}})
+    })
+    .collect();
+    let payload = serde_json::json!({"resourceLogs": [{"scopeLogs": [{"logRecords": records}]}]});
+    state
+        .inner
+        .log_ingestion_service
+        .ingest_json(bytes::Bytes::from(payload.to_string()))
+        .await
+        .unwrap();
+    let app = build_router(state);
+    let get = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            )
+        }
+    };
+
+    let (status, body) =
+        get("/api/v1/logs?query=timeout&start=0&end=100&order=score&limit=2").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let bodies: Vec<&str> = body["data"]["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["body"].as_str().unwrap())
+        .collect();
+    assert_eq!(bodies, ["timeout timeout upstream", "timeout upstream"]);
+    assert_eq!(body["data"]["total_matched"], 3);
+    assert!(body["data"]["scores"][0].as_f64() > body["data"]["scores"][1].as_f64());
+
+    let (status, _) =
+        get("/api/v1/logs?query=severity%3E%3DERROR&start=0&end=100&order=score").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn delta_sums_are_queried_as_cumulative() {
+    let state = AppState::default_for_tests().await;
+    for (time, value) in [(1, "5"), (2, "3"), (2, "3")] {
+        let payload = serde_json::json!({"resourceMetrics": [{"scopeMetrics": [{"metrics": [
+            {"name": "hits", "sum": {"aggregationTemporality": 1, "isMonotonic": true,
+             "dataPoints": [{"timeUnixNano": (time * 1_000_000_000i64).to_string(),
+                             "asInt": value}]}}]}]}]});
+        state
+            .inner
+            .ingestion_service
+            .ingest_json(bytes::Bytes::from(payload.to_string()))
+            .await
+            .unwrap();
+    }
+    let req = Request::builder()
+        .uri("/api/v1/query?query=hits&time=10")
+        .body(Body::empty())
+        .unwrap();
+    let res = build_router(state).oneshot(req).await.unwrap();
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["data"]["result"][0]["value"][1], "8", "{body}");
+}
+
+#[tokio::test]
+async fn metric_queries_explain_their_work_on_request() {
+    let app = setup_test_app().await;
+    for (uri, explained) in [
+        ("/api/v1/query?query=m&time=10", false),
+        ("/api/v1/query?query=m&time=10&explain=true", true),
+        (
+            "/api/v1/query?query=sum(rate(m%5B1m%5D))&time=10&explain=true",
+            true,
+        ),
+        (
+            "/api/v1/query_range?query=m&start=0&end=60&step=15s&explain=true",
+            true,
+        ),
+    ] {
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["data"]["explain"]["scanned_blocks"].is_u64(),
+            explained,
+            "{uri}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_missing_block_marks_the_response() {
+    let state = AppState::default_for_tests().await;
+    state
+        .inner
+        .index
+        .write()
+        .await
+        .add(parqtel_core::models::storage::BlockMetadata {
+            path: "/nonexistent/m_l0_gone.parquet".into(),
+            start_timestamp_ns: 1,
+            end_timestamp_ns: 2,
+            row_count: 1,
+            size_bytes: 1,
+            metric_names: std::collections::HashSet::from(["gone".to_string()]),
+            label_names: Default::default(),
+            label_values: Default::default(),
+            signal_type: parqtel_core::models::storage::SignalType::Metrics,
+            wal_range: None,
+            services: None,
+            log_counts: None,
+        });
+    let req = Request::builder()
+        .uri("/api/v1/query_range?query=gone&start=0&end=60&step=15s")
+        .body(Body::empty())
+        .unwrap();
+    let res = build_router(state).oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-parqtel-missing-blocks"], "true");
 }
 
 #[tokio::test]
@@ -3145,6 +3300,7 @@ fn dataset_block(
         signal_type: parqtel_core::models::storage::SignalType::Metrics,
         wal_range: None,
         services: services.map(|s| s.iter().map(|v| v.to_string()).collect()),
+        log_counts: None,
     }
 }
 

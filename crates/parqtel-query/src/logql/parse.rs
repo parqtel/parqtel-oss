@@ -3,6 +3,7 @@
 use super::ast::{Atom, Clause, CmpOp, Predicate, SearchQuery, SearchTerm};
 use super::logs::parse_legacy_selector;
 use super::tokenize::{tokenize, FieldOp, Tok};
+use parqtel_core::text::fold_case;
 use parqtel_core::{Error, Result};
 
 /// Parses a ParqtelQL search string. NEVER fails on content — only on
@@ -29,10 +30,11 @@ pub fn parse_search(query: &str) -> SearchQuery {
             for tok in trimmed.split_whitespace() {
                 if !tok.is_empty() {
                     q.terms.push(SearchTerm {
-                        text: tok.trim_matches('"').to_lowercase(),
+                        text: fold_case(tok.trim_matches('"')),
                         negate: false,
                         phrase: false,
                         wildcard: false,
+                        slop: None,
                     });
                 }
             }
@@ -123,11 +125,19 @@ impl TreeParser {
             }
             Some(Tok::Str(s)) => {
                 self.pos += 1;
+                let slop = match self.peek() {
+                    Some(&Tok::Slop(slop)) => {
+                        self.pos += 1;
+                        Some(slop)
+                    }
+                    _ => None,
+                };
                 Ok(Predicate::Atom(Atom::Term(SearchTerm {
-                    text: s.to_lowercase(),
+                    text: fold_case(&s),
                     negate: false,
                     phrase: true,
                     wildcard: false,
+                    slop,
                 })))
             }
             Some(Tok::Term(t)) => {
@@ -206,10 +216,11 @@ fn build_term(t: &str, negate_hint: bool) -> Result<SearchTerm> {
     };
     let wildcard = text.contains('*');
     Ok(SearchTerm {
-        text: text.trim_matches('*').to_lowercase(),
+        text: fold_case(text.trim_matches('*')),
         negate,
         phrase: false,
         wildcard,
+        slop: None,
     })
 }
 

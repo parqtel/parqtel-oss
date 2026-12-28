@@ -29,6 +29,18 @@ pub async fn health() -> impl IntoResponse {
 /// index lock, so a process that cannot reach its own storage reports
 /// unready rather than claiming health.
 pub async fn ready(State(state): State<AppState>) -> Response {
+    if state
+        .inner
+        .object_catalog
+        .as_ref()
+        .is_some_and(|c| c.is_fenced())
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"status": "not ready", "error": "writer lease lost"})),
+        )
+            .into_response();
+    }
     match state.inner.query_executor.storage_stats().await {
         Ok(_) => Json(serde_json::json!({"status": "ready"})).into_response(),
         Err(e) => {
@@ -218,6 +230,10 @@ pub async fn metrics(State(state): State<AppState>) -> (StatusCode, String) {
     body.push_str(&format!(
         "# HELP parqtel_scan_index_cache_budget_bytes Maximum estimated bytes held by the parsed block index cache\n# TYPE parqtel_scan_index_cache_budget_bytes gauge\nparqtel_scan_index_cache_budget_bytes {}\n",
         scans.index_cache_budget_bytes
+    ));
+    body.push_str(&format!(
+        "# HELP parqtel_scan_missing_blocks_total Reads of an indexed block that was not there\n# TYPE parqtel_scan_missing_blocks_total counter\nparqtel_scan_missing_blocks_total {}\n",
+        parqtel_core::storage::scanner::missing_block_reads()
     ));
     (StatusCode::OK, body)
 }

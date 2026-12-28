@@ -130,6 +130,9 @@ pub struct IngestConfig {
     /// Turn it off to store the histogram under its own name only.
     #[serde(default = "default_classic_histogram_series")]
     pub classic_histogram_series: bool,
+    /// Newest metric exemplars kept for `/api/v1/query_exemplars`. `0` disables.
+    #[serde(default = "default_max_exemplars")]
+    pub max_exemplars: usize,
 }
 
 /// Overload behaviour for the in-memory query buffer.
@@ -173,6 +176,10 @@ fn default_json_severity_field() -> String {
 
 fn default_classic_histogram_series() -> bool {
     true
+}
+
+fn default_max_exemplars() -> usize {
+    100_000
 }
 
 fn default_series_limit_per_metric() -> usize {
@@ -395,6 +402,7 @@ impl Default for IngestConfig {
             json_severity_field: default_json_severity_field(),
             series_limit_per_metric: default_series_limit_per_metric(),
             classic_histogram_series: default_classic_histogram_series(),
+            max_exemplars: default_max_exemplars(),
         }
     }
 }

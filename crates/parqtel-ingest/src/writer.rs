@@ -318,6 +318,10 @@ impl BlockWriter {
         )?;
         fs::rename(&tmp_path, &final_path)?;
         publish_or_discard(&final_path)?;
+        parqtel_core::storage::block_filter::write(
+            &final_path,
+            &parqtel_core::storage::block_filter::of_series(&series),
+        );
         let size_bytes = fs::metadata(&final_path)?.len();
         self.batches.clear();
         self.rows = 0;
@@ -335,6 +339,7 @@ impl BlockWriter {
             label_values: index.values,
             signal_type: parqtel_core::models::storage::SignalType::Metrics,
             wal_range: self.wal_range,
+            log_counts: None,
         })
     }
 }
@@ -458,10 +463,13 @@ impl LogWriter {
         )?;
         fs::rename(&tmp_path, &final_path)?;
         publish_or_discard(&final_path)?;
+        parqtel_core::storage::block_filter::write_log(&final_path, &skip_index);
         let size_bytes = fs::metadata(&final_path)?.len();
+        let log_counts = BlockMetadata::count_logs(&self.buffer);
         self.buffer.clear();
 
         Ok(BlockMetadata {
+            log_counts,
             path: final_path,
             start_timestamp_ns: start_ts,
             end_timestamp_ns: end_ts,
@@ -581,6 +589,7 @@ impl TraceWriter {
             signal_type: parqtel_core::models::storage::SignalType::Traces,
             wal_range: self.wal_range,
             services: None,
+            log_counts: None,
         })
     }
 }

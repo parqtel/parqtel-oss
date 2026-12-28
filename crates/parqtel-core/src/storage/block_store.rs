@@ -5,6 +5,7 @@
 //! file, without teaching the scanner about a bucket SDK. Local mode keeps
 //! every key as a filesystem path and is byte-for-byte the previous behavior.
 
+use crate::config::{ObjectStoreConfig, ObjectStoreProvider};
 use crate::error::{Error, Result};
 use crate::storage::block_source::{BlockSource, ChunkCache, RemoteBlock, RANGE_READ_MIN_BYTES};
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
@@ -12,7 +13,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -74,6 +75,32 @@ pub trait BlockStore: Send + Sync + std::fmt::Debug {
         Ok(())
     }
 
+    /// Shares a block's index file at `path`, if the store is shared.
+    fn publish_sidecar(&self, _path: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    /// Brings the index files of a block another node wrote to beside `key`.
+    /// Those the block does not have are left out.
+    fn fetch_sidecars(&self, _key: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    /// Makes [`Self::delete`] keep shared objects until
+    /// [`Self::delete_deferred`], for a node whose catalog is shared.
+    fn defer_deletes(&self) {}
+
+    /// Names of the objects waiting for [`Self::delete_deferred`].
+    fn deferred_deletes(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Deletes a deferred object. The caller has seen that the catalog no
+    /// longer lists it; it never will again, so a late delete is harmless.
+    fn delete_deferred(&self, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// Drops this node's local copy of a block — the staged file and the read
     /// cache — without touching the bucket.
     ///
@@ -96,35 +123,22 @@ pub trait BlockStore: Send + Sync + std::fmt::Debug {
     }
 }
 
-/// Local filesystem store. Absolute keys are used as-is; relative keys resolve
-/// against `root`.
-#[derive(Debug, Clone)]
-pub struct LocalBlockStore {
-    root: PathBuf,
-}
-
-impl LocalBlockStore {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
-    }
-
-    fn resolve(&self, key: &Path) -> PathBuf {
-        if key.is_absolute() || self.root.as_os_str().is_empty() {
-            key.to_path_buf()
-        } else {
-            self.root.join(key)
-        }
-    }
-}
+/// Local filesystem store. A key is the block's path as the index records it,
+/// already including the data directory, so it is used as-is: a relative key
+/// resolves against the working directory, like the write that created it.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalBlockStore;
 
 impl BlockStore for LocalBlockStore {
     fn open(&self, key: &Path) -> Result<File> {
-        File::open(self.resolve(key)).map_err(Error::Io)
+        File::open(key).map_err(Error::Io)
     }
 
     fn delete(&self, key: &Path) -> Result<bool> {
-        let path = self.resolve(key);
-        match fs::remove_file(path) {
+        for sidecar in crate::storage::block_filter::sidecars_of(key) {
+            let _ = fs::remove_file(sidecar);
+        }
+        match fs::remove_file(key) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(Error::Io(e)),
@@ -134,7 +148,10 @@ impl BlockStore for LocalBlockStore {
     fn discard_local(&self, key: &Path) -> Result<()> {
         // Local mode has no bucket: the file is the only copy, and a caller
         // only discards a block it already dropped from its index.
-        match fs::remove_file(self.resolve(key)) {
+        for sidecar in crate::storage::block_filter::sidecars_of(key) {
+            let _ = fs::remove_file(sidecar);
+        }
+        match fs::remove_file(key) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(Error::Io(e)),
@@ -142,8 +159,7 @@ impl BlockStore for LocalBlockStore {
     }
 
     fn head(&self, key: &Path) -> Result<Option<BlockObject>> {
-        let path = self.resolve(key);
-        match fs::metadata(path) {
+        match fs::metadata(key) {
             Ok(meta) if meta.is_file() => Ok(Some(BlockObject {
                 key: key.to_path_buf(),
                 size_bytes: meta.len(),
@@ -154,8 +170,7 @@ impl BlockStore for LocalBlockStore {
         }
     }
     fn list(&self, prefix: &Path) -> Result<Vec<BlockObject>> {
-        let dir = self.resolve(prefix);
-        let entries = match fs::read_dir(dir) {
+        let entries = match fs::read_dir(prefix) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(Error::Io(e)),
@@ -185,8 +200,7 @@ impl BlockStore for LocalBlockStore {
 static BLOCK_STORE: OnceLock<Arc<dyn BlockStore>> = OnceLock::new();
 
 /// Installs the process-wide store. Called once by the server; tests that do
-/// not install one use [`LocalBlockStore`] rooted at `/`, so absolute paths
-/// behave exactly as before.
+/// not install one use [`LocalBlockStore`].
 pub fn install(store: Arc<dyn BlockStore>) -> Result<()> {
     BLOCK_STORE
         .set(store)
@@ -195,7 +209,7 @@ pub fn install(store: Arc<dyn BlockStore>) -> Result<()> {
 
 /// The process-wide store.
 pub fn store() -> &'static Arc<dyn BlockStore> {
-    BLOCK_STORE.get_or_init(|| Arc::new(LocalBlockStore::new(Path::new("/"))))
+    BLOCK_STORE.get_or_init(|| Arc::new(LocalBlockStore))
 }
 
 /// Opens a block through the configured store.
@@ -223,7 +237,7 @@ mod tests {
     #[test]
     fn local_store_roundtrip_and_parity() {
         let dir = tempfile::tempdir().unwrap();
-        let store = LocalBlockStore::new(dir.path());
+        let store = LocalBlockStore;
         let key = dir.path().join("block.parquet");
         let mut file = File::create(&key).unwrap();
         file.write_all(b"parquet").unwrap();
@@ -239,16 +253,71 @@ mod tests {
         assert!(store.head(&key).unwrap().is_none());
     }
 
+    /// The default data dir is relative, so indexed paths are too.
     #[test]
-    fn relative_keys_resolve_against_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = LocalBlockStore::new(dir.path());
-        let key = Path::new("relative.parquet");
-        File::create(dir.path().join(key)).unwrap();
-        assert!(store.head(key).unwrap().is_some());
-        assert!(store.open(key).is_ok());
+    fn relative_keys_are_not_rebased() {
+        let cwd = std::env::current_dir().unwrap();
+        let dir = tempfile::tempdir_in(&cwd).unwrap();
+        let key = dir.path().strip_prefix(&cwd).unwrap().join("block.parquet");
+        File::create(&key).unwrap();
+        assert!(LocalBlockStore.open(&key).is_ok());
+        assert!(LocalBlockStore.head(&key).unwrap().is_some());
+        assert!(LocalBlockStore.delete(&key).unwrap());
     }
 }
+
+/// The `object_store` client for the configured provider.
+pub fn client(config: &ObjectStoreConfig) -> Result<Arc<dyn object_store::ObjectStore>> {
+    let failed = |e: object_store::Error| Error::Internal(format!("object store client: {e}"));
+    let endpoint = config.endpoint.as_deref();
+    let plain_http = endpoint.is_some_and(|e| e.starts_with("http://"));
+    let credentials = config
+        .access_key
+        .as_deref()
+        .zip(config.secret_key.as_deref());
+    Ok(match config.provider {
+        ObjectStoreProvider::S3 => {
+            let mut builder = object_store::aws::AmazonS3Builder::from_env()
+                .with_bucket_name(&config.bucket)
+                .with_region(&config.region);
+            if let Some(endpoint) = endpoint {
+                builder = builder.with_endpoint(endpoint).with_allow_http(plain_http);
+            }
+            if let Some((access, secret)) = credentials {
+                builder = builder
+                    .with_access_key_id(access)
+                    .with_secret_access_key(secret);
+            }
+            Arc::new(builder.build().map_err(failed)?)
+        }
+        ObjectStoreProvider::Azure => {
+            let mut builder = object_store::azure::MicrosoftAzureBuilder::from_env()
+                .with_container_name(&config.bucket);
+            if let Some(endpoint) = endpoint {
+                builder = builder
+                    .with_endpoint(endpoint.to_string())
+                    .with_allow_http(plain_http);
+            }
+            if let Some((account, key)) = credentials {
+                builder = builder.with_account(account).with_access_key(key);
+            }
+            Arc::new(builder.build().map_err(failed)?)
+        }
+        ObjectStoreProvider::Gcs => {
+            let mut builder = object_store::gcp::GoogleCloudStorageBuilder::from_env()
+                .with_bucket_name(&config.bucket);
+            if let Some(endpoint) = endpoint {
+                builder = builder.with_base_url(endpoint).with_client_options(
+                    object_store::ClientOptions::new().with_allow_http(plain_http),
+                );
+            }
+            Arc::new(builder.build().map_err(failed)?)
+        }
+    })
+}
+
+/// Under the cache directory; eviction looks at files only, not directories.
+const DEFERRED_DIR: &str = "deferred";
 
 /// Object-storage store backed by `object_store`, with a bounded local read
 /// cache. `open` materialises a cache file because Parquet reading needs
@@ -273,6 +342,10 @@ pub struct ObjectBlockStore {
     lengths: Mutex<HashMap<object_store::path::Path, u64>>,
     /// HEADs sent for lengths, so a test can show a warm open sends none.
     length_heads: AtomicU64,
+    /// Whether deletes wait for [`BlockStore::delete_deferred`]. What waits is
+    /// one empty file per object under [`DEFERRED_DIR`], so it survives a
+    /// restart: a retired object left behind could be published again.
+    defer: AtomicBool,
     /// Blocks under this size are downloaded whole; larger ones are read by range.
     range_read_min_bytes: u64,
     /// Size from which `publish` uploads in parts.
@@ -324,6 +397,7 @@ impl ObjectBlockStore {
             )),
             lengths: Mutex::new(HashMap::new()),
             length_heads: AtomicU64::new(0),
+            defer: AtomicBool::new(false),
             range_read_min_bytes: RANGE_READ_MIN_BYTES,
             multipart_threshold: MULTIPART_THRESHOLD,
             multipart_part_bytes: MULTIPART_PART_BYTES,
@@ -395,36 +469,21 @@ impl ObjectBlockStore {
         Ok(())
     }
 
-    /// Builds an S3 client from explicit configuration.
-    #[allow(clippy::too_many_arguments)]
-    pub fn s3(
-        bucket: &str,
-        region: &str,
-        endpoint: Option<&str>,
-        access_key: Option<&str>,
-        secret_key: Option<&str>,
-        prefix: &str,
+    /// Builds the configured provider's client and a store over it. Credentials
+    /// not named in the configuration come from the provider's environment
+    /// variables or workload identity.
+    pub fn connect(
+        config: &ObjectStoreConfig,
         cache_dir: PathBuf,
-        cache_bytes: u64,
         handle: tokio::runtime::Handle,
     ) -> Result<Self> {
-        let mut builder = object_store::aws::AmazonS3Builder::from_env()
-            .with_bucket_name(bucket)
-            .with_region(region);
-        if let Some(endpoint) = endpoint {
-            builder = builder
-                .with_endpoint(endpoint)
-                .with_allow_http(endpoint.starts_with("http://"));
-        }
-        if let (Some(access), Some(secret)) = (access_key, secret_key) {
-            builder = builder
-                .with_access_key_id(access)
-                .with_secret_access_key(secret);
-        }
-        let store = builder
-            .build()
-            .map_err(|e| Error::Internal(format!("S3 client: {e}")))?;
-        Self::new(Arc::new(store), prefix, cache_dir, cache_bytes, handle)
+        Self::new(
+            client(config)?,
+            &config.prefix,
+            cache_dir,
+            config.cache_bytes,
+            handle,
+        )
     }
 
     /// Catalog over the same bucket and prefix.
@@ -446,6 +505,19 @@ impl ObjectBlockStore {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "block.parquet".into());
         self.cache_dir.join(name)
+    }
+
+    /// Best effort: an orphaned index file costs space and matches nothing.
+    fn delete_sidecar_objects(&self, block: &Path) {
+        for path in crate::storage::block_filter::sidecars_of(block) {
+            let object_key = self.key(&path);
+            let deleted = self.block_on(async { self.store.delete(&object_key).await });
+            if let Ok(Err(e)) = deleted {
+                if !matches!(e, object_store::Error::NotFound { .. }) {
+                    tracing::debug!(key = %object_key, error = %e, "index file not deleted");
+                }
+            }
+        }
     }
 
     fn block_on<F: std::future::Future>(&self, future: F) -> Result<F::Output> {
@@ -725,7 +797,19 @@ impl BlockStore for ObjectBlockStore {
         // Leaving it behind lets startup reconciliation adopt a block that was
         // compacted or expired, resurrecting an index entry with no object.
         let _ = fs::remove_file(key);
+        for sidecar in crate::storage::block_filter::sidecars_of(key) {
+            let _ = fs::remove_file(sidecar);
+        }
+        // A node that lost its lease may not have committed the retirement of
+        // this object, so the catalog decides when it may go.
+        if let (true, Some(name)) = (self.defer.load(Ordering::Relaxed), key.file_name()) {
+            let dir = self.cache_dir.join(DEFERRED_DIR);
+            fs::create_dir_all(&dir)?;
+            File::create(dir.join(name))?;
+            return Ok(true);
+        }
         let object_key = self.key(key);
+        self.delete_sidecar_objects(key);
         match self.block_on(async { self.store.delete(&object_key).await })? {
             Ok(()) => Ok(true),
             Err(object_store::Error::NotFound { .. }) => Ok(false),
@@ -733,9 +817,75 @@ impl BlockStore for ObjectBlockStore {
         }
     }
 
+    fn publish_sidecar(&self, path: &Path) -> Result<()> {
+        let bytes = fs::read(path)?;
+        let object_key = self.key(path);
+        let len = bytes.len() as u64;
+        self.block_on(async {
+            self.store
+                .put(&object_key, bytes::Bytes::from(bytes).into())
+                .await
+        })?
+        .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+        crate::storage::object_io::record_put(len);
+        Ok(())
+    }
+
+    fn fetch_sidecars(&self, key: &Path) -> Result<()> {
+        for path in crate::storage::block_filter::sidecars_of(key) {
+            let object_key = self.key(&path);
+            let fetched =
+                self.block_on(async { self.store.get(&object_key).await?.bytes().await })?;
+            let bytes = match fetched {
+                Ok(bytes) => bytes,
+                Err(object_store::Error::NotFound { .. }) => continue,
+                Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
+            };
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            let mut tmp = path.as_os_str().to_os_string();
+            tmp.push(".tmp");
+            fs::write(&tmp, &bytes)?;
+            fs::rename(&tmp, &path)?;
+        }
+        Ok(())
+    }
+
+    fn defer_deletes(&self) {
+        self.defer.store(true, Ordering::Relaxed);
+    }
+
+    fn deferred_deletes(&self) -> Vec<String> {
+        let Ok(dir) = fs::read_dir(self.cache_dir.join(DEFERRED_DIR)) else {
+            return Vec::new();
+        };
+        dir.flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect()
+    }
+
+    fn delete_deferred(&self, name: &str) -> Result<()> {
+        let object_key = self.key(Path::new(name));
+        self.delete_sidecar_objects(Path::new(name));
+        match self.block_on(async { self.store.delete(&object_key).await })? {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
+        }
+        match fs::remove_file(self.cache_dir.join(DEFERRED_DIR).join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::Io(e)),
+        }
+        Ok(())
+    }
+
     fn discard_local(&self, key: &Path) -> Result<()> {
         self.forget_length(key);
         self.remove_cached(&self.cache_path(key));
+        for sidecar in crate::storage::block_filter::sidecars_of(key) {
+            let _ = fs::remove_file(sidecar);
+        }
         match fs::remove_file(key) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -776,6 +926,9 @@ impl BlockStore for ObjectBlockStore {
         for item in listed {
             let item = item.map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
             let name = item.location.filename().unwrap_or_default();
+            if !name.ends_with(".parquet") {
+                continue;
+            }
             out.push(BlockObject {
                 key: PathBuf::from(name),
                 size_bytes: item.size,
@@ -1127,6 +1280,76 @@ mod object_tests {
         assert_eq!(local.list(Path::new("")).unwrap().len(), 1);
         assert!(local.delete(&src).unwrap());
         assert!(local.head(&src).unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deferred_delete_keeps_the_object_until_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = Arc::new(object_store::memory::InMemory::new());
+        let open = || {
+            ObjectBlockStore::new(
+                bucket.clone(),
+                "blocks",
+                dir.path().join("cache"),
+                1024,
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap()
+        };
+        let store = open();
+        let src = dir.path().join("block.parquet");
+        File::create(&src).unwrap().write_all(b"parquet").unwrap();
+        store.publish(&src).unwrap();
+        store.defer_deletes();
+
+        store.delete(&src).unwrap();
+        assert!(!src.exists(), "the local copy goes at once");
+        assert!(store.head(&src).unwrap().is_some());
+        assert_eq!(store.deferred_deletes(), ["block.parquet"]);
+
+        let store = open();
+        assert_eq!(
+            store.deferred_deletes(),
+            ["block.parquet"],
+            "after a restart"
+        );
+        store.delete_deferred("block.parquet").unwrap();
+        assert!(store.head(&src).unwrap().is_none());
+        assert!(store.deferred_deletes().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_filter_reaches_another_node_and_goes_with_its_block() {
+        let (writer_dir, reader_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let bucket = Arc::new(object_store::memory::InMemory::new());
+        let open = |dir: &Path| {
+            ObjectBlockStore::new(
+                bucket.clone(),
+                "blocks",
+                dir.join("cache"),
+                1024,
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap()
+        };
+        let (writer, reader) = (open(writer_dir.path()), open(reader_dir.path()));
+        let src = writer_dir.path().join("b.parquet");
+        File::create(&src).unwrap().write_all(b"parquet").unwrap();
+        let filter = crate::storage::block_filter::path_of(&src);
+        fs::write(&filter, b"bits").unwrap();
+        writer.publish(&src).unwrap();
+        writer.publish_sidecar(&filter).unwrap();
+
+        let adopted = reader_dir.path().join("b.parquet");
+        reader.fetch_sidecars(&adopted).unwrap();
+        let copy = crate::storage::block_filter::path_of(&adopted);
+        assert_eq!(fs::read(&copy).unwrap(), b"bits");
+        assert_eq!(reader.list(Path::new("")).unwrap().len(), 1);
+
+        writer.delete(&src).unwrap();
+        fs::remove_file(&copy).unwrap();
+        reader.fetch_sidecars(&adopted).unwrap();
+        assert!(!copy.exists() && !filter.exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]

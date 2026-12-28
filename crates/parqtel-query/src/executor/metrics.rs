@@ -7,12 +7,40 @@ use super::series::{
 };
 use super::QueryExecutor;
 use crate::ast::RangeModifier;
-use crate::matcher::{selector_key, SelectorMembers};
+use crate::matcher::selector_key;
 use crate::models::{QueryResult, Sample, TimeSeries};
 use crate::plan::{bounded_step, QueryPlan};
 use parqtel_core::{LabelSet, MetricValue, Result, Scanner};
 use std::collections::BTreeMap;
 use std::time::Instant;
+
+/// Whether `expr` reads every series through a plain instant selector: no range
+/// or subquery, and no `offset`, `@` or modifier that moves what is read.
+fn instant_selectors_only(expr: &crate::ast::Expr) -> bool {
+    use crate::ast::Expr;
+    match expr {
+        Expr::Selector(s) => s.offset_ns.is_none() && s.at_ns.is_none() && s.modifier.is_none(),
+        Expr::Number(_) | Expr::Str(_) => true,
+        Expr::Paren(e) | Expr::Unary(_, e) => instant_selectors_only(e),
+        Expr::Call(c) => c.args.iter().all(instant_selectors_only),
+        Expr::Aggregation(a) => {
+            instant_selectors_only(&a.expr) && a.param.as_deref().is_none_or(instant_selectors_only)
+        }
+        Expr::Binary(b) => instant_selectors_only(&b.lhs) && instant_selectors_only(&b.rhs),
+        Expr::Range(_) => false,
+    }
+}
+
+/// Says when a result holds fewer series than the query matched. Only results
+/// are cut: any input series may yield no output, so cutting one could lose a
+/// series the result had room for.
+fn warn_cut(shown: usize, matched: usize, warnings: &mut Vec<String>) {
+    if matched > shown {
+        warnings.push(format!(
+            "showing {shown} of {matched} series (query.max_series)"
+        ));
+    }
+}
 
 impl QueryExecutor {
     /// Executes a [QueryPlan] for metrics and returns a [QueryResult].
@@ -81,18 +109,12 @@ impl QueryExecutor {
         // leaf would append its series to the metric's slot again, and every
         // selector over that metric would then see each series twice.
         let mut seen_selectors = std::collections::HashSet::new();
-        // The series each capped selector kept. Their union is what the shared
-        // slot below holds, so each selector is narrowed back to its own at
-        // evaluation time.
-        let mut members = SelectorMembers::new();
         refs.retain(|(name, matchers)| seen_selectors.insert(selector_key(name, matchers)));
-        // The distinct selectors of one metric share a physical read, up to what one
-        // scan can tell apart. Metrics keep the order they first appear in.
+        // The distinct selectors of one metric share a physical read. Metrics keep
+        // the order they first appear in.
         let mut groups: Vec<(String, Vec<Vec<crate::matcher::LabelMatcher>>)> = Vec::new();
         for (name, matchers) in std::mem::take(&mut refs) {
-            match groups.iter_mut().find(|(n, selectors)| {
-                *n == name && selectors.len() < parqtel_core::storage::scanner::MAX_SCAN_SELECTORS
-            }) {
+            match groups.iter_mut().find(|(n, _)| *n == name) {
                 Some((_, selectors)) => selectors.push(matchers),
                 None => groups.push((name, vec![matchers])),
             }
@@ -124,6 +146,15 @@ impl QueryExecutor {
         // legacy plan path does.
         let window_ns = (end_ns - start_ns) / 60;
         let mut volume_summary = vec![0u64; 60];
+        // A query of instant selectors alone sees one sample a series at each
+        // evaluation time, so the scan can leave the others out.
+        let grid = (!groups.is_empty() && instant_selectors_only(expr)).then(|| {
+            parqtel_core::storage::scanner::StepGrid {
+                start_ns,
+                // An instant query has one evaluation time.
+                step_ns: step_ns.unwrap_or(i64::MAX),
+            }
+        });
         if !groups.is_empty() {
             // Extend the scan range so range selectors reaching before `start`
             // still see samples (window lookback).
@@ -208,18 +239,20 @@ impl QueryExecutor {
                         .await;
                     let added = Self::merge_remote_points(&mut buffered, remote);
                     buffered_rows += added as u64;
-                    match Scanner::scan_selectors_limited(
+                    // A rollup may widen the step after an earlier metric was read.
+                    let on_grid = plan.is_none() && (groups.len() == 1 || self.rollups.is_none());
+                    match Scanner::scan_selectors_stepped(
                         blocks,
                         name.clone(),
                         scan_start,
                         scan_end,
                         selectors.clone(),
-                        self.max_series,
                         start_ns,
                         window_ns,
                         buffered,
                         buffered_rows,
                         self.max_raw_samples.saturating_sub(raw_read),
+                        grid.filter(|_| on_grid),
                     )
                     .await
                     {
@@ -237,16 +270,7 @@ impl QueryExecutor {
 
                 // Grouping and value conversion run on the blocking pool.
                 let (total, volume) = (scan.total_series, scan.volume);
-                // What each selector matched, ascending: its own cap is its smallest
-                // `max_series` of these.
-                let mut per_selector: Vec<Vec<u64>> = if scan.selectors.is_empty() {
-                    vec![scan.matched_fingerprints]
-                } else {
-                    scan.selectors
-                        .into_iter()
-                        .map(|s| s.matched_fingerprints)
-                        .collect()
-                };
+                let mut fingerprints = scan.matched_fingerprints;
                 let built = tokio::task::spawn_blocking(move || {
                     build_limited_series_data(scan.points, total, volume)
                 })
@@ -258,44 +282,15 @@ impl QueryExecutor {
                 let mut metric_total = built.total_series;
                 let mut buckets: Option<(i64, Vec<Vec<crate::ast::RolledBucket>>)> = None;
                 if let Some(plan) = plan {
-                    // Rolled series join each selector's own matches, and the series
-                    // limit applies to raw and rolled together by the same
-                    // ascending-fingerprint rule the scan uses.
-                    let mut rolled_masks: std::collections::HashMap<u64, u64> = Default::default();
-                    for (labels, _) in &plan.series {
-                        let mut mask = 0u64;
-                        for (i, matchers) in selector_matchers.iter().enumerate() {
-                            if crate::matcher::evaluate_matchers(matchers, labels, name) {
-                                mask |= 1 << i;
-                            }
-                        }
-                        *rolled_masks.entry(labels.fingerprint()).or_default() |= mask;
-                    }
-                    let mut union_fps = std::collections::HashSet::new();
-                    for (i, fps) in per_selector.iter_mut().enumerate() {
-                        fps.extend(
-                            rolled_masks
-                                .iter()
-                                .filter(|(_, mask)| **mask & (1 << i) != 0)
-                                .map(|(fp, _)| *fp),
-                        );
-                        fps.sort_unstable();
-                        fps.dedup();
-                        union_fps.extend(fps.iter().copied());
-                    }
-                    metric_total = union_fps.len();
-                    let keep: std::collections::HashSet<u64> = per_selector
-                        .iter()
-                        .flat_map(|fps| fps.iter().take(self.max_series).copied())
-                        .collect();
-                    numeric.retain(|(l, _)| keep.contains(&l.fingerprint()));
+                    // Rolled series join the raw ones of the same labels.
+                    fingerprints.extend(plan.series.iter().map(|(l, _)| l.fingerprint()));
+                    fingerprints.sort_unstable();
+                    fingerprints.dedup();
+                    metric_total = fingerprints.len();
                     let mut by_fp: std::collections::HashMap<u64, Vec<crate::ast::RolledBucket>> =
                         Default::default();
                     for (labels, series_buckets) in plan.series {
                         let fp = labels.fingerprint();
-                        if !keep.contains(&fp) {
-                            continue;
-                        }
                         if !numeric.iter().any(|(l, _)| l.fingerprint() == fp) {
                             numeric.push((crate::ast::shared_labels(labels), Vec::new()));
                         }
@@ -329,56 +324,17 @@ impl QueryExecutor {
                     }
                     buckets = Some((plan.seam, aligned));
                 }
-                // A selector cut to `max_series` keeps its smallest fingerprints.
-                // The slot holds the union of every selector's series, so each cut
-                // selector is narrowed back to its own at evaluation time.
-                for (matchers, fps) in selector_matchers.iter().zip(&per_selector) {
-                    if fps.len() > self.max_series {
-                        members.insert(
-                            selector_key(name, matchers),
-                            fps.iter().take(self.max_series).copied().collect(),
-                        );
-                    }
-                }
                 for (acc, b) in volume_summary.iter_mut().zip(built.volume) {
                     *acc += b;
                 }
-                // More than `MAX_SCAN_SELECTORS` distinct selectors of one metric
-                // take more than one read, and two reads can match the same series.
-                // The slot holds each series once.
-                let slot = data.entry(name.clone()).or_default();
-                let known: std::collections::HashSet<u64> =
-                    slot.iter().map(|(l, _)| l.fingerprint()).collect();
-                let mut overlap = 0usize;
-                let mut fresh = Vec::with_capacity(numeric.len());
-                let mut fresh_buckets = Vec::new();
-                for (i, entry) in numeric.into_iter().enumerate() {
-                    if known.contains(&entry.0.fingerprint()) {
-                        overlap += 1;
-                        continue;
-                    }
-                    if let Some((_, aligned)) = buckets.as_mut() {
-                        fresh_buckets.push(std::mem::take(&mut aligned[i]));
-                    }
-                    fresh.push(entry);
-                }
-                total_series += metric_total.saturating_sub(overlap);
-                if let Some((seam, _)) = buckets {
+                total_series += metric_total;
+                if let Some((seam, aligned)) = buckets {
                     let r = rolled.entry(name.clone()).or_default();
                     r.seam_ns = seam;
-                    r.buckets.resize(slot.len(), Vec::new());
-                    r.buckets.extend(fresh_buckets);
+                    r.buckets = aligned;
                 }
-                slot.extend(fresh);
-                let hist_slot = hist_data.entry(name.clone()).or_default();
-                let known_hist: std::collections::HashSet<u64> =
-                    hist_slot.iter().map(|(l, _)| l.fingerprint()).collect();
-                hist_slot.extend(
-                    built
-                        .histograms
-                        .into_iter()
-                        .filter(|(l, _)| !known_hist.contains(&l.fingerprint())),
-                );
+                data.insert(name.clone(), numeric);
+                hist_data.insert(name.clone(), built.histograms);
             }
         } // refs non-empty
 
@@ -410,14 +366,15 @@ impl QueryExecutor {
         // few dozen nodes, against a CPU cost orders of magnitude larger.
         let eval_expr = expr.clone();
         let lookback_ns = self.lookback_ns;
-        let series_vec = tokio::task::spawn_blocking(move || {
+        let max_series = self.max_series;
+        let evaluate = parqtel_core::storage::scanner::carry_cancel(move || {
             evaluate_steps_to_series(
                 &eval_expr,
                 &data,
                 &hist_data,
                 &rolled,
-                &members,
                 lookback_ns,
+                max_series,
                 // An instant request (no requested step) is a single point: start == end, so
                 // range() is 0 and step() is 0, as in Prometheus.
                 match requested_step {
@@ -425,11 +382,13 @@ impl QueryExecutor {
                     None => (start_ns, start_ns, step, 0),
                 },
             )
-        })
-        .await
-        .map_err(|e| {
-            parqtel_core::Error::Internal(format!("query evaluation task panicked: {e}"))
-        })??;
+        });
+        let (series_vec, matched) =
+            tokio::task::spawn_blocking(evaluate).await.map_err(|e| {
+                parqtel_core::Error::Internal(format!("query evaluation task panicked: {e}"))
+            })??;
+
+        warn_cut(series_vec.len(), matched, &mut warnings);
 
         tracing::debug!(
             metric = %format!("{:?}", expr),
@@ -500,7 +459,6 @@ impl QueryExecutor {
                 plan.start_ns,
                 plan.end_ns,
                 series_selector(&plan.matchers, &plan.metric_name),
-                plan.max_series,
                 plan.start_ns,
                 window_ns,
                 buffered,
@@ -531,6 +489,15 @@ impl QueryExecutor {
         }
 
         // Downsample and format results.
+        // Whether each series becomes its own output. Then only the first
+        // `max_series` are built; otherwise all are, within what a full result
+        // holds.
+        let one_to_one = plan.group_by.is_empty()
+            && plan.group_without.is_empty()
+            && plan.topk_n.is_none()
+            && plan.label_replace.is_none();
+        let max_points = self.max_series.saturating_mul(self.max_samples_per_series);
+        let (mut built_points, mut left_out, mut shown) = (0usize, 0usize, 0usize);
         let mut results = Vec::new();
         for (_, (mut labels, mut points)) in series_map {
             // Float functions skip native histogram samples (Prometheus filterFloats); only
@@ -617,9 +584,36 @@ impl QueryExecutor {
                     .collect()
             };
 
+            // A series with nothing to show takes no place under the cap: it is
+            // kept only while there is room for it.
+            if one_to_one && samples.is_empty() && results.len() >= plan.max_series {
+                left_out += 1;
+                continue;
+            }
+            if one_to_one && shown >= plan.max_series {
+                left_out += 1;
+                continue;
+            }
+            built_points = built_points.saturating_add(samples.len());
+            if built_points > max_points {
+                return Err(parqtel_core::Error::Validation(format!(
+                    "query builds more than {max_points} points (query.max_series times \
+                     query.max_samples_per_series); widen the step or narrow the time range \
+                     or the series selector"
+                )));
+            }
+            shown += usize::from(!samples.is_empty());
             results.push(TimeSeries { labels, samples });
         }
         results = apply_post_processing(results, &plan);
+        let mut warnings = Vec::new();
+        let matched = results.len() + left_out;
+        if results.len() > plan.max_series {
+            // Empty series give up their places first.
+            results.sort_by_key(|series| series.samples.is_empty() && one_to_one);
+            results.truncate(plan.max_series);
+        }
+        warn_cut(results.len(), matched, &mut warnings);
 
         tracing::debug!(
             metric = %plan.metric_name,
@@ -637,7 +631,7 @@ impl QueryExecutor {
             volume_summary,
             scanned_blocks,
             truncated_blocks,
-            warnings: Vec::new(),
+            warnings,
         })
     }
 }

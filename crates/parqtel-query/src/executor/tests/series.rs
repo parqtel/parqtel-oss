@@ -108,11 +108,12 @@ fn test_ast_result_keeps_metric_name_only_where_prometheus_does() {
             &data,
             &Default::default(),
             &Default::default(),
-            &Default::default(),
             300_000_000_000,
+            usize::MAX,
             (0, 1, 1, 1),
         )
         .unwrap()
+        .0
     };
     let hosts = |q: &str| -> Vec<String> {
         run(q)
@@ -179,11 +180,12 @@ fn fill_origin_marker_never_reaches_output_or_grouping() {
             &data,
             &Default::default(),
             &Default::default(),
-            &Default::default(),
             300_000_000_000,
+            usize::MAX,
             (0, 1, 1, 1),
         )
         .unwrap()
+        .0
     };
     let clean = |series: &[crate::models::TimeSeries]| {
         for ts in series {
@@ -249,11 +251,12 @@ fn runtime_step_reports_requested_step_when_longer_than_range() {
         &data,
         &Default::default(),
         &Default::default(),
-        &Default::default(),
         300_000_000_000,
+        usize::MAX,
         (0, span, span + 1, 30_000_000_000),
     )
-    .unwrap();
+    .unwrap()
+    .0;
     let v = res[0].samples[0].value;
     assert!((v - 30.0).abs() < 1e-9, "step() reported {v}, want 30");
 }
@@ -281,11 +284,12 @@ fn test_ts_of_over_time_drops_the_metric_name() {
             &data,
             &Default::default(),
             &Default::default(),
-            &Default::default(),
             300_000_000_000,
+            usize::MAX,
             (3_000_000_000, 3_000_000_000, 1, 1),
         )
         .unwrap()
+        .0
     };
     for q in [
         "ts_of_first_over_time(temp[10s])",

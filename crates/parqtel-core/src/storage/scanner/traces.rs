@@ -5,7 +5,9 @@ use super::pruning::{
     row_groups_matching_trace_ids,
 };
 use super::Scanner;
-use super::{acquire_scan_slot, record_scan_block, record_scan_output, scan_slot_limit};
+use super::{
+    acquire_scan_slot, check_cancelled, record_scan_block, record_scan_output, scan_slot_limit,
+};
 use crate::error::{Error, Result};
 use crate::models::storage::{BlockMetadata, StorageModel};
 use crate::models::traces::Span;
@@ -72,7 +74,7 @@ impl Scanner {
                 let permit = acquire_scan_slot().await?;
                 let waited = waiting.elapsed();
                 let spans = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
+                    let _permit = permit.enter();
                     record_scan_block(&block.path);
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         Self::scan_trace_block(&block, start_ns, end_ns, limit, trace_id_filter)
@@ -130,7 +132,7 @@ impl Scanner {
         let file = match crate::storage::block_store::open_source(&meta.path, meta.size_bytes) {
             Ok(f) => f,
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                tracing::warn!("Trace block file not found, skipping: {:?}", meta.path);
+                super::record_missing_block(&meta.path);
                 return Ok(None);
             }
             Err(e) => return Err(e),
@@ -221,6 +223,7 @@ impl Scanner {
         let mut source_idx = 0usize;
         let mut next_row = source_ranges.first().map_or(0, |r| r.0);
         for record_batch in reader {
+            check_cancelled()?;
             let record_batch = match record_batch {
                 Ok(c) => c,
                 Err(e) => {
@@ -369,6 +372,7 @@ impl Scanner {
 
         let mut spans = Vec::new();
         for record_batch in reader {
+            check_cancelled()?;
             let record_batch = match record_batch {
                 Ok(c) => c,
                 Err(e) => {
@@ -461,7 +465,7 @@ impl Scanner {
                 async move {
                     let permit = acquire_scan_slot().await?;
                     tokio::task::spawn_blocking(move || {
-                        let _permit = permit;
+                        let _permit = permit.enter();
                         record_scan_block(&block.path);
                         let plan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             Self::trace_phase_one(
@@ -528,7 +532,7 @@ impl Scanner {
             let spend = budget;
             let permit = acquire_scan_slot().await?;
             let found = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
+                let _permit = permit.enter();
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     Self::search_planned_block(&block, plan, want, CHUNK_ROWS, spend, &*keep)
                 }))
@@ -581,6 +585,7 @@ impl Scanner {
         } = plan;
         let mut found = BlockSearch::default();
         for chunk in selected.chunks(chunk_rows.max(1)) {
+            check_cancelled()?;
             // Once want matches are held, rows older than the want-th cannot
             // improve the answer; the block is sorted, so none after do either.
             if found.best.len() >= want && found.best[want - 1].start_time_ns > chunk[0].0 {

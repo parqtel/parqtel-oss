@@ -69,8 +69,76 @@ fn find_ci(h: &[u8], n: &[u8], anchor: usize) -> bool {
     false
 }
 
-/// A lowercase needle prepared for repeated ASCII-case-insensitive substring
-/// tests, as a scan makes one per row.
+/// Case fold of one character. A non-ASCII character never folds to an ASCII one
+/// (nor the reverse), which the log skip index relies on: the ASCII trigrams of a
+/// needle can only be found in ASCII bytes of the text.
+fn fold(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+    // Greek has a second lowercase sigma for word ends.
+    if c == 'ς' {
+        return 'σ';
+    }
+    let mut lower = c.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(l), None) if !l.is_ascii() => l,
+        _ => c,
+    }
+}
+
+/// Folds a search needle the way the text it is compared with is folded.
+/// `str::to_lowercase` differs for characters such as `İ` and the Kelvin sign.
+pub fn fold_case(text: &str) -> String {
+    text.chars().map(fold).collect()
+}
+
+/// Whether `words` occur in `text` in this order as whole words, with at most
+/// `slop` other words between the first and the last. `words` must be folded and
+/// `text` is folded here.
+pub fn within(text: &str, words: &[String], slop: u32) -> bool {
+    let folded = fold_case(text);
+    let tokens: Vec<&str> = folded.split_whitespace().collect();
+    let positions: Vec<Vec<u32>> = words
+        .iter()
+        .map(|w| {
+            let found = tokens.iter().enumerate().filter(|(_, t)| *t == w);
+            found.map(|(at, _)| at as u32).collect()
+        })
+        .collect();
+    ordered_within(
+        &positions.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        slop,
+    )
+}
+
+/// Whether one position can be taken from each ascending list, in increasing
+/// order, spanning at most `slop` positions more than there are lists.
+pub fn ordered_within(positions: &[&[u32]], slop: u32) -> bool {
+    let Some((first, rest)) = positions.split_first() else {
+        return false;
+    };
+    // The earliest next occurrence gives the narrowest span from each start.
+    first.iter().any(|&start| {
+        let end = rest.iter().try_fold(start, |last, list| {
+            list.get(list.partition_point(|&p| p <= last)).copied()
+        });
+        end.is_some_and(|end| end - start <= slop.saturating_add(rest.len() as u32))
+    })
+}
+
+/// The slow path for a needle with non-ASCII characters.
+fn find_folded(haystack: &str, needle: &str) -> bool {
+    // ASCII text cannot hold a non-ASCII needle.
+    !haystack.is_ascii()
+        && haystack.char_indices().any(|(at, _)| {
+            let mut rest = haystack[at..].chars().map(fold);
+            needle.chars().map(fold).all(|n| rest.next() == Some(n))
+        })
+}
+
+/// A lowercase needle prepared for repeated case-insensitive substring tests, as
+/// a scan makes one per row.
 ///
 /// The test looks for the needle's least common byte (in both cases) with a
 /// vectorised search and only compares the needle around the places it finds, so
@@ -78,36 +146,49 @@ fn find_ci(h: &[u8], n: &[u8], anchor: usize) -> bool {
 /// the needle length.
 #[derive(Debug, Clone)]
 pub struct CiNeedle {
-    lower: Vec<u8>,
-    /// Index in `lower` of the byte searched for.
-    anchor: usize,
+    lower: String,
+    /// Index in `lower` of the byte searched for; `None` when the needle is not
+    /// ASCII and takes the folding search.
+    anchor: Option<usize>,
 }
 
 impl CiNeedle {
-    /// `needle_lower` must already be lowercase.
+    /// `needle_lower` must already be folded with [`fold_case`].
     pub fn new(needle_lower: &str) -> Self {
-        let lower = needle_lower.as_bytes().to_vec();
-        let anchor = anchor_of(&lower);
+        let lower = needle_lower.to_owned();
+        let anchor = lower.is_ascii().then(|| anchor_of(lower.as_bytes()));
         Self { lower, anchor }
     }
 
     /// Whether `haystack` contains the needle.
     pub fn is_in(&self, haystack: &str) -> bool {
-        find_ci(haystack.as_bytes(), &self.lower, self.anchor)
+        match self.anchor {
+            Some(anchor) => find_ci(haystack.as_bytes(), self.lower.as_bytes(), anchor),
+            None => find_folded(haystack, &self.lower),
+        }
+    }
+
+    /// The lowercase needle.
+    pub fn as_str(&self) -> &str {
+        &self.lower
     }
 }
 
-/// Whether `haystack` contains `needle_lower`, comparing ASCII letters
-/// case-insensitively. `needle_lower` must already be lowercase. For many
-/// haystacks, build a [`CiNeedle`] once instead.
-pub fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
-    let n = needle_lower.as_bytes();
-    find_ci(haystack.as_bytes(), n, anchor_of(n))
+/// Whether `haystack` contains `needle_lower`, ignoring case. `needle_lower`
+/// must already be folded with [`fold_case`]. For many haystacks, build a [`CiNeedle`] once
+/// instead.
+pub fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_ascii() {
+        let n = needle_lower.as_bytes();
+        find_ci(haystack.as_bytes(), n, anchor_of(n))
+    } else {
+        find_folded(haystack, needle_lower)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::contains_ascii_ci;
+    use super::{contains_ci, CiNeedle};
 
     #[test]
     fn agrees_with_lowercasing_both_sides() {
@@ -140,14 +221,33 @@ mod tests {
         ];
         for h in hays {
             for n in needles {
-                // ASCII-only case folding: non-ASCII letters compare exactly.
-                let want = h.to_ascii_lowercase().contains(&n.to_ascii_lowercase());
-                assert_eq!(
-                    contains_ascii_ci(h, &n.to_ascii_lowercase()),
-                    want,
-                    "{h:?} / {n:?}"
-                );
+                let want = h.to_lowercase().contains(&n.to_lowercase());
+                assert_eq!(contains_ci(h, &n.to_lowercase()), want, "{h:?} / {n:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_folded_needle_finds_the_text_it_was_typed_from() {
+        for text in ["İstanbul", "5 \u{212A}", "Überlauf", "ΟΔΟΣ", "STRASSE ẞ"] {
+            assert!(contains_ci(text, &super::fold_case(text)), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn folds_non_ascii_case_without_crossing_into_ascii() {
+        for (hay, needle) in [
+            ("disk Überlauf now", "überlauf"),
+            ("CAFÉ closed", "café"),
+            ("ΟΔΟΣ", "οδος"),
+            ("οδος", &"ΟΔΟΣ".to_lowercase()),
+        ] {
+            assert!(contains_ci(hay, needle), "{hay:?} / {needle:?}");
+            assert!(CiNeedle::new(needle).is_in(hay), "{hay:?} / {needle:?}");
+        }
+        // The Kelvin sign lowercases to ASCII `k`; folding it would let a match
+        // hide from the trigram index.
+        assert!(!contains_ci("5 \u{212A}", "k"));
+        assert!(!contains_ci("uber", "über"));
     }
 }

@@ -7,9 +7,10 @@ use super::pruning::{
 };
 use super::Scanner;
 use super::{
-    acquire_scan_slot, max_scan_blocks, prefetch_block_footers, record_scan_block,
+    acquire_scan_slot, check_cancelled, max_scan_blocks, prefetch_block_footers, record_scan_block,
     record_scan_output, SCAN_BATCH_ROWS,
 };
+use super::{keep_newest_blocks, probe_blocks};
 use crate::error::{Error, Result};
 use crate::models::metrics::DataPoint;
 use crate::models::storage::BlockMetadata;
@@ -178,18 +179,39 @@ const INDEXED_SCAN_COLUMNS: [&str; 4] =
     ["timestamp_ns", "value_float", "value_int", "value_complex"];
 const INDEXED_TIMESTAMP_COLUMN: [&str; 1] = ["timestamp_ns"];
 
-/// A metrics scan that has applied the per-query series limit before decoding values.
+/// The times a query evaluates instant selectors at: `start_ns` and every
+/// `step_ns` after it. Such a selector reads only the newest sample at or before
+/// each, so a scan given the grid keeps one sample a series between two times.
+#[derive(Debug, Clone, Copy)]
+pub struct StepGrid {
+    pub start_ns: i64,
+    pub step_ns: i64,
+}
+
+impl StepGrid {
+    /// The samples that compete with one at `t`: those after the last
+    /// evaluation time before it, up to the first one that can see it.
+    fn slot_of(&self, t: i64) -> (i64, i64) {
+        if t <= self.start_ns {
+            return (i64::MIN, self.start_ns);
+        }
+        let step = self.step_ns.max(1);
+        let after = self.start_ns + (t.saturating_sub(self.start_ns + 1) / step) * step;
+        (after, after.saturating_add(step))
+    }
+}
+
+/// A metrics scan that counts its series and their volume.
 #[derive(Debug)]
 pub struct LimitedMetricScan {
-    /// Points from the smallest matching fingerprints, in block order.
+    /// Points of the matching series, in block order.
     pub points: Vec<DataPoint>,
     /// Rows considered by the disk scan and memory buffer.
     pub rows_considered: u64,
-    /// Distinct matching fingerprints before the series limit.
+    /// Distinct matching fingerprints.
     pub total_series: usize,
-    /// Every matching fingerprint, ascending: the series limit keeps a prefix.
-    /// Lets a caller that adds series from another source apply the limit to
-    /// the union.
+    /// Every matching fingerprint, ascending.
+    /// Lets a caller that adds series from another source count the union.
     pub matched_fingerprints: Vec<u64>,
     /// Counts every matched point in the visible timeline.
     pub volume: [u64; 60],
@@ -198,27 +220,6 @@ pub struct LimitedMetricScan {
     /// Blocks the query asked for but the scan limit dropped. Nonzero means
     /// the result is incomplete and the query layer must warn.
     pub truncated_blocks: usize,
-    /// What each selector matched, in the order they were passed, when the scan
-    /// had more than one. Empty for a single selector: it matched
-    /// `matched_fingerprints`.
-    pub selectors: Vec<SelectorSeries>,
-}
-
-/// The series one selector of a multi-selector scan matched.
-#[derive(Debug, Default)]
-pub struct SelectorSeries {
-    /// Ascending, before any series limit.
-    pub matched_fingerprints: Vec<u64>,
-}
-
-impl LimitedMetricScan {
-    /// Fingerprints selector `i` matched, ascending, before the series limit.
-    pub fn selector_matched(&self, i: usize) -> &[u64] {
-        match self.selectors.get(i) {
-            Some(s) => &s.matched_fingerprints,
-            None => &self.matched_fingerprints,
-        }
-    }
 }
 
 impl Default for LimitedMetricScan {
@@ -231,13 +232,9 @@ impl Default for LimitedMetricScan {
             volume: [0; 60],
             scanned_blocks: 0,
             truncated_blocks: 0,
-            selectors: Vec::new(),
         }
     }
 }
-
-/// Most selectors one scan can tell apart; a series' matches are kept in a `u64`.
-pub const MAX_SCAN_SELECTORS: usize = 64;
 
 /// What planning learned about one block, without keeping the block open.
 ///
@@ -250,9 +247,8 @@ pub(super) struct IndexedBlockPlan {
     /// The file as planned. A different file at the path invalidates `matched`,
     /// whose ids index that file's series table.
     stamp: Option<BlockStamp>,
-    /// Series id, fingerprint, and the selectors (bit `i` = selector `i`) that
-    /// matched it.
-    matched: Vec<(u32, u64, u64)>,
+    /// Series id and fingerprint.
+    matched: Vec<(u32, u64)>,
     rows_considered: u64,
     volume: [u64; 60],
 }
@@ -285,6 +281,44 @@ fn add_volume(volume: &mut [u64; 60], timestamp_ns: i64, start_ns: i64, window_n
     }
 }
 
+/// Drops the blocks whose filter file rules every selector out and, when the
+/// list is still longer than the block limit, those whose series table holds
+/// nothing any selector wants. Blocks with neither are kept.
+async fn prune_series_blocks(
+    blocks: Vec<BlockMetadata>,
+    metric_name: &str,
+    start_ns: i64,
+    end_ns: i64,
+    selectors: Arc<Vec<SeriesSelector>>,
+    limit: usize,
+) -> Result<Vec<BlockMetadata>> {
+    // The filter files first: a few bytes each, where a footer is a parse.
+    let metric = metric_name.to_string();
+    let permit = acquire_scan_slot().await?;
+    let (blocks, metric, selectors) = tokio::task::spawn_blocking(move || {
+        let _permit = permit.enter();
+        let mut blocks = blocks;
+        blocks.retain(|b| {
+            !crate::storage::block_filter::rules_out_series(&b.path, &metric, &selectors)
+        });
+        (blocks, metric, selectors)
+    })
+    .await
+    .map_err(|e| Error::Internal(e.to_string()))?;
+    if blocks.len() <= limit {
+        return Ok(blocks);
+    }
+    let (blocks, _) = probe_blocks(blocks, limit, move |opened| {
+        opened.series.as_ref().is_some_and(|index| {
+            selectors
+                .iter()
+                .all(|s| index.select(&metric, s, start_ns, end_ns).is_empty())
+        })
+    })
+    .await?;
+    Ok(blocks)
+}
+
 /// A selector that accepts what any of `selectors` accepts, for the paths that
 /// read rows without a series table. The index path asks each selector itself, so
 /// it keeps every selector's narrowing.
@@ -306,62 +340,16 @@ fn union_selector(selectors: &[SeriesSelector]) -> SeriesSelector {
     SeriesSelector::all().with_filter(filter)
 }
 
-/// Which of `selectors` accept `labels`, bit `i` for selector `i`.
-fn selector_mask(selectors: &[SeriesSelector], labels: &crate::LabelSet) -> u64 {
-    if selectors.len() <= 1 {
-        return 1;
-    }
-    selectors
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.filter.as_ref().is_none_or(|filter| filter(labels)))
-        .fold(0, |mask, (i, _)| mask | (1 << i))
-}
-
-/// Applies the series limit to every selector separately: each keeps its own
-/// `max_series` smallest fingerprints, and the scan keeps the union.
-struct Limited {
-    /// Every matched fingerprint, ascending.
-    all: Vec<u64>,
-    /// Per selector, ascending; empty when the scan had one selector.
-    per_selector: Vec<Vec<u64>>,
-    kept: HashSet<u64>,
-}
-
-fn apply_limit(fp_mask: &HashMap<u64, u64>, selectors: usize, max_series: usize) -> Limited {
-    let mut all: Vec<u64> = fp_mask.keys().copied().collect();
+fn sorted_unique(fingerprints: impl Iterator<Item = u64>) -> Vec<u64> {
+    let mut all: Vec<u64> = fingerprints.collect();
     all.sort_unstable();
-    if selectors <= 1 {
-        let kept = all.iter().take(max_series).copied().collect();
-        return Limited {
-            all,
-            per_selector: Vec::new(),
-            kept,
-        };
-    }
-    let per_selector: Vec<Vec<u64>> = (0..selectors)
-        .map(|i| {
-            all.iter()
-                .copied()
-                .filter(|fp| fp_mask.get(fp).is_some_and(|mask| mask & (1 << i) != 0))
-                .collect()
-        })
-        .collect();
-    let kept = per_selector
-        .iter()
-        .flat_map(|fps| fps.iter().take(max_series).copied())
-        .collect();
-    Limited {
-        all,
-        per_selector,
-        kept,
-    }
+    all.dedup();
+    all
 }
 
-/// What the limited scan keeps once the points are collected.
+/// What the full-scan fallback reports once the points are collected.
 #[derive(Clone, Copy)]
 struct LimitSummary {
-    max_series: usize,
     volume_start_ns: i64,
     volume_window_ns: i64,
     scanned_blocks: usize,
@@ -373,47 +361,31 @@ fn limit_full_scan(
     buffered_points: Vec<DataPoint>,
     buffered_rows: u64,
     summary: LimitSummary,
-    selectors: &[SeriesSelector],
 ) -> LimitedMetricScan {
-    let mut fp_mask: HashMap<u64, u64> = HashMap::new();
-    for point in scan.points.iter().chain(&buffered_points) {
-        fp_mask
-            .entry(point.labels.fingerprint())
-            .or_insert_with(|| selector_mask(selectors, &point.labels));
-    }
-    let total_series = fp_mask.len();
-    let limited = apply_limit(&fp_mask, selectors.len(), summary.max_series);
-    let (ordered, kept) = (limited.all, limited.kept);
+    let fingerprints = scan.points.iter().chain(&buffered_points);
+    let ordered = sorted_unique(fingerprints.map(|p| p.labels.fingerprint()));
     let mut volume = [0; 60];
     let points = scan
         .points
         .into_iter()
         .chain(buffered_points)
-        .filter(|point| {
+        .inspect(|point| {
             add_volume(
                 &mut volume,
                 point.timestamp_ns,
                 summary.volume_start_ns,
                 summary.volume_window_ns,
             );
-            kept.contains(&point.labels.fingerprint())
         })
         .collect();
     LimitedMetricScan {
         points,
         rows_considered: scan.rows_considered + buffered_rows,
-        total_series,
+        total_series: ordered.len(),
         matched_fingerprints: ordered,
         volume,
         scanned_blocks: summary.scanned_blocks,
         truncated_blocks: summary.truncated_blocks,
-        selectors: limited
-            .per_selector
-            .into_iter()
-            .map(|matched_fingerprints| SelectorSeries {
-                matched_fingerprints,
-            })
-            .collect(),
     }
 }
 
@@ -534,8 +506,17 @@ impl Scanner {
         );
         let mut tasks = Vec::new();
         let mut admission_wait = std::time::Duration::ZERO;
+        let blocks = prune_series_blocks(
+            blocks,
+            &metric_name,
+            start_ns,
+            end_ns,
+            Arc::new(vec![(*selector).clone()]),
+            limit,
+        )
+        .await?;
         let requested_blocks = blocks.len();
-        let blocks: Vec<_> = blocks.into_iter().take(limit).collect();
+        let blocks = keep_newest_blocks(blocks, limit);
         // Footer I/O happens before a scan slot is taken; the decode phase then
         // reopens each block as a cache hit (see `prefetch_block_footers`).
         prefetch_block_footers(&blocks).await;
@@ -547,7 +528,7 @@ impl Scanner {
             let permit = acquire_scan_slot().await?;
             admission_wait += waiting.elapsed();
             tasks.push(tokio::task::spawn_blocking(move || {
-                let _permit = permit;
+                let _permit = permit.enter();
                 record_scan_block(&block.path);
                 Self::scan_block_budgeted(
                     block,
@@ -587,8 +568,7 @@ impl Scanner {
         Ok(out)
     }
 
-    /// Scans matched series while decoding values only for the smallest
-    /// `max_series` fingerprints. The buffer points participate in that limit.
+    /// Scans the series one selector matches. Buffered points are included.
     #[allow(clippy::too_many_arguments)]
     pub async fn scan_filtered_limited(
         blocks: Vec<BlockMetadata>,
@@ -596,7 +576,6 @@ impl Scanner {
         start_ns: i64,
         end_ns: i64,
         selector: SeriesSelector,
-        max_series: usize,
         volume_start_ns: i64,
         volume_window_ns: i64,
         buffered_points: Vec<DataPoint>,
@@ -609,7 +588,6 @@ impl Scanner {
             start_ns,
             end_ns,
             vec![selector],
-            max_series,
             volume_start_ns,
             volume_window_ns,
             buffered_points,
@@ -623,10 +601,7 @@ impl Scanner {
     ///
     /// A block is read once, for the series any selector accepts, so raw samples,
     /// the volume histogram and `rows_considered` count each row once however many
-    /// selectors match it. Each selector still keeps its own `max_series` smallest
-    /// fingerprints, and the result holds the union of what they kept;
-    /// [`LimitedMetricScan::selector_matched`] says what each matched, so the caller
-    /// can narrow its view of the shared points back to that selector's series.
+    /// selectors match it.
     ///
     /// `buffered_points` must already be filtered by the union of the selectors.
     #[allow(clippy::too_many_arguments)]
@@ -636,18 +611,48 @@ impl Scanner {
         start_ns: i64,
         end_ns: i64,
         selectors: Vec<SeriesSelector>,
-        max_series: usize,
         volume_start_ns: i64,
         volume_window_ns: i64,
         buffered_points: Vec<DataPoint>,
         buffered_rows: u64,
         max_raw_samples: usize,
     ) -> Result<LimitedMetricScan> {
-        if selectors.is_empty() || selectors.len() > MAX_SCAN_SELECTORS {
-            return Err(Error::Validation(format!(
-                "a scan takes 1 to {MAX_SCAN_SELECTORS} selectors, got {}",
-                selectors.len()
-            )));
+        Self::scan_selectors_stepped(
+            blocks,
+            metric_name,
+            start_ns,
+            end_ns,
+            selectors,
+            volume_start_ns,
+            volume_window_ns,
+            buffered_points,
+            buffered_rows,
+            max_raw_samples,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::scan_selectors_limited`] for a query that reads these series
+    /// only through instant selectors evaluated on `grid`. Blocks with a series
+    /// table then return the samples such a selector can see, and only those are
+    /// charged to `max_raw_samples`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn scan_selectors_stepped(
+        blocks: Vec<BlockMetadata>,
+        metric_name: String,
+        start_ns: i64,
+        end_ns: i64,
+        selectors: Vec<SeriesSelector>,
+        volume_start_ns: i64,
+        volume_window_ns: i64,
+        buffered_points: Vec<DataPoint>,
+        buffered_rows: u64,
+        max_raw_samples: usize,
+        grid: Option<StepGrid>,
+    ) -> Result<LimitedMetricScan> {
+        if selectors.is_empty() {
+            return Err(Error::Validation("a scan takes a selector".into()));
         }
         let scan_started = std::time::Instant::now();
         // Buffered and remote points are already in memory; they use the budget
@@ -661,16 +666,25 @@ impl Scanner {
                 ))
             })?;
         let budget = Arc::new(RowBudget::new(disk_budget));
-        let requested_blocks = blocks.len();
         let limit = max_scan_blocks();
-        let blocks: Vec<_> = blocks.into_iter().take(limit).collect();
+        let selectors = Arc::new(selectors);
+        let blocks = prune_series_blocks(
+            blocks,
+            &metric_name,
+            start_ns,
+            end_ns,
+            Arc::clone(&selectors),
+            limit,
+        )
+        .await?;
+        let requested_blocks = blocks.len();
+        let blocks = keep_newest_blocks(blocks, limit);
         let scanned_blocks = blocks.len();
         let truncated_blocks = requested_blocks.saturating_sub(blocks.len());
         // The planning pass opens every block inside a scan slot; warm the
         // footers outside the slots first.
         prefetch_block_footers(&blocks).await;
         let fallback_blocks = blocks.clone();
-        let selectors = Arc::new(selectors);
         let mut plans = Vec::with_capacity(blocks.len());
         let mut tasks = Vec::with_capacity(blocks.len());
         let mut admission_wait = std::time::Duration::ZERO;
@@ -683,7 +697,7 @@ impl Scanner {
             let permit = acquire_scan_slot().await?;
             admission_wait += waiting.elapsed();
             tasks.push(tokio::task::spawn_blocking(move || {
-                let _permit = permit;
+                let _permit = permit.enter();
                 record_scan_block(&block.path);
                 Self::plan_limited_block(
                     block,
@@ -716,34 +730,20 @@ impl Scanner {
                 .collect::<Vec<_>>(),
         );
 
-        // Every matched series, with the selectors that matched it.
-        let mut fp_mask: HashMap<u64, u64> = HashMap::new();
+        let mut fingerprints: HashSet<u64> = HashSet::new();
         for plan in &plans {
             match plan {
                 LimitedBlockPlan::Indexed(plan) => {
-                    for (_, fingerprint, mask) in &plan.matched {
-                        *fp_mask.entry(*fingerprint).or_default() |= mask;
-                    }
+                    fingerprints.extend(plan.matched.iter().map(|(_, fp)| *fp));
                 }
                 LimitedBlockPlan::Fallback(scan) => {
-                    for point in &scan.points {
-                        fp_mask
-                            .entry(point.labels.fingerprint())
-                            .or_insert_with(|| selector_mask(&selectors, &point.labels));
-                    }
+                    fingerprints.extend(scan.points.iter().map(|p| p.labels.fingerprint()));
                 }
             }
         }
-        for point in &buffered_points {
-            fp_mask
-                .entry(point.labels.fingerprint())
-                .or_insert_with(|| selector_mask(&selectors, &point.labels));
-        }
-        let total_series = fp_mask.len();
-        let limited = apply_limit(&fp_mask, selectors.len(), max_series);
-        let matched_fingerprints = limited.all;
-        let selector_series = limited.per_selector;
-        let kept = limited.kept;
+        fingerprints.extend(buffered_points.iter().map(|p| p.labels.fingerprint()));
+        let matched_fingerprints = sorted_unique(fingerprints.into_iter());
+        let total_series = matched_fingerprints.len();
 
         let mut block_points: Vec<Vec<DataPoint>> = (0..plans.len()).map(|_| Vec::new()).collect();
         let mut rows_considered = buffered_rows;
@@ -771,10 +771,8 @@ impl Scanner {
                             volume_start_ns,
                             volume_window_ns,
                         );
-                        if kept.contains(&point.labels.fingerprint()) {
-                            disk_points_returned += 1;
-                            block_points[block_index].push(point);
-                        }
+                        disk_points_returned += 1;
+                        block_points[block_index].push(point);
                     }
                 }
                 LimitedBlockPlan::Indexed(plan) => {
@@ -792,11 +790,7 @@ impl Scanner {
             let LimitedBlockPlan::Indexed(plan) = plan else {
                 continue;
             };
-            let kept_ids: Vec<_> = plan
-                .matched
-                .iter()
-                .filter_map(|(id, fingerprint, _)| kept.contains(fingerprint).then_some(*id))
-                .collect();
+            let ids: Vec<_> = plan.matched.iter().map(|(id, _)| *id).collect();
             let waiting = std::time::Instant::now();
             let permit = acquire_scan_slot().await?;
             admission_wait += waiting.elapsed();
@@ -804,8 +798,8 @@ impl Scanner {
             read_tasks.push((
                 block_index,
                 tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    Self::read_planned_block(&plan, &kept_ids, start_ns, end_ns, &budget)
+                    let _permit = permit.enter();
+                    Self::read_planned_block(&plan, &ids, start_ns, end_ns, &budget, grid)
                 }),
             ));
         }
@@ -840,13 +834,11 @@ impl Scanner {
                 buffered_points.clone(),
                 buffered_rows,
                 LimitSummary {
-                    max_series,
                     volume_start_ns,
                     volume_window_ns,
                     scanned_blocks,
                     truncated_blocks,
                 },
-                &selectors,
             ));
         }
 
@@ -858,11 +850,7 @@ impl Scanner {
         let points = block_points
             .into_iter()
             .flatten()
-            .chain(
-                buffered_points
-                    .into_iter()
-                    .filter(|point| kept.contains(&point.labels.fingerprint())),
-            )
+            .chain(buffered_points)
             .collect::<Vec<_>>();
 
         record_scan_output(disk_rows_considered, disk_points_returned);
@@ -883,12 +871,6 @@ impl Scanner {
             volume,
             scanned_blocks,
             truncated_blocks,
-            selectors: selector_series
-                .into_iter()
-                .map(|matched_fingerprints| SelectorSeries {
-                    matched_fingerprints,
-                })
-                .collect(),
         })
     }
 
@@ -910,7 +892,7 @@ impl Scanner {
         for block in blocks {
             let permit = acquire_scan_slot().await?;
             tasks.push(tokio::task::spawn_blocking(move || {
-                let _permit = permit;
+                let _permit = permit.enter();
                 Self::metric_kinds(&block.path)
             }));
         }
@@ -951,6 +933,7 @@ impl Scanner {
             .map_err(|e| Error::Parquet(e.to_string()))?;
         let mut out = HashMap::new();
         for batch in reader {
+            check_cancelled()?;
             let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
             let schema = batch.schema();
             let (Ok(n), Ok(k)) = (
@@ -1030,7 +1013,7 @@ impl Scanner {
         let has_labels_column = opened.meta.schema().index_of("labels").is_ok();
         if let Some(index) = &opened.series {
             let ids = index.select(metric_name, selector, start_ns, end_ns);
-            match Self::scan_block_indexed(&opened, index, &ids, start_ns, end_ns, budget) {
+            match Self::scan_block_indexed(&opened, index, &ids, start_ns, end_ns, budget, None) {
                 Ok(scan) => return Ok(scan),
                 // A table that disagrees with its file costs speed, not
                 // correctness: the rows are still there to be scanned.
@@ -1103,6 +1086,7 @@ impl Scanner {
         let mut resolver = SeriesResolver::new(filter);
 
         for record_batch in reader {
+            check_cancelled()?;
             let record_batch = record_batch.map_err(|e| Error::Parquet(e.to_string()))?;
             let points_before = out.points.len();
 
@@ -1260,6 +1244,7 @@ impl Scanner {
         start_ns: i64,
         end_ns: i64,
         budget: &RowBudget,
+        grid: Option<StepGrid>,
     ) -> Result<MetricScan> {
         if kept_ids.is_empty() {
             return Ok(MetricScan::default());
@@ -1280,7 +1265,15 @@ impl Scanner {
             .series
             .as_deref()
             .ok_or_else(|| Error::Internal("planned indexed block lost its series table".into()))?;
-        Self::scan_block_indexed(&opened, index, kept_ids, start_ns, end_ns, Some(budget))
+        Self::scan_block_indexed(
+            &opened,
+            index,
+            kept_ids,
+            start_ns,
+            end_ns,
+            Some(budget),
+            grid,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1328,20 +1321,18 @@ impl Scanner {
         let planned = (|| {
             // Each selector asks the table itself, so each keeps its own narrowing
             // by label postings; the block's series are the union, in id order.
-            let mut masks: std::collections::BTreeMap<u32, u64> = Default::default();
-            for (i, selector) in selectors.iter().enumerate() {
-                for id in index.select(metric_name, selector, start_ns, end_ns) {
-                    *masks.entry(id).or_default() |= 1 << i;
-                }
+            let mut ids = std::collections::BTreeSet::new();
+            for selector in selectors {
+                ids.extend(index.select(metric_name, selector, start_ns, end_ns));
             }
-            let candidates: Vec<_> = masks
+            let candidates: Vec<_> = ids
                 .into_iter()
-                .map(|(id, mask)| Ok((id, index.labels(id)?.fingerprint(), mask)))
+                .map(|id| Ok((id, index.labels(id)?.fingerprint())))
                 .collect::<Result<_>>()?;
             let timestamps = Self::scan_block_indexed_timestamps(
                 &opened,
                 index,
-                &candidates.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+                &candidates.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
                 start_ns,
                 end_ns,
                 volume_start_ns,
@@ -1350,7 +1341,7 @@ impl Scanner {
             let matched_ids: HashSet<_> = timestamps.matched_ids.iter().copied().collect();
             let matched = candidates
                 .into_iter()
-                .filter(|(id, _, _)| matched_ids.contains(id))
+                .filter(|(id, _)| matched_ids.contains(id))
                 .collect();
             Ok::<_, Error>((matched, timestamps.rows_considered, timestamps.volume))
         })();
@@ -1424,6 +1415,7 @@ impl Scanner {
         let mut left = current.as_ref().map_or(0, |(_, rows, _, _)| *rows);
         let mut current_matched = false;
         for batch in reader {
+            check_cancelled()?;
             let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
             let ts_idx = batch.schema().index_of("timestamp_ns").map_err(|_| {
                 Error::Arrow("metrics scan is missing the timestamp_ns column".into())
@@ -1490,6 +1482,7 @@ impl Scanner {
         start_ns: i64,
         end_ns: i64,
         budget: Option<&RowBudget>,
+        grid: Option<StepGrid>,
     ) -> Result<MetricScan> {
         if ids.is_empty() {
             return Ok(MetricScan::default());
@@ -1519,7 +1512,13 @@ impl Scanner {
         });
         let mut current = series.next().transpose()?;
         let mut left = current.as_ref().map_or(0, |(rows, _, _, _)| *rows);
+        // The grid slot of the current series' last kept sample; empty at first.
+        const NO_SLOT: (i64, i64) = (i64::MAX, i64::MIN);
+        let mut slot = NO_SLOT;
+        // Where that sample sits in `out.points`.
+        let mut kept = 0;
         for batch in reader {
+            check_cancelled()?;
             let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
             let points_before = out.points.len();
             let schema = batch.schema();
@@ -1567,6 +1566,25 @@ impl Scanner {
                         continue;
                     }
                     out.rows_considered += 1;
+                    // Only plain numbers are thinned. Histograms are read as a
+                    // separate channel, so one must not replace a number.
+                    let number = !vf_arr.is_null(r) || !vi_arr.is_null(r);
+                    if let Some(grid) = grid.filter(|_| number) {
+                        if t > slot.0 && t <= slot.1 {
+                            // The newest wins, rewritten in place: a new point
+                            // would touch the label set's shared count.
+                            if let Some(last) = out.points.get_mut(kept) {
+                                if last.timestamp_ns <= t {
+                                    last.timestamp_ns = t;
+                                    last.value =
+                                        decode_value(Some(vf_arr), Some(vi_arr), vc_arr, r)?;
+                                }
+                                continue;
+                            }
+                        }
+                        slot = grid.slot_of(t);
+                        kept = out.points.len();
+                    }
                     out.points.push(DataPoint {
                         timestamp_ns: t,
                         value: decode_value(Some(vf_arr), Some(vi_arr), vc_arr, r)?,
@@ -1578,6 +1596,7 @@ impl Scanner {
                 if left == 0 {
                     current = series.next().transpose()?;
                     left = current.as_ref().map_or(0, |(rows, _, _, _)| *rows);
+                    slot = NO_SLOT;
                 }
             }
             if let Some(budget) = budget {

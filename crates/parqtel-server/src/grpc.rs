@@ -152,7 +152,7 @@ impl MetricsService for OtlpGrpcService {
             }
             Err(e) => {
                 warn!("gRPC metrics export rejected: {e}");
-                Err(Status::invalid_argument(e.to_string()))
+                Err(ingest_status(&e))
             }
         }
     }
@@ -203,7 +203,7 @@ impl LogsService for OtlpGrpcService {
             }
             Err(e) => {
                 warn!("gRPC logs export rejected: {e}");
-                Err(Status::invalid_argument(e.to_string()))
+                Err(ingest_status(&e))
             }
         }
     }
@@ -277,12 +277,14 @@ pub async fn serve_grpc(state: AppState, bind_address: &str) -> anyhow::Result<O
     Ok(Some(()))
 }
 
-/// A full internal queue is retryable (`UNAVAILABLE`); anything else is the
-/// caller's payload.
+/// Only a bad payload is the caller's fault. Everything else (a full queue, a
+/// disk or WAL failure) is `UNAVAILABLE`, which OTLP clients retry; they drop
+/// the batch on any other code.
 fn ingest_status(e: &parqtel_core::Error) -> Status {
+    use parqtel_core::Error::{InvalidOtlp, Validation};
     match e {
-        parqtel_core::Error::Overloaded(_) => Status::unavailable(e.to_string()),
-        _ => Status::invalid_argument(e.to_string()),
+        Validation(_) | InvalidOtlp(_) => Status::invalid_argument(e.to_string()),
+        _ => Status::unavailable(e.to_string()),
     }
 }
 
@@ -295,6 +297,8 @@ mod tests {
     fn overload_is_retryable_and_bad_input_is_not() {
         let busy = ingest_status(&parqtel_core::Error::Overloaded("full".into()));
         assert_eq!(busy.code(), tonic::Code::Unavailable);
+        let disk = parqtel_core::Error::Io(std::io::Error::other("disk full"));
+        assert_eq!(ingest_status(&disk).code(), tonic::Code::Unavailable);
         let bad = ingest_status(&parqtel_core::Error::Validation("bad".into()));
         assert_eq!(bad.code(), tonic::Code::InvalidArgument);
     }

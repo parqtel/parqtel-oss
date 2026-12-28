@@ -77,6 +77,8 @@ pub struct PrometheusData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_series_count: Option<usize>,
     pub volume_summary: Vec<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explain: Option<serde_json::Value>,
 }
 
 /// Envelope for resultType=scalar: `result` is one `[timestamp, "value"]` pair.

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 620" role="img" aria-labelledby="fan-title fan-desc">
   <title id="fan-title">Reader buffer fan-out</title>
-  <desc id="fan-desc">Animated sequence diagram of one query on a reader: the reader scans the bucket blocks it already has, takes the newest block end as its watermark, posts a bounded internal buffer request to every writer with a bearer token, receives the rows newer than the watermark, merges and dedupes them with the scanned rows, and answers the client. Without a reachable writer the reader logs a warning and answers from the bucket alone.</desc>
+  <desc id="fan-desc">Animated sequence diagram of one query on a reader: the reader scans the bucket blocks it already has, then posts a bounded internal buffer request to every writer with a bearer token, receives their buffered rows, merges and dedupes them with the scanned rows, and answers the client. Without a reachable writer the reader logs a warning and answers from the bucket alone.</desc>
   <defs>
     <linearGradient id="f-teal" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#2dd4bf"/><stop offset="1" stop-color="#38bdf8"/>
@@ -36,7 +36,7 @@
   </defs>
 
   <rect class="bg" width="1000" height="620" rx="18"/>
-  <text x="28" y="34" class="h">READER FAN-OUT · WATERMARK MERGE · /internal/v1/buffer</text>
+  <text x="28" y="34" class="h">READER FAN-OUT · BUFFER MERGE · /internal/v1/buffer</text>
 
   <g class="pulse">
     <rect class="node" x="30" y="58" width="180" height="64" rx="9"/>
@@ -78,12 +78,12 @@
 
   <text x="408" y="244" class="s">3</text>
   <path class="self" d="M400 258 H480 V282 H404" marker-end="url(#f-arrow)"/>
-  <text x="420" y="272" class="s">watermark = max(block.end_timestamp_ns); 0 without blocks</text>
+  <text x="420" y="272" class="s">writers answer with every buffered row in the window</text>
 
   <text x="408" y="318" class="s">4</text>
   <path class="floww" d="M400 334 H676" marker-end="url(#f-arroww)"/>
   <text x="420" y="328" class="s">POST /internal/v1/buffer · Bearer query.internal_auth_token</text>
-  <text x="420" y="344" class="s">{signal, metric, since_ns: watermark, start_ns, end_ns, limit}</text>
+  <text x="420" y="344" class="s">{signal, metric, start_ns, end_ns, limit}</text>
 
   <text x="688" y="374" class="s">5</text>
   <path class="flow" d="M680 390 H404" marker-end="url(#f-arrow)"/>
@@ -99,5 +99,5 @@
 
   <text x="28" y="548" class="s">unset query.internal_auth_token → the endpoint answers 404 on every writer · a wrong bearer answers 401 · start &gt; end answers 400</text>
   <text x="28" y="568" class="s">an unreachable writer is warned and skipped: the reader still answers from the bucket, so a lost writer degrades recency, not availability</text>
-  <text x="28" y="588" class="s">rows already in a block are never returned twice: the watermark is the newest block end this reader can see</text>
+  <text x="28" y="588" class="s">a row leaves a writer buffer once its block is published; late rows stay visible until then</text>
 </svg>

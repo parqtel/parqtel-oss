@@ -6,6 +6,8 @@ use parqtel_core::{Error, Result};
 pub(super) enum Tok {
     Term(String),
     Str(String),
+    /// `~N` written straight after a quoted string.
+    Slop(u32),
     And,
     Or,
     Not,
@@ -66,7 +68,19 @@ pub(super) fn tokenize(input: &str) -> Result<Vec<Tok>> {
                 if !closed {
                     return Err(Error::Validation("unterminated string".into()));
                 }
+                // A quoted field value is not a search term: it takes no slop.
+                let after_operator = matches!(toks.last(), Some(Tok::Op(_)));
                 toks.push(Tok::Str(s));
+                if !after_operator && chars.get(i) == Some(&'~') {
+                    let digits: String = chars[i + 1..]
+                        .iter()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if let Ok(slop) = digits.parse() {
+                        toks.push(Tok::Slop(slop));
+                        i += 1 + digits.len();
+                    }
+                }
             }
             '>' | '<' | '!' | '=' => {
                 // operators (possibly followed by =)

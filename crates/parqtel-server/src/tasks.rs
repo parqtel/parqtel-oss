@@ -125,6 +125,7 @@ pub(crate) fn spawn_catalog_sync_task(
     ownership: Arc<parqtel_core::OwnershipRegistry>,
     wal_dirs: Option<[std::path::PathBuf; 3]>,
 ) -> JoinHandle<()> {
+    parqtel_core::storage::block_store::store().defer_deletes();
     tokio::spawn(async move {
         // The last WAL commit this node recorded in the manifest, per signal.
         let mut recorded_commits: std::collections::BTreeMap<String, u64> =
@@ -411,6 +412,7 @@ pub(crate) fn spawn_catalog_sync_task(
             }
 
             let local_node = node_id.as_deref().unwrap_or_default();
+            let mut filters = Vec::new();
             for block in remote_blocks {
                 // Compaction and retention consult this registry before
                 // retiring a block; a key another writer owns must survive
@@ -426,12 +428,88 @@ pub(crate) fn spawn_catalog_sync_task(
                     continue;
                 }
                 idx.add(block.to_metadata(&dirs[signal]));
+                if block.signal_type != parqtel_core::models::storage::SignalType::Traces {
+                    filters.push(path);
+                }
                 adopted_keys.insert(block.key.clone());
                 stores[signal].mark_dirty();
                 tracing::info!(key = %block.key, "adopted remote block from catalog");
             }
+
+            fetch_filters(filters);
+            delete_unlisted(&catalog).await;
         }
     })
+}
+
+/// Gives blocks written before filter files existed one each, a block at a time.
+/// It skips the ones already done, so a restart carries on where it stopped.
+pub(crate) fn spawn_filter_backfill(indexes: [Arc<RwLock<BlockIndex>>; 2]) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut blocks = Vec::new();
+        for index in &indexes {
+            let index = index.read().await;
+            blocks.extend(index.blocks.iter().filter(|b| b.path.exists()).cloned());
+        }
+        let mut written = 0usize;
+        for block in blocks {
+            let path = block.path.clone();
+            let done =
+                tokio::task::spawn_blocking(move || parqtel_core::Scanner::backfill_filter(&block));
+            match done.await {
+                Ok(Ok(wrote)) => written += usize::from(wrote),
+                Ok(Err(e)) => {
+                    tracing::warn!(path = %path.display(), error = %e, "block filter backfill failed");
+                }
+                Err(e) => return tracing::warn!(error = %e, "block filter backfill stopped"),
+            }
+        }
+        if written > 0 {
+            tracing::info!(blocks = written, "wrote missing block filters");
+        }
+    })
+}
+
+/// Copies the filters of newly adopted blocks, without holding up the sync.
+/// Until one arrives its block's footer answers instead.
+fn fetch_filters(paths: Vec<std::path::PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    tokio::task::spawn_blocking(move || {
+        let store = parqtel_core::storage::block_store::store();
+        for path in paths {
+            if let Err(e) = store.fetch_sidecars(&path) {
+                tracing::debug!(path = %path.display(), error = %e, "block filter not fetched");
+            }
+        }
+    });
+}
+
+/// Deletes the objects compaction and retention are done with, once the catalog
+/// no longer lists them.
+async fn delete_unlisted(catalog: &parqtel_core::storage::ObjectCatalog) {
+    let store = parqtel_core::storage::block_store::store();
+    let pending = store.deferred_deletes();
+    if pending.is_empty() {
+        return;
+    }
+    let listed: std::collections::HashSet<String> = match catalog.manifest().await {
+        Ok(manifest) => manifest
+            .map(|m| m.blocks.into_iter().map(|b| b.key).collect())
+            .unwrap_or_default(),
+        Err(e) => return tracing::warn!(error = %e, "catalog read failed; deletes wait"),
+    };
+    let deleted = tokio::task::spawn_blocking(move || {
+        for name in pending.iter().filter(|name| !listed.contains(*name)) {
+            if let Err(e) = store.delete_deferred(name) {
+                tracing::warn!(key = %name, error = %e, "block delete failed; retrying");
+            }
+        }
+    });
+    if let Err(e) = deleted.await {
+        tracing::warn!(error = %e, "block delete task failed");
+    }
 }
 
 /// Applies the block metadata a flush publishes to an in-memory index.
@@ -706,7 +784,12 @@ pub(crate) fn spawn_alert_eval_task(state: AppState, interval_secs: u64) -> Join
                     tracing::debug!(rule_id = %rule.id, "skipping alert evaluation while its scan slot is busy");
                     continue;
                 };
-                if let Ok(qr) = state.inner.query_executor.execute(plan).await {
+                let evaluated = state.inner.query_executor.execute(plan).await;
+                // A rule that cannot be evaluated cannot fire; say so.
+                if let Err(e) = &evaluated {
+                    tracing::warn!(rule_id = %rule.id, "alert rule not evaluated: {e}");
+                }
+                if let Ok(qr) = evaluated {
                     for series in &qr.series {
                         let Some(sample) = series.samples.last() else {
                             continue;
@@ -1121,6 +1204,7 @@ mod receipt_tests {
             signal_type: Default::default(),
             wal_range: Some(range),
             services: None,
+            log_counts: None,
         }
     }
 

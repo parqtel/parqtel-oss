@@ -44,6 +44,7 @@ async fn trace_search_stops_scanning_at_the_result_cap() -> Result<(), Box<dyn s
             signal_type: SignalType::Traces,
             wal_range: None,
             services: None,
+            log_counts: None,
         });
     }
 

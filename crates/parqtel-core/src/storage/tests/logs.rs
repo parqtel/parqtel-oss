@@ -18,6 +18,7 @@ async fn test_scanner_logs_missing_file() {
         signal_type: SignalType::Logs,
         wal_range: None,
         services: None,
+        log_counts: None,
     };
     let results = Scanner::scan_logs(vec![b1], 0, 300).await.unwrap();
     assert!(results.is_empty());
@@ -64,6 +65,7 @@ async fn test_log_prefilter_does_not_change_scan_results() {
         signal_type: SignalType::Logs,
         wal_range: None,
         services: None,
+        log_counts: None,
     };
 
     // The row filter is the full predicate: severity, body, and a label test
@@ -76,6 +78,7 @@ async fn test_log_prefilter_does_not_change_scan_results() {
     let pre = scanner::LogColumnPrefilter {
         min_severity: Some(13),
         body_contains_lower: vec!["timeout".into()],
+        service_equals: Vec::new(),
         exact: false,
         ..Default::default()
     };
@@ -139,7 +142,12 @@ async fn test_exact_log_prefilter_matches_row_by_row_scan() {
                     if i % 7 == 0 { "TIMEOUT upstream" } else { "ok" }
                 ),
                 LabelSet::try_from_iter(vec![("pod", format!("p{}", i % 11))]).unwrap(),
-                LabelSet::try_from_iter(vec![("service.name", "api")]).unwrap(),
+                // Some rows have no service at all: a null in the column.
+                match i % 3 {
+                    0 => LabelSet::try_from_iter(vec![("service.name", "api")]).unwrap(),
+                    1 => LabelSet::try_from_iter(vec![("service.name", "web")]).unwrap(),
+                    _ => LabelSet::default(),
+                },
                 [0u8; 16],
                 [0u8; 8],
                 0,
@@ -174,17 +182,35 @@ async fn test_exact_log_prefilter_matches_row_by_row_scan() {
         signal_type: SignalType::Logs,
         wal_range: None,
         services: None,
+        log_counts: None,
     };
-    let filter: LogRowFilter = Arc::new(|l: &LogRecord| {
+    let severe: LogRowFilter = Arc::new(|l: &LogRecord| {
         l.severity_number >= 13 && l.body.to_ascii_lowercase().contains("timeout")
     });
-    let exact = scanner::LogColumnPrefilter {
-        min_severity: Some(13),
-        body_contains_lower: vec!["timeout".into()],
-        exact: true,
-        ..Default::default()
-    };
-    for (start, end, keep, newest) in [
+    let of_web: LogRowFilter = Arc::new(|l: &LogRecord| {
+        l.severity_number >= 13 && l.resource_attributes.get("service.name") == Some("web")
+    });
+    let cases = [
+        (
+            severe,
+            scanner::LogColumnPrefilter {
+                min_severity: Some(13),
+                body_contains_lower: vec!["timeout".into()],
+                exact: true,
+                ..Default::default()
+            },
+        ),
+        (
+            of_web,
+            scanner::LogColumnPrefilter {
+                min_severity: Some(13),
+                service_equals: vec!["web".into()],
+                exact: true,
+                ..Default::default()
+            },
+        ),
+    ];
+    let windows = [
         (0, i64::MAX, usize::MAX, false),
         (0, i64::MAX, 100, true),
         (0, i64::MAX, 100, false),
@@ -193,7 +219,11 @@ async fn test_exact_log_prefilter_matches_row_by_row_scan() {
         (29_990, 40_000, 5, true),
         (50_000, 60_000, 5, true),
         (1, 30_000, 0, true),
-    ] {
+    ];
+    for ((filter, exact), (start, end, keep, newest)) in cases
+        .iter()
+        .flat_map(|c| windows.iter().map(move |w| (c, *w)))
+    {
         let (plain, plain_stats) = Scanner::scan_logs_counted_filtered(
             vec![meta.clone()],
             start,
@@ -274,6 +304,7 @@ async fn test_log_skip_index_does_not_change_scan_results() {
         signal_type: SignalType::Logs,
         wal_range: None,
         services: None,
+        log_counts: None,
     };
 
     let plain_path = dir.path().join("plain.parquet");
@@ -312,6 +343,7 @@ async fn test_log_skip_index_does_not_change_scan_results() {
             Arc::new(|l: &LogRecord| l.body.to_ascii_lowercase().contains("needle-xyz")),
             scanner::LogColumnPrefilter {
                 body_contains_lower: vec!["needle-xyz".into()],
+                service_equals: Vec::new(),
                 exact: true,
                 ..Default::default()
             },
@@ -324,6 +356,7 @@ async fn test_log_skip_index_does_not_change_scan_results() {
             scanner::LogColumnPrefilter {
                 min_severity: Some(13),
                 body_contains_lower: vec!["timeout".into()],
+                service_equals: Vec::new(),
                 exact: true,
                 ..Default::default()
             },
@@ -333,6 +366,7 @@ async fn test_log_skip_index_does_not_change_scan_results() {
             Arc::new(|l: &LogRecord| l.body.contains("never-there")),
             scanner::LogColumnPrefilter {
                 body_contains_lower: vec!["never-there".into()],
+                service_equals: Vec::new(),
                 exact: true,
                 ..Default::default()
             },
@@ -353,6 +387,7 @@ async fn test_log_skip_index_does_not_change_scan_results() {
             }),
             scanner::LogColumnPrefilter {
                 body_contains_lower: vec!["request 2".into()],
+                service_equals: Vec::new(),
                 attr_equals: vec![("service.name".into(), "api".into())],
                 ..Default::default()
             },
@@ -373,6 +408,7 @@ async fn test_log_skip_index_does_not_change_scan_results() {
             }),
             scanner::LogColumnPrefilter {
                 body_contains_lower: vec!["needle-xyz".into()],
+                service_equals: Vec::new(),
                 attr_equals: vec![("zone".into(), "z-special".into())],
                 ..Default::default()
             },
@@ -448,8 +484,190 @@ async fn test_scanner_reads_real_logs() {
         signal_type: SignalType::Logs,
         wal_range: None,
         services: None,
+        log_counts: None,
     };
     let logs = Scanner::scan_logs(vec![meta], 0, 2000).await.unwrap();
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].body, "hello");
+}
+
+/// The early-stopping scan returns what a counted scan returns, over blocks that
+/// overlap in time and share timestamps, and reads fewer of them.
+#[tokio::test]
+async fn test_latest_scan_matches_counted_scan_and_stops_early() {
+    let dir = tempdir().unwrap();
+    let mut blocks = Vec::new();
+    for block in 0..40i64 {
+        // Each block overlaps the next by half, with repeated timestamps.
+        let logs: Vec<LogRecord> = (0..100i64)
+            .map(|i| {
+                LogRecord::new(
+                    block * 50 + i / 2 + 1,
+                    1,
+                    if i % 3 == 0 { 17 } else { 9 },
+                    "X".into(),
+                    format!("block {block} row {i}"),
+                    LabelSet::default(),
+                    LabelSet::default(),
+                    [0u8; 16],
+                    [0u8; 8],
+                    0,
+                    "".into(),
+                    "".into(),
+                )
+            })
+            .collect();
+        let path = dir.path().join(format!("logs_{block}.parquet"));
+        let chunk = StorageModel::logs_to_chunk(&logs).unwrap();
+        let mut w =
+            ArrowWriter::try_new(fs::File::create(&path).unwrap(), chunk.schema(), None).unwrap();
+        w.write(&chunk).unwrap();
+        w.close().unwrap();
+        blocks.push(BlockMetadata {
+            path,
+            start_timestamp_ns: logs[0].timestamp_ns,
+            end_timestamp_ns: logs[99].timestamp_ns,
+            row_count: logs.len(),
+            size_bytes: 0,
+            metric_names: HashSet::new(),
+            label_names: HashSet::new(),
+            label_values: Default::default(),
+            signal_type: SignalType::Logs,
+            wal_range: None,
+            services: None,
+            log_counts: None,
+        });
+    }
+    let errors: LogRowFilter = Arc::new(|l: &LogRecord| l.severity_number >= 17);
+    for (keep, newest, end) in [
+        (1, true, i64::MAX),
+        (7, true, i64::MAX),
+        (100, true, 1_000),
+        (7, false, i64::MAX),
+        (100, false, i64::MAX),
+        (10_000, true, i64::MAX),
+    ] {
+        let (want, _) = Scanner::scan_logs_counted_filtered(
+            blocks.clone(),
+            0,
+            end,
+            keep,
+            newest,
+            Some(errors.clone()),
+        )
+        .await
+        .unwrap();
+        let (got, stats) = Scanner::scan_logs_latest(
+            blocks.clone(),
+            0,
+            end,
+            keep,
+            newest,
+            Some(errors.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, want, "keep {keep} newest {newest} end {end}");
+        assert_eq!(stats.truncated_blocks, 0);
+        if keep == 7 {
+            assert!(stats.scanned_blocks < blocks.len(), "read every block");
+        }
+    }
+}
+
+/// Counts taken from the block index equal counts from the rows, with and
+/// without blocks that have no summary or straddle the range.
+#[tokio::test]
+async fn test_counts_from_the_block_index_match_the_rows() {
+    let dir = tempdir().unwrap();
+    let mut blocks = Vec::new();
+    for block in 0..12i64 {
+        let logs: Vec<LogRecord> = (0..90i64)
+            .map(|i| {
+                LogRecord::new(
+                    block * 1_000_000 + i + 1,
+                    1,
+                    [9, 13, 17][(i % 3) as usize],
+                    "X".into(),
+                    "m".into(),
+                    LabelSet::default(),
+                    match (block + i) % 3 {
+                        0 => LabelSet::try_from_iter(vec![("service.name", "api")]).unwrap(),
+                        1 => LabelSet::try_from_iter(vec![("service.name", "web")]).unwrap(),
+                        _ => LabelSet::default(),
+                    },
+                    [0u8; 16],
+                    [0u8; 8],
+                    0,
+                    "".into(),
+                    "".into(),
+                )
+            })
+            .collect();
+        let path = dir.path().join(format!("counts_{block}.parquet"));
+        let chunk = StorageModel::logs_to_chunk(&logs).unwrap();
+        let mut w =
+            ArrowWriter::try_new(fs::File::create(&path).unwrap(), chunk.schema(), None).unwrap();
+        w.write(&chunk).unwrap();
+        w.close().unwrap();
+        blocks.push(BlockMetadata {
+            path,
+            start_timestamp_ns: logs[0].timestamp_ns,
+            end_timestamp_ns: logs[89].timestamp_ns,
+            row_count: logs.len(),
+            size_bytes: 0,
+            metric_names: HashSet::new(),
+            label_names: HashSet::new(),
+            label_values: Default::default(),
+            signal_type: SignalType::Logs,
+            wal_range: None,
+            services: None,
+            // One block in four is from before counts were recorded.
+            log_counts: (block % 4 != 0)
+                .then(|| BlockMetadata::count_logs(&logs))
+                .flatten(),
+        });
+    }
+    let filter: LogRowFilter = Arc::new(|l: &LogRecord| {
+        l.severity_number >= 13 && l.resource_attributes.get("service.name") == Some("api")
+    });
+    let exact = scanner::LogColumnPrefilter {
+        min_severity: Some(13),
+        service_equals: vec!["api".into()],
+        exact: true,
+        ..Default::default()
+    };
+    // The whole range, and one that cuts a block in half.
+    for (start, end, keep) in [
+        (0, 12_000_000, 5),
+        (0, 12_000_000, 0),
+        (3_000_040, 9_000_000, 7),
+    ] {
+        let (want, want_stats) = Scanner::scan_logs_counted_filtered(
+            blocks.clone(),
+            start,
+            end,
+            keep,
+            true,
+            Some(filter.clone()),
+        )
+        .await
+        .unwrap();
+        let (got, got_stats) = Scanner::scan_logs_counted_prefiltered(
+            blocks.clone(),
+            start,
+            end,
+            keep,
+            true,
+            Some(filter.clone()),
+            Some(exact.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, want);
+        assert_eq!(got_stats.total_matched, want_stats.total_matched);
+        assert_eq!(got_stats.volume_buckets, want_stats.volume_buckets);
+        assert!(got_stats.cost.summarised_blocks > 0);
+    }
 }

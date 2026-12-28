@@ -20,6 +20,12 @@ pub struct LogQuery {
     pub order: Option<String>,
     pub severity_min: Option<i32>,
     pub search: Option<String>,
+    /// Adds `data.explain`: the work the query did.
+    #[serde(default)]
+    pub explain: bool,
+    /// `false` skips `total_matched` and the volume histogram, and reads only as
+    /// far back as the returned rows need.
+    pub count: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,6 +55,15 @@ pub struct LogCountResponse {
     /// Truncation warnings; omitted when the whole range was scanned.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// The `data.explain` object: counts and timings, never query or log values.
+fn explain(result: &parqtel_query::LogQueryResult) -> serde_json::Value {
+    let mut out = json!(result.cost);
+    out["scanned_blocks"] = json!(result.scanned_blocks);
+    out["truncated_blocks"] = json!(result.truncated_blocks);
+    out["execution_us"] = json!(result.execution_time.as_micros() as u64);
+    out
 }
 
 /// Handler for GET /api/v1/logs.
@@ -81,6 +96,33 @@ pub async fn query_logs(
     let selector_shape = q_trim.starts_with('{')
         || (q_trim.contains("=\"") && !q_trim.contains(' '))
         || q_trim.is_empty();
+    if params.order.as_deref() == Some("score") {
+        if selector_shape || params.severity_min.is_some() || params.search.is_some() {
+            return map_error(parqtel_core::Error::Validation(
+                "order=score takes a ParqtelQL search in query".into(),
+            ));
+        }
+        return ranked(&state, &params, start_ns, end_ns, limit).await;
+    }
+    if params.count == Some(false) {
+        if params.severity_min.is_some() || params.search.is_some() {
+            return map_error(parqtel_core::Error::Validation(
+                "with count=false, put every filter in query".into(),
+            ));
+        }
+        let matchers = if selector_shape {
+            match parqtel_query::parse_selector(&params.query) {
+                Ok((_, matchers)) => Some(matchers),
+                Err(e) => return map_error(e),
+            }
+        } else {
+            None
+        };
+        return latest(
+            &state, &params, matchers, start_ns, end_ns, limit, order_desc,
+        )
+        .await;
+    }
     if !selector_shape || params.severity_min.is_some() || params.search.is_some() {
         // ParqtelQL path (severity_min/search params fold into clauses).
         // Boolean shapes (OR / NOT / grouping) take the predicate-tree path.
@@ -102,12 +144,14 @@ pub async fn query_logs(
                         let warnings =
                             truncation_warnings(result.scanned_blocks, result.truncated_blocks);
                         let truncated = result.truncated_blocks;
+                        let explain = params.explain.then(|| explain(&result));
                         let response = (
                             StatusCode::OK,
                             Json(json!({
                                 "status": "success",
                                 "warnings": warnings,
                                 "data": {
+                                    "explain": explain,
                                     "logs": result.logs,
                                     "total_matched": result.total_logs_count,
                                     "truncated": result.total_logs_count > limit,
@@ -132,10 +176,11 @@ pub async fn query_logs(
         }
         if let Some(text) = &params.search {
             q.terms.push(parqtel_query::logql::SearchTerm {
-                text: text.to_lowercase(),
+                text: parqtel_core::text::fold_case(text),
                 negate: false,
                 phrase: false,
                 wildcard: false,
+                slop: None,
             });
         }
         let result = state
@@ -147,13 +192,15 @@ pub async fn query_logs(
             Ok(result) => {
                 let warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
                 let truncated = result.truncated_blocks;
+                let explain = params.explain.then(|| explain(&result));
                 let response = (
                     StatusCode::OK,
                     Json(json!({
                         "status": "success",
                         "warnings": warnings,
                         "data": {
-                            "logs": result.logs,
+                            "explain": explain,
+                                    "logs": result.logs,
                             "total_matched": result.total_logs_count,
                             "truncated": result.total_logs_count > limit,
                             "volume_summary": result.volume_summary,
@@ -190,16 +237,100 @@ pub async fn query_logs(
         Ok(result) => {
             let warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
             let truncated = result.truncated_blocks;
+            let explain = params.explain.then(|| explain(&result));
             let response = (
                 StatusCode::OK,
                 Json(json!({
                     "status": "success",
                     "warnings": warnings,
                     "data": {
-                        "logs": result.logs,
+                        "explain": explain,
+                                    "logs": result.logs,
                         "total_matched": result.total_logs_count,
                         "truncated": result.total_logs_count > limit,
                         "volume_summary": result.volume_summary,
+                    }
+                })),
+            )
+                .into_response();
+            with_truncation_header(response, truncated)
+        }
+        Err(e) => map_error(e),
+    }
+}
+
+/// GET /api/v1/logs with `order=score`.
+async fn ranked(
+    state: &AppState,
+    params: &LogQuery,
+    start_ns: i64,
+    end_ns: i64,
+    limit: usize,
+) -> Response {
+    let result = state
+        .inner
+        .query_executor
+        .ranked_logs(start_ns, end_ns, &params.query, limit)
+        .await;
+    match result {
+        Ok((result, scores)) => {
+            let warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
+            let explain = params.explain.then(|| explain(&result));
+            let truncated = result.truncated_blocks;
+            let response = (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "success",
+                    "warnings": warnings,
+                    "data": {
+                        "explain": explain,
+                        "logs": result.logs,
+                        "scores": scores,
+                        "total_matched": result.total_logs_count,
+                        "truncated": result.total_logs_count > limit,
+                        "volume_summary": null,
+                        "language": "parqtelql",
+                    }
+                })),
+            )
+                .into_response();
+            with_truncation_header(response, truncated)
+        }
+        Err(e) => map_error(e),
+    }
+}
+
+/// GET /api/v1/logs with `count=false`.
+async fn latest(
+    state: &AppState,
+    params: &LogQuery,
+    matchers: Option<Vec<parqtel_query::LabelMatcher>>,
+    start_ns: i64,
+    end_ns: i64,
+    limit: usize,
+    order_desc: bool,
+) -> Response {
+    let result = state
+        .inner
+        .query_executor
+        .latest_logs(start_ns, end_ns, &params.query, matchers, limit, order_desc)
+        .await;
+    match result {
+        Ok(result) => {
+            let warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
+            let explain = params.explain.then(|| explain(&result));
+            let truncated = result.truncated_blocks;
+            let response = (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "success",
+                    "warnings": warnings,
+                    "data": {
+                        "explain": explain,
+                        "logs": result.logs,
+                        "total_matched": null,
+                        "volume_summary": null,
+                        "language": "parqtelql",
                     }
                 })),
             )

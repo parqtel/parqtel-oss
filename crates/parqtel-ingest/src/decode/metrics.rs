@@ -9,6 +9,14 @@ use parqtel_core::{
     DataPoint, Error, LabelSet, Metric, MetricKind, MetricValue, NativeHistogramValue, Result,
 };
 
+/// `DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK`: the series has no value at this
+/// time. There is no stale marker to store, so the point is left out.
+const NO_RECORDED_VALUE: u32 = 1;
+
+pub(crate) fn recorded(flags: u32) -> bool {
+    flags & NO_RECORDED_VALUE == 0
+}
+
 /// Prometheus native histogram schema range for exponential buckets.
 const EXP_SCHEMA_MIN: i32 = -4;
 const EXP_SCHEMA_MAX: i32 = 8;
@@ -33,7 +41,41 @@ pub(crate) fn decode_metrics(request: ExportMetricsServiceRequest) -> Result<Vec
 }
 
 pub(crate) fn decode_metrics_json(json: serde_json::Value) -> Result<Vec<Metric>> {
+    decode_metrics_json_flagged(json).map(|(metrics, _)| metrics)
+}
+
+/// Positions of the delta sums and histograms of `request`, in
+/// the order [`decode_metrics`] returns its metrics.
+pub(crate) fn delta_metrics(request: &ExportMetricsServiceRequest) -> Vec<usize> {
+    request
+        .resource_metrics
+        .iter()
+        .flat_map(|r| &r.scope_metrics)
+        .flat_map(|s| &s.metrics)
+        .enumerate()
+        .filter(|(_, m)| {
+            let temporality = match &m.data {
+                Some(Data::Sum(sum)) => sum.aggregation_temporality,
+                Some(Data::Histogram(hist)) => hist.aggregation_temporality,
+                Some(Data::ExponentialHistogram(hist)) => hist.aggregation_temporality,
+                _ => return false,
+            };
+            temporality == DELTA
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// `AGGREGATION_TEMPORALITY_DELTA`.
+const DELTA: i32 = 1;
+
+/// As [`decode_metrics_json`], also returning the positions of the delta sums
+/// and histograms.
+pub(crate) fn decode_metrics_json_flagged(
+    json: serde_json::Value,
+) -> Result<(Vec<Metric>, Vec<usize>)> {
     let mut metrics = Vec::new();
+    let mut delta = Vec::new();
     let resource_metrics = json
         .get("resource_metrics")
         .or(json.get("resourceMetrics"))
@@ -84,8 +126,27 @@ pub(crate) fn decode_metrics_json(json: serde_json::Value) -> Result<Vec<Metric>
                                 {
                                     let points: Result<Vec<_>> = dps
                                         .iter()
-                                        .map(|dp| json_dp_to_point(dp, exponential))
+                                        .filter(|dp| {
+                                            dp.get("flags")
+                                                .and_then(json_u64)
+                                                .is_none_or(|f| recorded(f as u32))
+                                        })
+                                        .filter_map(|dp| {
+                                            json_dp_to_point(dp, exponential).transpose()
+                                        })
                                         .collect();
+                                    let temporality = section
+                                        .get("aggregationTemporality")
+                                        .or_else(|| section.get("aggregation_temporality"));
+                                    if key != "gauge"
+                                        && key != "summary"
+                                        && temporality.is_some_and(|t| {
+                                            t.as_i64() == Some(i64::from(DELTA))
+                                                || t == "AGGREGATION_TEMPORALITY_DELTA"
+                                        })
+                                    {
+                                        delta.push(metrics.len());
+                                    }
                                     metrics.push(Metric {
                                         name: name.clone(),
                                         description: "".into(),
@@ -103,15 +164,63 @@ pub(crate) fn decode_metrics_json(json: serde_json::Value) -> Result<Vec<Metric>
             }
         }
     }
-    Ok(metrics)
+    Ok((metrics, delta))
 }
 
 /// Prometheus's `le` label text: `+Inf` for infinity, otherwise the shortest float form.
-fn le_label(bound: f64) -> String {
+pub(crate) fn le_label(bound: f64) -> String {
     if bound == f64::INFINITY {
         "+Inf".into()
     } else {
         bound.to_string()
+    }
+}
+
+/// A summary becomes `<name>{quantile}`, `<name>_sum` and `<name>_count`, which replace it: as
+/// in Prometheus, its own name has to mean the quantiles.
+pub(crate) fn expand_summaries(mut metrics: Vec<Metric>) -> Vec<Metric> {
+    let mut extra = Vec::new();
+    for m in &mut metrics {
+        let (mut quantiles, mut sums, mut counts) = (Vec::new(), Vec::new(), Vec::new());
+        m.data_points.retain(|dp| {
+            let MetricValue::Summary(s) = &dp.value else {
+                return true;
+            };
+            let number = |value: f64, labels| DataPoint {
+                timestamp_ns: dp.timestamp_ns,
+                value: MetricValue::Double(value),
+                labels,
+            };
+            for &(q, value) in &s.quantiles {
+                quantiles.push(number(value, dp.labels.with("quantile", &q.to_string())));
+            }
+            sums.push(number(s.sum, dp.labels.clone()));
+            counts.push(number(s.count as f64, dp.labels.clone()));
+            false
+        });
+        for (suffix, kind, data_points) in [
+            ("", MetricKind::Gauge, quantiles),
+            ("_sum", MetricKind::Sum, sums),
+            ("_count", MetricKind::Sum, counts),
+        ] {
+            if !data_points.is_empty() {
+                extra.push(derived(m, suffix, kind, data_points));
+            }
+        }
+    }
+    metrics.retain(|m| !m.data_points.is_empty());
+    metrics.append(&mut extra);
+    metrics
+}
+
+fn derived(source: &Metric, suffix: &str, kind: MetricKind, data_points: Vec<DataPoint>) -> Metric {
+    Metric {
+        name: format!("{}{suffix}", source.name),
+        description: source.description.clone(),
+        unit: String::new(),
+        kind,
+        resource_attributes: source.resource_attributes.clone(),
+        data_points,
     }
 }
 
@@ -157,14 +266,7 @@ pub(crate) fn with_classic_series(mut metrics: Vec<Metric>) -> Vec<Metric> {
         }
         for (suffix, data_points) in [("_bucket", buckets), ("_sum", sums), ("_count", counts)] {
             if !data_points.is_empty() {
-                extra.push(Metric {
-                    name: format!("{}{suffix}", m.name),
-                    description: m.description.clone(),
-                    unit: String::new(),
-                    kind: MetricKind::Sum,
-                    resource_attributes: m.resource_attributes.clone(),
-                    data_points,
-                });
+                extra.push(derived(m, suffix, MetricKind::Sum, data_points));
             }
         }
     }
@@ -227,14 +329,16 @@ fn convert_metric(proto: ProtoMetric, resource_attributes: LabelSet) -> Result<M
 fn convert_number_data_points(protos: Vec<ProtoNumberDataPoint>) -> Result<Vec<DataPoint>> {
     protos
         .into_iter()
-        .map(|proto| {
-            let value = match proto.value {
-                Some(number_data_point::Value::AsDouble(f)) => MetricValue::Double(f),
-                Some(number_data_point::Value::AsInt(i)) => MetricValue::Int(i),
-                None => MetricValue::Double(0.0),
+        .filter(|proto| recorded(proto.flags))
+        .filter_map(|proto| {
+            let value = match proto.value? {
+                number_data_point::Value::AsDouble(f) => MetricValue::Double(f),
+                number_data_point::Value::AsInt(i) => MetricValue::Int(i),
             };
-            let labels = kv_labels(&proto.attributes)?;
-            DataPoint::new(proto.time_unix_nano as i64, value, labels)
+            Some(
+                kv_labels(&proto.attributes)
+                    .and_then(|labels| DataPoint::new(proto.time_unix_nano as i64, value, labels)),
+            )
         })
         .collect()
 }
@@ -242,6 +346,7 @@ fn convert_number_data_points(protos: Vec<ProtoNumberDataPoint>) -> Result<Vec<D
 fn convert_histogram_data_points(protos: Vec<ProtoHistogramDataPoint>) -> Result<Vec<DataPoint>> {
     protos
         .into_iter()
+        .filter(|proto| recorded(proto.flags))
         .map(|proto| {
             let value = MetricValue::histogram(
                 proto.count,
@@ -260,6 +365,7 @@ fn convert_histogram_data_points(protos: Vec<ProtoHistogramDataPoint>) -> Result
 fn convert_exponential_data_points(protos: Vec<ProtoExpDataPoint>) -> Result<Vec<DataPoint>> {
     protos
         .into_iter()
+        .filter(|proto| recorded(proto.flags))
         .map(|proto| {
             let positive = proto.positive.unwrap_or_default();
             let negative = proto.negative.unwrap_or_default();
@@ -286,6 +392,7 @@ fn convert_exponential_data_points(protos: Vec<ProtoExpDataPoint>) -> Result<Vec
 fn convert_summary_data_points(protos: Vec<ProtoSummaryDataPoint>) -> Result<Vec<DataPoint>> {
     protos
         .into_iter()
+        .filter(|proto| recorded(proto.flags))
         .map(|proto| {
             let quantiles = proto
                 .quantile_values
@@ -299,7 +406,8 @@ fn convert_summary_data_points(protos: Vec<ProtoSummaryDataPoint>) -> Result<Vec
         .collect()
 }
 
-fn json_dp_to_point(dp: &serde_json::Value, exponential: bool) -> Result<DataPoint> {
+/// One OTLP/JSON data point; `None` when it carries no value.
+fn json_dp_to_point(dp: &serde_json::Value, exponential: bool) -> Result<Option<DataPoint>> {
     let ts = parse_json_timestamp(dp.get("time_unix_nano").or(dp.get("timeUnixNano")))?;
     // Histogram data points carry count/sum/bucket_counts/explicit_bounds
     // (snake or camel keys); number points carry as_double/as_int.
@@ -309,30 +417,22 @@ fn json_dp_to_point(dp: &serde_json::Value, exponential: bool) -> Result<DataPoi
         json_hist_value(dp)
     } else {
         let source = dp.get("value").unwrap_or(dp);
-        let val_fields = ["as_double", "asDouble", "as_int", "asInt"];
-        let mut value = MetricValue::Double(0.0);
-        for field in val_fields {
-            if let Some(v) = source.get(field) {
-                if field.contains("int") || field.contains("Int") {
-                    value = MetricValue::Int(
-                        v.as_i64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                            .unwrap_or(0),
-                    );
-                } else if let Some(f) = v.as_f64() {
-                    value = MetricValue::Double(f);
-                }
-                break;
-            }
+        let bad = |v: &serde_json::Value| Error::Validation(format!("invalid metric value {v}"));
+        if let Some(v) = source.get("asInt").or_else(|| source.get("as_int")) {
+            MetricValue::Int(json_i64(v).ok_or_else(|| bad(v))?)
+        } else if let Some(v) = source.get("asDouble").or_else(|| source.get("as_double")) {
+            // Proto3 JSON writes the non-finite values as strings.
+            MetricValue::Double(json_f64(v).ok_or_else(|| bad(v))?)
+        } else {
+            return Ok(None);
         }
-        value
     };
     let labels = if let Some(attrs) = dp.get("attributes").and_then(|a| a.as_array()) {
         json_attrs_to_labels(attrs)?
     } else {
         LabelSet::default()
     };
-    DataPoint::new(ts, value, labels)
+    Ok(Some(DataPoint::new(ts, value, labels)?))
 }
 
 /// Builds a Histogram value from an OTLP/JSON histogram data point

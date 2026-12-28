@@ -70,6 +70,7 @@ compaction_max_merges_per_pass = 8
 compaction_max_level_one_merges_per_pass = 2
 compaction_max_tier_two_merges_per_pass = 2
 compaction_max_rows_per_pass = 16000000
+# term_index = true
 
 [ingest]
 max_body_size = 10485760            # decompressed body limit
@@ -90,6 +91,7 @@ json_timestamp_field = "timestamp"
 json_body_field = "message"
 json_severity_field = "level"
 series_limit_per_metric = 1000000  # 0 disables
+max_exemplars = 100000             # newest exemplars kept for query_exemplars; 0 disables
 classic_histogram_series = true    # also store explicit-bucket histograms as _bucket{le}, _sum, _count
 
 [ingest.tail_sampling]
@@ -149,6 +151,7 @@ profiling_frequency = 99            # clamped 10..999
 # Optional object storage. See object-storage.md for the deployment guide.
 # [object_store]
 # enabled = true
+# provider = "s3"                # or "azure", "gcs"; see object-storage.md
 # bucket = "parqtel-blocks"
 # region = "eu-north-1"
 # endpoint = "http://127.0.0.1:9000" # MinIO; omit for AWS
@@ -308,7 +311,7 @@ not run are not mounted, so they answer `404`; there are no stub handlers.
 A `reader` has no ingest path, so the newest seconds of each signal live in the
 writers' memory until the next flush. Point `query.writer_endpoints` at the
 writers' per-pod DNS names and set `query.internal_auth_token` on every pod;
-the reader then merges each writer's buffered rows above its own watermark into
+the reader then merges each writer's buffered rows into
 the query result. Without the endpoints a reader is still correct, just older
 by up to one flush interval. See
 [Sharded writers and stateless readers](deployment.md#sharded-writers-and-stateless-readers).
@@ -364,6 +367,7 @@ shared, so a rule cannot drift between metrics and logs.
 | `compaction_max_level_one_merges_per_pass` | `2` | `2` | Maximum L0 to L1 metric merges one pass performs. |
 | `compaction_max_tier_two_merges_per_pass` | `2` | `2` | Maximum L1 to L2 metric merges one pass performs. |
 | `compaction_max_rows_per_pass` | `16000000` | `16000000` | Maximum rows one pass rewrites across its merges. A group that would exceed the remaining budget waits for a later pass. |
+| `term_index` | n/a | `false` | `[logs]` only. Write a word index beside each log block, which makes ranked, phrase and proximity search faster and costs disk. A compacting node also indexes older blocks. |
 
 **Trace blocks** use the metrics `BlockConfig` and live under
 `<storage.data_dir>/traces`, with their own `index.json`. Do not set
@@ -438,6 +442,7 @@ unchanged, so raise them too when a compactor has spare cores.
 | `json_severity_field` | String | `"level"` | Generic JSON severity field. |
 | `series_limit_per_metric` | Integer | `1000000` | New-series cap per metric; existing series continue. `0` disables. |
 | `classic_histogram_series` | Boolean | `true` | Also store each OTLP explicit-bucket histogram as `<name>_bucket{le}` (cumulative), `<name>_sum` and `<name>_count`, as Prometheus's OTLP receiver exposes them. Costs about one extra series per bucket. Applies to data ingested after the change. |
+| `max_exemplars` | Integer | `100000` | Newest metric exemplars each ingest node keeps under `<data_dir>/exemplars` for `/api/v1/query_exemplars`. Written before the request is acknowledged, without fsync. `0` disables. |
 
 Buffer and rejection counters:
 
@@ -485,11 +490,11 @@ and traces.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `query.max_series` | Integer | `1000` | Maximum series returned. |
+| `query.max_series` | Integer | `1000` | Maximum series returned; a cut result carries a warning. Aggregations and joins still read every series, within `query.max_raw_samples`. |
 | `query.max_samples_per_series` | Integer | `10000` | Maximum points per series in a range response. A finer `step` is widened to `ceil((end - start) / max_samples_per_series)` and the response carries a `step widened` warning. Input samples are never dropped. |
 | `query.max_raw_samples` | Integer | `5000000` | Maximum raw samples one query may read from storage, summed over every metric it names (buffered points count). A query over the budget fails with HTTP 400 instead of returning a partial result; narrow the range or the selector. Must be greater than 0. |
 | `query.max_pipeline_rows` | Integer | `250000` | Maximum rows one ParqtelQL pipeline may materialize, and spans a `correlate traces` stage may load. A pipeline over the budget fails with HTTP 400 instead of aggregating a partial set; filter right after `fetch` or narrow the range. Must be greater than 0. |
-| `query.timeout_secs` | Integer | `30` | Scan-endpoint timeout. Ingest is excluded. |
+| `query.timeout_secs` | Integer | `30` | Scan-endpoint timeout. Ingest is excluded. A query that times out stops its block reads at the next batch and its evaluation at the next step. |
 | `query.lookback_delta_ns` | Integer | `300000000000` | Instant-query lookback (5 minutes). |
 | `query.language` | String | `parql` | Default language for metrics instant/range queries: `parql` or `promql`. Set via `PARQTEL__QUERY__LANGUAGE` or `--query-language` (CLI wins over environment and TOML). |
 | `query.allow_language_override` | Boolean | `true` | Allow request param/header and route-prefix language selection. When false, all metrics queries use `query.language` regardless of selectors. |

@@ -78,6 +78,7 @@ fn remote_only_block(
         signal_type: SignalType::Metrics,
         wal_range: Some(wal_range),
         services: None,
+        log_counts: None,
     }
 }
 

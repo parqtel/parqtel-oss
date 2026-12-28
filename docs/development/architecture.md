@@ -87,14 +87,14 @@ runs; a role that does not run a subsystem does not mount its routes, so a
 | `reader` | query, console, MCP, catalog poll, optional alerting | ingest, WAL, flush, compaction, retention |
 | `compactor` | compaction and retention, catalog poll | ingest and query routes |
 
-![Sharded topology: collectors fan OTLP out to a writer StatefulSet whose pods publish Parquet blocks to a shared bucket and catalog; a reader Deployment scans the bucket, fetches rows newer than its watermark from every writer, and serves queries; one compactor merges and retires blocks](../assets/diagrams/sharded-topology.svg)
+![Sharded topology: collectors fan OTLP out to a writer StatefulSet whose pods publish Parquet blocks to a shared bucket and catalog; a reader Deployment scans the bucket, fetches buffered rows from every writer, and serves queries; one compactor merges and retires blocks](../assets/diagrams/sharded-topology.svg)
 
 A reader has no ingest path, so the newest seconds are still in the writers'
 memory. It fetches the rows newer than its newest block over
 `POST /internal/v1/buffer` (bearer token from `query.internal_auth_token`) and
 merges them into every signal it serves.
 
-![Reader fan-out: a query scans the reader's blocks, the newest block end becomes the watermark, the reader posts a bounded buffer request to every writer, merges and dedupes the returned rows, and answers; an unreachable writer is skipped with a warning](../assets/diagrams/reader-fanout.svg)
+![Reader fan-out: a query scans the reader's blocks, the reader posts a bounded buffer request to every writer, merges and dedupes the returned rows, and answers; an unreachable writer is skipped with a warning](../assets/diagrams/reader-fanout.svg)
 
 `node_id` (config, `HOSTNAME`, or a generated `parqtel-<pid>-<nanos>`)
 identifies a process in the catalog. With an object store, compaction and

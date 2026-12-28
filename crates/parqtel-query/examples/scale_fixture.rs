@@ -159,6 +159,7 @@ fn write_fixture(dir: &Path, blocks: usize) -> Result<(), Box<dyn Error>> {
             signal_type: SignalType::Metrics,
             wal_range: None,
             services: None,
+            log_counts: None,
         });
     }
     fs::write(index.sidecar_path(), index.serialize()?)?;

@@ -74,6 +74,8 @@ pub struct SearchTerm {
     pub phrase: bool,
     /// true = wildcard pattern.
     pub wildcard: bool,
+    /// `"a b"~N`: the words in order with at most `N` others between them.
+    pub slop: Option<u32>,
 }
 
 impl SearchQuery {

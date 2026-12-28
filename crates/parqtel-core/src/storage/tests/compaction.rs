@@ -20,6 +20,7 @@ fn trace_meta(path: &std::path::Path, spans: &[Span]) -> BlockMetadata {
         signal_type: SignalType::Traces,
         wal_range: None,
         services: None,
+        log_counts: None,
     }
 }
 
@@ -131,6 +132,7 @@ async fn test_compaction_preserves_label_values() {
             signal_type: SignalType::Metrics,
             wal_range: None,
             services: None,
+            log_counts: None,
         };
         meta.size_bytes = fs::metadata(&meta.path).map(|m| m.len()).unwrap_or(0);
         index.add(meta);
@@ -203,6 +205,7 @@ async fn compaction_unions_service_membership() {
                 } else {
                     Some(BTreeSet::from([service.to_string()]))
                 },
+                log_counts: None,
             });
         }
         let index = Arc::new(RwLock::new(index));
@@ -269,6 +272,7 @@ async fn test_compactor_merges_small_blocks() {
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     });
     index.add(BlockMetadata {
         path: p2.clone(),
@@ -282,6 +286,7 @@ async fn test_compactor_merges_small_blocks() {
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     });
 
     let index = Arc::new(RwLock::new(index));
@@ -343,6 +348,7 @@ async fn default_pass_merges_two_ready_level_zero_windows() {
                 signal_type: SignalType::Metrics,
                 wal_range: None,
                 services: None,
+                log_counts: None,
             });
             paths.push(path);
         }
@@ -414,6 +420,7 @@ fn add_budget_block(
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     });
     path
 }
@@ -575,6 +582,7 @@ async fn failing_group_reports_no_pending_work() {
                 signal_type: SignalType::Metrics,
                 wal_range: None,
                 services: None,
+                log_counts: None,
             });
         }
     }
@@ -639,6 +647,7 @@ async fn test_compaction_writes_a_series_table_for_the_merged_block() {
             signal_type: SignalType::Metrics,
             wal_range: None,
             services: None,
+            log_counts: None,
         });
     }
     let index = Arc::new(RwLock::new(index));
@@ -712,6 +721,7 @@ async fn compaction_reads_non_finite_summaries_from_indexed_blocks_without_label
             signal_type: SignalType::Metrics,
             wal_range: None,
             services: None,
+            log_counts: None,
         });
     }
     let index = Arc::new(RwLock::new(index));
@@ -779,6 +789,7 @@ async fn test_compaction_defers_sidecar_write_to_the_store() {
             signal_type: SignalType::Metrics,
             wal_range: None,
             services: None,
+            log_counts: None,
         });
     }
 
@@ -920,6 +931,7 @@ fn log_meta(path: &std::path::Path, logs: &[LogRecord], wal: Option<(u64, u64)>)
         signal_type: SignalType::Logs,
         wal_range: wal,
         services: None,
+        log_counts: None,
     }
 }
 
@@ -1045,6 +1057,7 @@ async fn log_compaction_merges_in_time_order_and_keeps_scans_equal() {
     let prefilter = LogColumnPrefilter {
         min_severity: None,
         body_contains_lower: vec!["needle-xyz".into()],
+        service_equals: Vec::new(),
         attr_equals: vec![("pod".into(), "p1".into())],
         exact: false,
     };
@@ -1174,6 +1187,7 @@ fn write_trace_block(
         signal_type: SignalType::Traces,
         wal_range: wal,
         services: None,
+        log_counts: None,
     }
 }
 
@@ -1506,6 +1520,7 @@ async fn a_footer_text_block_and_a_region_block_merge_and_scan_alike() {
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     };
     let sources = vec![meta(&legacy_path, 0), meta(&region_path, 100)];
     let selector = crate::storage::SeriesSelector::all();

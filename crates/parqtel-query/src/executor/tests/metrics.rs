@@ -575,6 +575,7 @@ fn write_q4_block(
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     }
 }
 
@@ -636,22 +637,23 @@ async fn reference_ast(
         .await;
     let mut raw = scan.points;
     raw.extend(buffered);
-    let built = build_series_data(raw, start_ns, (end_ns - start_ns) / 60, exec.max_series);
+    let built = build_series_data(raw, start_ns, (end_ns - start_ns) / 60, usize::MAX);
     let mut data = crate::ast::SeriesData::default();
     data.insert(metric.into(), built.numeric);
     let mut hist_data = crate::ast::HistData::default();
     hist_data.insert(metric.into(), built.histograms);
-    QueryResult {
+    let mut result = QueryResult {
         series: evaluate_steps_to_series(
             expr,
             &data,
             &hist_data,
             &Default::default(),
-            &Default::default(),
             exec.lookback_ns,
+            usize::MAX,
             (start_ns, end_ns, step_ns, step_ns),
         )
-        .unwrap(),
+        .unwrap()
+        .0,
         execution_time: std::time::Duration::ZERO,
         points_scanned: scan.rows_considered + buffered_rows,
         total_series_count: built.total_series,
@@ -659,7 +661,10 @@ async fn reference_ast(
         scanned_blocks: scan.scanned_blocks,
         truncated_blocks: scan.truncated_blocks,
         warnings: Vec::new(),
-    }
+    };
+    // The cap cuts the answer, not what it was computed from.
+    result.series.truncate(exec.max_series);
+    result
 }
 
 async fn reference_plan(
@@ -1451,36 +1456,67 @@ async fn repeated_selector_is_charged_to_the_raw_budget_once() {
     assert!(err.contains("query.max_raw_samples"), "{err}");
 }
 
-/// With `query.max_series = 1`, each selector keeps its own smallest series, and
-/// a series that only a different selector kept must not leak into it. `cpu` has
-/// two series, h1 and h2; `count(cpu{host="h1"})` matches one, `count(cpu)` two.
+/// `query.max_series` cuts what is returned, never what is aggregated or joined,
+/// and a cut result says so. `cpu` has two series, h1 and h2.
 #[tokio::test]
-async fn each_selector_keeps_its_own_series_under_the_cap() {
+async fn the_series_cap_never_changes_an_aggregate() {
     let (exec, _dir) = setup_with_data().await;
     let exec = exec.with_result_limits(1, 10_000);
-    let at = |q: &str| {
+    let run = |q: &str| {
         let exec = &exec;
         let expr = crate::parser::parse_expr(q).unwrap();
-        async move { only_value(&exec.execute_ast(&expr, 0, 4000, Some(1000)).await.unwrap()) }
+        async move { exec.execute_ast(&expr, 0, 4000, Some(1000)).await.unwrap() }
     };
 
-    let broad = at("count(cpu)").await;
-    let narrow = at("count(cpu{host=\"h1\"})").await;
-    let h2 = at("count(cpu{host=\"h2\"})").await;
-    assert_eq!(broad, Some(1.0), "the cap cuts `cpu` to its first series");
-    assert_eq!(narrow, Some(1.0));
-    assert_eq!(h2, Some(1.0));
-
-    // Together, each selector is still evaluated on its own series. Whichever of
-    // h1 and h2 the broad selector kept, one of these two narrow selectors names
-    // the other, whose series lands in the shared slot only because of it. The
-    // broad selector must still see one series (1), not both (2): 1 + 1 = 2.
-    assert_eq!(at("count(cpu) + count(cpu{host=\"h1\"})").await, Some(2.0));
-    assert_eq!(at("count(cpu) + count(cpu{host=\"h2\"})").await, Some(2.0));
+    assert_eq!(only_value(&run("count(cpu)").await), Some(2.0));
     assert_eq!(
-        at("count(cpu{host=\"h1\"}) + count(cpu{host=\"h2\"})").await,
-        Some(2.0)
+        only_value(&run("count(cpu) + count(cpu{host=\"h1\"})").await),
+        Some(3.0)
     );
+    for query in ["cpu", "max_over_time(cpu[1m])", "cpu * 2"] {
+        let res = run(query).await;
+        assert_eq!(res.series.len(), 1, "{query}");
+        assert_eq!(
+            res.warnings,
+            ["showing 1 of 2 series (query.max_series)"],
+            "{query}"
+        );
+    }
+}
+
+/// A query over more series than the result holds is cut, however long its
+/// range, on both engines.
+#[tokio::test]
+async fn a_wide_long_query_is_cut_not_refused() {
+    let (exec, _dir) = setup_with_data().await;
+    let exec = exec.with_result_limits(1, 4);
+    let warned = ["showing 1 of 2 series (query.max_series)"];
+    for query in ["cpu * 2", "sort_desc(cpu)"] {
+        let expr = crate::parser::parse_expr(query).unwrap();
+        let res = exec
+            .execute_ast(&expr, 1000, 4000, Some(1000))
+            .await
+            .unwrap();
+        assert_eq!(res.series.len(), 1, "{query}");
+        assert_eq!(res.warnings, warned, "{query}");
+    }
+    let plan = QueryPlan::new("cpu".into(), vec![], 0, 5000, None, 1, 4, None, None).unwrap();
+    let res = exec.execute(plan).await.unwrap();
+    assert_eq!(res.series.len(), 1);
+    assert_eq!(res.warnings, warned);
+}
+
+/// Unary minus evaluates a copy of its operand, so aggregations inside it sit at
+/// reused addresses: each must still group by its own labels.
+#[tokio::test]
+async fn aggregations_under_unary_minus_keep_their_own_grouping() {
+    let (exec, _dir) = setup_with_data().await;
+    let expr = crate::parser::parse_expr("count(-sum by (host) (cpu)) + count(-sum(cpu))").unwrap();
+    let res = exec
+        .execute_ast(&expr, 1000, 4000, Some(1000))
+        .await
+        .unwrap();
+    assert_eq!(only_value(&res), Some(3.0));
 }
 
 /// Hooks are process-global: tests that install one take turns.
@@ -1528,6 +1564,7 @@ fn cpu_block(path: &Path, hosts: &[&str]) -> BlockMetadata {
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     }
 }
 
@@ -1791,31 +1828,6 @@ async fn overlapping_selectors_share_one_read_and_keep_their_own_answers() {
     assert!(broad.scanned_blocks >= 3, "the fixture has three blocks");
     assert_eq!(three.total_series_count, broad.total_series_count);
     assert_eq!(three.volume_summary, broad.volume_summary, "volume");
-}
-
-/// Every selector keeps its own `query.max_series` smallest series; the union is
-/// shared. The answer must equal each selector evaluated alone under the cap.
-#[tokio::test]
-async fn each_overlapping_selector_keeps_its_own_cap() {
-    let (exec, _dir) = overlap_executor(2).await;
-    for (left, right) in [
-        ("count(q4_metric)", "count(q4_metric{host=~\"b|c|d\"})"),
-        ("count(q4_metric{host=~\"a|b\"})", "count(q4_metric)"),
-        (
-            "count(q4_metric{host=~\"c|d|e\"})",
-            "count(q4_metric{host=~\"a|b|c\"})",
-        ),
-    ] {
-        let a = run_q4(&exec, left).await;
-        let b = run_q4(&exec, right).await;
-        let both = run_q4(&exec, &format!("{left} + {right}")).await;
-        let (ta, tb) = (by_time(&a), by_time(&b));
-        let want: BTreeMap<i64, f64> = ta
-            .iter()
-            .filter_map(|(t, x)| tb.get(t).map(|y| (*t, x + y)))
-            .collect();
-        assert_eq!(by_time(&both), want, "{left}  +  {right}");
-    }
 }
 
 /// The raw-sample budget counts the rows read once. Whatever budget one broad

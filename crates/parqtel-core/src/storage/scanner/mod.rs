@@ -14,16 +14,17 @@ mod traces;
 
 use crate::error::{Error, Result};
 use crate::models::storage::BlockMetadata;
-pub use logs::{LogColumnPrefilter, LogRowFilter, LogScanStats};
+pub use logs::{LogColumnPrefilter, LogRowFilter, LogScanCost, LogScanStats};
 pub use metrics::{
-    metric_scan_indices, LimitedMetricScan, MetricScan, RowBudget, SelectorSeries, SeriesFilter,
-    MAX_SCAN_SELECTORS, METRIC_SCAN_COLUMNS,
+    metric_scan_indices, LimitedMetricScan, MetricScan, RowBudget, SeriesFilter, StepGrid,
+    METRIC_SCAN_COLUMNS,
 };
 pub use pruning::{
     project_present, row_groups_in_range, row_groups_matching_metric, row_groups_matching_trace_id,
     row_groups_matching_trace_ids, row_groups_matching_value,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 pub use traces::TraceSearch;
@@ -121,6 +122,58 @@ fn scan_limits() -> ScanLimits {
 /// Blocks one query may scan before it is truncated.
 pub(super) fn max_scan_blocks() -> usize {
     scan_limits().max_scan_blocks
+}
+
+/// Keeps the last `limit` of a time-ordered block list, so a truncated query
+/// loses its oldest blocks rather than the newest data.
+/// How many blocks' footers a query may probe, as a multiple of the block limit.
+const PROBE_FACTOR: usize = 64;
+
+/// Drops the blocks whose footer `rules_out`, so that only blocks which may
+/// hold a match count against `limit`. Returns the survivors in their order
+/// and how many were dropped. A block that cannot be opened is kept, and so
+/// are the oldest blocks past [`PROBE_FACTOR`] times the limit.
+async fn probe_blocks(
+    blocks: Vec<BlockMetadata>,
+    limit: usize,
+    rules_out: impl Fn(&block::OpenedBlock) -> bool + Send + Sync + 'static,
+) -> Result<(Vec<BlockMetadata>, usize)> {
+    use futures::StreamExt;
+    let total = blocks.len();
+    let unprobed = total.saturating_sub(limit.saturating_mul(PROBE_FACTOR));
+    let rules_out = Arc::new(rules_out);
+    let mut blocks = blocks.into_iter();
+    let mut kept: Vec<BlockMetadata> = blocks.by_ref().take(unprobed).collect();
+    let probes = futures::stream::iter(blocks)
+        .map(|block| {
+            let rules_out = rules_out.clone();
+            async move {
+                let permit = acquire_scan_slot().await?;
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit.enter();
+                    // Anything short of a clear "no" is left for the scan.
+                    let ruled_out = matches!(
+                        block::open_block(&block.path, block.size_bytes),
+                        Ok(Some(opened)) if rules_out(&opened)
+                    );
+                    (!ruled_out).then_some(block)
+                })
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))
+            }
+        })
+        .buffered(scan_slot_limit());
+    futures::pin_mut!(probes);
+    while let Some(block) = probes.next().await {
+        kept.extend(block?);
+    }
+    let ruled_out = total - kept.len();
+    Ok((kept, ruled_out))
+}
+
+pub(super) fn keep_newest_blocks<T>(mut blocks: Vec<T>, limit: usize) -> Vec<T> {
+    blocks.drain(..blocks.len().saturating_sub(limit));
+    blocks
 }
 
 /// Concurrent query scan slots; also the capacity hint for per-block task lists.
@@ -287,9 +340,84 @@ impl ScanMetricsSnapshot {
     pub const BLOCK_LEVELS: [&'static str; SCAN_BLOCK_LEVELS.len()] = SCAN_BLOCK_LEVELS;
 }
 
-pub(crate) struct ScanPermit {
+/// A query's scan slot. It carries the query's cancel flag to the blocking
+/// thread that does the work.
+pub struct ScanPermit {
     _permit: tokio::sync::OwnedSemaphorePermit,
     slots: u64,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+tokio::task_local! {
+    static QUERY_CANCEL: Arc<AtomicBool>;
+}
+
+thread_local! {
+    static THREAD_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Runs `query` so that dropping it, on a deadline or a client that went away,
+/// also stops the block reads it has running: they check between batches.
+pub async fn cancel_on_drop<F: std::future::Future>(query: F) -> F::Output {
+    struct Cancel(Arc<AtomicBool>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    let _cancel = Cancel(Arc::clone(&flag));
+    QUERY_CANCEL.scope(flag, query).await
+}
+
+/// Makes `work`, about to run on another thread, see the current query's
+/// cancel flag: [`check_cancelled`] inside it fails once the query is dropped.
+pub fn carry_cancel<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let flag = QUERY_CANCEL.try_with(Arc::clone).ok();
+    move || {
+        // Blocking threads are reused, and `work` may panic.
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                THREAD_CANCEL.set(None);
+            }
+        }
+        let _reset = Reset;
+        THREAD_CANCEL.set(flag);
+        work()
+    }
+}
+
+/// Fails once the query this thread is working for has been dropped.
+pub fn check_cancelled() -> Result<()> {
+    let cancelled = THREAD_CANCEL.with_borrow(|flag| {
+        flag.as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    });
+    if cancelled {
+        return Err(Error::Internal("query cancelled".into()));
+    }
+    Ok(())
+}
+
+impl ScanPermit {
+    /// Takes the slot onto the blocking thread that will do the reading.
+    pub fn enter(mut self) -> EnteredScan {
+        THREAD_CANCEL.set(self.cancel.take());
+        EnteredScan { _permit: self }
+    }
+}
+
+/// A [`ScanPermit`] on its blocking thread; dropping it frees the slot.
+pub struct EnteredScan {
+    _permit: ScanPermit,
+}
+
+impl Drop for EnteredScan {
+    fn drop(&mut self) {
+        // Blocking threads are reused.
+        THREAD_CANCEL.set(None);
+    }
 }
 
 impl Drop for ScanPermit {
@@ -344,6 +472,7 @@ async fn acquire_scan_slot() -> Result<ScanPermit> {
     Ok(ScanPermit {
         _permit: permit,
         slots: 1,
+        cancel: QUERY_CANCEL.try_with(Arc::clone).ok(),
     })
 }
 
@@ -367,6 +496,7 @@ fn reserve_scan_slots(count: usize) -> Option<ScanPermit> {
     Some(ScanPermit {
         _permit: permit,
         slots: u64::from(permits),
+        cancel: None,
     })
 }
 
@@ -395,6 +525,19 @@ fn reserve_compaction_slots(count: usize) -> Option<CompactionScanPermit> {
 
 fn duration_ns(duration: Duration) -> u64 {
     duration.as_nanos().min(u64::MAX as u128) as u64
+}
+
+static MISSING_BLOCK_READS: AtomicU64 = AtomicU64::new(0);
+
+/// Reads of an indexed block whose file or object was not there. A scan skips
+/// such a block, so a result produced while this rose may be incomplete.
+pub fn missing_block_reads() -> u64 {
+    MISSING_BLOCK_READS.load(Ordering::Relaxed)
+}
+
+fn record_missing_block(path: &std::path::Path) {
+    MISSING_BLOCK_READS.fetch_add(1, Ordering::Relaxed);
+    tracing::warn!("Block file not found, skipping: {:?}", path);
 }
 
 fn record_scan_block(path: &std::path::Path) {
@@ -446,6 +589,56 @@ fn record_scan_output(rows_considered: u64, rows_returned: usize) {
 pub struct Scanner;
 
 impl Scanner {
+    /// Writes the index files of a log or metric block that are missing or do
+    /// not read back, from what the block holds. Returns whether it wrote one. Blocking.
+    pub fn backfill_filter(meta: &BlockMetadata) -> Result<bool> {
+        use crate::models::storage::{SignalType, StorageModel};
+        let terms_missing = meta.signal_type == SignalType::Logs
+            && crate::storage::term_index::enabled()
+            && !crate::storage::term_index::TermIndex::is_settled(&meta.path);
+        if meta.signal_type == SignalType::Traces
+            || (crate::storage::block_filter::is_intact(&meta.path) && !terms_missing)
+        {
+            return Ok(false);
+        }
+        let Some(opened) = block::open_block(&meta.path, meta.size_bytes)? else {
+            return Ok(false);
+        };
+        if meta.signal_type == SignalType::Metrics {
+            let Some(index) = &opened.series else {
+                return Ok(false);
+            };
+            let contents = crate::storage::block_filter::of_series(index.table());
+            crate::storage::block_filter::write(&meta.path, &contents);
+            Ok(!contents.is_empty())
+        } else {
+            let reader =
+                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::new_with_metadata(
+                    opened.source,
+                    opened.meta,
+                )
+                .build()
+                .map_err(|e| Error::Parquet(e.to_string()))?;
+            let mut builder = crate::storage::LogIndexBuilder::new();
+            for batch in reader {
+                let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
+                let (mut attributes, mut resources) = Default::default();
+                for row in 0..batch.num_rows() {
+                    builder.push_record(&StorageModel::row_to_log(
+                        &batch,
+                        row,
+                        &mut attributes,
+                        &mut resources,
+                    )?);
+                }
+            }
+            crate::storage::block_filter::write_log(&meta.path, &builder.finish());
+            Ok(true)
+        }
+    }
+}
+
+impl Scanner {
     /// Blocks one query may scan (`query.max_scan_blocks`).
     pub fn scan_block_limit() -> usize {
         max_scan_blocks()
@@ -490,6 +683,11 @@ impl Scanner {
     /// work that may compete with queries.
     pub fn try_reserve_scan_slot() -> Option<impl Send> {
         reserve_scan_slots(1)
+    }
+
+    /// Blocks one query may scan before it is truncated; the newest are kept.
+    pub fn max_scan_blocks() -> usize {
+        max_scan_blocks()
     }
 
     /// Reserves the dedicated alert-evaluation slot without waiting. Alert

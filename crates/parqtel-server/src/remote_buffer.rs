@@ -2,13 +2,15 @@
 //!
 //! A reader node has no ingest path, so the newest seconds of every signal sit
 //! in the writers' buffers until their next flush. The reader asks each writer
-//! for the rows newer than its own watermark and merges the replies; a writer
+//! for its buffered rows and merges the replies; a writer
 //! that is down or slow degrades the freshness of the answer, never its
 //! correctness, so a failed request only logs a warning.
 
 use futures::future::join_all;
 use parqtel_core::{Error, Result};
-use parqtel_query::remote::{RemoteBuffer, RemoteBufferRequest, RemoteBufferRows, RemoteFuture};
+use parqtel_query::remote::{
+    RemoteBuffer, RemoteBufferRequest, RemoteBufferRows, RemoteFuture, MAX_BUFFER_ROWS,
+};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -106,10 +108,14 @@ impl RemoteBuffer for HttpWriterFanout {
                         continue;
                     }
                 };
-                rows.watermark_ns = match (rows.watermark_ns, reply.watermark_ns) {
-                    (Some(left), Some(right)) => Some(left.max(right)),
-                    (left, right) => left.or(right),
-                };
+                let most = reply
+                    .points
+                    .len()
+                    .max(reply.logs.len())
+                    .max(reply.spans.len());
+                if most >= MAX_BUFFER_ROWS {
+                    tracing::warn!(rows = most, "writer buffer reply is full; rows are missing");
+                }
                 for (metric, point) in reply.points {
                     let identity = (
                         metric.clone(),
@@ -125,7 +131,10 @@ impl RemoteBuffer for HttpWriterFanout {
                         log.timestamp_ns,
                         log.severity_number,
                         log.trace_id,
+                        log.span_id,
                         log.body.clone(),
+                        log.attributes.clone(),
+                        log.resource_attributes.clone(),
                     );
                     if seen_logs.insert(identity) {
                         rows.logs.push(log);

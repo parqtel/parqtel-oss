@@ -479,7 +479,7 @@ pub(super) fn open_block(path: &std::path::Path, size_hint: u64) -> Result<Optio
     let file = match crate::storage::block_store::open_source(path, size_hint) {
         Ok(f) => f,
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            tracing::warn!("Block file not found, skipping: {:?}", path);
+            super::record_missing_block(path);
             return Ok(None);
         }
         Err(e) => return Err(e),

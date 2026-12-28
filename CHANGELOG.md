@@ -16,15 +16,144 @@ build cannot reach a registry or the release page.
 
 - enable SQL by default and move MSRV to 1.95
 - enable SQL by default and raise MSRV from 1.88 to 1.95 (#142)
+- add native Azure Blob and Google Cloud Storage backends
+- keep metric exemplars and serve query_exemplars
+- report the work a log search did with explain=true
+- add count=false for latest-K log search that stops early
+- count by severity and service from the block index
+- do not count blocks ruled out by their footer against the scan limit
+- lease each publisher name on a shared prefix
+- rank log search results with BM25
+- do not count blocks without a wanted series against the scan limit
+- accumulate delta sums and histograms
+- explain metric queries on request
+- mark responses that could not read an indexed block
+- skip log blocks by a small filter file beside each
+- share log block filters through the bucket
+- accumulate delta exponential histograms
+- skip metric blocks by their filter files
+- checksum block filters and write missing ones
+- skip blocks without a query word in ranked search
+- add an optional word index for ranked search
+- add positions to the word index, and proximity search
 
 #### Bug Fixes
 
 - run the SQL-off build instead of repeating the default SQL build
+- ignore case for non-ASCII letters in log and trace search
+- correlate OTLP data by trace id and resource names
+- allow object_store.provider in the values schema
+- do not store a metric point with no value as zero
+- return late buffered rows from writers to readers **BREAKING**
+- keep the newest blocks when a scan is truncated
+- address review findings in search folding, scan memory and rolling upgrade
+- read blocks under a relative data directory after restart
+- match selectors the same way with count=false
+- store summaries as quantile, sum and count series
+- answer retryable codes for server-side ingest failures
+- commit catalog deltas through the publisher's lease
+- keep delta totals and acknowledgements right on failures
+- do not fail a metrics request whose points are stored
+- delete block objects only once the catalog drops them
+- do not read a filter file as a compacted block
+- keep pending object deletes across a restart
+- rank over one window when the block limit truncates
+- bound the word index's memory and survive block removal
+- stop block reads when a query is dropped
+- honor proximity slop in pipeline filters
+- rebuild damaged index files
+- apply query.max_series to results, never to inputs
+- bound result points and cut groups in a stable order
+- log rules whose query fails
+- break ranked ties by content
+- never cut input series
+- stop evaluating a dropped query
+- bound what a wide query builds, not what it reads
+- one group memo per aggregation node
+- thin only plain numbers on the step grid
+
+#### Performance
+
+- copy only returnable rows out of the log and span buffers
+- hash buffered span ids with ahash
+- decide service equality from the service_name column
+- scan a large log block in parallel row windows
+- decode only the columns a log prefilter tests
+- compare trace and span ids without encoding every row
+- prepare each search needle once per query
+- read one sample a step for instant selectors
+- build the remote dedup set only when there are remote points
+- do less per sample and per step on instant selectors
+- remember each series' position between steps
+- keep a group memo per aggregation input
 
 #### Reverts
 
 - drop the PR template trailer comments
 <!-- changelog:auto-end -->
+
+#### Upgrade notes
+
+- `logs.term_index = true` (off by default) writes a word index beside each log
+  block, which speeds up ranked, phrase and proximity search.
+- `"a b"~N` searches for those words in order with at most `N` between them.
+- Log and metric blocks gain a small `.parquet.filter` file, used to skip
+  blocks without opening them. Blocks without one still read as before, and
+  a missing or damaged file is written again in the background at startup.
+- `query.max_series` now limits only the series a query returns, and a cut
+  result warns. Before, it also dropped input series, so `sum`, `count` and
+  joins over more than 1,000 series returned wrong values without a warning,
+  in dashboards and in alert rules. Queries now read every matching series and
+  fail with HTTP 400 past `query.max_raw_samples` (5 million). Grouped or `topk`
+  queries that build more than `query.max_series` times
+  `query.max_samples_per_series` points (10 million) fail the same way.
+- A query made only of instant selectors, such as `sum by (env) (x)` over a
+  day, reads one sample a series a step instead of all of them, and only those
+  count against `query.max_raw_samples`.
+- A query that times out, or whose client goes away, now stops reading
+  blocks. Before, its reads ran to the end and kept their scan slots.
+- A query that could not find an indexed block now says so in the
+  `x-parqtel-missing-blocks` header instead of returning less without a sign.
+- `/api/v1/query` and `query_range` accept `explain=true`.
+- Delta sums and histograms are now added into cumulative
+  values at ingest; before, each delta was read as a cumulative value. Data
+  already stored is unchanged.
+- Ingest failures that are not the payload's fault now answer gRPC
+  `UNAVAILABLE` and HTTP 503 instead of `INVALID_ARGUMENT` and 500, so
+  collectors retry them instead of dropping the batch.
+- Summary metrics are stored as `name{quantile}`, `name_sum` and `name_count`,
+  as in Prometheus. Querying `name` returned the sum before; data already
+  stored keeps that form.
+- Metric queries no longer count blocks with no matching series against
+  `query.max_scan_blocks`, so selective queries over long ranges truncate less.
+- `/api/v1/logs` accepts `order=score` for BM25-ranked search.
+- With object storage, a second process using a writer's `server.node_id`, or a
+  second compactor, now refuses to start. After an unclean shutdown, startup
+  waits three `catalog_interval_secs` (15 s by default).
+- Fixed: with a relative data directory (the default, `data`), blocks could not
+  be read back after a restart, so flushed data was missing from queries. The
+  files were not deleted and are readable again after upgrading.
+- Log and trace search now ignore case for non-ASCII letters, so such terms can
+  match more records than before.
+- `/v1/correlate` changed: it matches OTLP trace ids and dotted resource names,
+  accepts `traces` as a target, constrains inferred matches by namespace and
+  environment, keeps the records nearest the anchor, adds `inferred` and
+  `truncated` to the response, and rejects an unknown `target_signal` with 400.
+- Readers now return late and out-of-order rows still buffered on a writer, and
+  up to 1 000 000 rows per writer instead of 10 000. Readers and writers of this
+  and the previous version can be mixed during a rolling upgrade.
+- A query over more than `query.max_scan_blocks` blocks now drops the oldest
+  blocks instead of the newest.
+- Counts by severity and service come from the block index for new log blocks
+  that fall inside one histogram bucket, without opening them.
+- Log blocks whose skip index rules out a trace id, attribute or body term no
+  longer count against `query.max_scan_blocks`.
+- `/api/v1/logs?count=false` returns the latest matches without counting and
+  stops reading once they are settled.
+- `/api/v1/logs?explain=true` reports the rows, blocks and time a search used.
+- Metric exemplars are kept (`ingest.max_exemplars`, newest 100 000 per ingest
+  node) and served by `/api/v1/query_exemplars`.
+- `object_store.provider` selects `s3` (default), `azure` or `gcs`.
 
 ## [0.6.3] - 2026-12-25
 

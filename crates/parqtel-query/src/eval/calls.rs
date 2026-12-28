@@ -79,9 +79,8 @@ impl<'a> Evaluator<'a> {
                     .map(Dur::ns)
                     .transpose()?
                     .unwrap_or(0);
-            let kept = self.kept_series(sel, &name);
             for (labels, samples) in series {
-                if !Self::selects(sel, kept, labels, &name) {
+                if !crate::matcher::evaluate_matchers(&sel.matchers, labels, &name) {
                     continue;
                 }
                 let idx = samples.partition_point(|s| s.timestamp_ns <= shifted);

@@ -126,6 +126,7 @@ fn write_fixture(dir: &Path) -> Result<(), Box<dyn Error>> {
             signal_type: SignalType::Metrics,
             wal_range: None,
             services: None,
+            log_counts: None,
         });
     }
 

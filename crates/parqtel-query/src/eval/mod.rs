@@ -27,6 +27,8 @@ mod selectors;
 /// Stamped label sets per metric name, then per stored set. The inner key is the stored `Arc`'s address;
 /// the value keeps that `Arc` alive next to its stamped set, so the address cannot be reused by another
 /// set while the entry exists. A lookup by `&str` allocates nothing; a miss allocates the name once.
+pub(super) type Cursor = (usize, Option<crate::ast::SharedLabels>);
+
 pub(super) type NamedCache = ahash::AHashMap<
     String,
     ahash::AHashMap<usize, (crate::ast::SharedLabels, crate::ast::SharedLabels)>,
@@ -42,8 +44,6 @@ pub struct Evaluator<'a> {
     lookback_ns: i64,
     /// Rollup buckets parallel to `data`, for metrics read from rollup tiers.
     rolled: Option<&'a crate::ast::RollupData>,
-    /// Series each capped selector kept; see [`crate::matcher::SelectorMembers`].
-    members: Option<&'a crate::matcher::SelectorMembers>,
     /// Group label sets for aggregations, keyed by the grouping fingerprint.
     ///
     /// The *values* of an aggregation group change every step but its *labels*
@@ -54,6 +54,12 @@ pub struct Evaluator<'a> {
     /// is uncontended and taken once per series per step, against the
     /// allocations it avoids.
     pub(super) group_cache: std::sync::Mutex<ahash::AHashMap<u64, crate::ast::SharedLabels>>,
+    /// What each aggregation worked out about its input at the last step.
+    pub(super) member_memo: std::sync::Mutex<aggregation::MemberMemo>,
+    /// Per metric and stored series, where the last instant selection ended and
+    /// the series' `__name__`-stamped labels: steps move forward, so the next one
+    /// starts there instead of searching and hashing again.
+    pub(super) cursors: std::sync::Mutex<ahash::AHashMap<String, Vec<Cursor>>>,
     /// The `__name__`-stamped label set of each stored series, so a series is stamped once per query rather
     /// than once per evaluation step. See [`NamedCache`].
     pub(super) named_cache: std::sync::Mutex<NamedCache>,
@@ -70,8 +76,9 @@ impl<'a> Evaluator<'a> {
             data,
             hist_data: None,
             rolled: None,
-            members: None,
             group_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
+            member_memo: Default::default(),
+            cursors: Default::default(),
             named_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
             drop_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
             lookback_ns: 5 * 60 * 1_000_000_000,
@@ -85,8 +92,9 @@ impl<'a> Evaluator<'a> {
             data,
             hist_data: None,
             rolled: None,
-            members: None,
             group_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
+            member_memo: Default::default(),
+            cursors: Default::default(),
             named_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
             drop_cache: std::sync::Mutex::new(ahash::AHashMap::new()),
             lookback_ns: lookback_ns.max(1),
@@ -116,35 +124,6 @@ impl<'a> Evaluator<'a> {
     pub fn with_rolled(mut self, rolled: &'a crate::ast::RollupData) -> Self {
         self.rolled = Some(rolled);
         self
-    }
-
-    /// Restrict capped selectors to the series they kept.
-    pub fn with_members(mut self, members: &'a crate::matcher::SelectorMembers) -> Self {
-        self.members = Some(members);
-        self
-    }
-
-    /// The series a series-capped selector kept, or `None` when it kept all it
-    /// matched. Looked up once per selector evaluation, not once per series.
-    pub(super) fn kept_series(
-        &self,
-        sel: &crate::ast::SelectorExpr,
-        metric: &str,
-    ) -> Option<&'a std::collections::HashSet<u64>> {
-        let members = self.members.filter(|m| !m.is_empty())?;
-        members.get(&crate::matcher::selector_key(metric, &sel.matchers))
-    }
-
-    /// Whether `sel` reads the series `labels` of `metric`: its matchers accept
-    /// it and, if the selector was series-capped, it is one of the kept ones.
-    pub(super) fn selects(
-        sel: &crate::ast::SelectorExpr,
-        kept: Option<&std::collections::HashSet<u64>>,
-        labels: &parqtel_core::LabelSet,
-        metric: &str,
-    ) -> bool {
-        crate::matcher::evaluate_matchers(&sel.matchers, labels, metric)
-            && kept.is_none_or(|k| k.contains(&labels.fingerprint()))
     }
 
     /// Attach native-histogram samples (explicit-bucket form) for the

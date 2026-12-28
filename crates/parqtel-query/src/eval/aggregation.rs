@@ -7,6 +7,13 @@ use crate::ast::*;
 use parqtel_core::{Error, LabelSet, Result};
 use std::collections::BTreeMap;
 
+/// Per aggregation node, each input series' label set, group key and whether its name
+/// was dropped, in input order. A step usually hands an aggregation the same
+/// series in the same order as the step before, so these are not hashed again.
+/// A group key depends only on the label set and the grouping; holding the set
+/// keeps its address from being reused.
+pub(super) type MemberMemo = Vec<(usize, Grouping, Vec<(crate::ast::SharedLabels, u64, bool)>)>;
+
 /// Canonical form of a grouping: the `By` label list sorted and deduplicated.
 ///
 /// Sorting happens once per aggregation rather than once per series per step,
@@ -372,9 +379,45 @@ impl<'a> Evaluator<'a> {
         let mut group_order: Vec<u64> = Vec::new();
         // Groups with any member whose metric name a Drop node removed: their output keeps the marker.
         let mut drop_name_groups: ahash::AHashSet<u64> = ahash::AHashSet::new();
-        for (labels, val) in &v.series {
-            let key = grouping_fingerprint(labels, &grouping);
-            if labels.get(crate::eval::DROP_NAME_LABEL).is_some() {
+        let mut memos = self.member_memo.lock().unwrap_or_else(|e| e.into_inner());
+        // One memo per aggregation node, so `sum(a) / sum(b)` does not overwrite
+        // itself. A node's address can be reused (unary minus evaluates a copy),
+        // so the grouping must match too; the label sets are checked below.
+        // Past a few nodes the last memo is shared, which only costs hashing.
+        const MAX_MEMOS: usize = 8;
+        let node = std::ptr::from_ref(agg) as usize;
+        let found = memos
+            .iter()
+            .position(|(n, g, _)| *n == node && *g == grouping);
+        let at = match found {
+            Some(at) => at,
+            None if memos.len() < MAX_MEMOS => {
+                memos.push((node, grouping.clone(), Vec::new()));
+                memos.len() - 1
+            }
+            None => {
+                memos[MAX_MEMOS - 1] = (node, grouping.clone(), Vec::new());
+                MAX_MEMOS - 1
+            }
+        };
+        let memo = &mut memos[at].2;
+        for (i, (labels, val)) in v.series.iter().enumerate() {
+            let (key, dropped) = match memo.get(i) {
+                Some((seen, key, dropped)) if std::sync::Arc::ptr_eq(seen, labels) => {
+                    (*key, *dropped)
+                }
+                _ => {
+                    let key = grouping_fingerprint(labels, &grouping);
+                    let dropped = labels.get(crate::eval::DROP_NAME_LABEL).is_some();
+                    let member = (std::sync::Arc::clone(labels), key, dropped);
+                    match memo.get_mut(i) {
+                        Some(slot) => *slot = member,
+                        None => memo.push(member),
+                    }
+                    (key, dropped)
+                }
+            };
+            if dropped {
                 drop_name_groups.insert(key);
             }
             match groups.get_mut(&key) {
@@ -386,6 +429,7 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
+        drop(memos);
         // Deterministic output order: sorted by key, as the previous
         // BTreeMap<Vec<..>> was. Not first-appearance order, which would make
         // tie-breaks in any downstream sort unstable.

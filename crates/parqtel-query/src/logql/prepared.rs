@@ -13,14 +13,8 @@ use super::logs::{wildcard_to_regex_ci, LogRow};
 use super::parse::severity_rank;
 use std::collections::HashMap;
 
-/// Case-insensitive substring test without allocating a lowercased haystack.
-///
-/// Scans byte windows, comparing case-folded, so a 2 KB body costs no
-/// allocation per term per row. The needle must already be lowercase, which
-/// the prepared clauses and terms guarantee.
-pub fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
-    parqtel_core::text::contains_ascii_ci(haystack, needle_lower)
-}
+pub use parqtel_core::text::contains_ci;
+use parqtel_core::text::{fold_case, CiNeedle};
 
 /// A [`Clause`] with its per-query work already done.
 #[derive(Debug, Clone)]
@@ -29,7 +23,7 @@ pub(super) enum PreparedClause {
     SeverityMin(i32),
     /// `body:` / `body=` — a case-insensitive substring of the raw body.
     BodyContains {
-        needle_lower: String,
+        needle: CiNeedle,
         negate: bool,
     },
     Eq {
@@ -66,7 +60,13 @@ pub(super) enum PreparedClause {
 #[derive(Debug, Clone)]
 pub(super) enum PreparedTerm {
     /// Substring of the raw body, case-insensitive.
-    Contains { needle_lower: String, negate: bool },
+    Contains { needle: CiNeedle, negate: bool },
+    /// Whole words in order, a few others allowed between them.
+    Near {
+        words: Vec<String>,
+        slop: u32,
+        negate: bool,
+    },
     /// `(?i)`-prefixed, so it matches the raw body without lowercasing it.
     Wildcard {
         regex: Option<regex::Regex>,
@@ -81,11 +81,11 @@ impl PreparedClause {
                 PreparedClause::SeverityMin(severity_rank(sev).unwrap_or(9))
             }
             Clause::Eq { field, value } if field == "body" => PreparedClause::BodyContains {
-                needle_lower: value.to_lowercase(),
+                needle: CiNeedle::new(&fold_case(value)),
                 negate: false,
             },
             Clause::Ne { field, value } if field == "body" => PreparedClause::BodyContains {
-                needle_lower: value.to_lowercase(),
+                needle: CiNeedle::new(&fold_case(value)),
                 negate: true,
             },
             Clause::Eq { field, value } => PreparedClause::Eq {
@@ -118,16 +118,28 @@ impl PreparedClause {
     }
 }
 
+/// The folded words of a proximity term.
+pub(super) fn near_words(text: &str) -> Vec<String> {
+    let folded = fold_case(text);
+    folded.split_whitespace().map(String::from).collect()
+}
+
 impl PreparedTerm {
     pub(super) fn prepare(term: &SearchTerm) -> Self {
-        if term.wildcard {
+        if let Some(slop) = term.slop {
+            PreparedTerm::Near {
+                words: near_words(&term.text),
+                slop,
+                negate: term.negate,
+            }
+        } else if term.wildcard {
             PreparedTerm::Wildcard {
                 regex: wildcard_to_regex_ci(&term.text),
                 negate: term.negate,
             }
         } else {
             PreparedTerm::Contains {
-                needle_lower: term.text.to_lowercase(),
+                needle: CiNeedle::new(&fold_case(&term.text)),
                 negate: term.negate,
             }
         }
@@ -222,10 +234,16 @@ fn indexed_pair_name(field: &str, bare_ok: bool) -> Option<String> {
 
 /// Clauses [`PrefilterBuilder::add_clause`] captures completely.
 pub(super) fn prefilter_clause_is_exact(clause: &PreparedClause) -> bool {
-    matches!(
-        clause,
-        PreparedClause::SeverityMin(_) | PreparedClause::BodyContains { negate: false, .. }
-    )
+    match clause {
+        PreparedClause::SeverityMin(_) | PreparedClause::BodyContains { negate: false, .. } => true,
+        PreparedClause::Eq { field, .. } => is_service_field(field),
+        _ => false,
+    }
+}
+
+/// The names [`LogRow`] resolves to the `service.name` resource attribute.
+fn is_service_field(field: &str) -> bool {
+    matches!(field, "service" | "service.name")
 }
 
 /// Terms [`PrefilterBuilder::add_term`] captures completely.
@@ -245,11 +263,14 @@ impl PrefilterBuilder for ColumnPrefilter {
                 self.min_severity = Some(self.min_severity.map_or(*min, |m| m.max(*min)));
             }
             PreparedClause::BodyContains {
-                needle_lower,
+                needle,
                 negate: false,
-            } => self.body_contains_lower.push(needle_lower.clone()),
+            } => self.body_contains_lower.push(needle.as_str().to_string()),
             // An equality can only hold if the record carries that exact pair.
             PreparedClause::Eq { field, value } => {
+                if is_service_field(field) {
+                    self.service_equals.push(value.clone());
+                }
                 if let Some(name) = indexed_pair_name(field, bare_ok) {
                     self.attr_equals.push((name, value.clone()));
                 }
@@ -259,12 +280,17 @@ impl PrefilterBuilder for ColumnPrefilter {
     }
 
     fn add_term(&mut self, term: &PreparedTerm) {
-        if let PreparedTerm::Contains {
-            needle_lower,
-            negate: false,
-        } = term
-        {
-            self.body_contains_lower.push(needle_lower.clone());
+        match term {
+            PreparedTerm::Contains {
+                needle,
+                negate: false,
+            } => self.body_contains_lower.push(needle.as_str().to_string()),
+            PreparedTerm::Near {
+                words,
+                negate: false,
+                ..
+            } => self.body_contains_lower.extend(words.iter().cloned()),
+            _ => {}
         }
     }
 }

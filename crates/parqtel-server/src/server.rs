@@ -6,7 +6,8 @@ use crate::router::build_router;
 use crate::state::AppState;
 use crate::tasks::{
     activate_alert_presets, load_alert_rules, shutdown_signal, spawn_alert_eval_task,
-    spawn_catalog_sync_task, spawn_flush_task, spawn_index_task, spawn_span_metrics_consumer,
+    spawn_catalog_sync_task, spawn_filter_backfill, spawn_flush_task, spawn_index_task,
+    spawn_span_metrics_consumer,
 };
 use crate::{grpc, telemetry};
 use flate2::write::GzEncoder;
@@ -85,6 +86,7 @@ pub(crate) async fn run_server(
     telemetry_guard: telemetry::TelemetryGuard,
     object_catalog: Option<Arc<parqtel_core::storage::ObjectCatalog>>,
 ) -> anyhow::Result<()> {
+    let object_catalog_at_exit = object_catalog.clone();
     let role = config.server.role;
     let node_id = config.server.resolved_node_id();
     // In a sharded deployment this node shares the catalog with other writers:
@@ -113,6 +115,9 @@ pub(crate) async fn run_server(
         node_id = %node_id,
         "starting parqtel node"
     );
+    if config.logs.term_index {
+        parqtel_core::storage::term_index::enable();
+    }
     let (ui_content, ui_etag) = ui_assets()?;
     parqtel_core::LabelInterner::set_capacity(config.ingest.label_interner_capacity);
 
@@ -193,7 +198,7 @@ pub(crate) async fn run_server(
     // shared with handlers that are simply not mounted for them; it never
     // receives a row and owns no rotator worker, WAL or buffer.
     let ingestion_service = if role.runs_ingest() {
-        let service = IngestionService::with_shards(
+        let mut service = IngestionService::with_shards(
             config.storage.clone(),
             tx,
             config.ingest.rotator_shards,
@@ -203,6 +208,12 @@ pub(crate) async fn run_server(
         .with_contention(contention.clone())
         .with_series_limit(config.ingest.series_limit_per_metric)
         .with_classic_histogram_series(config.ingest.classic_histogram_series);
+        if config.ingest.max_exemplars > 0 {
+            service = service.with_exemplars(Arc::new(parqtel_ingest::ExemplarStore::open(
+                config.storage.data_dir.join("exemplars"),
+                config.ingest.max_exemplars,
+            )?));
+        }
         // Background flush: a request that crosses the block cap is
         // acknowledged once the WAL has its rows rather than after the Parquet
         // encode. Measured on a 7 MiB batch the encode is ~125 ms of a ~300 ms
@@ -409,6 +420,10 @@ pub(crate) async fn run_server(
     }
 
     let retention_interval_secs = config.server.retention_interval_secs;
+    // Compaction owns block files, so it is also who completes them.
+    if role.runs_compaction() {
+        spawn_filter_backfill([index.clone(), log_index.clone()]);
+    }
     let metrics_maintenance = if role.runs_compaction() {
         Some(start_maintenance_owned(
             index.clone(),
@@ -840,6 +855,10 @@ pub(crate) async fn run_server(
     // write is now a backstop rather than the only chance.
     let _ = trace_persist_shutdown_tx.send(true);
     let _ = tokio::time::timeout(stop_timeout, trace_persist_task).await;
+
+    if let Some(catalog) = &object_catalog_at_exit {
+        catalog.release_lease().await;
+    }
 
     // Flush any buffered OTLP spans/metrics before the process exits so the
     // final self-telemetry batch is not silently dropped.

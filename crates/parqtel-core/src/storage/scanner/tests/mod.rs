@@ -68,6 +68,12 @@ fn runtime_is_installed_once_and_lazily_defaulted() {
     );
 }
 
+#[test]
+fn truncation_keeps_the_newest_blocks() {
+    assert_eq!(keep_newest_blocks(vec![1, 2, 3, 4], 2), [3, 4]);
+    assert_eq!(keep_newest_blocks(vec![1, 2], 5), [1, 2]);
+}
+
 #[tokio::test]
 async fn over_limit_scan_reports_truncated_blocks() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -83,6 +89,7 @@ async fn over_limit_scan_reports_truncated_blocks() {
         signal_type: crate::models::storage::SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     };
     let blocks = vec![meta("a.parquet"), meta("b.parquet"), meta("c.parquet")];
     let scan = Scanner::scan_filtered_with_limit(
@@ -137,4 +144,45 @@ fn background_scan_slot_is_dedicated_and_reports_skips() {
         Scanner::try_reserve_background_scan_slot().is_some(),
         "releasing the slot makes it available again"
     );
+}
+
+#[tokio::test]
+async fn a_dropped_query_cancels_its_running_reads() {
+    let (entered, has_entered) = tokio::sync::oneshot::channel();
+    let (stopped, has_stopped) = tokio::sync::oneshot::channel();
+    let query = cancel_on_drop(async move {
+        let permit = acquire_scan_slot().await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit.enter();
+            entered.send(check_cancelled().is_ok()).unwrap();
+            let give_up = std::time::Instant::now() + Duration::from_secs(10);
+            while check_cancelled().is_ok() && std::time::Instant::now() < give_up {
+                std::thread::yield_now();
+            }
+            stopped.send(check_cancelled().is_err()).unwrap();
+        })
+        .await
+    });
+    tokio::select! {
+        _ = query => panic!("the read outlives the query"),
+        running = has_entered => assert!(running.unwrap()),
+    }
+    assert!(has_stopped.await.unwrap());
+}
+
+#[tokio::test]
+async fn work_sent_to_another_thread_sees_the_query_dropped() {
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (done, outcome) = tokio::sync::oneshot::channel();
+    let mut work = None;
+    cancel_on_drop(async {
+        work = Some(tokio::task::spawn_blocking(carry_cancel(move || {
+            wait.recv().unwrap();
+            done.send(check_cancelled().is_err()).unwrap();
+        })));
+    })
+    .await;
+    go.send(()).unwrap();
+    assert!(outcome.await.unwrap());
+    work.unwrap().await.unwrap();
 }

@@ -508,6 +508,7 @@ impl Compactor {
     ) -> Result<BlockMetadata> {
         let mut series = None;
         let mut log_index = None;
+        let mut log_counts = None;
         let (record_batch, start_ts, end_ts, row_count, metric_names, label_names) =
             match signal_type {
                 SignalType::Metrics => {
@@ -587,6 +588,7 @@ impl Compactor {
                     }
                     let (chunk, index) = StorageModel::logs_to_block(&all_logs)?;
                     log_index = Some(index);
+                    log_counts = BlockMetadata::count_logs(&all_logs);
                     (chunk, start, end, rows, HashSet::new(), l_names)
                 }
                 SignalType::Traces => {
@@ -650,6 +652,13 @@ impl Compactor {
         fs::rename(&tmp_path, &final_path)?;
         sync_parent_dir(&final_path)?;
         crate::storage::block_store::store().publish(&final_path)?;
+        if let Some(index) = &log_index {
+            crate::storage::block_filter::write_log(&final_path, index);
+        }
+        if let Some(table) = &series {
+            let filter = crate::storage::block_filter::of_series(table);
+            crate::storage::block_filter::write(&final_path, &filter);
+        }
         let size_bytes = fs::metadata(&final_path)?.len();
         tracing::debug!(
             signal = ?signal_type,
@@ -672,6 +681,7 @@ impl Compactor {
             signal_type,
             wal_range,
             services: None,
+            log_counts,
         })
     }
 }

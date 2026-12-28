@@ -66,6 +66,7 @@ fn block_meta(path: std::path::PathBuf) -> BlockMetadata {
         signal_type: SignalType::Metrics,
         wal_range: None,
         services: None,
+        log_counts: None,
     }
 }
 
@@ -85,6 +86,12 @@ fn pair(dir: &std::path::Path) -> (BlockMetadata, BlockMetadata) {
     w.close().unwrap();
 
     let indexed = dir.join("indexed.parquet");
+    write_indexed(&indexed, &ms);
+
+    (block_meta(plain), block_meta(indexed))
+}
+
+fn write_indexed(path: &std::path::Path, ms: &[Metric]) {
     let runs: Vec<MetricRun<'_>> = ms
         .iter()
         .map(|m| {
@@ -105,7 +112,7 @@ fn pair(dir: &std::path::Path) -> (BlockMetadata, BlockMetadata) {
         .collect();
     let (batch, table) = StorageModel::metric_runs_to_block(&runs).unwrap();
     write_block_file(
-        &indexed,
+        path,
         batch,
         "zstd",
         None,
@@ -114,7 +121,114 @@ fn pair(dir: &std::path::Path) -> (BlockMetadata, BlockMetadata) {
         Some(crate::storage::FooterIndex::Series(&table)),
     )
     .unwrap();
-    (block_meta(plain), block_meta(indexed))
+}
+
+#[tokio::test]
+async fn a_filter_file_keeps_a_block_without_the_series_from_being_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("indexed.parquet");
+    let ms = metrics();
+    write_indexed(&path, &ms);
+    let runs: Vec<MetricRun<'_>> = ms
+        .iter()
+        .map(|m| MetricRun {
+            name: &m.name,
+            kind: m.kind,
+            resource: &m.resource_attributes,
+            points: m.data_points.iter().collect(),
+        })
+        .collect();
+    let (_, table) = StorageModel::metric_runs_to_block(&runs).unwrap();
+    let filter = crate::storage::block_filter::of_series(&table);
+    crate::storage::block_filter::write(&path, &filter);
+
+    let ruled_out = |metric: &str, pairs: &[(&str, &str)]| {
+        let selector = SeriesSelector {
+            equals: pairs
+                .iter()
+                .map(|(n, v)| ((*n).into(), (*v).into()))
+                .collect(),
+            ..SeriesSelector::all()
+        };
+        crate::storage::block_filter::rules_out_series(&path, metric, &[selector])
+    };
+    assert!(ruled_out("scan.gone", &[]));
+    assert!(ruled_out("scan.cpu", &[("host", "nowhere")]));
+    assert!(!ruled_out(
+        "scan.cpu",
+        &[("host", "h3"), ("service.name", "a")]
+    ));
+    assert!(
+        !ruled_out("", &[]),
+        "every metric, no matcher: nothing to prove"
+    );
+}
+
+#[test]
+fn backfill_writes_a_missing_filter_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("indexed.parquet");
+    write_indexed(&path, &metrics());
+    let meta = block_meta(path.clone());
+    assert!(Scanner::backfill_filter(&meta).unwrap());
+    assert!(!Scanner::backfill_filter(&meta).unwrap());
+
+    // A damaged file is written again.
+    let filter = crate::storage::block_filter::path_of(&meta.path);
+    let written = std::fs::read(&filter).unwrap();
+    std::fs::write(&filter, &written[..written.len() - 1]).unwrap();
+    assert!(Scanner::backfill_filter(&meta).unwrap());
+    assert_eq!(std::fs::read(&filter).unwrap(), written);
+    let gone = SeriesSelector::all();
+    assert!(crate::storage::block_filter::rules_out_series(
+        &path,
+        "scan.gone",
+        std::slice::from_ref(&gone)
+    ));
+    assert!(!crate::storage::block_filter::rules_out_series(
+        &path,
+        "scan.cpu",
+        &[gone]
+    ));
+}
+
+#[tokio::test]
+async fn blocks_without_a_wanted_series_do_not_count_against_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let wanted = Metric {
+        name: "scan.cpu".into(),
+        kind: MetricKind::Gauge,
+        data_points: vec![DataPoint::new(
+            7,
+            MetricValue::Double(1.0),
+            LabelSet::try_from_iter(vec![("host", "only")]).unwrap(),
+        )
+        .unwrap()],
+        ..Default::default()
+    };
+    let (old, new) = (
+        dir.path().join("old.parquet"),
+        dir.path().join("new.parquet"),
+    );
+    write_indexed(&old, &[wanted]);
+    write_indexed(&new, &metrics());
+
+    let scan = Scanner::scan_filtered_with_limit(
+        vec![block_meta(old), block_meta(new)],
+        "scan.cpu".into(),
+        0,
+        ROWS as i64,
+        SeriesSelector {
+            equals: vec![("host".into(), "only".into())],
+            ..SeriesSelector::all()
+        },
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(scan.points.len(), 1);
+    assert_eq!(scan.truncated_blocks, 0);
 }
 
 #[test]
@@ -205,7 +319,6 @@ async fn limited_scan_prefetches_cold_footers() {
         0,
         ROWS as i64,
         SeriesSelector::all(),
-        usize::MAX,
         0,
         window_ns,
         Vec::new(),
@@ -372,13 +485,7 @@ async fn limited_indexed_scan_keeps_smallest_fingerprint_and_exact_summary() {
         .collect();
     fingerprints.sort_unstable();
     fingerprints.dedup();
-    let kept = fingerprints[0];
-    let want: Vec<_> = reference
-        .points
-        .iter()
-        .filter(|point| point.labels.fingerprint() == kept)
-        .cloned()
-        .collect();
+    let want = reference.points.to_vec();
     let mut volume = [0u64; 60];
     for point in &reference.points {
         let bucket = ((point.timestamp_ns - start_ns) / window_ns).clamp(0, 59) as usize;
@@ -391,7 +498,6 @@ async fn limited_indexed_scan_keeps_smallest_fingerprint_and_exact_summary() {
         start_ns,
         end_ns,
         SeriesSelector::all(),
-        1,
         start_ns,
         window_ns,
         Vec::new(),
@@ -543,10 +649,21 @@ fn a_damaged_log_index_is_ignored() {
             signal_type: SignalType::Logs,
             wal_range: None,
             services: None,
+            log_counts: None,
         };
-        let (got, stats, _) =
-            Scanner::scan_log_block_filtered(meta, 0, i64::MAX, usize::MAX, false, None, None, 0)
-                .unwrap();
+        let (got, stats, _) = Scanner::scan_log_block_filtered(
+            meta,
+            (0, u64::MAX),
+            0,
+            i64::MAX,
+            usize::MAX,
+            false,
+            None,
+            None,
+            0,
+            &mut Default::default(),
+        )
+        .unwrap();
         assert_eq!(got.len(), 10, "{name}");
         assert_eq!(stats, 10, "{name}");
     }
@@ -588,7 +705,6 @@ async fn limited_scan_fails_over_the_raw_sample_budget() {
             0,
             ROWS as i64,
             SeriesSelector::all(),
-            usize::MAX,
             0,
             ROWS as i64 / 60,
             buffered,
@@ -614,22 +730,27 @@ async fn limited_scan_fails_over_the_raw_sample_budget() {
 
 /// A block written as one file of `hosts`, each host with `rows` samples.
 fn small_block(path: &std::path::Path, hosts: &[&str], rows: i64) -> BlockMetadata {
+    let points = hosts
+        .iter()
+        .flat_map(|h| {
+            (1..=rows).map(move |i| {
+                DataPoint::new(
+                    i,
+                    MetricValue::Double(i as f64),
+                    LabelSet::try_from_iter(vec![("host", *h)]).unwrap(),
+                )
+                .unwrap()
+            })
+        })
+        .collect();
+    block_of(path, points)
+}
+
+fn block_of(path: &std::path::Path, data_points: Vec<DataPoint>) -> BlockMetadata {
     let ms = [Metric {
         name: "scan.cpu".into(),
         kind: MetricKind::Gauge,
-        data_points: hosts
-            .iter()
-            .flat_map(|h| {
-                (1..=rows).map(move |i| {
-                    DataPoint::new(
-                        i,
-                        MetricValue::Double(i as f64),
-                        LabelSet::try_from_iter(vec![("host", *h)]).unwrap(),
-                    )
-                    .unwrap()
-                })
-            })
-            .collect(),
+        data_points,
         ..Default::default()
     }];
     let runs: Vec<MetricRun<'_>> = ms
@@ -662,9 +783,71 @@ fn small_block(path: &std::path::Path, hosts: &[&str], rows: i64) -> BlockMetada
     )
     .unwrap();
     let mut meta = block_meta(path.to_path_buf());
-    meta.end_timestamp_ns = rows;
-    meta.row_count = hosts.len() * rows as usize;
+    let points = &ms[0].data_points;
+    meta.end_timestamp_ns = points.iter().map(|p| p.timestamp_ns).max().unwrap();
+    meta.row_count = points.len();
     meta
+}
+
+/// Numbers and histograms of one series are read as separate channels, so a
+/// later histogram in a step must not stand in for the number before it.
+#[tokio::test]
+async fn a_grid_scan_thins_numbers_and_histograms_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let labels = LabelSet::try_from_iter([("host", "a")]).unwrap();
+    let histogram = || MetricValue::histogram(1, 1.0, None, None, vec![1.0], vec![1, 0]);
+    let points = [
+        (8, MetricValue::Double(1.0)),
+        (9, MetricValue::Double(2.0)),
+        (10, histogram()),
+        (12, MetricValue::Double(3.0)),
+        (14, histogram()),
+        (16, MetricValue::Double(4.0)),
+        (18, histogram()),
+    ]
+    .map(|(t, v)| DataPoint::new(t, v, labels.clone()).unwrap());
+    let block = block_of(&dir.path().join("mixed.parquet"), points.to_vec());
+    let grid = StepGrid {
+        start_ns: 10,
+        step_ns: 10,
+    };
+    // What a selector sees at each grid time, and every histogram.
+    let seen = |points: &[DataPoint]| {
+        let number = |upto| {
+            points
+                .iter()
+                .filter(|p| p.timestamp_ns <= upto && matches!(p.value, MetricValue::Double(_)))
+                .max_by_key(|p| p.timestamp_ns)
+                .map(|p| (p.timestamp_ns, p.value.clone()))
+        };
+        let histograms: Vec<i64> = points
+            .iter()
+            .filter(|p| matches!(p.value, MetricValue::Histogram(_)))
+            .map(|p| p.timestamp_ns)
+            .collect();
+        (number(10), number(20), histograms)
+    };
+    let mut scans = Vec::new();
+    for grid in [None, Some(grid)] {
+        let scan = Scanner::scan_selectors_stepped(
+            vec![block.clone()],
+            "scan.cpu".into(),
+            0,
+            20,
+            vec![SeriesSelector::all()],
+            0,
+            0,
+            Vec::new(),
+            0,
+            usize::MAX,
+            grid,
+        )
+        .await
+        .unwrap();
+        scans.push(scan.points);
+    }
+    assert_eq!(seen(&scans[1]), seen(&scans[0]));
+    assert!(scans[1].len() < scans[0].len(), "numbers are still thinned");
 }
 
 async fn limited(blocks: Vec<BlockMetadata>) -> crate::Result<LimitedMetricScan> {
@@ -674,7 +857,6 @@ async fn limited(blocks: Vec<BlockMetadata>) -> crate::Result<LimitedMetricScan>
         0,
         i64::MAX,
         SeriesSelector::all(),
-        1000,
         0,
         0,
         Vec::new(),
@@ -783,7 +965,6 @@ async fn a_refilled_cache_file_is_the_same_block() {
 async fn separate_and_together(
     blocks: &[BlockMetadata],
     picks: &[&str],
-    max_series: usize,
 ) -> (Vec<LimitedMetricScan>, LimitedMetricScan) {
     let all = selectors();
     let chosen: Vec<SeriesSelector> = picks
@@ -797,7 +978,6 @@ async fn separate_and_together(
             0,
             ROWS as i64,
             selectors,
-            max_series,
             0,
             ROWS as i64 / 60,
             Vec::new(),
@@ -829,8 +1009,7 @@ async fn one_read_for_many_selectors_equals_the_union_of_separate_reads() {
             "regex narrowing",
             "absent value",
         ];
-        let (apart, together) =
-            separate_and_together(std::slice::from_ref(&block), &picks, usize::MAX).await;
+        let (apart, together) = separate_and_together(std::slice::from_ref(&block), &picks).await;
 
         let mut union: Vec<_> = apart
             .iter()
@@ -844,15 +1023,6 @@ async fn one_read_for_many_selectors_equals_the_union_of_separate_reads() {
             union.len(),
             "{label}: a row two selectors match is returned once"
         );
-        for (i, separate) in apart.iter().enumerate() {
-            assert_eq!(
-                together.selector_matched(i),
-                separate.matched_fingerprints.as_slice(),
-                "{label}: selector {} ({}) matched the same series alone and together",
-                i,
-                picks[i]
-            );
-        }
         let mut every: Vec<u64> = apart
             .iter()
             .flat_map(|s| s.matched_fingerprints.iter().copied())
@@ -879,56 +1049,6 @@ async fn one_read_for_many_selectors_equals_the_union_of_separate_reads() {
     }
 }
 
-/// Each selector keeps its own `max_series` smallest fingerprints, and the scan
-/// returns points for the union. Clipping the union at one cap would give a
-/// selector series that only another selector let in, or too few of its own.
-#[tokio::test(flavor = "multi_thread")]
-async fn each_selector_gets_its_own_series_cap() {
-    let dir = tempfile::tempdir().unwrap();
-    let (plain, indexed) = pair(dir.path());
-    for (label, block) in [("plain", plain), ("indexed", indexed)] {
-        let picks = ["service", "regex narrowing"];
-        let (apart, together) =
-            separate_and_together(std::slice::from_ref(&block), &picks, 2).await;
-        let mut want: Vec<u64> = apart
-            .iter()
-            .flat_map(|scan| scan.points.iter().map(|p| p.labels.fingerprint()))
-            .collect();
-        want.sort_unstable();
-        want.dedup();
-        let mut got: Vec<u64> = together
-            .points
-            .iter()
-            .map(|p| p.labels.fingerprint())
-            .collect();
-        got.sort_unstable();
-        got.dedup();
-        assert_eq!(
-            got, want,
-            "{label}: the series read are the union of each cap"
-        );
-        for (i, separate) in apart.iter().enumerate() {
-            let kept: Vec<u64> = together
-                .selector_matched(i)
-                .iter()
-                .take(2)
-                .copied()
-                .collect();
-            let alone: Vec<u64> = separate
-                .matched_fingerprints
-                .iter()
-                .take(2)
-                .copied()
-                .collect();
-            assert_eq!(kept, alone, "{label}: selector {i} keeps its own two");
-        }
-        assert!(
-            got.len() > 2,
-            "{label}: the two selectors' caps together keep more than one cap"
-        );
-    }
-}
-
 /// The raw-sample budget counts physical rows: overlapping selectors that fit
 /// once fit together, and the budget fails at its boundary, as for one selector.
 #[tokio::test(flavor = "multi_thread")]
@@ -946,7 +1066,6 @@ async fn overlapping_selectors_are_charged_to_the_raw_budget_once() {
                 ROWS as i64,
                 // `everything` contains every row the other selector reads.
                 vec![pick("everything"), pick("host equality")],
-                usize::MAX,
                 0,
                 ROWS as i64 / 60,
                 Vec::new(),
@@ -961,76 +1080,33 @@ async fn overlapping_selectors_are_charged_to_the_raw_budget_once() {
     }
 }
 
-/// More selectors than the scan can tell apart are refused rather than
-/// misattributed.
 #[tokio::test]
-async fn too_many_selectors_are_refused() {
-    let none = |selectors: Vec<SeriesSelector>| {
-        Scanner::scan_selectors_limited(
-            Vec::new(),
-            "scan.cpu".into(),
-            0,
-            1,
-            selectors,
-            10,
-            0,
-            0,
-            Vec::new(),
-            0,
-            usize::MAX,
-        )
-    };
-    assert!(none(Vec::new()).await.is_err());
-    let too_many = vec![SeriesSelector::all(); crate::storage::scanner::MAX_SCAN_SELECTORS + 1];
-    assert!(none(too_many).await.is_err());
-    let at_limit = vec![SeriesSelector::all(); crate::storage::scanner::MAX_SCAN_SELECTORS];
-    assert!(none(at_limit).await.is_ok());
+async fn a_scan_without_a_selector_is_refused() {
+    let scan = Scanner::scan_selectors_limited(
+        Vec::new(),
+        "scan.cpu".into(),
+        0,
+        1,
+        Vec::new(),
+        0,
+        0,
+        Vec::new(),
+        0,
+        usize::MAX,
+    );
+    assert!(scan.await.is_err());
 }
 
-/// A series that appears in two blocks is attributed to every selector that
-/// accepts it, once. Block one holds h1 and h2, block two h2 and h3; selector A
-/// accepts h1 and h2, selector B h2 and h3. Together they must report what each
-/// reports alone, and h2 counts as one series.
+/// A series in two blocks is one series. Block one holds h1 and h2, block two h2
+/// and h3.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_series_in_two_blocks_keeps_every_selector_that_matched_it() {
+async fn a_series_in_two_blocks_counts_once() {
     let dir = tempfile::tempdir().unwrap();
     let one = small_block(&dir.path().join("one.parquet"), &["h1", "h2"], 3);
     let two = small_block(&dir.path().join("two.parquet"), &["h2", "h3"], 3);
-    let host = |hosts: &'static [&'static str]| {
-        let filter: SeriesFilter =
-            Arc::new(move |l: &LabelSet| l.get("host").is_some_and(|h| hosts.contains(&h)));
-        SeriesSelector::all().with_filter(Some(filter))
-    };
-    let scan = |selectors: Vec<SeriesSelector>, cap: usize| {
-        Scanner::scan_selectors_limited(
-            vec![one.clone(), two.clone()],
-            "scan.cpu".into(),
-            0,
-            i64::MAX,
-            selectors,
-            cap,
-            0,
-            0,
-            Vec::new(),
-            0,
-            usize::MAX,
-        )
-    };
-    let a = host(&["h1", "h2"]);
-    let b = host(&["h2", "h3"]);
-    let together = scan(vec![a.clone(), b.clone()], usize::MAX).await.unwrap();
-    let alone_a = scan(vec![a], usize::MAX).await.unwrap();
-    let alone_b = scan(vec![b], usize::MAX).await.unwrap();
-    assert_eq!(
-        together.selector_matched(0),
-        alone_a.matched_fingerprints.as_slice()
-    );
-    assert_eq!(
-        together.selector_matched(1),
-        alone_b.matched_fingerprints.as_slice(),
-        "h2 is in both blocks and both selectors"
-    );
-    assert_eq!(together.total_series, 3);
+    let scan = limited(vec![one, two]).await.unwrap();
+    assert_eq!(scan.total_series, 3);
+    assert_eq!(scan.matched_fingerprints.len(), 3);
 }
 
 /// The index sits after the last row group as raw bytes, the footer holds only a

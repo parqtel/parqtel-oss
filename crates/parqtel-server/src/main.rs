@@ -194,9 +194,18 @@ async fn main() -> anyhow::Result<()> {
         if !publishes {
             return Ok(());
         }
+        let node_id = config.server.resolved_node_id();
+        // One compactor per prefix, whatever it is called.
+        let lease = match config.server.role {
+            parqtel_core::config::NodeRole::Compactor => "compactor".to_string(),
+            _ => format!("writer-{node_id}"),
+        };
+        let interval = std::time::Duration::from_secs(config.object_store.catalog_interval_secs);
         tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current()
-                .block_on(catalog.check_publish(&config.server.resolved_node_id()))
+            tokio::runtime::Handle::current().block_on(async {
+                catalog.check_publish(&node_id).await?;
+                catalog.acquire_lease(&lease, interval).await
+            })
         })
         .map_err(|e| anyhow::anyhow!("object store publish check failed: {e}"))
     })?;

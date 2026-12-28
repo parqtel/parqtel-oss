@@ -61,10 +61,16 @@ fn build_series_data_with_summary(
     let mut groups: Vec<Group> = Vec::new();
     let mut by_addr: AHashMap<usize, usize> = AHashMap::new();
     let mut by_fp: AHashMap<u64, usize> = AHashMap::new();
+    // Scans return a series' points together, so most repeat the last one.
+    let mut last = None;
     for dp in raw {
         let addr = dp.labels.addr();
-        let idx = match by_addr.get(&addr) {
-            Some(i) => *i,
+        let known = match last {
+            Some((seen, i)) if seen == addr => Some(i),
+            _ => by_addr.get(&addr).copied(),
+        };
+        let idx = match known {
+            Some(i) => i,
             None => {
                 let fp = dp.labels.fingerprint();
                 let i = *by_fp.entry(fp).or_insert_with(|| {
@@ -79,6 +85,7 @@ fn build_series_data_with_summary(
                 i
             }
         };
+        last = Some((addr, idx));
         groups[idx].points.push((dp.timestamp_ns, dp.value));
     }
     groups.sort_by_key(|g| g.fp);
@@ -271,8 +278,10 @@ pub(super) fn apply_post_processing(
 ) -> Vec<crate::models::TimeSeries> {
     // ── by / without grouping ──────────────────────────────────────────────
     if !plan.group_by.is_empty() || !plan.group_without.is_empty() {
-        use std::collections::HashMap;
-        let mut grouped: HashMap<Vec<(String, String)>, crate::models::TimeSeries> = HashMap::new();
+        // Ordered, so a result cut to `query.max_series` keeps the same groups
+        // every time.
+        let mut grouped =
+            std::collections::BTreeMap::<Vec<(String, String)>, crate::models::TimeSeries>::new();
         for ts in series {
             let key: Vec<(String, String)> = if !plan.group_by.is_empty() {
                 plan.group_by
@@ -366,14 +375,13 @@ pub(super) fn evaluate_steps_to_series(
     data: &crate::ast::SeriesData,
     hist_data: &crate::ast::HistData,
     rolled: &crate::ast::RollupData,
-    members: &crate::matcher::SelectorMembers,
     lookback_ns: i64,
+    max_series: usize,
     (start_ns, end_ns, step, requested_step): (i64, i64, i64, i64),
-) -> Result<Vec<TimeSeries>> {
+) -> Result<(Vec<TimeSeries>, usize)> {
     let eval = crate::eval::Evaluator::with_lookback(data, lookback_ns)
         .with_hist_data(hist_data)
         .with_rolled(rolled)
-        .with_members(members)
         .with_window(start_ns, end_ns, requested_step);
 
     // Fold each step into the result as it is produced. Collecting every step
@@ -387,7 +395,10 @@ pub(super) fn evaluate_steps_to_series(
     let mut out_series: BTreeMap<u64, TimeSeries> = BTreeMap::new();
     // First-appearance order of each series; only `sort*` output reads it.
     let mut order: Vec<u64> = Vec::new();
+    // Every output series seen, kept or not, for the warning.
+    let mut seen = std::collections::HashSet::new();
     eval.eval_steps_into(expr, start_ns, end_ns, step, |ts, iv| {
+        parqtel_core::storage::scanner::check_cancelled()?;
         // Two output series with one labelset at one step is an error (Prometheus). Output
         // labels drop __name__ first, so series that differ only by name collide here.
         let mut step_labels: std::collections::HashSet<Vec<(String, String)>> =
@@ -415,6 +426,17 @@ pub(super) fn evaluate_steps_to_series(
             // output series (engine.go keys the merged result on its output labelset).
             let out_labels = output_labels(labels, rule);
             let fp = out_labels.fingerprint();
+            seen.insert(fp);
+            // Only the series the result will hold collect samples, so memory is
+            // `max_series` times the steps however many the query matches: the
+            // first to appear under `sort*`, else the smallest fingerprints.
+            if out_series.len() >= max_series && !out_series.contains_key(&fp) {
+                let largest = out_series.last_key_value().map(|(k, _)| *k);
+                if sorted || largest.is_none_or(|largest| fp > largest) {
+                    continue;
+                }
+                out_series.pop_last();
+            }
             let ts_entry = out_series.entry(fp).or_insert_with(|| {
                 if sorted {
                     order.push(fp);
@@ -433,13 +455,15 @@ pub(super) fn evaluate_steps_to_series(
         // step is evaluated.
         Ok(())
     })?;
-    if sorted {
-        return Ok(order
+    let series = if sorted {
+        order
             .into_iter()
             .filter_map(|fp| out_series.remove(&fp))
-            .collect());
-    }
-    Ok(out_series.into_values().collect())
+            .collect()
+    } else {
+        out_series.into_values().collect()
+    };
+    Ok((series, seen.len()))
 }
 
 /// What the result of an expression does to the metric name of each series.

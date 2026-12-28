@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod delta;
+mod lease;
 pub use delta::{
     CatalogDelta, CatalogView, COMPACTOR_FOLD_THRESHOLD, FOLD_MAX_AGE, FOLD_THRESHOLD,
 };
@@ -97,6 +98,8 @@ pub struct CatalogBlock {
     /// `BlockMetadata::services`; absent in entries published before the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_counts: Option<Vec<crate::models::storage::LogCount>>,
 }
 
 impl CatalogBlock {
@@ -118,6 +121,7 @@ impl CatalogBlock {
             wal_range: meta.wal_range,
             writer: None,
             services: meta.services.clone(),
+            log_counts: meta.log_counts.clone(),
         })
     }
 
@@ -136,6 +140,7 @@ impl CatalogBlock {
             signal_type: self.signal_type,
             wal_range: self.wal_range,
             services: self.services.clone(),
+            log_counts: self.log_counts.clone(),
         }
     }
 }
@@ -180,6 +185,9 @@ pub struct ObjectCatalog {
     retries: usize,
     /// The view the last [`Self::refresh`] returned.
     view: std::sync::Mutex<Option<CatalogView>>,
+    lease: std::sync::Mutex<Option<Arc<lease::Lease>>>,
+    /// Set when another process took the lease; nothing is written after.
+    fenced: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for ObjectCatalog {
@@ -200,6 +208,8 @@ impl ObjectCatalog {
             key,
             retries: DEFAULT_PUBLISH_RETRIES,
             view: std::sync::Mutex::new(None),
+            lease: Default::default(),
+            fenced: Default::default(),
         }
     }
 
@@ -465,6 +475,7 @@ mod tests {
             wal_range: None,
             writer: None,
             services: None,
+            log_counts: None,
         }
     }
 

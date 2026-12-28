@@ -1,6 +1,7 @@
-# Object storage (S3-compatible)
+# Object storage
 
-Parqtel can keep Parquet blocks in an S3-compatible bucket and share their
+Parqtel can keep Parquet blocks in an S3-compatible bucket, an Azure Blob
+container or a Google Cloud Storage bucket and share their
 catalog across nodes. Local disk remains the WAL staging area and the read
 cache: Parquet reading needs `Seek`, so a remote block is materialised into the
 cache before a scan opens it.
@@ -18,13 +19,25 @@ cache before a scan opens it.
 | Shared catalog: a folded snapshot plus append-only deltas | Yes |
 | Multi-node block adoption | Yes |
 | Several writers on one prefix (`server.role`: writer, reader, compactor) | Yes, with a unique `server.node_id` per writer and a single compactor |
-| Writer fencing / lease enforcement | **No** — the catalog has no lease; a block is owned by the `writer` recorded on it |
-| GCS / Azure Blob | No |
+| Writer leases | Yes: one live process per `server.node_id` and one compactor per prefix. A replaced process cannot publish, and objects are deleted only once unlisted |
+| Azure Blob Storage (`provider = "azure"`) | Yes |
+| Google Cloud Storage (`provider = "gcs"`) | Yes |
 | Object Lock / immutability policy | Not enforced by Parqtel |
 | SSE-KMS | Depends on bucket policy; not managed by Parqtel |
 
-Object storage is **not** a distributed consensus system. There is no fencing.
-Supported shapes on one prefix:
+Object storage is **not** a distributed consensus system. Each publishing node
+holds a lease (`_catalog/leases/`), renewed every `catalog_interval_secs`. A
+second process with the same name waits three intervals to see whether the
+holder is alive, then refuses to start. A lease left by a crash is taken over
+after that wait, and a clean shutdown releases it. A catalog change counts only
+once the publisher's lease object lists it, and a takeover rewrites that object,
+so a replaced process cannot publish however long it was paused. It stops and
+reports not ready. A block object is deleted only once the catalog no longer
+lists it, so a replaced process cannot delete what is still in use. Pending
+deletes are kept under `deferred/` in the cache directory and resume after a
+restart. A node that loses that directory in the window leaves the object
+behind, and a writer that returns much later could list it again, so give the
+compactor a persistent volume. Supported shapes on one prefix:
 
 - one `role = "all"` node, optionally with extra read-only nodes; or
 - the sharded topology: N `writer` nodes, each with a unique `server.node_id`,
@@ -68,6 +81,38 @@ region = "us-east-1"
 
 `http://` enables plaintext for that endpoint. Use `https://` outside a trusted
 network.
+
+## Azure Blob Storage and Google Cloud Storage
+
+```toml
+[object_store]
+enabled = true
+provider = "azure"       # or "gcs"; the default is "s3"
+bucket = "parqtel-blocks" # the Azure container, or the GCS bucket
+prefix = "prod"
+```
+
+Azure reads the standard `AZURE_STORAGE_*` variables and managed identity. To
+pin a key, set `access_key` to the storage account name and `secret_key` to the
+account key. GCS reads `GOOGLE_APPLICATION_CREDENTIALS`,
+`GOOGLE_SERVICE_ACCOUNT*` and workload identity, and rejects `access_key` and
+`secret_key`. `endpoint` overrides the service URL.
+
+Every provider must honour conditional writes. Startup probes this and refuses a
+store that ignores them.
+
+### Tested backends
+
+| Backend | How | Result |
+|---|---|---|
+| In-memory | every `cargo test` | full contract |
+| MinIO (S3 API) | local container | full contract |
+| Azurite (Azure API) | local container, generated account | full contract |
+| fake-gcs-server | local container | ignores create preconditions, so only reads, writes and the startup refusal are checked |
+| AWS S3, Azure, GCS, Ceph RGW | live services | **not tested** |
+
+The suite is `crates/parqtel-core/tests/object_store_contract.rs`; its header
+shows how to point it at a service.
 
 ## Bucket policy
 
@@ -270,8 +315,9 @@ QA results in the project workspace (outside this repository).
 
 ## Limits and operational rules
 
-- No fencing. Unique `node_id` per writer and one compactor per prefix; a
-  duplicate can race catalog updates and compaction.
+- Unique `node_id` per writer and one compactor per prefix, enforced at startup
+  by the lease. A node whose `node_id` changes on every restart (a Deployment's
+  pod name) never waits for its predecessor.
 - The manifest is eventually consistent for readers; expect one
   `catalog_interval_secs` propagation delay.
 - Compaction and retention run on the writer (`role = "all"`) or on the single

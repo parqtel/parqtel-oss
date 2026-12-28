@@ -2,11 +2,20 @@
 
 use super::ast::{Clause, CmpOp, Predicate, SearchQuery};
 use super::prepared::{
-    contains_ci, prefilter_clause_is_exact, prefilter_term_is_exact, ColumnPrefilter,
-    PrefilterBuilder, PreparedClause, PreparedPredicate, PreparedTerm,
+    prefilter_clause_is_exact, prefilter_term_is_exact, ColumnPrefilter, PrefilterBuilder,
+    PreparedClause, PreparedPredicate, PreparedTerm,
 };
 use parqtel_core::Result;
 use std::collections::HashMap;
+
+/// Whether `text` is the lower-case hex form of `bytes`.
+fn is_hex_of(text: &str, bytes: &[u8]) -> bool {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    text.len() == 2 * bytes.len()
+        && text.bytes().eq(bytes
+            .iter()
+            .flat_map(|b| [DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 0xf)]]))
+}
 
 /// A flat (AND-only) search query with its per-query work already done.
 #[derive(Debug, Clone)]
@@ -90,16 +99,21 @@ impl PreparedClause {
     pub(super) fn matches(&self, row: &LogRow<'_>) -> bool {
         match self {
             PreparedClause::SeverityMin(min) => row.log.severity_number >= *min,
-            PreparedClause::BodyContains {
-                needle_lower,
-                negate,
-            } => {
-                let found = contains_ci(&row.log.body, needle_lower);
+            PreparedClause::BodyContains { needle, negate } => {
+                let found = needle.is_in(&row.log.body);
                 if *negate {
                     !found
                 } else {
                     found
                 }
+            }
+            // Ids are compared in place: encoding each row's id to text first
+            // cost an allocation per row.
+            PreparedClause::Eq { field, value } if field == "trace_id" => {
+                is_hex_of(value, &row.log.trace_id)
+            }
+            PreparedClause::Eq { field, value } if field == "span_id" => {
+                is_hex_of(value, &row.log.span_id)
             }
             PreparedClause::Eq { field, value } => row
                 .field_value(field)
@@ -133,17 +147,19 @@ impl PreparedClause {
 impl PreparedTerm {
     pub(super) fn matches(&self, row: &LogRow<'_>) -> bool {
         match self {
-            PreparedTerm::Contains {
-                needle_lower,
-                negate,
-            } => {
-                let found = contains_ci(&row.log.body, needle_lower);
+            PreparedTerm::Contains { needle, negate } => {
+                let found = needle.is_in(&row.log.body);
                 if *negate {
                     !found
                 } else {
                     found
                 }
             }
+            PreparedTerm::Near {
+                words,
+                slop,
+                negate,
+            } => parqtel_core::text::within(&row.log.body, words, *slop) != *negate,
             PreparedTerm::Wildcard { regex, negate } => {
                 let found = regex
                     .as_ref()
@@ -295,4 +311,18 @@ pub(super) fn parse_legacy_selector(selector: &str) -> Result<SearchQuery> {
         }
     }
     Ok(q)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_hex_of;
+
+    #[test]
+    fn hex_comparison_matches_encoding() {
+        let id = [0x00, 0x0f, 0xa0, 0xff];
+        assert!(is_hex_of("000fa0ff", &id));
+        for other in ["000FA0FF", "000fa0f", "000fa0ff00", "100fa0ff", ""] {
+            assert!(!is_hex_of(other, &id), "{other}");
+        }
+    }
 }

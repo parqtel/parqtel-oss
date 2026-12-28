@@ -8,7 +8,11 @@ use crate::otel::collector::metrics::v1::ExportMetricsServiceRequest;
 use crate::otel::collector::trace::v1::ExportTraceServiceRequest;
 use parqtel_core::{LogRecord, Metric, Result, Span};
 
-pub(crate) use metrics::with_classic_series;
+pub(crate) use common::{json_attrs_to_labels, kv_labels, parse_json_hex, parse_json_timestamp};
+pub(crate) use metrics::{
+    decode_metrics_json_flagged, delta_metrics, expand_summaries, le_label, recorded,
+    with_classic_series,
+};
 
 /// Decodes OTLP metric, log, and trace payloads into internal types.
 pub struct OtlpDecoder;
@@ -294,6 +298,37 @@ mod tests {
         assert_eq!(single("latency_ms_sum"), 4.2);
         assert_eq!(single("latency_ms_count"), 10.0);
 
+        // A summary is replaced by its quantile, sum and count series.
+        let summary = parqtel_core::Metric {
+            name: "rpc".into(),
+            data_points: vec![parqtel_core::DataPoint::new(
+                1,
+                parqtel_core::MetricValue::summary(7, 9.5, vec![(0.99, 2.5)]),
+                Default::default(),
+            )
+            .unwrap()],
+            ..Default::default()
+        };
+        let got: Vec<(String, Option<String>, parqtel_core::MetricValue)> =
+            expand_summaries(vec![summary])
+                .into_iter()
+                .flat_map(|m| {
+                    m.data_points.into_iter().map(move |d| {
+                        let quantile = d.labels.get("quantile").map(str::to_string);
+                        (m.name.clone(), quantile, d.value)
+                    })
+                })
+                .collect();
+        let double = parqtel_core::MetricValue::Double;
+        assert_eq!(
+            got,
+            [
+                ("rpc".into(), Some("0.99".into()), double(2.5)),
+                ("rpc_sum".into(), None, double(9.5)),
+                ("rpc_count".into(), None, double(7.0)),
+            ]
+        );
+
         // A histogram with no bounds (one log-pipeline observation) gets no classic series.
         let one = parqtel_core::Metric {
             name: "obs".into(),
@@ -396,5 +431,38 @@ mod tests {
             OtlpDecoder::decode_metrics_json(bad),
             Err(parqtel_core::Error::Validation(_))
         ));
+    }
+
+    #[test]
+    fn a_point_without_a_value_is_left_out_not_stored_as_zero() {
+        let json = serde_json::json!({ "resourceMetrics": [{ "scopeMetrics": [{ "metrics": [{
+            "name": "m",
+            "gauge": { "dataPoints": [
+                { "timeUnixNano": 1, "asDouble": 1.5 },
+                { "timeUnixNano": 2 },
+                { "timeUnixNano": 3, "asDouble": 9.0, "flags": 1 },
+                { "timeUnixNano": 4, "asDouble": "NaN" },
+                { "timeUnixNano": 5, "asInt": "7" },
+            ] }
+        }] }] }] });
+        let metrics = OtlpDecoder::decode_metrics_json(json).unwrap();
+        let points: Vec<(i64, String)> = metrics[0]
+            .data_points
+            .iter()
+            .map(|p| (p.timestamp_ns, format!("{:?}", p.value)))
+            .collect();
+        assert_eq!(
+            points,
+            [
+                (1, "Double(1.5)".to_string()),
+                (4, "Double(NaN)".to_string()),
+                (5, "Int(7)".to_string()),
+            ]
+        );
+        let bad = serde_json::json!({ "resourceMetrics": [{ "scopeMetrics": [{ "metrics": [{
+            "name": "m",
+            "gauge": { "dataPoints": [{ "timeUnixNano": 1, "asDouble": "many" }] }
+        }] }] }] });
+        assert!(OtlpDecoder::decode_metrics_json(bad).is_err());
     }
 }

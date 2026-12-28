@@ -75,6 +75,9 @@ pub struct LogQueryResult {
     /// Blocks dropped by the scan limit. Nonzero means the result is incomplete.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub truncated_blocks: usize,
+    /// Work the block scan did; reported by `explain=true`.
+    #[serde(skip)]
+    pub cost: parqtel_core::storage::LogScanCost,
 }
 
 /// The result of a trace search.
@@ -123,6 +126,12 @@ pub struct CorrelatedEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CorrelationResult {
     pub correlation_dimension_used: String,
+    /// The association comes from shared resource labels and time, not an id.
+    #[serde(default)]
+    pub inferred: bool,
+    /// More records matched than were returned.
+    #[serde(default)]
+    pub truncated: bool,
     pub correlated: Vec<CorrelatedEvent>,
     pub execution_time: Duration,
 }
@@ -184,6 +193,7 @@ mod tests {
     #[test]
     fn test_log_query_result_serialization() {
         let lqr = LogQueryResult {
+            cost: Default::default(),
             logs: vec![],
             execution_time: Duration::from_millis(10),
             total_logs_count: 0,
@@ -212,6 +222,8 @@ mod tests {
     #[test]
     fn test_correlation_result_serialization() {
         let cr = CorrelationResult {
+            inferred: true,
+            truncated: false,
             correlation_dimension_used: "trace_id".into(),
             correlated: vec![],
             execution_time: Duration::from_millis(5),

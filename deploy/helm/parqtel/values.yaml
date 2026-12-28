@@ -182,7 +182,9 @@ sharding:
     # -- Required in sharded mode: writers upload blocks and publish the CAS
     # catalog here, readers and the compactor read it back.
     enabled: false
-    # -- Bucket that holds `<prefix>/<block>.parquet` and the manifest.
+    # -- `s3` (also MinIO and other S3-compatible services), `azure` or `gcs`.
+    provider: "s3"
+    # -- Bucket (or Azure container) that holds `<prefix>/<block>.parquet` and the manifest.
     bucket: ""
     region: "us-east-1"
     # -- Custom endpoint for MinIO or another S3-compatible service.
