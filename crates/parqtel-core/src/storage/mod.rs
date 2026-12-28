@@ -11,6 +11,7 @@ pub mod object_catalog;
 pub mod object_io;
 pub mod ownership;
 pub mod persist;
+mod pushdown;
 pub mod retention;
 pub mod rollup;
 pub mod scanner;
@@ -33,6 +34,7 @@ pub use object_catalog::{
 };
 pub use ownership::OwnershipRegistry;
 pub use persist::{persist_blocking, persist_once, run_index_persist_loop, PersistOutcome};
+pub use pushdown::Pushdown;
 pub use retention::{RetentionHold, RetentionPolicy};
 pub use rollup::{
     read_tier, record_rollup_read, rollup_metrics_snapshot, start_rollups, Bucket, RollupHandle,

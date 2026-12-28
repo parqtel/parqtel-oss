@@ -2,7 +2,7 @@
 
 use super::QueryExecutor;
 use crate::pipeline_exec::{apply_stage, PreparedRowPredicate, Row, StageOutcome};
-use parqtel_core::storage::LogColumnPrefilter;
+use parqtel_core::storage::Pushdown;
 use parqtel_core::{Error, Result, RowBudget, Scanner, SeriesSelector};
 use serde_json::json;
 
@@ -345,9 +345,15 @@ impl QueryExecutor {
             std::sync::Arc::new(move |l| filter.as_ref().is_none_or(|f| f.matches(&log_row(l))))
         };
         let max = self.max_pipeline_rows;
-        let mut pushed = LogColumnPrefilter::default();
+        // Never exact: the filter has the last word on every row.
+        let mut pushed = Pushdown::And(vec![
+            Pushdown::Opaque,
+            first_filter
+                .as_ref()
+                .map_or(Pushdown::Opaque, pipeline_pushdown),
+        ])
+        .log_columns();
         if let Some(pred) = first_filter {
-            log_prefilter(pred, &mut pushed);
             filter_columns(pred, &mut pushed.residual);
         }
         let blocks = {
@@ -417,7 +423,8 @@ impl QueryExecutor {
         names.sort();
         names.dedup();
         // Row equality ignores ASCII case, so the narrowing does too.
-        if let Some(wanted) = first_filter.as_ref().and_then(required_metric_name) {
+        let required = first_filter.as_ref().map(pipeline_pushdown);
+        if let Some(wanted) = required.as_ref().and_then(Pushdown::metric_name) {
             names.retain(|n| n.eq_ignore_ascii_case(wanted));
         }
         let filter = first_filter.as_ref().map(PreparedRowPredicate::new);
@@ -576,40 +583,33 @@ fn filter_columns(pred: &crate::logql::Predicate, columns: &mut Vec<&'static str
     }
 }
 
-/// Column conditions every log row kept by `pred` meets, so a block scan can
-/// skip rows before decoding them. Only body terms and a severity threshold:
-/// pipeline equality ignores case, which the other columns and indexes do not.
-fn log_prefilter(pred: &crate::logql::Predicate, pre: &mut LogColumnPrefilter) {
+/// What a pipeline filter lets a scan skip. Only body terms, a severity
+/// threshold and the metric name: pipeline equality ignores case, which the
+/// other columns and indexes do not.
+fn pipeline_pushdown(pred: &crate::logql::Predicate) -> Pushdown {
     use crate::logql::{Atom, Clause, Predicate};
     match pred {
-        Predicate::And(parts) => parts.iter().for_each(|p| log_prefilter(p, pre)),
+        Predicate::And(parts) => Pushdown::And(parts.iter().map(pipeline_pushdown).collect()),
         Predicate::Atom(Atom::Term(term)) if !term.negate => {
             let needle = parqtel_core::text::fold_case(&term.text);
             match term.slop {
-                Some(_) => pre
-                    .body_contains_lower
-                    .extend(needle.split_whitespace().map(str::to_string)),
-                None => pre.body_contains_lower.push(needle),
+                Some(_) => Pushdown::And(
+                    needle
+                        .split_whitespace()
+                        .map(|w| Pushdown::BodyContains(w.to_string()))
+                        .collect(),
+                ),
+                None => Pushdown::BodyContains(needle),
             }
         }
+        // The threshold the row predicate uses for an unknown name.
         Predicate::Atom(Atom::Clause(Clause::SeverityMin(severity))) => {
-            // The threshold the row predicate uses for an unknown name.
-            let min = crate::logql::severity_rank(severity).unwrap_or(9);
-            pre.min_severity = Some(pre.min_severity.map_or(min, |m| m.max(min)));
+            Pushdown::MinSeverity(crate::logql::severity_rank(severity).unwrap_or(9))
+        }
+        Predicate::Atom(Atom::Clause(Clause::Eq { field, value })) if field == "__name__" => {
+            Pushdown::MetricName(value.clone())
         }
         // An OR need not satisfy any one branch, and a NOT inverts it.
-        _ => {}
-    }
-}
-
-/// The metric name a filter requires of every row it keeps, if it states one.
-fn required_metric_name(pred: &crate::logql::Predicate) -> Option<&str> {
-    use crate::logql::{Atom, Clause, Predicate};
-    match pred {
-        Predicate::And(parts) => parts.iter().find_map(required_metric_name),
-        Predicate::Atom(Atom::Clause(Clause::Eq { field, value })) if field == "__name__" => {
-            Some(value)
-        }
-        _ => None,
+        _ => Pushdown::Opaque,
     }
 }

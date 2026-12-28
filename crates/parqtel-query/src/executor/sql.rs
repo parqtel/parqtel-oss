@@ -23,11 +23,10 @@ use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
-use parqtel_core::storage::LogColumnPrefilter;
+use parqtel_core::storage::{LogColumnPrefilter, Pushdown};
 use parqtel_core::text::fold_case;
 use parqtel_core::{
-    DataPoint, Error, LabelSet, LogRecord, MetricValue, Result, RowBudget, Scanner, SeriesSelector,
-    Span,
+    DataPoint, Error, LabelSet, LogRecord, MetricValue, Result, RowBudget, Scanner, Span,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -481,11 +480,11 @@ impl SqlSources {
         &self,
         start_ns: i64,
         end_ns: i64,
-        only: Option<&str>,
-        service: Option<&str>,
+        pushed: &Pushdown,
         budget: &mut Budget,
     ) -> Result<Vec<(String, DataPoint)>> {
         let last = end_ns - 1;
+        let only = pushed.metric_name();
         let mut names: BTreeSet<String> = BTreeSet::new();
         let mut live: Vec<(String, DataPoint)> = Vec::new();
         for name in self
@@ -547,7 +546,7 @@ impl SqlSources {
                 name.clone(),
                 start_ns,
                 last,
-                SeriesSelector::all().with_service(service.map(str::to_string)),
+                pushed.series(),
                 Some(row_budget.clone()),
             )
             .await?;
@@ -635,7 +634,7 @@ impl SqlSources {
         &self,
         start_ns: i64,
         end_ns: i64,
-        trace_id: Option<[u8; 16]>,
+        trace_ids: Option<Vec<[u8; 16]>>,
         budget: &mut Budget,
     ) -> Result<Vec<Span>> {
         let last = end_ns - 1;
@@ -657,7 +656,7 @@ impl SqlSources {
             blocks,
             start_ns,
             last,
-            trace_id.map(|id| vec![id]),
+            trace_ids,
             remaining.saturating_add(1),
             1_000_000,
             Arc::new(in_range),
@@ -735,21 +734,38 @@ fn string_equality<'a>(expr: &'a Expr, column: &str) -> Option<&'a str> {
     }
 }
 
-/// Column conditions every log row passing all of `filters` meets.
-fn log_prefilter(filters: &[Expr]) -> LogColumnPrefilter {
-    let mut pre = LogColumnPrefilter::default();
-    for filter in filters {
-        if let Some(service) = string_equality(filter, "service_name") {
-            pre.service_equals.push(service.to_string());
-        }
-        if let Some(min) = min_severity(filter) {
-            pre.min_severity = Some(pre.min_severity.map_or(min, |m| m.max(min)));
-        }
-        if let Some(text) = body_literal(filter) {
-            pre.body_contains_lower.push(fold_case(text));
+/// What rows of `view` passing `expr` are sure to satisfy. DataFusion still
+/// applies the whole expression.
+fn sql_pushdown(view: View, expr: &Expr) -> Pushdown {
+    if let Expr::BinaryExpr(b) = expr {
+        let both = || vec![sql_pushdown(view, &b.left), sql_pushdown(view, &b.right)];
+        match b.op {
+            Operator::And => return Pushdown::And(both()),
+            Operator::Or => return Pushdown::Or(both()),
+            _ => {}
         }
     }
-    pre
+    let service = || {
+        string_equality(expr, "service_name").map(|value| Pushdown::Service {
+            value: value.to_string(),
+            indexed: false,
+        })
+    };
+    let pushed = match view {
+        View::Metrics => string_equality(expr, "metric_name")
+            .map(|name| Pushdown::MetricName(name.to_string()))
+            .or_else(service),
+        View::Logs => service()
+            .or_else(|| min_severity(expr).map(Pushdown::MinSeverity))
+            .or_else(|| body_literal(expr).map(|t| Pushdown::BodyContains(fold_case(t)))),
+        View::Traces => trace_id_equality(expr).map(Pushdown::TraceId),
+    };
+    pushed.unwrap_or(Pushdown::Opaque)
+}
+
+/// The tree for a scan's filters, all of which a row must pass.
+fn sql_filters(view: View, filters: &[Expr]) -> Pushdown {
+    Pushdown::And(filters.iter().map(|f| sql_pushdown(view, f)).collect())
 }
 
 /// `severity_number` compared with a literal it must be at least.
@@ -838,13 +854,13 @@ impl TableProvider for SignalTable {
         Ok(filters
             .iter()
             .map(|f| {
+                let pushed = sql_pushdown(self.view, f);
                 let narrows = match self.view {
                     View::Metrics => {
-                        string_equality(f, "metric_name").is_some()
-                            || string_equality(f, "service_name").is_some()
+                        pushed.metric_name().is_some() || pushed.series().service.is_some()
                     }
-                    View::Logs => !log_prefilter(std::slice::from_ref(*f)).is_empty(),
-                    View::Traces => trace_id_equality(f).is_some(),
+                    View::Logs => !pushed.log_columns().is_empty(),
+                    View::Traces => pushed.trace_ids().is_some(),
                 };
                 if narrows {
                     TableProviderFilterPushDown::Inexact
@@ -893,18 +909,13 @@ impl SignalTable {
     /// Reads the `cols` (sorted, schema order) of this view's rows for the range,
     /// narrowed by any pushed equality.
     async fn load(&self, filters: &[Expr], cols: &[usize]) -> Result<RecordBatch> {
-        let only = filters
-            .iter()
-            .find_map(|f| string_equality(f, "metric_name"));
-        let service = filters
-            .iter()
-            .find_map(|f| string_equality(f, "service_name"));
+        let pushed = sql_filters(self.view, filters);
         let mut budget = self.budget.lock().await;
         let batch = match self.view {
             View::Metrics => {
                 let rows = self
                     .sources
-                    .sql_metric_rows(self.start_ns, self.end_ns, only, service, &mut budget)
+                    .sql_metric_rows(self.start_ns, self.end_ns, &pushed, &mut budget)
                     .await?;
                 project_batch(&self.schema, cols, rows.len(), |c| metric_column(&rows, c))?
             }
@@ -914,7 +925,7 @@ impl SignalTable {
                     .sql_log_rows(
                         self.start_ns,
                         self.end_ns,
-                        log_prefilter(filters),
+                        Pushdown::And(vec![Pushdown::Opaque, pushed]).log_columns(),
                         &mut budget,
                     )
                     .await?;
@@ -923,12 +934,7 @@ impl SignalTable {
             View::Traces => {
                 let rows = self
                     .sources
-                    .sql_span_rows(
-                        self.start_ns,
-                        self.end_ns,
-                        filters.iter().find_map(trace_id_equality),
-                        &mut budget,
-                    )
+                    .sql_span_rows(self.start_ns, self.end_ns, pushed.trace_ids(), &mut budget)
                     .await?;
                 project_batch(&self.schema, cols, rows.len(), |c| trace_column(&rows, c))?
             }

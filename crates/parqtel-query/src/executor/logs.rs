@@ -48,41 +48,31 @@ fn matcher_prefilter(
     severity_min: Option<i32>,
     search: Option<&str>,
 ) -> parqtel_core::storage::LogColumnPrefilter {
-    // Severity and body search are decidable from two columns, so the scan
-    // rejects on them before decoding a row. Lowercasing the needle makes the
-    // scan's test the same comparison as the row predicate's.
-    parqtel_core::storage::LogColumnPrefilter {
-        min_severity: severity_min,
-        body_contains_lower: search
-            .map(|s| vec![parqtel_core::text::fold_case(s)])
-            .unwrap_or_default(),
-        // A label matcher also sees record attributes, which may override
-        // the resource's service, so it cannot use the column.
-        service_equals: Vec::new(),
-        // Equalities narrow which granules are read; the matcher still
-        // judges every row that is.
-        attr_equals: matchers
-            .iter()
-            .filter(|m| {
-                m.op == crate::matcher::MatchOp::Equal
-                    && !m.value.is_empty()
-                    && m.name != "__name__"
-            })
-            .map(|m| (m.name.clone(), m.value.clone()))
-            .collect(),
-        // With no label matchers the row predicate is exactly the two
-        // column conditions.
-        exact: matchers.is_empty(),
-        // What `matcher_filter` reads when it has matchers to judge.
-        residual: if matchers.is_empty() {
-            Vec::new()
+    use parqtel_core::storage::Pushdown;
+    let mut pushed: Vec<Pushdown> = severity_min
+        .map(Pushdown::MinSeverity)
+        .into_iter()
+        .collect();
+    // Folding the needle makes the scan's test the same comparison as the row
+    // predicate's.
+    pushed.extend(search.map(|s| Pushdown::BodyContains(parqtel_core::text::fold_case(s))));
+    // A label matcher also sees record attributes, which may override the
+    // resource's service, so it never lowers to the service column.
+    pushed.extend(matchers.iter().map(|m| {
+        if m.op == crate::matcher::MatchOp::Equal && !m.value.is_empty() && m.name != "__name__" {
+            Pushdown::Pair(m.name.clone(), m.value.clone())
         } else {
-            let mut columns = parqtel_core::storage::LOG_LABEL_COLUMNS.to_vec();
-            columns.extend(severity_min.map(|_| "severity_number"));
-            columns.extend(search.map(|_| "body"));
-            columns
-        },
+            Pushdown::Opaque
+        }
+    }));
+    let mut pre = Pushdown::And(pushed).log_columns();
+    // What `matcher_filter` reads when it has matchers to judge.
+    if !matchers.is_empty() {
+        pre.residual = parqtel_core::storage::LOG_LABEL_COLUMNS.to_vec();
+        pre.residual.extend(severity_min.map(|_| "severity_number"));
+        pre.residual.extend(search.map(|_| "body"));
     }
+    pre
 }
 
 impl QueryExecutor {

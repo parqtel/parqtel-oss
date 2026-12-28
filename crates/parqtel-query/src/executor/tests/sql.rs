@@ -485,6 +485,22 @@ async fn sql_trace_id_equality_selects_that_trace() {
         (format!("trace_id = '{}'", "07".repeat(16)), 2),
         (format!("trace_id = '{}'", "09".repeat(16)), 0),
         ("trace_id = 'not hex'".to_string(), 0),
+        (
+            format!(
+                "trace_id = '{}' OR trace_id = '{}'",
+                "07".repeat(16),
+                "08".repeat(16)
+            ),
+            3,
+        ),
+        (
+            format!(
+                "trace_id = '{}' OR span_id = '{}'",
+                "07".repeat(16),
+                "03".repeat(8)
+            ),
+            3,
+        ),
     ] {
         let sql = format!("SELECT span_id FROM traces WHERE {filter}");
         let result = exec.execute_sql(&sql, 100 * SEC, 200 * SEC).await.unwrap();
