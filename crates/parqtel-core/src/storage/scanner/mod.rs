@@ -173,6 +173,14 @@ async fn probe_blocks(
     Ok((kept, ruled_out))
 }
 
+/// The blocks `rules_out` does not reject, reading no further once the query is
+/// dropped. For blocking threads that hold a scan slot.
+fn retain_blocks<T>(mut blocks: Vec<T>, mut rules_out: impl FnMut(&T) -> bool) -> Result<Vec<T>> {
+    blocks.retain(|block| check_cancelled().is_err() || !rules_out(block));
+    check_cancelled()?;
+    Ok(blocks)
+}
+
 pub(super) fn keep_newest_blocks<T>(mut blocks: Vec<T>, limit: usize) -> Vec<T> {
     blocks.drain(..blocks.len().saturating_sub(limit));
     blocks
@@ -269,10 +277,12 @@ async fn prefetch_block_footers(blocks: &[BlockMetadata]) {
             Ok(permit) => permit,
             Err(_) => return,
         };
-        tasks.push(tokio::task::spawn_blocking(move || {
+        tasks.push(tokio::task::spawn_blocking(carry_cancel(move || {
             let _permit = permit;
-            let _ = block::open_block(&path, size_bytes);
-        }));
+            if check_cancelled().is_ok() {
+                let _ = block::open_block(&path, size_bytes);
+            }
+        })));
     }
     for task in tasks {
         let _ = task.await;

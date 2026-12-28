@@ -474,14 +474,14 @@ async fn prune_series_blocks(
     let permit = acquire_scan_slot().await?;
     let (blocks, metric, selectors) = tokio::task::spawn_blocking(move || {
         let _permit = permit.enter();
-        let mut blocks = blocks;
-        blocks.retain(|b| {
-            !crate::storage::block_filter::rules_out_series(&b.path, &metric, &selectors)
+        let blocks = super::retain_blocks(blocks, |b| {
+            crate::storage::block_filter::rules_out_series(&b.path, &metric, &selectors)
         });
         (blocks, metric, selectors)
     })
     .await
     .map_err(|e| Error::Internal(e.to_string()))?;
+    let blocks = blocks?;
     super::count(super::Count::BlocksPruned, (total - blocks.len()) as u64);
     if blocks.len() <= limit {
         return Ok(blocks);
