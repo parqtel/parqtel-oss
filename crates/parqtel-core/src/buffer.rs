@@ -722,9 +722,28 @@ impl MemoryBuffer {
         end_ns: i64,
         filter: Option<&crate::storage::scanner::SeriesFilter>,
     ) -> (Vec<DataPoint>, u64) {
+        let mut out = Vec::new();
+        let considered = self
+            .visit_metrics_filtered(metric_name, start_ns, end_ns, filter, |dp| {
+                out.push(dp.clone())
+            })
+            .await;
+        (out, considered)
+    }
+
+    /// As [`Self::scan_metrics_filtered`], handing each match to `visit` under
+    /// the lock instead of copying it, and returning the rows considered.
+    pub async fn visit_metrics_filtered(
+        &self,
+        metric_name: &str,
+        start_ns: i64,
+        end_ns: i64,
+        filter: Option<&crate::storage::scanner::SeriesFilter>,
+        mut visit: impl FnMut(&DataPoint),
+    ) -> u64 {
         let map = self.metrics[map_shard(metric_name)].read().await;
         let Some(slot) = map.get(metric_name) else {
-            return (Vec::new(), 0);
+            return 0;
         };
         // The filter is judged once per distinct series handle, from the slot's
         // series list, before any point is looked at. A selector that no series
@@ -740,9 +759,8 @@ impl MemoryBuffer {
                     .collect()
             });
         if accepted.as_ref().is_some_and(|a| a.is_empty()) {
-            return (Vec::new(), 0);
+            return 0;
         }
-        let mut out = Vec::new();
         let mut considered = 0u64;
         // Address of the previous point's handle and the verdict for it.
         let mut last: Option<(usize, bool)> = None;
@@ -766,10 +784,10 @@ impl MemoryBuffer {
                 }
             };
             if keep {
-                out.push(dp.clone());
+                visit(dp);
             }
         }
-        (out, considered)
+        considered
     }
 
     /// Query logs from the buffer matching the given time range.

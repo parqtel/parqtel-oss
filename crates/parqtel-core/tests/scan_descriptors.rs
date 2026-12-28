@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use parqtel_core::models::storage::{BlockMetadata, MetricRun, SignalType, StorageModel};
+use parqtel_core::storage::scanner::BufferedSeries;
 use parqtel_core::storage::{write_block_file, FooterIndex, SeriesSelector};
 use parqtel_core::{DataPoint, LabelSet, MetricKind, MetricValue, Scanner};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -97,8 +98,7 @@ async fn limited_scan_descriptors_do_not_scale_with_planned_blocks() {
             vec![SeriesSelector::all()],
             0,
             0,
-            Vec::new(),
-            0,
+            BufferedSeries::new(None, 0, 0),
             1_000_000,
             None,
         )

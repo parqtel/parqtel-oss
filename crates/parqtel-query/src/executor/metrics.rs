@@ -239,18 +239,20 @@ impl QueryExecutor {
                         let idx = self.index.read().await;
                         idx.query(scan_start, scan_end, Some(name))
                     };
-                    let (mut buffered, mut buffered_rows) = self
-                        .buffer
-                        .scan_metrics_filtered(name, scan_start, scan_end, filter.as_ref())
-                        .await;
-                    // Reader tier: the writers still hold the unflushed seconds.
-                    let remote = self
-                        .remote_points_for(name, scan_start, scan_end, filter.as_ref())
-                        .await;
-                    let added = Self::merge_remote_points(&mut buffered, remote);
-                    buffered_rows += added as u64;
                     // A rollup may widen the step after an earlier metric was read.
                     let on_grid = plan.is_none() && (groups.len() == 1 || self.rollups.is_none());
+                    let grid = grid.filter(|_| on_grid);
+                    let buffered = self
+                        .buffered_series(
+                            name,
+                            scan_start,
+                            scan_end,
+                            filter.as_ref(),
+                            grid,
+                            start_ns,
+                            window_ns,
+                        )
+                        .await;
                     match Scanner::scan_series(
                         blocks,
                         name.clone(),
@@ -260,9 +262,8 @@ impl QueryExecutor {
                         start_ns,
                         window_ns,
                         buffered,
-                        buffered_rows,
                         self.max_raw_samples.saturating_sub(raw_read),
-                        grid.filter(|_| on_grid),
+                        grid,
                     )
                     .await
                     {
@@ -447,25 +448,17 @@ impl QueryExecutor {
                 idx.query(plan.start_ns, plan.end_ns, Some(&plan.metric_name))
             };
             blocks_count = blocks.len();
-            let (mut buffered, mut buffered_rows) = self
-                .buffer
-                .scan_metrics_filtered(
+            let buffered = self
+                .buffered_series(
                     &plan.metric_name,
                     plan.start_ns,
                     plan.end_ns,
                     filter.as_ref(),
-                )
-                .await;
-            let remote = self
-                .remote_points_for(
-                    &plan.metric_name,
+                    None,
                     plan.start_ns,
-                    plan.end_ns,
-                    filter.as_ref(),
+                    window_ns,
                 )
                 .await;
-            let added = Self::merge_remote_points(&mut buffered, remote);
-            buffered_rows += added as u64;
             match Scanner::scan_series(
                 blocks,
                 plan.metric_name.clone(),
@@ -475,7 +468,6 @@ impl QueryExecutor {
                 plan.start_ns,
                 window_ns,
                 buffered,
-                buffered_rows,
                 self.max_raw_samples,
                 None,
             )

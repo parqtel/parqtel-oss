@@ -207,6 +207,63 @@ pub struct ScannedSeries {
     pub samples: Vec<(i64, crate::MetricValue)>,
 }
 
+/// Unflushed points grouped by series as they are read from the buffer, and
+/// thinned like disk rows when the query has a [`StepGrid`].
+pub struct BufferedSeries {
+    set: SeriesSet,
+    grid: Option<StepGrid>,
+    volume_window: (i64, i64),
+    volume: [u64; 60],
+    /// Rows the buffer looked at, matching or not.
+    pub rows_considered: u64,
+}
+
+impl BufferedSeries {
+    pub fn new(grid: Option<StepGrid>, volume_start_ns: i64, volume_window_ns: i64) -> Self {
+        Self {
+            set: SeriesSet::default(),
+            grid,
+            volume_window: (volume_start_ns, volume_window_ns),
+            volume: [0; 60],
+            rows_considered: 0,
+        }
+    }
+
+    /// Adds a point the query's selectors accept.
+    pub fn add(&mut self, point: &DataPoint) {
+        let t = point.timestamp_ns;
+        let (volume_start_ns, window_ns) = self.volume_window;
+        add_volume(&mut self.volume, t, volume_start_ns, window_ns);
+        let at = self.set.slot(&point.labels);
+        let samples = &mut self.set.series[at].samples;
+        let slot = self.grid.map(|grid| grid.slot_of(t));
+        match (slot, samples.last_mut()) {
+            (Some((after, upto)), Some(last)) if last.0 > after && last.0 <= upto => {
+                if last.0 <= t {
+                    *last = (t, point.value.clone());
+                }
+            }
+            _ => samples.push((t, point.value.clone())),
+        }
+    }
+
+    /// The same shape a block read returns, so one join serves both.
+    fn into_block(self) -> BlockSeries {
+        let len = self.set.series.iter().map(|s| s.samples.len()).sum();
+        let mut block = BlockSeries {
+            runs: Vec::with_capacity(self.set.series.len()),
+            samples: Vec::with_capacity(len),
+            volume: self.volume,
+            rows_considered: self.rows_considered,
+        };
+        for series in self.set.series {
+            block.runs.push((series.labels, series.samples.len()));
+            block.samples.extend(series.samples);
+        }
+        block
+    }
+}
+
 /// A metrics scan grouped by series.
 #[derive(Debug)]
 pub struct SeriesScan {
@@ -251,7 +308,7 @@ impl SeriesSet {
     fn slot(&mut self, labels: &crate::LabelSet) -> usize {
         let fingerprint = labels.fingerprint();
         let next = self.last + 1;
-        let guessed = [next, 0].into_iter().find(|&at| {
+        let guessed = [next, self.last, 0].into_iter().find(|&at| {
             self.series
                 .get(at)
                 .is_some_and(|s| s.labels.fingerprint() == fingerprint)
@@ -293,31 +350,21 @@ impl SeriesSet {
         }
     }
 
-    fn push(&mut self, labels: crate::LabelSet, run: Vec<(i64, crate::MetricValue)>) {
-        let at = self.slot(&labels);
-        self.series[at].samples.extend(run);
-    }
-
-    /// Adds points read without a series table.
+    /// Adds points read one at a time, such as the buffer's, which arrive with
+    /// series interleaved. Sized first, so nothing is allocated per point.
     fn push_points(&mut self, points: Vec<DataPoint>) {
-        let mut run: Option<ScannedSeries> = None;
-        for point in points {
-            let sample = (point.timestamp_ns, point.value);
-            match &mut run {
-                Some(run) if run.labels.addr() == point.labels.addr() => run.samples.push(sample),
-                _ => {
-                    let next = ScannedSeries {
-                        labels: point.labels,
-                        samples: vec![sample],
-                    };
-                    if let Some(done) = run.replace(next) {
-                        self.push(done.labels, done.samples);
-                    }
-                }
-            }
+        let places: Vec<usize> = points.iter().map(|p| self.slot(&p.labels)).collect();
+        let mut sizes = vec![0; self.series.len()];
+        for &at in &places {
+            sizes[at] += 1;
         }
-        if let Some(done) = run {
-            self.push(done.labels, done.samples);
+        for (series, size) in self.series.iter_mut().zip(sizes) {
+            series.samples.reserve(size);
+        }
+        for (point, at) in points.into_iter().zip(places) {
+            self.series[at]
+                .samples
+                .push((point.timestamp_ns, point.value));
         }
     }
 
@@ -632,7 +679,8 @@ impl Scanner {
     /// series. A block is read once, so raw samples, the volume histogram and
     /// `rows_considered` count each row once however many selectors match it.
     ///
-    /// `buffered_points` must already be filtered by the union of the selectors.
+    /// `buffered` must hold only points the union of the selectors accepts, and
+    /// be thinned on the same grid or none.
     /// `grid` is for a query that reads these series only through instant
     /// selectors evaluated on it: blocks with a series table then return the
     /// samples such a selector can see, and only those are charged to
@@ -646,8 +694,7 @@ impl Scanner {
         selectors: Vec<SeriesSelector>,
         volume_start_ns: i64,
         volume_window_ns: i64,
-        buffered_points: Vec<DataPoint>,
-        buffered_rows: u64,
+        buffered: BufferedSeries,
         max_raw_samples: usize,
         grid: Option<StepGrid>,
     ) -> Result<SeriesScan> {
@@ -657,8 +704,9 @@ impl Scanner {
         let scan_started = std::time::Instant::now();
         // Buffered and remote points are already in memory; they use the budget
         // first, and an over-budget query fails here rather than half-answers.
+        let buffered = buffered.into_block();
         let disk_budget = (max_raw_samples as u64)
-            .checked_sub(buffered_points.len() as u64)
+            .checked_sub(buffered.samples.len() as u64)
             .ok_or_else(|| {
                 Error::Validation(format!(
                     "query reads more than {max_raw_samples} raw samples \
@@ -728,19 +776,15 @@ impl Scanner {
             }
             blocks.push(block);
         }
+        // Buffered samples follow the blocks' in every series.
+        for (total, count) in volume.iter_mut().zip(buffered.volume) {
+            *total += count;
+        }
+        let rows_considered = disk_rows + buffered.rows_considered;
+        blocks.push(buffered);
         let mut set = SeriesSet::default();
         set.push_blocks(blocks);
-        for point in &buffered_points {
-            add_volume(
-                &mut volume,
-                point.timestamp_ns,
-                volume_start_ns,
-                volume_window_ns,
-            );
-        }
-        set.push_points(buffered_points);
         let series = set.finish();
-        let rows_considered = disk_rows + buffered_rows;
 
         record_scan_output(disk_rows, disk_points);
         tracing::debug!(

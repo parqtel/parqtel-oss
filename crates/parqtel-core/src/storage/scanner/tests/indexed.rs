@@ -824,6 +824,11 @@ async fn scan_selectors_limited(
     buffered_rows: u64,
     budget: usize,
 ) -> crate::Result<Flat> {
+    let mut grouped = BufferedSeries::new(None, volume_start_ns, volume_window_ns);
+    grouped.rows_considered = buffered_rows;
+    for point in &buffered {
+        grouped.add(point);
+    }
     let scan = Scanner::scan_series(
         blocks,
         metric,
@@ -832,8 +837,7 @@ async fn scan_selectors_limited(
         selectors,
         volume_start_ns,
         volume_window_ns,
-        buffered,
-        buffered_rows,
+        grouped,
         budget,
         None,
     )
@@ -923,6 +927,47 @@ async fn a_retired_source_is_reported_and_rescanned() {
     assert_eq!(again.total_series, 2);
 }
 
+#[tokio::test]
+async fn a_grid_scan_thins_buffered_points_like_disk_rows() {
+    let grid = StepGrid {
+        start_ns: 10,
+        step_ns: 10,
+    };
+    let labels = LabelSet::try_from_iter([("h", "a")]).unwrap();
+    let mut buffered = BufferedSeries::new(Some(grid), 0, 0);
+    // Steps end at 10, 20 and 30: the newest of each wins, the later on a tie,
+    // and a late arrival older than the kept one is dropped.
+    for (t, v) in [(9, 1), (10, 2), (12, 3), (20, 4), (15, 5), (20, 6), (21, 7)] {
+        buffered.add(&DataPoint {
+            timestamp_ns: t,
+            value: MetricValue::Int(v),
+            labels: labels.clone(),
+        });
+    }
+    let scan = Scanner::scan_series(
+        Vec::new(),
+        "m".into(),
+        0,
+        30,
+        vec![SeriesSelector::all()],
+        0,
+        0,
+        buffered,
+        3,
+        Some(grid),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        scan.series[0].samples,
+        [
+            (10, MetricValue::Int(2)),
+            (20, MetricValue::Int(6)),
+            (21, MetricValue::Int(7))
+        ]
+    );
+}
+
 /// The searched path (ordered rows) and the grid keep what a row by row read
 /// keeps, for windows and steps that cut series anywhere.
 #[tokio::test]
@@ -942,8 +987,7 @@ async fn a_grid_scan_keeps_the_newest_sample_of_each_step() {
             vec![SeriesSelector::all()],
             start,
             1,
-            Vec::new(),
-            0,
+            BufferedSeries::new(Some(grid), 0, 0),
             usize::MAX,
             Some(grid),
         )
