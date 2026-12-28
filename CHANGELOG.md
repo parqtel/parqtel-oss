@@ -84,6 +84,7 @@ build cannot reach a registry or the release page.
 - count unindexed blocks on every read path
 - stop block pruning and footer prefetch with their query
 - leave SQL ILIKE to DataFusion
+- do not panic on an oversized per-principal scan limit
 
 #### Performance
 
