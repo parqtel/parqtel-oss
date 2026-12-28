@@ -79,6 +79,7 @@ build cannot reach a registry or the release page.
 - read the buffer before scanning pipeline blocks
 - keep a metric's name over a __name__ attribute
 - bound pipeline loading and stop streamed and ranked reads (#149)
+- count unindexed blocks on every read path
 
 #### Performance
 
