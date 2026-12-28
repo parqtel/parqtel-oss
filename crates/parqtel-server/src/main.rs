@@ -8,6 +8,7 @@ mod dashboards;
 mod grpc;
 mod handlers;
 mod kafka;
+mod limits;
 mod metrics;
 mod otel_sli;
 mod recovery;

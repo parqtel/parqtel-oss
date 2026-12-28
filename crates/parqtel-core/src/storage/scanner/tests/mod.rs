@@ -233,3 +233,23 @@ fn volume_buckets_cover_the_window_and_nothing_outside_it() {
     // Narrower than the bucket count: there is no width to divide by.
     assert_eq!(volume_bucket(5, 0, volume_width(0, 59)), None);
 }
+
+#[tokio::test]
+async fn a_share_bounds_its_own_slots_and_no_others() {
+    use std::time::Duration;
+    let share = Arc::new(tokio::sync::Semaphore::new(1));
+    let slot = |share: &Arc<tokio::sync::Semaphore>| {
+        with_scan_share(Arc::clone(share), Scanner::scan_slot())
+    };
+    let held = slot(&share).await.unwrap();
+    let second = tokio::time::timeout(Duration::from_millis(100), slot(&share)).await;
+    assert!(second.is_err(), "the share allows one slot");
+    let other = Arc::new(tokio::sync::Semaphore::new(1));
+    assert!(tokio::time::timeout(Duration::from_secs(30), slot(&other))
+        .await
+        .is_ok());
+    drop(held);
+    assert!(tokio::time::timeout(Duration::from_secs(30), slot(&share))
+        .await
+        .is_ok());
+}

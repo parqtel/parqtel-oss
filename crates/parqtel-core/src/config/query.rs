@@ -63,6 +63,11 @@ pub struct QueryConfig {
         deserialize_with = "deserialize_nonzero_max_scan_blocks"
     )]
     pub max_scan_blocks: usize,
+    /// Scan slots one authenticated principal (token name or OIDC subject) may
+    /// hold at once, so one client cannot take them all. `0` (the default) sets
+    /// no limit; without authentication there is no principal to limit.
+    #[serde(default)]
+    pub max_scans_per_principal: usize,
     /// Maximum number of blocks scanned concurrently by queries.
     #[serde(
         default = "default_max_concurrent_scans",
@@ -255,6 +260,7 @@ impl Default for QueryConfig {
             internal_auth_token: None,
             writer_fanout_timeout_ms: default_writer_fanout_timeout_ms(),
             max_scan_blocks: default_max_scan_blocks(),
+            max_scans_per_principal: 0,
             max_concurrent_scans: default_max_concurrent_scans(),
             compaction_scan_slots: default_compaction_scan_slots(),
         }

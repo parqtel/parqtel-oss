@@ -81,6 +81,18 @@ async fn query_timeout(
     }
 }
 
+/// Keeps a principal's scans within its share of the slots. Inner to
+/// authentication, which names the principal.
+async fn scan_share(
+    State(state): State<AppState>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let principal = req.extensions().get::<crate::auth::Principal>().cloned();
+    let principal = principal.as_ref().map(|p| p.0.as_str());
+    state.inner.scan_shares.run(principal, next.run(req)).await
+}
+
 #[derive(Clone)]
 struct IngestGuard {
     permits: Arc<Semaphore>,
@@ -388,6 +400,10 @@ pub fn build_router(state: AppState) -> Router {
     }
 
     routes
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            scan_share,
+        ))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         // Only scan endpoints get the query timeout. Ingest overload must

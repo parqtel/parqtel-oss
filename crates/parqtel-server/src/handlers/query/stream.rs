@@ -6,8 +6,10 @@
 //! per-slice limit, not by the whole result set.
 
 use super::logs::{query_logs, LogQuery};
+use crate::auth::Principal;
 use crate::state::AppState;
 use async_stream::stream;
+use axum::Extension;
 use axum::{
     body::Body,
     extract::{Query, State},
@@ -38,6 +40,7 @@ async fn bounded_slice(
 
 pub async fn stream_logs(
     State(state): State<AppState>,
+    principal: Option<Extension<Principal>>,
     params: Result<Query<LogQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     let Query(params) = match params {
@@ -80,6 +83,10 @@ pub async fn stream_logs(
                 count: None,
             };
             let slice = query_logs(State(state.clone()), Ok(Query(chunk)));
+            // The body runs after the middleware has returned, so each slice
+            // takes the principal's share itself.
+            let principal = principal.as_ref().map(|Extension(p)| p.0.as_str());
+            let slice = state.inner.scan_shares.run(principal, slice);
             let response = bounded_slice(deadline, slice).await;
             let status = response.status();
             if !status.is_success() {

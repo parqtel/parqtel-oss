@@ -40,6 +40,7 @@ build cannot reach a registry or the release page.
 - report the work of a query on every route
 - explain log counts and fix the pipeline explain schema
 - report the work of a query on every route (#150)
+- limit the scan slots one principal may hold
 
 #### Bug Fixes
 
@@ -83,6 +84,7 @@ build cannot reach a registry or the release page.
 - count unindexed blocks on every read path
 - stop block pruning and footer prefetch with their query
 - leave SQL ILIKE to DataFusion
+- do not panic on an oversized per-principal scan limit
 
 #### Performance
 
@@ -115,6 +117,7 @@ build cannot reach a registry or the release page.
 - derive every scan condition from one pushdown tree
 - derive every scan condition from one pushdown tree (#153)
 - run every counted log query through one path
+- run every counted log query through one path (#155)
 
 #### Reverts
 
