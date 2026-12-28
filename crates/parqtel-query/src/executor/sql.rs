@@ -787,7 +787,13 @@ fn body_literal(expr: &Expr) -> Option<&str> {
         _ => return None,
     };
     // A backslash escapes the next character: push nothing rather than parse it.
-    if like.negated || like.escape_char.is_some() || c.name != "body" || pattern.contains('\\') {
+    // `ILIKE` folds more than the scan does (the Kelvin sign matches `k`).
+    if like.negated
+        || like.case_insensitive
+        || like.escape_char.is_some()
+        || c.name != "body"
+        || pattern.contains('\\')
+    {
         return None;
     }
     pattern

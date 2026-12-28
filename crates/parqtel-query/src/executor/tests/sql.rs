@@ -491,3 +491,18 @@ async fn sql_trace_id_equality_selects_that_trace() {
         assert_eq!(result.rows.len(), want, "{filter}");
     }
 }
+
+/// `ILIKE` folds characters the block scan keeps apart, such as the Kelvin sign.
+#[tokio::test]
+async fn sql_ilike_keeps_unicode_case_matches() {
+    let (exec, _dir) = with_logs(vec![
+        log(101 * SEC, "temp 300 \u{212A}elvin", "web"),
+        log(102 * SEC, "me\u{17F}\u{17F}age lost", "web"),
+    ])
+    .await;
+    for pattern in ["%kelvin%", "%message%"] {
+        let sql = format!("SELECT body FROM logs WHERE body ILIKE '{pattern}'");
+        let result = exec.execute_sql(&sql, 100 * SEC, 200 * SEC).await.unwrap();
+        assert_eq!(result.rows.len(), 1, "{pattern}");
+    }
+}
