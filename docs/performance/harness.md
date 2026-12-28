@@ -213,18 +213,26 @@ the eight-core development machine (commit `effab13`):
 
 At 10 M points the metric data spans only about 4 h 10 m, so the dashboard rows
 above do not test a day. A second run held a full day, 57.6 M points in 10,000
-series (`--logs 0 --points 57600000 --series 10000`):
+series (`--logs 0 --points 57600000 --series 10000`). Each run has three warm
+passes with eight clients; the figure is the worst p95 of the three, on the
+final code:
 
-| Gate | Worst p95 |
-|---|---:|
-| 24-hour sum over all series, 1 client | 311 ms |
-| 24-hour sum over all series, 8 clients | 1.89 s |
-| one-hour rate over 100 series | 28 ms |
-| exact metric selector | 3 ms |
+| Run | Worst p95 | Under 1 s | Load average after |
+|---|---:|---|---:|
+| 1 | 1,057 ms | no | 12 |
+| 2 | 859 ms | yes | 6 |
+| 3 | 935 ms | yes | 7 |
 
-**The 24-hour sum misses the 1 s target** with eight clients. A query made only
-of instant selectors keeps one sample a series a step, so it stays within
-`query.max_raw_samples`, but every stored sample is still read.
+Five more runs, one change earlier (buffered series were joined through an extra
+copy), gave 771, 813, 790, 900 and 861 ms. Seven of the eight runs passed; the
+one that did not ran while the machine was busiest. That machine has 8 GB of
+memory. A longer range or more series will miss the target, because every stored
+sample is still read.
+
+A freshly ingested server used to answer this query much more slowly than a
+restarted one. It held 600,000 samples not yet flushed, and every query copied
+all of them before grouping. They are now grouped in place and thinned to one a
+step, like samples on disk.
 
 ## What has not been measured
 

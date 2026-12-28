@@ -1,6 +1,6 @@
 //! Metric scans: the series-table path and the full-scan fallback.
 
-use super::block::{open_block, BlockStamp, OpenedBlock};
+use super::block::{open_block, OpenedBlock};
 use super::pruning::{
     page_ranges_in_time, plan_row_selection, project_present, restrict_to_ranges,
     row_groups_in_range, row_groups_matching_value,
@@ -18,7 +18,7 @@ use crate::storage::series_index::{row_ranges, SeriesIndex, SeriesSelector};
 use arrow_array::{Array, TimestampNanosecondArray};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ProjectionMask;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -177,7 +177,6 @@ impl RowBudget {
 /// Columns an indexed scan decodes: labels come from the series table.
 const INDEXED_SCAN_COLUMNS: [&str; 4] =
     ["timestamp_ns", "value_float", "value_int", "value_complex"];
-const INDEXED_TIMESTAMP_COLUMN: [&str; 1] = ["timestamp_ns"];
 
 /// The times a query evaluates instant selectors at: `start_ns` and every
 /// `step_ns` after it. Such a selector reads only the newest sample at or before
@@ -191,7 +190,7 @@ pub struct StepGrid {
 impl StepGrid {
     /// The samples that compete with one at `t`: those after the last
     /// evaluation time before it, up to the first one that can see it.
-    fn slot_of(&self, t: i64) -> (i64, i64) {
+    pub(super) fn slot_of(&self, t: i64) -> (i64, i64) {
         if t <= self.start_ns {
             return (i64::MIN, self.start_ns);
         }
@@ -201,18 +200,80 @@ impl StepGrid {
     }
 }
 
-/// A metrics scan that counts its series and their volume.
+/// One series' samples from a scan, in block order, then buffered ones.
 #[derive(Debug)]
-pub struct LimitedMetricScan {
-    /// Points of the matching series, in block order.
-    pub points: Vec<DataPoint>,
+pub struct ScannedSeries {
+    pub labels: crate::LabelSet,
+    pub samples: Vec<(i64, crate::MetricValue)>,
+}
+
+/// Unflushed points grouped by series as they are read from the buffer, and
+/// thinned like disk rows when the query has a [`StepGrid`].
+pub struct BufferedSeries {
+    set: SeriesSet,
+    /// Per series of `set`, where its last thinned sample sits.
+    kept: Vec<usize>,
+    grid: Option<StepGrid>,
+    volume_window: (i64, i64),
+    volume: [u64; 60],
+    /// Rows the buffer looked at, matching or not.
+    pub rows_considered: u64,
+}
+
+impl BufferedSeries {
+    pub fn new(grid: Option<StepGrid>, volume_start_ns: i64, volume_window_ns: i64) -> Self {
+        Self {
+            set: SeriesSet::default(),
+            kept: Vec::new(),
+            grid,
+            volume_window: (volume_start_ns, volume_window_ns),
+            volume: [0; 60],
+            rows_considered: 0,
+        }
+    }
+
+    /// Adds a point the query's selectors accept.
+    pub fn add(&mut self, point: &DataPoint) {
+        let t = point.timestamp_ns;
+        let (volume_start_ns, window_ns) = self.volume_window;
+        add_volume(&mut self.volume, t, volume_start_ns, window_ns);
+        let at = self.set.slot(&point.labels);
+        let samples = &mut self.set.series[at].samples;
+        // Histograms are read as a separate channel and are never thinned.
+        let number = matches!(
+            point.value,
+            crate::MetricValue::Double(_) | crate::MetricValue::Int(_)
+        );
+        let Some((after, upto)) = self.grid.filter(|_| number).map(|grid| grid.slot_of(t)) else {
+            samples.push((t, point.value.clone()));
+            return;
+        };
+        self.kept.resize(self.kept.len().max(at + 1), usize::MAX);
+        match samples.get_mut(self.kept[at]) {
+            Some(last) if last.0 > after && last.0 <= upto => {
+                if last.0 <= t {
+                    *last = (t, point.value.clone());
+                }
+            }
+            _ => {
+                self.kept[at] = samples.len();
+                samples.push((t, point.value.clone()));
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.set.series.iter().map(|s| s.samples.len()).sum()
+    }
+}
+
+/// A metrics scan grouped by series.
+#[derive(Debug)]
+pub struct SeriesScan {
+    /// One entry per distinct label set, ascending by fingerprint.
+    pub series: Vec<ScannedSeries>,
     /// Rows considered by the disk scan and memory buffer.
     pub rows_considered: u64,
-    /// Distinct matching fingerprints.
-    pub total_series: usize,
-    /// Every matching fingerprint, ascending.
-    /// Lets a caller that adds series from another source count the union.
-    pub matched_fingerprints: Vec<u64>,
     /// Counts every matched point in the visible timeline.
     pub volume: [u64; 60],
     /// Blocks this scan dispatched (at most the configured limit).
@@ -220,58 +281,173 @@ pub struct LimitedMetricScan {
     /// Blocks the query asked for but the scan limit dropped. Nonzero means
     /// the result is incomplete and the query layer must warn.
     pub truncated_blocks: usize,
+    /// Listed blocks whose file was gone. A compaction may have replaced them
+    /// after the list was taken, so the caller takes it again and rescans.
+    pub missing_blocks: usize,
 }
 
-impl Default for LimitedMetricScan {
-    fn default() -> Self {
-        Self {
-            points: Vec::new(),
-            rows_considered: 0,
-            total_series: 0,
-            matched_fingerprints: Vec::new(),
-            volume: [0; 60],
-            scanned_blocks: 0,
-            truncated_blocks: 0,
-        }
-    }
-}
-
-/// What planning learned about one block, without keeping the block open.
-///
-/// A plan used to hold the open file and its footer until the value pass, so
-/// open descriptors grew with queries times planned blocks. It now keeps only the
-/// block's identity and the series it matched; the value pass reopens the file
-/// under a scan slot and reads it only if it is still the file that was planned.
-pub(super) struct IndexedBlockPlan {
-    meta: BlockMetadata,
-    /// The file as planned. A different file at the path invalidates `matched`,
-    /// whose ids index that file's series table.
-    stamp: Option<BlockStamp>,
-    /// Series id and fingerprint.
-    matched: Vec<(u32, u64)>,
+/// What one block contributes to a [`SeriesScan`]. The runs' samples share one
+/// buffer: a block holds a short run of each of many series.
+struct BlockSeries {
+    /// Each series' labels and how many of `samples`, in order, are its own.
+    runs: Vec<(crate::LabelSet, usize)>,
+    samples: Vec<(i64, crate::MetricValue)>,
     rows_considered: u64,
     volume: [u64; 60],
 }
 
-pub(super) enum LimitedBlockPlan {
-    Indexed(Box<IndexedBlockPlan>),
-    Fallback(MetricScan),
+/// Joins runs of samples by label set.
+#[derive(Default)]
+struct SeriesSet {
+    at: HashMap<u64, usize>,
+    series: Vec<ScannedSeries>,
+    /// Where the last run went: blocks list their series in the same order, so
+    /// the next run usually belongs right after it.
+    last: usize,
 }
 
-struct TimestampScan {
-    matched_ids: Vec<u32>,
-    rows_considered: u64,
-    volume: [u64; 60],
-}
+impl SeriesSet {
+    /// Where the series with these labels is, adding it if it is new.
+    fn slot(&mut self, labels: &crate::LabelSet) -> usize {
+        let fingerprint = labels.fingerprint();
+        let next = self.last + 1;
+        let guessed = [next, self.last, 0].into_iter().find(|&at| {
+            self.series
+                .get(at)
+                .is_some_and(|s| s.labels.fingerprint() == fingerprint)
+        });
+        let at = match guessed {
+            Some(at) => at,
+            None => *self.at.entry(fingerprint).or_insert_with(|| {
+                self.series.push(ScannedSeries {
+                    labels: labels.clone(),
+                    samples: Vec::new(),
+                });
+                self.series.len() - 1
+            }),
+        };
+        self.last = at;
+        at
+    }
 
-impl Default for TimestampScan {
-    fn default() -> Self {
-        Self {
-            matched_ids: Vec::new(),
-            rows_considered: 0,
-            volume: [0; 60],
+    /// Joins the runs of every block. Run lengths are summed first, so each
+    /// series is allocated once and never for more than it holds.
+    fn push_blocks(&mut self, blocks: Vec<BlockSeries>) {
+        let mut sizes = Vec::new();
+        let mut places = Vec::new();
+        for (labels, len) in blocks.iter().flat_map(|block| &block.runs) {
+            let at = self.slot(labels);
+            sizes.resize(sizes.len().max(at + 1), 0);
+            sizes[at] += len;
+            places.push(at);
+        }
+        for (series, size) in self.series.iter_mut().zip(sizes) {
+            series.samples.reserve(size);
+        }
+        let mut places = places.into_iter();
+        for block in blocks {
+            let mut samples = block.samples.into_iter();
+            for ((_, len), at) in block.runs.into_iter().zip(places.by_ref()) {
+                self.series[at].samples.extend(samples.by_ref().take(len));
+            }
         }
     }
+
+    /// Adds points read one at a time, such as the buffer's, which arrive with
+    /// series interleaved. Sized first, so nothing is allocated per point.
+    fn push_points(&mut self, points: Vec<DataPoint>) {
+        let places: Vec<usize> = points.iter().map(|p| self.slot(&p.labels)).collect();
+        let mut sizes = vec![0; self.series.len()];
+        for &at in &places {
+            sizes[at] += 1;
+        }
+        for (series, size) in self.series.iter_mut().zip(sizes) {
+            series.samples.reserve(size);
+        }
+        for (point, at) in points.into_iter().zip(places) {
+            self.series[at]
+                .samples
+                .push((point.timestamp_ns, point.value));
+        }
+    }
+
+    /// Adds another set's samples after this one's, moving whole series that are
+    /// new here.
+    fn append(&mut self, other: SeriesSet) {
+        for series in other.series {
+            let at = self.slot(&series.labels);
+            let samples = &mut self.series[at].samples;
+            if samples.is_empty() {
+                *samples = series.samples;
+            } else {
+                samples.reserve_exact(series.samples.len());
+                samples.extend(series.samples);
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<ScannedSeries> {
+        self.series.sort_by_key(|s| s.labels.fingerprint());
+        self.series
+    }
+}
+
+/// [`add_volume`] for ascending timestamps: one search a bucket, not one step a
+/// row.
+fn add_run_volume(volume: &mut [u64; 60], timestamps: &[i64], start_ns: i64, window_ns: i64) {
+    if window_ns <= 0 {
+        return;
+    }
+    let mut at = timestamps.partition_point(|&t| t < start_ns);
+    while at < timestamps.len() {
+        let bucket = ((timestamps[at] - start_ns) / window_ns).clamp(0, 59);
+        let next = if bucket == 59 {
+            timestamps.len()
+        } else {
+            let end = start_ns + (bucket + 1) * window_ns;
+            at + timestamps[at..].partition_point(|&t| t < end)
+        };
+        volume[bucket as usize] += (next - at) as u64;
+        at = next;
+    }
+}
+
+/// How many leading values satisfy `keep`, which must hold for a prefix only.
+/// Searches outwards from the start, so a short run costs little however long
+/// the slice.
+fn leading(values: &[i64], keep: impl Fn(i64) -> bool) -> usize {
+    let (mut low, mut step) = (0, 1);
+    while values.get(low + step - 1).is_some_and(|&v| keep(v)) {
+        low += step;
+        step *= 2;
+    }
+    let high = values.len().min(low + step);
+    low + values[low..high].partition_point(|&v| keep(v))
+}
+
+/// Appends a sample that competes with the ones in `slot`: of those the newest
+/// wins, the later row on a tie. `kept` is where the last thinned sample sits;
+/// histograms may follow it. Samples before `run` belong to other series.
+fn keep_newest_in_slot(
+    samples: &mut Vec<(i64, crate::MetricValue)>,
+    kept: &mut usize,
+    run: usize,
+    slot: (i64, i64),
+    t: i64,
+    value: impl FnOnce() -> Result<crate::MetricValue>,
+) -> Result<()> {
+    match samples.get_mut(*kept).filter(|_| *kept >= run) {
+        Some(last) if last.0 > slot.0 && last.0 <= slot.1 => {
+            if last.0 <= t {
+                *last = (t, value()?);
+            }
+        }
+        _ => {
+            *kept = samples.len();
+            samples.push((t, value()?));
+        }
+    }
+    Ok(())
 }
 
 fn add_volume(volume: &mut [u64; 60], timestamp_ns: i64, start_ns: i64, window_ns: i64) {
@@ -340,60 +516,11 @@ fn union_selector(selectors: &[SeriesSelector]) -> SeriesSelector {
     SeriesSelector::all().with_filter(filter)
 }
 
-fn sorted_unique(fingerprints: impl Iterator<Item = u64>) -> Vec<u64> {
-    let mut all: Vec<u64> = fingerprints.collect();
-    all.sort_unstable();
-    all.dedup();
-    all
-}
-
-/// What the full-scan fallback reports once the points are collected.
-#[derive(Clone, Copy)]
-struct LimitSummary {
-    volume_start_ns: i64,
-    volume_window_ns: i64,
-    scanned_blocks: usize,
-    truncated_blocks: usize,
-}
-
-fn limit_full_scan(
-    scan: MetricScan,
-    buffered_points: Vec<DataPoint>,
-    buffered_rows: u64,
-    summary: LimitSummary,
-) -> LimitedMetricScan {
-    let fingerprints = scan.points.iter().chain(&buffered_points);
-    let ordered = sorted_unique(fingerprints.map(|p| p.labels.fingerprint()));
-    let mut volume = [0; 60];
-    let points = scan
-        .points
-        .into_iter()
-        .chain(buffered_points)
-        .inspect(|point| {
-            add_volume(
-                &mut volume,
-                point.timestamp_ns,
-                summary.volume_start_ns,
-                summary.volume_window_ns,
-            );
-        })
-        .collect();
-    LimitedMetricScan {
-        points,
-        rows_considered: scan.rows_considered + buffered_rows,
-        total_series: ordered.len(),
-        matched_fingerprints: ordered,
-        volume,
-        scanned_blocks: summary.scanned_blocks,
-        truncated_blocks: summary.truncated_blocks,
-    }
-}
-
 /// Decodes a MetricValue from the three value columns without re-downcasting.
 fn decode_value(
     vf: Option<&arrow_array::Float64Array>,
     vi: Option<&arrow_array::Int64Array>,
-    vc: &arrow_array::StringArray,
+    vc: Option<&arrow_array::StringArray>,
     row: usize,
 ) -> Result<crate::MetricValue> {
     use crate::MetricValue;
@@ -407,6 +534,9 @@ fn decode_value(
             return Ok(MetricValue::Int(i.value(row)));
         }
     }
+    let Some(vc) = vc else {
+        return Err(Error::Arrow("metrics row holds no value".into()));
+    };
     let complex = vc.value(row);
     serde_json::from_str(complex).map_err(Error::Serde)
 }
@@ -568,44 +698,18 @@ impl Scanner {
         Ok(out)
     }
 
-    /// Scans the series one selector matches. Buffered points are included.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn scan_filtered_limited(
-        blocks: Vec<BlockMetadata>,
-        metric_name: String,
-        start_ns: i64,
-        end_ns: i64,
-        selector: SeriesSelector,
-        volume_start_ns: i64,
-        volume_window_ns: i64,
-        buffered_points: Vec<DataPoint>,
-        buffered_rows: u64,
-        max_raw_samples: usize,
-    ) -> Result<LimitedMetricScan> {
-        Self::scan_selectors_limited(
-            blocks,
-            metric_name,
-            start_ns,
-            end_ns,
-            vec![selector],
-            volume_start_ns,
-            volume_window_ns,
-            buffered_points,
-            buffered_rows,
-            max_raw_samples,
-        )
-        .await
-    }
-
-    /// One physical read for several selectors of the same metric.
+    /// Reads the series of one metric that any selector accepts, grouped by
+    /// series. A block is read once, so raw samples, the volume histogram and
+    /// `rows_considered` count each row once however many selectors match it.
     ///
-    /// A block is read once, for the series any selector accepts, so raw samples,
-    /// the volume histogram and `rows_considered` count each row once however many
-    /// selectors match it.
-    ///
-    /// `buffered_points` must already be filtered by the union of the selectors.
+    /// `buffered` must hold only points the union of the selectors accepts, and
+    /// be thinned on the same grid or none.
+    /// `grid` is for a query that reads these series only through instant
+    /// selectors evaluated on it: blocks with a series table then return the
+    /// samples such a selector can see, and only those are charged to
+    /// `max_raw_samples`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn scan_selectors_limited(
+    pub async fn scan_series(
         blocks: Vec<BlockMetadata>,
         metric_name: String,
         start_ns: i64,
@@ -613,44 +717,10 @@ impl Scanner {
         selectors: Vec<SeriesSelector>,
         volume_start_ns: i64,
         volume_window_ns: i64,
-        buffered_points: Vec<DataPoint>,
-        buffered_rows: u64,
-        max_raw_samples: usize,
-    ) -> Result<LimitedMetricScan> {
-        Self::scan_selectors_stepped(
-            blocks,
-            metric_name,
-            start_ns,
-            end_ns,
-            selectors,
-            volume_start_ns,
-            volume_window_ns,
-            buffered_points,
-            buffered_rows,
-            max_raw_samples,
-            None,
-        )
-        .await
-    }
-
-    /// [`Self::scan_selectors_limited`] for a query that reads these series
-    /// only through instant selectors evaluated on `grid`. Blocks with a series
-    /// table then return the samples such a selector can see, and only those are
-    /// charged to `max_raw_samples`.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn scan_selectors_stepped(
-        blocks: Vec<BlockMetadata>,
-        metric_name: String,
-        start_ns: i64,
-        end_ns: i64,
-        selectors: Vec<SeriesSelector>,
-        volume_start_ns: i64,
-        volume_window_ns: i64,
-        buffered_points: Vec<DataPoint>,
-        buffered_rows: u64,
+        buffered: BufferedSeries,
         max_raw_samples: usize,
         grid: Option<StepGrid>,
-    ) -> Result<LimitedMetricScan> {
+    ) -> Result<SeriesScan> {
         if selectors.is_empty() {
             return Err(Error::Validation("a scan takes a selector".into()));
         }
@@ -658,7 +728,7 @@ impl Scanner {
         // Buffered and remote points are already in memory; they use the budget
         // first, and an over-budget query fails here rather than half-answers.
         let disk_budget = (max_raw_samples as u64)
-            .checked_sub(buffered_points.len() as u64)
+            .checked_sub(buffered.len() as u64)
             .ok_or_else(|| {
                 Error::Validation(format!(
                     "query reads more than {max_raw_samples} raw samples \
@@ -681,14 +751,15 @@ impl Scanner {
         let blocks = keep_newest_blocks(blocks, limit);
         let scanned_blocks = blocks.len();
         let truncated_blocks = requested_blocks.saturating_sub(blocks.len());
-        // The planning pass opens every block inside a scan slot; warm the
-        // footers outside the slots first.
+        // Warm the footers outside the scan slots first.
         prefetch_block_footers(&blocks).await;
-        let fallback_blocks = blocks.clone();
-        let mut plans = Vec::with_capacity(blocks.len());
+        // Tests change the files here: after the list is taken and before any
+        // block is read.
+        #[cfg(any(test, feature = "test-hooks"))]
+        super::before_read(&blocks.iter().map(|b| b.path.clone()).collect::<Vec<_>>());
+
         let mut tasks = Vec::with_capacity(blocks.len());
         let mut admission_wait = std::time::Duration::ZERO;
-
         for block in blocks {
             let metric = metric_name.clone();
             let selectors = Arc::clone(&selectors);
@@ -699,178 +770,60 @@ impl Scanner {
             tasks.push(tokio::task::spawn_blocking(move || {
                 let _permit = permit.enter();
                 record_scan_block(&block.path);
-                Self::plan_limited_block(
+                Self::read_series_block(
                     block,
                     &metric,
                     start_ns,
                     end_ns,
                     &selectors,
-                    volume_start_ns,
-                    volume_window_ns,
+                    (volume_start_ns, volume_window_ns),
                     &budget,
+                    grid,
                 )
             }));
         }
 
-        for task in tasks {
-            if let Some(plan) = task.await.map_err(|e| Error::Internal(e.to_string()))?? {
-                plans.push(plan);
-            }
-        }
-        // Tests change the files here: after every plan is made and before any
-        // value pass reads them.
-        #[cfg(any(test, feature = "test-hooks"))]
-        super::between_passes(
-            &plans
-                .iter()
-                .filter_map(|plan| match plan {
-                    LimitedBlockPlan::Indexed(plan) => Some(plan.meta.path.clone()),
-                    LimitedBlockPlan::Fallback(_) => None,
-                })
-                .collect::<Vec<_>>(),
-        );
-
-        let mut fingerprints: HashSet<u64> = HashSet::new();
-        for plan in &plans {
-            match plan {
-                LimitedBlockPlan::Indexed(plan) => {
-                    fingerprints.extend(plan.matched.iter().map(|(_, fp)| *fp));
-                }
-                LimitedBlockPlan::Fallback(scan) => {
-                    fingerprints.extend(scan.points.iter().map(|p| p.labels.fingerprint()));
-                }
-            }
-        }
-        fingerprints.extend(buffered_points.iter().map(|p| p.labels.fingerprint()));
-        let matched_fingerprints = sorted_unique(fingerprints.into_iter());
-        let total_series = matched_fingerprints.len();
-
-        let mut block_points: Vec<Vec<DataPoint>> = (0..plans.len()).map(|_| Vec::new()).collect();
-        let mut rows_considered = buffered_rows;
-        let mut disk_rows_considered = 0;
-        let mut disk_points_returned = 0;
+        let mut blocks = Vec::with_capacity(tasks.len());
         let mut volume = [0; 60];
-
-        for point in &buffered_points {
-            add_volume(
-                &mut volume,
-                point.timestamp_ns,
-                volume_start_ns,
-                volume_window_ns,
-            );
-        }
-        for (block_index, plan) in plans.iter_mut().enumerate() {
-            match plan {
-                LimitedBlockPlan::Fallback(scan) => {
-                    rows_considered += scan.rows_considered;
-                    disk_rows_considered += scan.rows_considered;
-                    for point in scan.points.drain(..) {
-                        add_volume(
-                            &mut volume,
-                            point.timestamp_ns,
-                            volume_start_ns,
-                            volume_window_ns,
-                        );
-                        disk_points_returned += 1;
-                        block_points[block_index].push(point);
-                    }
-                }
-                LimitedBlockPlan::Indexed(plan) => {
-                    rows_considered += plan.rows_considered;
-                    disk_rows_considered += plan.rows_considered;
-                    for (bucket, count) in volume.iter_mut().zip(plan.volume) {
-                        *bucket += count;
-                    }
-                }
-            }
-        }
-
-        let mut read_tasks = Vec::new();
-        for (block_index, plan) in plans.into_iter().enumerate() {
-            let LimitedBlockPlan::Indexed(plan) = plan else {
+        let (mut disk_rows, mut disk_points, mut missing_blocks) = (0u64, 0usize, 0usize);
+        for task in tasks {
+            let Some(block) = task.await.map_err(|e| Error::Internal(e.to_string()))?? else {
+                missing_blocks += 1;
                 continue;
             };
-            let ids: Vec<_> = plan.matched.iter().map(|(id, _)| *id).collect();
-            let waiting = std::time::Instant::now();
-            let permit = acquire_scan_slot().await?;
-            admission_wait += waiting.elapsed();
-            let budget = Arc::clone(&budget);
-            read_tasks.push((
-                block_index,
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit.enter();
-                    Self::read_planned_block(&plan, &ids, start_ns, end_ns, &budget, grid)
-                }),
-            ));
-        }
-
-        let mut indexed_scans = Vec::with_capacity(read_tasks.len());
-        let mut read_error = None;
-        for (block_index, task) in read_tasks {
-            match task.await {
-                Ok(Ok(scan)) => indexed_scans.push((block_index, scan)),
-                Ok(Err(error @ (Error::Validation(_) | Error::SourceChanged(_)))) => {
-                    return Err(error)
-                }
-                Ok(Err(error)) => read_error = Some(error),
-                Err(error) => read_error = Some(Error::Internal(error.to_string())),
+            disk_rows += block.rows_considered;
+            disk_points += block.samples.len();
+            for (total, count) in volume.iter_mut().zip(block.volume) {
+                *total += count;
             }
+            blocks.push(block);
         }
-        if let Some(error) = read_error {
-            tracing::warn!("limited indexed scan failed; retrying with the full scan: {error}");
-            drop(block_points);
-            let scan = Self::scan_filtered_with_limit(
-                fallback_blocks,
-                metric_name,
-                start_ns,
-                end_ns,
-                union_selector(&selectors),
-                max_scan_blocks(),
-                Some(Arc::new(RowBudget::new(disk_budget))),
-            )
-            .await?;
-            return Ok(limit_full_scan(
-                scan,
-                buffered_points.clone(),
-                buffered_rows,
-                LimitSummary {
-                    volume_start_ns,
-                    volume_window_ns,
-                    scanned_blocks,
-                    truncated_blocks,
-                },
-            ));
+        // Buffered samples follow the blocks' in every series.
+        for (total, count) in volume.iter_mut().zip(buffered.volume) {
+            *total += count;
         }
+        let rows_considered = disk_rows + buffered.rows_considered;
+        let mut set = SeriesSet::default();
+        set.push_blocks(blocks);
+        set.append(buffered.set);
+        let series = set.finish();
 
-        for (block_index, kept_scan) in indexed_scans {
-            disk_points_returned += kept_scan.points.len();
-            block_points[block_index] = kept_scan.points;
-        }
-
-        let points = block_points
-            .into_iter()
-            .flatten()
-            .chain(buffered_points)
-            .collect::<Vec<_>>();
-
-        record_scan_output(disk_rows_considered, disk_points_returned);
+        record_scan_output(disk_rows, disk_points);
         tracing::debug!(
             metric = %metric_name,
             rows_considered,
-            points = points.len(),
-            series = total_series,
+            series = series.len(),
             admission_wait_ms = admission_wait.as_millis(),
             duration_ms = scan_started.elapsed().as_millis(),
-            "limited metrics scan complete"
+            "series scan complete"
         );
-        Ok(LimitedMetricScan {
-            points,
+        Ok(SeriesScan {
+            series,
             rows_considered,
-            total_series,
-            matched_fingerprints,
             volume,
             scanned_blocks,
             truncated_blocks,
+            missing_blocks,
         })
     }
 
@@ -1013,8 +966,25 @@ impl Scanner {
         let has_labels_column = opened.meta.schema().index_of("labels").is_ok();
         if let Some(index) = &opened.series {
             let ids = index.select(metric_name, selector, start_ns, end_ns);
-            match Self::scan_block_indexed(&opened, index, &ids, start_ns, end_ns, budget, None) {
-                Ok(scan) => return Ok(scan),
+            match Self::read_indexed(&opened, index, &ids, start_ns, end_ns, (0, 0), budget, None) {
+                Ok(block) => {
+                    let mut out = MetricScan {
+                        rows_considered: block.rows_considered,
+                        ..Default::default()
+                    };
+                    out.points.reserve(block.samples.len());
+                    let mut samples = block.samples.into_iter();
+                    for (labels, len) in block.runs {
+                        out.points.extend(samples.by_ref().take(len).map(
+                            |(timestamp_ns, value)| DataPoint {
+                                timestamp_ns,
+                                value,
+                                labels: labels.clone(),
+                            },
+                        ));
+                    }
+                    return Ok(out);
+                }
                 // A table that disagrees with its file costs speed, not
                 // correctness: the rows are still there to be scanned.
                 Err(e @ Error::Validation(_)) => return Err(e),
@@ -1218,7 +1188,7 @@ impl Scanner {
                 let Some(labels) = slot else { continue };
                 out.points.push(DataPoint {
                     timestamp_ns: t,
-                    value: decode_value(Some(vf_arr), Some(vi_arr), vc_arr, row)?,
+                    value: decode_value(Some(vf_arr), Some(vi_arr), Some(vc_arr), row)?,
                     labels: labels.clone(),
                 });
             }
@@ -1229,244 +1199,80 @@ impl Scanner {
         Ok(out)
     }
 
+    /// One block of [`Self::scan_series`]; `None` when its file is gone.
     #[allow(clippy::too_many_arguments)]
-    /// The value pass for one planned block: reopens it, checks it is still the
-    /// file that was planned, and reads the kept series.
-    ///
-    /// A block that was retired, replaced or rewritten since planning is
-    /// [`Error::SourceChanged`], not a read of whatever is there now: the planned
-    /// series ids index the old file's table. The scan returns it to its caller,
-    /// which holds the block index and scans again from the current list; this
-    /// layer cannot, because its block list is the stale one.
-    pub(super) fn read_planned_block(
-        plan: &IndexedBlockPlan,
-        kept_ids: &[u32],
-        start_ns: i64,
-        end_ns: i64,
-        budget: &RowBudget,
-        grid: Option<StepGrid>,
-    ) -> Result<MetricScan> {
-        if kept_ids.is_empty() {
-            return Ok(MetricScan::default());
-        }
-        let Some(opened) = open_block(&plan.meta.path, plan.meta.size_bytes)? else {
-            return Err(Error::SourceChanged(format!(
-                "planned block {:?} disappeared before it was read",
-                plan.meta.path
-            )));
-        };
-        if opened.stamp != plan.stamp {
-            return Err(Error::SourceChanged(format!(
-                "planned block {:?} changed before it was read",
-                plan.meta.path
-            )));
-        }
-        let index = opened
-            .series
-            .as_deref()
-            .ok_or_else(|| Error::Internal("planned indexed block lost its series table".into()))?;
-        Self::scan_block_indexed(
-            &opened,
-            index,
-            kept_ids,
-            start_ns,
-            end_ns,
-            Some(budget),
-            grid,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn plan_limited_block(
+    fn read_series_block(
         meta: BlockMetadata,
         metric_name: &str,
         start_ns: i64,
         end_ns: i64,
         selectors: &[SeriesSelector],
-        volume_start_ns: i64,
-        volume_window_ns: i64,
+        volume: (i64, i64),
         budget: &RowBudget,
-    ) -> Result<Option<LimitedBlockPlan>> {
-        // The paths that read rows without a series table take one selector that
-        // accepts what any of them does.
-        let selector = &union_selector(selectors);
-        let opened = match open_block(&meta.path, meta.size_bytes) {
-            Ok(Some(opened)) => opened,
+        grid: Option<StepGrid>,
+    ) -> Result<Option<BlockSeries>> {
+        match open_block(&meta.path, meta.size_bytes) {
             Ok(None) => return Ok(None),
-            Err(error) => {
-                tracing::warn!(path = ?meta.path, "limited scan planning failed; retrying block normally: {error}");
-                return Self::scan_block_budgeted(
-                    meta,
-                    metric_name,
-                    start_ns,
-                    end_ns,
-                    selector,
-                    Some(budget),
-                )
-                .map(|scan| Some(LimitedBlockPlan::Fallback(scan)));
-            }
-        };
-        let Some(index) = &opened.series else {
-            return Self::scan_block_budgeted(
-                meta,
-                metric_name,
-                start_ns,
-                end_ns,
-                selector,
-                Some(budget),
-            )
-            .map(|scan| Some(LimitedBlockPlan::Fallback(scan)));
-        };
-
-        let planned = (|| {
-            // Each selector asks the table itself, so each keeps its own narrowing
-            // by label postings; the block's series are the union, in id order.
-            let mut ids = std::collections::BTreeSet::new();
-            for selector in selectors {
-                ids.extend(index.select(metric_name, selector, start_ns, end_ns));
-            }
-            let candidates: Vec<_> = ids
-                .into_iter()
-                .map(|id| Ok((id, index.labels(id)?.fingerprint())))
-                .collect::<Result<_>>()?;
-            let timestamps = Self::scan_block_indexed_timestamps(
-                &opened,
-                index,
-                &candidates.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-                start_ns,
-                end_ns,
-                volume_start_ns,
-                volume_window_ns,
-            )?;
-            let matched_ids: HashSet<_> = timestamps.matched_ids.iter().copied().collect();
-            let matched = candidates
-                .into_iter()
-                .filter(|(id, _)| matched_ids.contains(id))
-                .collect();
-            Ok::<_, Error>((matched, timestamps.rows_considered, timestamps.volume))
-        })();
-
-        match planned {
-            Ok((matched, rows_considered, volume)) => {
-                let stamp = opened.stamp;
-                // The descriptor and footer are released here, before the plan is
-                // queued behind the scan slots.
-                drop(opened);
-                Ok(Some(LimitedBlockPlan::Indexed(Box::new(
-                    IndexedBlockPlan {
-                        meta,
-                        stamp,
-                        matched,
-                        rows_considered,
+            Ok(Some(opened)) => {
+                if let Some(index) = &opened.series {
+                    // Each selector asks the table itself, so each keeps its own
+                    // narrowing by label postings; the series are the union.
+                    let mut ids: Vec<u32> = selectors
+                        .iter()
+                        .flat_map(|s| index.select(metric_name, s, start_ns, end_ns))
+                        .collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    match Self::read_indexed(
+                        &opened,
+                        index,
+                        &ids,
+                        start_ns,
+                        end_ns,
                         volume,
-                    },
-                ))))
-            }
-            Err(error) => {
-                tracing::warn!(path = ?meta.path, "limited scan planning failed; retrying block normally: {error}");
-                Self::scan_block_budgeted(
-                    meta,
-                    metric_name,
-                    start_ns,
-                    end_ns,
-                    selector,
-                    Some(budget),
-                )
-                .map(|scan| Some(LimitedBlockPlan::Fallback(scan)))
-            }
-        }
-    }
-
-    fn scan_block_indexed_timestamps(
-        opened: &OpenedBlock,
-        index: &SeriesIndex,
-        ids: &[u32],
-        start_ns: i64,
-        end_ns: i64,
-        volume_start_ns: i64,
-        volume_window_ns: i64,
-    ) -> Result<TimestampScan> {
-        if ids.is_empty() {
-            return Ok(TimestampScan::default());
-        }
-        let file = opened.source.clone();
-        let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, opened.meta.clone());
-        let (groups, selection) = plan_row_selection(builder.metadata(), &row_ranges(index, ids));
-        let mask = ProjectionMask::leaves(
-            builder.parquet_schema(),
-            project_present(builder.parquet_schema(), &INDEXED_TIMESTAMP_COLUMN),
-        );
-        let reader = builder
-            .with_row_groups(groups)
-            .with_row_selection(selection)
-            .with_projection(mask)
-            .with_batch_size(SCAN_BATCH_ROWS)
-            .build()
-            .map_err(|e| Error::Parquet(e.to_string()))?;
-
-        let mut out = TimestampScan::default();
-        let mut series = ids.iter().map(|id| -> Result<_> {
-            let (_, rows, min_ts, max_ts) = index.bounds(*id).ok_or_else(|| {
-                Error::Internal("selected series id is missing from its table".into())
-            })?;
-            Ok((*id, rows as usize, min_ts, max_ts))
-        });
-        let mut current = series.next().transpose()?;
-        let mut left = current.as_ref().map_or(0, |(_, rows, _, _)| *rows);
-        let mut current_matched = false;
-        for batch in reader {
-            check_cancelled()?;
-            let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
-            let ts_idx = batch.schema().index_of("timestamp_ns").map_err(|_| {
-                Error::Arrow("metrics scan is missing the timestamp_ns column".into())
-            })?;
-            let ts_arr = batch
-                .column(ts_idx)
-                .as_any()
-                .downcast_ref::<TimestampNanosecondArray>()
-                .ok_or_else(|| Error::Arrow("Invalid timestamp column".into()))?;
-            let mut row = 0;
-            while row < batch.num_rows() {
-                let Some((_, _, min_ts, max_ts)) = current else {
-                    return Err(Error::Internal(
-                        "block holds more selected rows than its series table lists".into(),
-                    ));
-                };
-                let take = left.min(batch.num_rows() - row);
-                let inside = min_ts >= start_ns && max_ts <= end_ns;
-                for r in row..row + take {
-                    let timestamp = ts_arr.value(r);
-                    if inside || (timestamp >= start_ns && timestamp <= end_ns) {
-                        out.rows_considered += 1;
-                        current_matched = true;
-                        add_volume(
-                            &mut out.volume,
-                            timestamp,
-                            volume_start_ns,
-                            volume_window_ns,
-                        );
-                    }
-                }
-                row += take;
-                left -= take;
-                if left == 0 {
-                    if current_matched {
-                        if let Some((id, _, _, _)) = current {
-                            out.matched_ids.push(id);
+                        Some(budget),
+                        grid,
+                    ) {
+                        Ok(block) => return Ok(Some(block)),
+                        Err(e @ Error::Validation(_)) => return Err(e),
+                        Err(error) => {
+                            tracing::warn!(path = ?meta.path, "indexed block read failed; reading the block without its series table: {error}");
                         }
                     }
-                    current = series.next().transpose()?;
-                    left = current.as_ref().map_or(0, |(_, rows, _, _)| *rows);
-                    current_matched = false;
                 }
             }
+            Err(error) => {
+                tracing::warn!(path = ?meta.path, "opening a block failed; retrying: {error}");
+            }
         }
-        if current.is_some() {
-            return Err(Error::Internal(
-                "block holds fewer selected rows than its series table lists".into(),
-            ));
+        // A block without a usable series table: one selector that accepts what
+        // any of them does, and every row.
+        let selector = union_selector(selectors);
+        let scan = Self::scan_block_budgeted(
+            meta,
+            metric_name,
+            start_ns,
+            end_ns,
+            &selector,
+            Some(budget),
+        )?;
+        let mut counts = [0; 60];
+        for point in &scan.points {
+            add_volume(&mut counts, point.timestamp_ns, volume.0, volume.1);
         }
-        Ok(out)
+        let mut set = SeriesSet::default();
+        set.push_points(scan.points);
+        let mut out = (Vec::new(), Vec::new());
+        for series in set.series {
+            out.0.push((series.labels, series.samples.len()));
+            out.1.extend(series.samples);
+        }
+        Ok(Some(BlockSeries {
+            runs: out.0,
+            samples: out.1,
+            rows_considered: scan.rows_considered,
+            volume: counts,
+        }))
     }
 
     /// Reads one block through its series table.
@@ -1475,25 +1281,46 @@ impl Scanner {
     /// only those rows are requested from Parquet - and of those only the
     /// timestamp and value columns. Labels come from the table; the label, metric
     /// name and service columns are not read at all.
-    fn scan_block_indexed(
+    #[allow(clippy::too_many_arguments)]
+    fn read_indexed(
         opened: &OpenedBlock,
         index: &SeriesIndex,
         ids: &[u32],
         start_ns: i64,
         end_ns: i64,
+        (volume_start_ns, volume_window_ns): (i64, i64),
         budget: Option<&RowBudget>,
         grid: Option<StepGrid>,
-    ) -> Result<MetricScan> {
+    ) -> Result<BlockSeries> {
+        let mut out = BlockSeries {
+            runs: Vec::with_capacity(ids.len()),
+            samples: Vec::new(),
+            rows_considered: 0,
+            volume: [0; 60],
+        };
         if ids.is_empty() {
-            return Ok(MetricScan::default());
+            return Ok(out);
         }
         let file = opened.source.clone();
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, opened.meta.clone());
         let (groups, selection) = plan_row_selection(builder.metadata(), &row_ranges(index, ids));
-        let mask = ProjectionMask::leaves(
-            builder.parquet_schema(),
-            project_present(builder.parquet_schema(), &INDEXED_SCAN_COLUMNS),
-        );
+        // A value column that holds nothing but nulls in every row group read,
+        // as `value_int` and `value_complex` do for float series, is not decoded.
+        let columns = builder.parquet_schema().columns();
+        let holds_values = |&leaf: &usize| {
+            !matches!(columns[leaf].name(), "value_int" | "value_complex")
+                || groups.iter().any(|&group| {
+                    let group = builder.metadata().row_group(group);
+                    group
+                        .column(leaf)
+                        .statistics()
+                        .and_then(|s| s.null_count_opt())
+                        != u64::try_from(group.num_rows()).ok()
+                })
+        };
+        let mut leaves = project_present(builder.parquet_schema(), &INDEXED_SCAN_COLUMNS);
+        leaves.retain(holds_values);
+        let mask = ProjectionMask::leaves(builder.parquet_schema(), leaves);
         let reader = builder
             .with_row_groups(groups)
             .with_row_selection(selection)
@@ -1502,25 +1329,22 @@ impl Scanner {
             .build()
             .map_err(|e| Error::Parquet(e.to_string()))?;
 
-        let mut out = MetricScan::default();
         // Rows arrive in series order, `rows` of them per selected series.
         let mut series = ids.iter().map(|id| -> Result<_> {
-            let (_, rows, min_ts, max_ts) = index.bounds(*id).ok_or_else(|| {
+            let (_, rows, _, _) = index.bounds(*id).ok_or_else(|| {
                 Error::Internal("selected series id is missing from its table".into())
             })?;
-            Ok((rows as usize, min_ts, max_ts, index.labels(*id)?))
+            Ok((rows as usize, index.labels(*id)?))
         });
         let mut current = series.next().transpose()?;
-        let mut left = current.as_ref().map_or(0, |(rows, _, _, _)| *rows);
-        // The grid slot of the current series' last kept sample; empty at first.
-        const NO_SLOT: (i64, i64) = (i64::MAX, i64::MIN);
-        let mut slot = NO_SLOT;
-        // Where that sample sits in `out.points`.
-        let mut kept = 0;
+        let mut left = current.as_ref().map_or(0, |(rows, _)| *rows);
+        // Where the current series' samples start, and where its last thinned
+        // one sits.
+        let mut start = 0;
+        let mut kept = usize::MAX;
         for batch in reader {
             check_cancelled()?;
             let batch = batch.map_err(|e| Error::Parquet(e.to_string()))?;
-            let points_before = out.points.len();
             let schema = batch.schema();
             let col = |name: &str| {
                 schema
@@ -1537,70 +1361,125 @@ impl Scanner {
                 .as_any()
                 .downcast_ref::<arrow_array::Float64Array>()
                 .ok_or_else(|| Error::Arrow("Invalid value_float column".into()))?;
-            let vi_arr = batch
-                .column(col("value_int")?)
-                .as_any()
-                .downcast_ref::<arrow_array::Int64Array>()
-                .ok_or_else(|| Error::Arrow("Invalid value_int column".into()))?;
-            let vc_arr = batch
-                .column(col("value_complex")?)
-                .as_any()
-                .downcast_ref::<arrow_array::StringArray>()
-                .ok_or_else(|| Error::Arrow("Invalid value_complex column".into()))?;
+            // Absent when the block holds only nulls there; see the mask above.
+            let vi_arr = match col("value_int") {
+                Ok(at) => Some(
+                    batch
+                        .column(at)
+                        .as_any()
+                        .downcast_ref::<arrow_array::Int64Array>()
+                        .ok_or_else(|| Error::Arrow("Invalid value_int column".into()))?,
+                ),
+                Err(_) => None,
+            };
+            let vc_arr = match col("value_complex") {
+                Ok(at) => Some(
+                    batch
+                        .column(at)
+                        .as_any()
+                        .downcast_ref::<arrow_array::StringArray>()
+                        .ok_or_else(|| Error::Arrow("Invalid value_complex column".into()))?,
+                ),
+                Err(_) => None,
+            };
+            let value = |row| decode_value(Some(vf_arr), vi_arr, vc_arr, row);
 
             let mut row = 0;
+            let filled = out.samples.len();
             while row < batch.num_rows() {
-                let Some((_, _, _, labels)) = current.as_ref() else {
+                let Some((_, labels)) = current.as_ref() else {
                     return Err(Error::Internal(
                         "block holds more selected rows than its series table lists".into(),
                     ));
                 };
                 let take = left.min(batch.num_rows() - row);
-                // A series wholly inside the window needs no per-row time check.
-                let inside = current
-                    .as_ref()
-                    .is_some_and(|(_, min_ts, max_ts, _)| *min_ts >= start_ns && *max_ts <= end_ns);
-                for r in row..row + take {
-                    let t = ts_arr.value(r);
-                    if !inside && (t < start_ns || t > end_ns) {
-                        continue;
-                    }
-                    out.rows_considered += 1;
-                    // Only plain numbers are thinned. Histograms are read as a
-                    // separate channel, so one must not replace a number.
-                    let number = !vf_arr.is_null(r) || !vi_arr.is_null(r);
-                    if let Some(grid) = grid.filter(|_| number) {
-                        if t > slot.0 && t <= slot.1 {
-                            // The newest wins, rewritten in place: a new point
-                            // would touch the label set's shared count.
-                            if let Some(last) = out.points.get_mut(kept) {
-                                if last.timestamp_ns <= t {
-                                    last.timestamp_ns = t;
-                                    last.value =
-                                        decode_value(Some(vf_arr), Some(vi_arr), vc_arr, r)?;
-                                }
-                                continue;
-                            }
+                let times = &ts_arr.values()[row..row + take];
+                // The writer orders a series by time. Ordered rows are found by
+                // searching; anything else is read row by row.
+                // Skipping to the last row of a step needs every row to be a
+                // plain number: histograms are a separate channel.
+                let numbers_only =
+                    grid.is_none() || vc_arr.is_none_or(|vc| vc.null_count() == vc.len());
+                if numbers_only && times.windows(2).fold(true, |ok, w| ok & (w[0] <= w[1])) {
+                    let low = times.partition_point(|&t| t < start_ns);
+                    let high = low + times[low..].partition_point(|&t| t <= end_ns);
+                    out.rows_considered += (high - low) as u64;
+                    add_run_volume(
+                        &mut out.volume,
+                        &times[low..high],
+                        volume_start_ns,
+                        volume_window_ns,
+                    );
+                    if let Some(grid) = grid {
+                        let mut at = low;
+                        // Rows in the last step: evenly spaced samples put as
+                        // many in this one, which two comparisons confirm.
+                        let mut run = 0;
+                        while at < high {
+                            let slot = grid.slot_of(times[at]);
+                            let guess = at + run;
+                            let next = if run > 0
+                                && guess < high
+                                && times[guess - 1] <= slot.1
+                                && times[guess] > slot.1
+                            {
+                                guess
+                            } else {
+                                at + leading(&times[at..high], |t| t <= slot.1)
+                            };
+                            run = next - at;
+                            let last = next - 1;
+                            keep_newest_in_slot(
+                                &mut out.samples,
+                                &mut kept,
+                                start,
+                                slot,
+                                times[last],
+                                || value(row + last),
+                            )?;
+                            at = next;
                         }
-                        slot = grid.slot_of(t);
-                        kept = out.points.len();
+                    } else {
+                        out.samples.reserve(high - low);
+                        for (at, &t) in times.iter().enumerate().take(high).skip(low) {
+                            out.samples.push((t, value(row + at)?));
+                        }
                     }
-                    out.points.push(DataPoint {
-                        timestamp_ns: t,
-                        value: decode_value(Some(vf_arr), Some(vi_arr), vc_arr, r)?,
-                        labels: labels.clone(),
-                    });
+                } else {
+                    for (at, &t) in times.iter().enumerate() {
+                        if t < start_ns || t > end_ns {
+                            continue;
+                        }
+                        out.rows_considered += 1;
+                        add_volume(&mut out.volume, t, volume_start_ns, volume_window_ns);
+                        let number = !vf_arr.is_null(row + at)
+                            || vi_arr.is_some_and(|vi| !vi.is_null(row + at));
+                        match grid.filter(|_| number) {
+                            Some(grid) => keep_newest_in_slot(
+                                &mut out.samples,
+                                &mut kept,
+                                start,
+                                grid.slot_of(t),
+                                t,
+                                || value(row + at),
+                            )?,
+                            None => out.samples.push((t, value(row + at)?)),
+                        }
+                    }
                 }
                 row += take;
                 left -= take;
                 if left == 0 {
+                    if out.samples.len() > start {
+                        out.runs.push((labels.clone(), out.samples.len() - start));
+                        start = out.samples.len();
+                    }
                     current = series.next().transpose()?;
-                    left = current.as_ref().map_or(0, |(rows, _, _, _)| *rows);
-                    slot = NO_SLOT;
+                    left = current.as_ref().map_or(0, |(rows, _)| *rows);
                 }
             }
             if let Some(budget) = budget {
-                budget.take(out.points.len() - points_before)?;
+                budget.take(out.samples.len() - filled)?;
             }
         }
         if current.is_some() {

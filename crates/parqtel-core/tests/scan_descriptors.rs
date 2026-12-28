@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use parqtel_core::models::storage::{BlockMetadata, MetricRun, SignalType, StorageModel};
+use parqtel_core::storage::scanner::BufferedSeries;
 use parqtel_core::storage::{write_block_file, FooterIndex, SeriesSelector};
 use parqtel_core::{DataPoint, LabelSet, MetricKind, MetricValue, Scanner};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -89,21 +90,21 @@ async fn limited_scan_descriptors_do_not_scale_with_planned_blocks() {
     let mut total = 0;
     let started = std::time::Instant::now();
     for _ in 0..3 {
-        let scan = Scanner::scan_filtered_limited(
+        let scan = Scanner::scan_series(
             blocks.clone(),
             "cpu".into(),
             0,
             i64::MAX,
-            SeriesSelector::all(),
+            vec![SeriesSelector::all()],
             0,
             0,
-            Vec::new(),
-            0,
+            BufferedSeries::new(None, 0, 0),
             1_000_000,
+            None,
         )
         .await
         .unwrap();
-        total += scan.points.len();
+        total += scan.series.iter().map(|s| s.samples.len()).sum::<usize>();
     }
     let elapsed = started.elapsed();
     stop.store(true, Ordering::Relaxed);

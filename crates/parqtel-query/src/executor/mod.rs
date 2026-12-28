@@ -253,6 +253,44 @@ impl QueryExecutor {
         }
     }
 
+    /// One metric's unflushed points, matching `filter`, ready for a scan.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn buffered_series(
+        &self,
+        name: &str,
+        start_ns: i64,
+        end_ns: i64,
+        filter: Option<&parqtel_core::storage::scanner::SeriesFilter>,
+        grid: Option<parqtel_core::storage::scanner::StepGrid>,
+        volume_start_ns: i64,
+        volume_window_ns: i64,
+    ) -> parqtel_core::storage::scanner::BufferedSeries {
+        let mut out = parqtel_core::storage::scanner::BufferedSeries::new(
+            grid,
+            volume_start_ns,
+            volume_window_ns,
+        );
+        if self.remote.is_none() {
+            out.rows_considered = self
+                .buffer
+                .visit_metrics_filtered(name, start_ns, end_ns, filter, |p| out.add(p))
+                .await;
+            return out;
+        }
+        // A reader merges the writers' unflushed seconds, which needs the local
+        // points themselves to tell duplicates apart.
+        let (mut points, considered) = self
+            .buffer
+            .scan_metrics_filtered(name, start_ns, end_ns, filter)
+            .await;
+        let remote = self.remote_points_for(name, start_ns, end_ns, filter).await;
+        out.rows_considered = considered + Self::merge_remote_points(&mut points, remote) as u64;
+        for point in &points {
+            out.add(point);
+        }
+        out
+    }
+
     /// Appends remote points, skipping identities the local buffer already
     /// holds: a retried OTLP export can land one row on a writer and on the
     /// local buffer, and the same sample must not be counted twice.

@@ -36,6 +36,7 @@ build cannot reach a registry or the release page.
 - skip blocks without a query word in ranked search
 - add an optional word index for ranked search
 - add positions to the word index, and proximity search
+- log search, cross-signal correlation and query correctness fixes (#145) **BREAKING**
 
 #### Bug Fixes
 
@@ -70,6 +71,7 @@ build cannot reach a registry or the release page.
 - stop evaluating a dropped query
 - bound what a wide query builds, not what it reads
 - one group memo per aggregation node
+- size series buffers from their runs and warn on lost blocks
 - thin only plain numbers on the step grid
 
 #### Performance
@@ -86,6 +88,9 @@ build cannot reach a registry or the release page.
 - do less per sample and per step on instant selectors
 - remember each series' position between steps
 - keep a group memo per aggregation input
+- read each metric block once, grouped by series
+- thin buffered points on the step grid as they are read
+- join buffered series without an extra copy
 
 #### Reverts
 
@@ -107,6 +112,10 @@ build cannot reach a registry or the release page.
   fail with HTTP 400 past `query.max_raw_samples` (5 million). Grouped or `topk`
   queries that build more than `query.max_series` times
   `query.max_samples_per_series` points (10 million) fail the same way.
+- Queries over freshly ingested metrics no longer copy every unflushed sample
+  first, so they are much closer in speed to queries after a restart.
+- Metric queries scan each block once instead of twice and hold samples per
+  series, so long ranges over many series use less CPU.
 - A query made only of instant selectors, such as `sum by (env) (x)` over a
   day, reads one sample a series a step instead of all of them, and only those
   count against `query.max_raw_samples`.

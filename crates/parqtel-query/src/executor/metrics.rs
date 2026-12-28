@@ -1,7 +1,7 @@
 //! Metric queries: PromQL ASTs and the legacy query plan.
 
 use super::series::{
-    apply_post_processing, at_bounds, build_limited_series_data, collect_metric_refs,
+    apply_post_processing, at_bounds, build_scanned_series, collect_metric_refs,
     evaluate_steps_to_series, max_range_ns, metric_usage, offset_reach, range_modifier_in,
     series_filter, series_selector, union_series_filter, v_to_f64,
 };
@@ -10,8 +10,8 @@ use crate::ast::RangeModifier;
 use crate::matcher::selector_key;
 use crate::models::{QueryResult, Sample, TimeSeries};
 use crate::plan::{bounded_step, QueryPlan};
+use parqtel_core::storage::scanner::ScannedSeries;
 use parqtel_core::{LabelSet, MetricValue, Result, Scanner};
-use std::collections::BTreeMap;
 use std::time::Instant;
 
 /// Whether `expr` reads every series through a plain instant selector: no range
@@ -28,6 +28,16 @@ fn instant_selectors_only(expr: &crate::ast::Expr) -> bool {
         }
         Expr::Binary(b) => instant_selectors_only(&b.lhs) && instant_selectors_only(&b.rhs),
         Expr::Range(_) => false,
+    }
+}
+
+/// Says when listed blocks were still gone after the list was taken again, so
+/// the answer may be incomplete.
+fn warn_missing(missing_blocks: usize, warnings: &mut Vec<String>) {
+    if missing_blocks > 0 {
+        warnings.push(format!(
+            "{missing_blocks} blocks could not be read; the result may be incomplete"
+        ));
     }
 }
 
@@ -229,19 +239,21 @@ impl QueryExecutor {
                         let idx = self.index.read().await;
                         idx.query(scan_start, scan_end, Some(name))
                     };
-                    let (mut buffered, mut buffered_rows) = self
-                        .buffer
-                        .scan_metrics_filtered(name, scan_start, scan_end, filter.as_ref())
-                        .await;
-                    // Reader tier: the writers still hold the unflushed seconds.
-                    let remote = self
-                        .remote_points_for(name, scan_start, scan_end, filter.as_ref())
-                        .await;
-                    let added = Self::merge_remote_points(&mut buffered, remote);
-                    buffered_rows += added as u64;
                     // A rollup may widen the step after an earlier metric was read.
                     let on_grid = plan.is_none() && (groups.len() == 1 || self.rollups.is_none());
-                    match Scanner::scan_selectors_stepped(
+                    let grid = grid.filter(|_| on_grid);
+                    let buffered = self
+                        .buffered_series(
+                            name,
+                            scan_start,
+                            scan_end,
+                            filter.as_ref(),
+                            grid,
+                            start_ns,
+                            window_ns,
+                        )
+                        .await;
+                    match Scanner::scan_series(
                         blocks,
                         name.clone(),
                         scan_start,
@@ -250,34 +262,36 @@ impl QueryExecutor {
                         start_ns,
                         window_ns,
                         buffered,
-                        buffered_rows,
                         self.max_raw_samples.saturating_sub(raw_read),
-                        grid.filter(|_| on_grid),
+                        grid,
                     )
                     .await
                     {
-                        Err(parqtel_core::Error::SourceChanged(why)) if attempt == 0 => {
-                            tracing::debug!("{name}: {why}; scanning the current blocks");
-                            attempt += 1;
-                        }
+                        // A listed block was compacted or retired before it was
+                        // read: take the list again, once.
+                        Ok(scan) if scan.missing_blocks > 0 && attempt == 0 => attempt += 1,
                         other => break other?,
                     }
                 };
-                raw_read += scan.points.len();
+                raw_read += scan.series.iter().map(|s| s.samples.len()).sum::<usize>();
                 points_scanned += scan.rows_considered;
                 scanned_blocks += scan.scanned_blocks;
                 truncated_blocks += scan.truncated_blocks;
 
-                // Grouping and value conversion run on the blocking pool.
-                let (total, volume) = (scan.total_series, scan.volume);
-                let mut fingerprints = scan.matched_fingerprints;
-                let built = tokio::task::spawn_blocking(move || {
-                    build_limited_series_data(scan.points, total, volume)
-                })
-                .await
-                .map_err(|e| {
-                    parqtel_core::Error::Internal(format!("series grouping task panicked: {e}"))
-                })?;
+                warn_missing(scan.missing_blocks, &mut warnings);
+
+                // Value conversion runs on the blocking pool.
+                let volume = scan.volume;
+                let mut fingerprints: Vec<u64> =
+                    scan.series.iter().map(|s| s.labels.fingerprint()).collect();
+                let built =
+                    tokio::task::spawn_blocking(move || build_scanned_series(scan.series, volume))
+                        .await
+                        .map_err(|e| {
+                            parqtel_core::Error::Internal(format!(
+                                "series conversion task panicked: {e}"
+                            ))
+                        })?;
                 let mut numeric = built.numeric;
                 let mut metric_total = built.total_series;
                 let mut buckets: Option<(i64, Vec<Vec<crate::ast::RolledBucket>>)> = None;
@@ -434,61 +448,41 @@ impl QueryExecutor {
                 idx.query(plan.start_ns, plan.end_ns, Some(&plan.metric_name))
             };
             blocks_count = blocks.len();
-            let (mut buffered, mut buffered_rows) = self
-                .buffer
-                .scan_metrics_filtered(
+            let buffered = self
+                .buffered_series(
                     &plan.metric_name,
                     plan.start_ns,
                     plan.end_ns,
                     filter.as_ref(),
-                )
-                .await;
-            let remote = self
-                .remote_points_for(
-                    &plan.metric_name,
+                    None,
                     plan.start_ns,
-                    plan.end_ns,
-                    filter.as_ref(),
+                    window_ns,
                 )
                 .await;
-            let added = Self::merge_remote_points(&mut buffered, remote);
-            buffered_rows += added as u64;
-            match Scanner::scan_filtered_limited(
+            match Scanner::scan_series(
                 blocks,
                 plan.metric_name.clone(),
                 plan.start_ns,
                 plan.end_ns,
-                series_selector(&plan.matchers, &plan.metric_name),
+                vec![series_selector(&plan.matchers, &plan.metric_name)],
                 plan.start_ns,
                 window_ns,
                 buffered,
-                buffered_rows,
                 self.max_raw_samples,
+                None,
             )
             .await
             {
-                Err(parqtel_core::Error::SourceChanged(why)) if attempt == 0 => {
-                    tracing::debug!("{}: {why}; scanning the current blocks", plan.metric_name);
-                    attempt += 1;
-                }
+                Ok(scan) if scan.missing_blocks > 0 && attempt == 0 => attempt += 1,
                 other => break other?,
             }
         };
         let points_scanned = scan.rows_considered;
-        let total_series_count = scan.total_series;
+        let total_series_count = scan.series.len();
         let volume_summary = scan.volume.to_vec();
         let scanned_blocks = scan.scanned_blocks;
         let truncated_blocks = scan.truncated_blocks;
-        let mut series_map: BTreeMap<u64, (LabelSet, Vec<(i64, MetricValue)>)> = BTreeMap::new();
-        for dp in scan.points {
-            let fp = dp.labels.fingerprint();
-            let entry = series_map
-                .entry(fp)
-                .or_insert_with(|| (dp.labels.clone(), Vec::new()));
-            entry.1.push((dp.timestamp_ns, dp.value));
-        }
-
-        // Downsample and format results.
+        let missing_blocks = scan.missing_blocks;
         // Whether each series becomes its own output. Then only the first
         // `max_series` are built; otherwise all are, within what a full result
         // holds.
@@ -499,7 +493,11 @@ impl QueryExecutor {
         let max_points = self.max_series.saturating_mul(self.max_samples_per_series);
         let (mut built_points, mut left_out, mut shown) = (0usize, 0usize, 0usize);
         let mut results = Vec::new();
-        for (_, (mut labels, mut points)) in series_map {
+        for ScannedSeries {
+            mut labels,
+            samples: mut points,
+        } in scan.series
+        {
             // Float functions skip native histogram samples (Prometheus filterFloats); only
             // histogram_quantile reads them here.
             if plan.aggregation != Some(crate::plan::AggregationOp::HistogramQuantile) {
@@ -614,6 +612,7 @@ impl QueryExecutor {
             results.truncate(plan.max_series);
         }
         warn_cut(results.len(), matched, &mut warnings);
+        warn_missing(missing_blocks, &mut warnings);
 
         tracing::debug!(
             metric = %plan.metric_name,

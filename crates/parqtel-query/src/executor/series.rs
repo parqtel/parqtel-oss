@@ -1,6 +1,7 @@
 //! Turning scanned points into series, and the helpers shared by the metric queries.
 
 use crate::models::TimeSeries;
+use parqtel_core::storage::scanner::ScannedSeries;
 use parqtel_core::{LabelSet, MetricValue, Result};
 use std::sync::Arc;
 
@@ -14,118 +15,24 @@ pub(super) struct BuiltSeries {
     pub(super) volume: [u64; 60],
 }
 
-/// Groups `raw` by series and applies the result limits.
-///
-/// Series come out in fingerprint order, so series ids are deterministic across
-/// runs. Matchers were already applied by the scan.
-#[cfg(test)]
-pub(super) fn build_series_data(
-    raw: Vec<parqtel_core::DataPoint>,
-    start_ns: i64,
-    window_ns: i64,
-    max_series: usize,
-) -> BuiltSeries {
-    build_series_data_with_summary(raw, start_ns, window_ns, max_series, None)
-}
-
-/// Builds the already-selected series without recounting dropped fingerprints
-/// or volume rows from the scan.
-pub(super) fn build_limited_series_data(
-    raw: Vec<parqtel_core::DataPoint>,
-    total_series: usize,
-    volume: [u64; 60],
-) -> BuiltSeries {
-    build_series_data_with_summary(raw, 0, 0, usize::MAX, Some((total_series, volume)))
-}
-
-fn build_series_data_with_summary(
-    raw: Vec<parqtel_core::DataPoint>,
-    start_ns: i64,
-    window_ns: i64,
-    max_series: usize,
-    summary: Option<(usize, [u64; 60])>,
-) -> BuiltSeries {
-    use ahash::AHashMap;
+/// Splits scanned series into the numeric and histogram channels, each in time
+/// order. Series keep the scan's fingerprint order, so series ids are
+/// deterministic across runs.
+pub(super) fn build_scanned_series(series: Vec<ScannedSeries>, volume: [u64; 60]) -> BuiltSeries {
     let started = std::time::Instant::now();
-    let scanned_points = raw.len();
-
-    // Points of one series share a label set, and every point of a block's
-    // series shares the same handle, so the handle's address finds the series
-    // without hashing its labels. A handle not seen before falls back to the
-    // fingerprint, which also merges the same series coming from other blocks.
-    struct Group {
-        fp: u64,
-        labels: parqtel_core::LabelSet,
-        points: Vec<(i64, MetricValue)>,
-    }
-    let mut groups: Vec<Group> = Vec::new();
-    let mut by_addr: AHashMap<usize, usize> = AHashMap::new();
-    let mut by_fp: AHashMap<u64, usize> = AHashMap::new();
-    // Scans return a series' points together, so most repeat the last one.
-    let mut last = None;
-    for dp in raw {
-        let addr = dp.labels.addr();
-        let known = match last {
-            Some((seen, i)) if seen == addr => Some(i),
-            _ => by_addr.get(&addr).copied(),
-        };
-        let idx = match known {
-            Some(i) => i,
-            None => {
-                let fp = dp.labels.fingerprint();
-                let i = *by_fp.entry(fp).or_insert_with(|| {
-                    groups.push(Group {
-                        fp,
-                        labels: dp.labels.clone(),
-                        points: Vec::new(),
-                    });
-                    groups.len() - 1
-                });
-                by_addr.insert(addr, i);
-                i
-            }
-        };
-        last = Some((addr, idx));
-        groups[idx].points.push((dp.timestamp_ns, dp.value));
-    }
-    groups.sort_by_key(|g| g.fp);
-
     let mut out = BuiltSeries {
-        numeric: Vec::new(),
+        numeric: Vec::with_capacity(series.len()),
         histograms: Vec::new(),
-        total_series: summary.as_ref().map_or(0, |(total, _)| *total),
-        volume: summary.as_ref().map_or([0; 60], |(_, volume)| *volume),
+        total_series: series.len(),
+        volume,
     };
-    // Series kept so far; a series counts once whether numeric or histogram.
-    let mut kept = 0usize;
     let mut retained_points = 0usize;
-    for group in groups {
-        // Counted as a matched series regardless of truncation, and before it,
-        // so `total_series_count` reports what matched rather than what
-        // survived.
-        if summary.is_none() {
-            out.total_series += 1;
-        }
-        // Count into the volume histogram regardless of series truncation.
-        // Lookback samples timestamped before `start_ns` feed range-selector
-        // windows, not the visible timeline, so they are excluded.
-        if summary.is_none() && window_ns > 0 {
-            for (ts, _) in &group.points {
-                if *ts >= start_ns {
-                    let bucket = ((*ts - start_ns) / window_ns).clamp(0, 59) as usize;
-                    out.volume[bucket] += 1;
-                }
-            }
-        }
-        // The same result limits the plan path applies, so the two engines
-        // cannot disagree about `total_series_count` or escape the configured
-        // memory bound.
-        if kept >= max_series {
-            continue;
-        }
-        kept += 1;
-        let mut pts = group.points;
-        // Samples were appended in scan order (blocks, then buffer appends).
+    for ScannedSeries {
+        labels,
+        samples: mut pts,
+    } in series
+    {
+        // Samples arrive in scan order (blocks, then buffer appends).
         pts.sort_by_key(|(t, _)| *t);
         retained_points += pts.len();
         // Split histogram-valued samples into the structured channel; numeric
@@ -162,7 +69,7 @@ fn build_series_data_with_summary(
         // One Arc per series, shared by every step that evaluates it: cloning it
         // per step is a refcount bump, where cloning the LabelSet was one
         // allocation per label.
-        let labels = crate::ast::shared_labels(group.labels);
+        let labels = crate::ast::shared_labels(labels);
         if !hist_pts.is_empty() {
             out.histograms
                 .push((std::sync::Arc::clone(&labels), hist_pts));
@@ -172,14 +79,44 @@ fn build_series_data_with_summary(
         }
     }
     tracing::debug!(
-        scanned_points,
-        matched_series = out.total_series,
-        retained_series = kept,
+        series = out.total_series,
         retained_points,
         grouping_ms = started.elapsed().as_millis(),
-        "metric series grouping complete"
+        "metric series conversion complete"
     );
     out
+}
+
+/// [`build_scanned_series`] from loose points, keeping the first `max_series`
+/// series: the full-read reference the scan path is compared against.
+#[cfg(test)]
+pub(super) fn build_series_data(
+    raw: Vec<parqtel_core::DataPoint>,
+    start_ns: i64,
+    window_ns: i64,
+    max_series: usize,
+) -> BuiltSeries {
+    let mut volume = [0; 60];
+    let mut grouped = std::collections::BTreeMap::new();
+    for dp in raw {
+        // Lookback samples before `start_ns` are not part of the timeline.
+        if window_ns > 0 && dp.timestamp_ns >= start_ns {
+            volume[((dp.timestamp_ns - start_ns) / window_ns).clamp(0, 59) as usize] += 1;
+        }
+        grouped
+            .entry(dp.labels.fingerprint())
+            .or_insert_with(|| ScannedSeries {
+                labels: dp.labels.clone(),
+                samples: Vec::new(),
+            })
+            .samples
+            .push((dp.timestamp_ns, dp.value));
+    }
+    let total = grouped.len();
+    let kept = grouped.into_values().take(max_series).collect();
+    let mut built = build_scanned_series(kept, volume);
+    built.total_series = total;
+    built
 }
 
 /// Series filter for a metric's label matchers, or `None` when there are none.
