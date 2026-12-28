@@ -38,6 +38,7 @@ build cannot reach a registry or the release page.
 - add positions to the word index, and proximity search
 - log search, cross-signal correlation and query correctness fixes (#145) **BREAKING**
 - report the work of a query on every route
+- explain log counts and fix the pipeline explain schema
 
 #### Bug Fixes
 
