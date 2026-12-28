@@ -36,6 +36,7 @@ build cannot reach a registry or the release page.
 - skip blocks without a query word in ranked search
 - add an optional word index for ranked search
 - add positions to the word index, and proximity search
+- log search, cross-signal correlation and query correctness fixes (#145) **BREAKING**
 
 #### Bug Fixes
 
