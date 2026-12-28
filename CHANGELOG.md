@@ -126,6 +126,9 @@ build cannot reach a registry or the release page.
 
 #### Upgrade notes
 
+- The server builds now use one jemalloc arena per CPU instead of four, which
+  roughly halved peak memory under concurrent metric queries in our test.
+  `_RJEM_MALLOC_CONF` still overrides it at run time.
 - In log pipelines, `body`, `severity`, `severity_number`, `timestamp_ns` and
   `trace_id` are always the record's own fields. An attribute of the same name
   no longer replaces them; `attr.<name>` still reads it.

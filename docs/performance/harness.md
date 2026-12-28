@@ -234,6 +234,26 @@ restarted one. It held 600,000 samples not yet flushed, and every query copied
 all of them before grouping. They are now grouped in place and thinned to one a
 step, like samples on disk.
 
+The same full day was measured again after the planner changes, on the same
+machine with little else running. Under eight clients the server spent most of
+its CPU reading dictionary-encoded pages, and each query left more freed memory
+in jemalloc's arenas: with its default of four arenas per CPU the process
+reached 3.5 GB. The build now sets one arena per CPU, and the per-step volume
+count no longer searches the timestamps. Worst warm p95 at eight clients, one
+gate run per line:
+
+| Run | Before | After |
+|---|---:|---:|
+| 1 | 927 ms | 609 ms |
+| 2 | — | 597 ms |
+| 3 | — | 661 ms |
+| with four busy processes added | 1,015 ms (over the target) | 1,042 ms (over the target) |
+
+The "before" figure with a quiet machine comes from a single run. Under added
+load the two builds are close, and this one missed the target in one of its three
+warm passes (the others were 949 and 965 ms). On the same data, peak memory
+under eight clients fell from about 3.5 GB to 1.7 GB.
+
 ## What has not been measured
 
 No run at 100 M, 1 B or 10 B records exists. The development machine has about
