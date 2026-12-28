@@ -73,6 +73,11 @@ struct TokenResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Actor(pub String);
 
+/// The authenticated principal (token name or OIDC subject). Absent from a
+/// request nobody authenticated.
+#[derive(Clone)]
+pub struct Principal(pub String);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthError {
     Missing,
@@ -465,6 +470,9 @@ pub async fn require_auth(
         .await
     {
         Ok(actor) => {
+            if let Some(principal) = &actor {
+                req.extensions_mut().insert(Principal(principal.clone()));
+            }
             req.extensions_mut()
                 .insert(Actor(actor.unwrap_or_else(|| "anonymous".into())));
             next.run(req).await

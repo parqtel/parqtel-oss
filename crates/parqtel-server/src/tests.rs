@@ -4086,3 +4086,100 @@ async fn every_query_route_explains_its_work() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_principal_over_its_share_waits_while_others_are_served() {
+    use parqtel_core::config::{AuthConfig, AuthScope, AuthTokenConfig};
+    use std::time::Duration;
+
+    let token = |name: &str| AuthTokenConfig {
+        name: name.into(),
+        token: Some(format!("{name}-token")),
+        token_sha256: None,
+        actions: vec![AuthScope::Read],
+        datasets: Vec::new(),
+    };
+    let mut config = temp_config();
+    config.query.max_scans_per_principal = 1;
+    config.auth = AuthConfig {
+        enabled: true,
+        tokens: vec![token("busy"), token("other")],
+        header: "authorization".into(),
+        oidc: None,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let state = setup_test_state_from(config).await;
+    let mut writer = parqtel_ingest::writer::LogWriter::new(parqtel_core::config::LogBlockConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..state.inner.config.logs.clone()
+    });
+    let log = parqtel_core::LogRecord::new(
+        1_000_000_000,
+        1_000_000_000,
+        17,
+        "ERROR".into(),
+        "upstream timeout".into(),
+        Default::default(),
+        Default::default(),
+        [0; 16],
+        [0; 8],
+        0,
+        String::new(),
+        String::new(),
+    );
+    assert!(writer.push(log).unwrap().is_none());
+    let block = writer.flush().unwrap();
+    state
+        .inner
+        .query_executor
+        .log_blocks()
+        .write()
+        .await
+        .add(block);
+
+    // What one of "busy"'s queries holds while it reads a block.
+    let share = state.inner.scan_shares.of("busy").unwrap();
+    let held = share.clone().acquire_owned().await.unwrap();
+    let app = build_router(state);
+    let get = |who: &str, uri: &str| {
+        let request = Request::builder()
+            .uri(uri)
+            .header("authorization", format!("Bearer {who}-token"))
+            .body(Body::empty())
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            String::from_utf8(body.to_vec()).unwrap()
+        }
+    };
+    // The stream reads its slices after the handler has returned.
+    for uri in [
+        "/api/v1/logs?query=timeout&start=0&end=10",
+        "/api/v1/logs/stream?query=timeout&start=0&end=10",
+    ] {
+        let mut waiting = std::pin::pin!(get("busy", uri));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut waiting)
+                .await
+                .is_err(),
+            "{uri}: ran past its principal's share"
+        );
+        let served = tokio::time::timeout(Duration::from_secs(20), get("other", uri))
+            .await
+            .unwrap();
+        assert!(served.contains("upstream timeout"), "{uri}: {served}");
+    }
+    drop(held);
+    let served = tokio::time::timeout(
+        Duration::from_secs(20),
+        get("busy", "/api/v1/logs?query=timeout&start=0&end=10"),
+    )
+    .await
+    .unwrap();
+    assert!(served.contains("upstream timeout"), "{served}");
+}

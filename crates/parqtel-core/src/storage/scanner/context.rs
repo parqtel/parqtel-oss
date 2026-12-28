@@ -5,6 +5,7 @@ use crate::{Error, Result};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The work a query did, for `explain=true`. Counts and times only, never
 /// values. Buffered and remote rows are not block work and are not counted.
@@ -61,6 +62,24 @@ impl QueryContext {
 
 tokio::task_local! {
     static QUERY: Arc<QueryContext>;
+    static SHARE: Arc<Semaphore>;
+}
+
+/// Runs `query` so that every scan slot it takes also takes a permit of
+/// `share`, held as long as the slot. Queries given the same `share` together
+/// hold at most that many slots.
+pub async fn with_scan_share<F: std::future::Future>(share: Arc<Semaphore>, query: F) -> F::Output {
+    SHARE.scope(share, query).await
+}
+
+/// Waits for a permit of the current query's share. Taken before the global
+/// slot, so a client's own backlog never queues ahead of other clients.
+pub(crate) async fn share_permit() -> Result<Option<OwnedSemaphorePermit>> {
+    let Ok(share) = SHARE.try_with(Arc::clone) else {
+        return Ok(None);
+    };
+    let permit = share.acquire_owned().await;
+    permit.map(Some).map_err(|e| Error::Internal(e.to_string()))
 }
 
 thread_local! {

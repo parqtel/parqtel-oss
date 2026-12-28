@@ -7,7 +7,9 @@
 //!   of [`Scanner`].
 
 mod context;
-pub use context::{cancel_on_drop, carry_cancel, check_cancelled, query_cost, QueryCost};
+pub use context::{
+    cancel_on_drop, carry_cancel, check_cancelled, query_cost, with_scan_share, QueryCost,
+};
 pub(crate) use context::{count, Count};
 mod block;
 mod logs;
@@ -369,6 +371,7 @@ impl ScanMetricsSnapshot {
 /// thread that does the work.
 pub struct ScanPermit {
     _permit: tokio::sync::OwnedSemaphorePermit,
+    _share: Option<tokio::sync::OwnedSemaphorePermit>,
     slots: u64,
     context: Option<Arc<context::QueryContext>>,
 }
@@ -437,6 +440,7 @@ impl Drop for CompactionScanPermit {
 
 async fn acquire_scan_slot() -> Result<ScanPermit> {
     let started = std::time::Instant::now();
+    let share = context::share_permit().await?;
     let permit = scan_admission()
         .acquire_owned()
         .await
@@ -450,6 +454,7 @@ async fn acquire_scan_slot() -> Result<ScanPermit> {
     metrics.active_slots.fetch_add(1, Ordering::Relaxed);
     Ok(ScanPermit {
         _permit: permit,
+        _share: share,
         slots: 1,
         context: context::current(),
     })
@@ -474,6 +479,7 @@ fn reserve_scan_slots(count: usize) -> Option<ScanPermit> {
         .fetch_add(u64::from(permits), Ordering::Relaxed);
     Some(ScanPermit {
         _permit: permit,
+        _share: None,
         slots: u64::from(permits),
         context: None,
     })
