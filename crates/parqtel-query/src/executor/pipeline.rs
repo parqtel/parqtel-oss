@@ -69,14 +69,18 @@ impl QueryExecutor {
         Ok(crate::pipeline_exec::PipelineResult::Rows(rows))
     }
 
+    fn row_budget_error(&self) -> Error {
+        Error::Validation(format!(
+            "pipeline reads more than {} rows (query.max_pipeline_rows); \
+             narrow the time range or filter right after `fetch`",
+            self.max_pipeline_rows
+        ))
+    }
+
     /// Fails when a pipeline has built more rows than its budget allows.
     pub(super) fn check_pipeline_rows(&self, rows: usize) -> Result<()> {
         if rows > self.max_pipeline_rows {
-            return Err(Error::Validation(format!(
-                "pipeline reads more than {} rows (query.max_pipeline_rows); \
-                 narrow the time range or filter right after `fetch`",
-                self.max_pipeline_rows
-            )));
+            return Err(self.row_budget_error());
         }
         Ok(())
     }
@@ -340,20 +344,30 @@ impl QueryExecutor {
             std::sync::Arc::new(move |l| filter.as_ref().is_none_or(|f| f.matches(&log_row(l))))
         };
         let max = self.max_pipeline_rows;
-        let over = || self.check_pipeline_rows(max.saturating_add(1));
-
         let blocks = {
             let idx = self.log_index.read().await;
             idx.query(start_ns, end_ns, None)
         };
+        // The buffer is read before the blocks are scanned: a flush that lands
+        // during the scan empties it of rows the block list does not have.
+        // shortcut: the filter builds a row per buffered record under the
+        // buffer's read lock; match on the record itself if ingest stalls show.
+        let Some(live) = self
+            .buffer
+            .scan_logs_bounded(start_ns, end_ns, max, |l| keep(l))
+            .await
+        else {
+            return Err(self.row_budget_error());
+        };
         let mut logs = if blocks.is_empty() {
             Vec::new()
         } else {
+            let room = max - live.len();
             let (disk, stats) = Scanner::scan_logs_counted_filtered(
                 blocks,
                 start_ns,
                 end_ns,
-                max.saturating_add(1),
+                room.saturating_add(1),
                 true,
                 Some(keep.clone()),
             )
@@ -365,18 +379,10 @@ impl QueryExecutor {
                         .into(),
                 ));
             }
-            self.check_pipeline_rows(stats.total_matched)?;
+            self.check_pipeline_rows(live.len().saturating_add(stats.total_matched))?;
             disk
         };
-        let room = max - logs.len();
-        match self
-            .buffer
-            .scan_logs_bounded(start_ns, end_ns, room, |l| keep(l))
-            .await
-        {
-            Some(live) => logs.extend(live),
-            None => over()?,
-        }
+        logs.extend(live);
         logs.extend(
             self.remote_logs(start_ns, end_ns)
                 .await
@@ -425,6 +431,16 @@ impl QueryExecutor {
                 let idx = self.index.read().await;
                 idx.query(start_ns, end_ns, Some(&name))
             };
+            // Buffer first, for the same reason as the logs.
+            let room = self.max_raw_samples.saturating_sub(read);
+            let live = self
+                .buffer
+                .scan_metrics_bounded(&name, start_ns, end_ns, room)
+                .await
+                .ok_or_else(over)?;
+            read = read.saturating_add(live.len());
+            // Charged too, so later blocks have only what is really left.
+            budget.take(live.len())?;
             let mut points: Vec<parqtel_core::DataPoint> = if blocks.is_empty() {
                 Vec::new()
             } else {
@@ -449,20 +465,14 @@ impl QueryExecutor {
                 points.sort_by_key(|p| p.timestamp_ns);
                 points
             };
-            let room = self.max_raw_samples.saturating_sub(read);
-            let mut live = self
-                .buffer
-                .scan_metrics_bounded(&name, start_ns, end_ns, room)
-                .await
-                .ok_or_else(over)?;
-            live.extend(self.remote_points_for(&name, start_ns, end_ns, None).await);
-            read = read.saturating_add(live.len());
-            // Charged too, so later blocks have only what is really left.
-            budget.take(live.len())?;
+            points.extend(live);
+            let remote = self.remote_points_for(&name, start_ns, end_ns, None).await;
+            read = read.saturating_add(remote.len());
+            budget.take(remote.len())?;
             if read > self.max_raw_samples {
                 return Err(over());
             }
-            points.append(&mut live);
+            points.extend(remote);
             for p in points {
                 let mut fields = std::collections::BTreeMap::new();
                 fields.insert("timestamp_ns".to_string(), json!(p.timestamp_ns));
