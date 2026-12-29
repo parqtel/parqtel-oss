@@ -123,6 +123,7 @@ build cannot reach a registry or the release page.
 - drop only the buffered runs a listed block holds
 - count rows once while a block is being flushed (#168)
 - do not take from a writer the rows a reader already scans
+- name no blocks to writers when a query is truncated
 
 #### Performance
 
