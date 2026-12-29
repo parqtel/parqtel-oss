@@ -234,6 +234,7 @@ impl QueryExecutor {
         metric: Option<String>,
         start_ns: i64,
         end_ns: i64,
+        blocks: &[parqtel_core::models::storage::BlockMetadata],
     ) -> crate::remote::RemoteBufferRows {
         let Some(remote) = self.remote.clone() else {
             return Default::default();
@@ -244,6 +245,16 @@ impl QueryExecutor {
             since_ns: 0,
             start_ns,
             end_ns,
+            // The scan reads at most this many, the newest.
+            listed: {
+                let mut newest: Vec<_> = blocks.iter().collect();
+                newest.sort_by_key(|b| std::cmp::Reverse(b.end_timestamp_ns));
+                newest
+                    .iter()
+                    .take(parqtel_core::Scanner::max_scan_blocks())
+                    .filter_map(|b| Some(b.path.file_name()?.to_string_lossy().into_owned()))
+                    .collect()
+            },
             limit: crate::remote::MAX_BUFFER_ROWS,
         };
         match remote.fetch(request).await {
@@ -273,6 +284,7 @@ impl QueryExecutor {
         // Held since the block list was taken, so no flush lists a block in
         // between; released before any network call.
         listed: tokio::sync::RwLockReadGuard<'_, parqtel_core::storage::BlockIndex>,
+        blocks: &[parqtel_core::models::storage::BlockMetadata],
     ) -> parqtel_core::storage::scanner::BufferedSeries {
         let mut out = parqtel_core::storage::scanner::BufferedSeries::new(
             grid,
@@ -294,7 +306,9 @@ impl QueryExecutor {
             .visit_metrics_filtered(name, start_ns, end_ns, filter, |p| points.push(p.clone()))
             .await;
         drop(listed);
-        let remote = self.remote_points_for(name, start_ns, end_ns, filter).await;
+        let remote = self
+            .remote_points_for(name, start_ns, end_ns, filter, blocks)
+            .await;
         out.rows_considered = considered + Self::merge_remote_points(&mut points, remote) as u64;
         for point in &points {
             out.add(point);
@@ -335,6 +349,7 @@ impl QueryExecutor {
         start_ns: i64,
         end_ns: i64,
         filter: Option<&parqtel_core::storage::scanner::SeriesFilter>,
+        blocks: &[parqtel_core::models::storage::BlockMetadata],
     ) -> Vec<parqtel_core::DataPoint> {
         let rows = self
             .remote_rows(
@@ -342,6 +357,7 @@ impl QueryExecutor {
                 Some(name.to_string()),
                 start_ns,
                 end_ns,
+                blocks,
             )
             .await;
         rows.points
@@ -360,9 +376,16 @@ impl QueryExecutor {
         &self,
         start_ns: i64,
         end_ns: i64,
+        blocks: &[parqtel_core::models::storage::BlockMetadata],
     ) -> Vec<parqtel_core::LogRecord> {
         let rows = self
-            .remote_rows(crate::remote::RemoteSignal::Logs, None, start_ns, end_ns)
+            .remote_rows(
+                crate::remote::RemoteSignal::Logs,
+                None,
+                start_ns,
+                end_ns,
+                blocks,
+            )
             .await;
         rows.logs
             .into_iter()
@@ -374,7 +397,13 @@ impl QueryExecutor {
     /// two writers' buffers (a retried export) still counts once.
     pub(crate) async fn remote_spans(&self, start_ns: i64, end_ns: i64) -> Vec<parqtel_core::Span> {
         let rows = self
-            .remote_rows(crate::remote::RemoteSignal::Traces, None, start_ns, end_ns)
+            .remote_rows(
+                crate::remote::RemoteSignal::Traces,
+                None,
+                start_ns,
+                end_ns,
+                &[],
+            )
             .await;
         let mut seen = std::collections::HashSet::new();
         rows.spans

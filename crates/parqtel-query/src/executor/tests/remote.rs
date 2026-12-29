@@ -99,7 +99,9 @@ async fn no_writer_configured_means_no_fan_out() {
     let index = Arc::new(RwLock::new(BlockIndex::new(dir.path())));
     let log_index = Arc::new(RwLock::new(BlockIndex::new(&dir.path().join("logs"))));
     let exec = QueryExecutor::new(index, log_index, dir.path().join("traces"));
-    let rows = exec.remote_rows(RemoteSignal::Logs, None, 0, 1000).await;
+    let rows = exec
+        .remote_rows(RemoteSignal::Logs, None, 0, 1000, &[])
+        .await;
     assert!(rows.logs.is_empty());
     assert!(rows.points.is_empty() && rows.spans.is_empty());
 }
@@ -211,4 +213,50 @@ async fn ranked_search_scores_the_rows_it_measured() {
     assert_eq!(result.total_logs_count, 1);
     assert_eq!(result.logs.len(), 1);
     assert!(scores[0] > 0.0);
+}
+
+/// The writer can only leave out what the reader scans if the reader says which
+/// blocks those are.
+#[tokio::test]
+async fn a_reader_names_the_blocks_it_scans() {
+    let remote = Arc::new(FakeRemote::new(vec![]));
+    let dir = tempdir().unwrap();
+    let index = Arc::new(RwLock::new(BlockIndex::new(dir.path())));
+    let log_index = Arc::new(RwLock::new(BlockIndex::new(&dir.path().join("logs"))));
+    let block = |name: &str| parqtel_core::BlockMetadata {
+        path: dir.path().join(name),
+        start_timestamp_ns: 1000,
+        end_timestamp_ns: 2000,
+        row_count: 1,
+        size_bytes: 1,
+        metric_names: ["cpu".to_string()].into(),
+        label_names: Default::default(),
+        label_values: Default::default(),
+        signal_type: Default::default(),
+        wal_range: None,
+        services: None,
+        log_counts: None,
+        source_crc: None,
+    };
+    index.write().await.add(block("m.parquet"));
+    log_index.write().await.add(block("l.parquet"));
+    let exec = QueryExecutor::new(index, log_index, dir.path().join("traces"))
+        .with_remote_buffer(remote.clone());
+
+    exec.latest_logs(0, 4000, "", None, 10, true).await.ok();
+    let plan = QueryPlan::new("cpu".into(), vec![], 0, 4000, None, 10, 100, None, None).unwrap();
+    exec.execute(plan).await.ok();
+
+    let requests = remote.requests.lock().unwrap();
+    let listed = |signal| {
+        requests
+            .iter()
+            .find(|r| r.signal == signal)
+            .map(|r| r.listed.clone())
+    };
+    assert_eq!(listed(RemoteSignal::Logs), Some(vec!["l.parquet".into()]));
+    assert_eq!(
+        listed(RemoteSignal::Metrics),
+        Some(vec!["m.parquet".into()])
+    );
 }

@@ -388,6 +388,7 @@ impl QueryExecutor {
         // between, so each row is seen once.
         let idx = self.log_index.read().await;
         let blocks = idx.query(start_ns, end_ns, None);
+        let listed = blocks.clone();
         // shortcut: the filter builds a row per buffered record under the
         // buffer's read lock; match on the record itself if ingest stalls show.
         let Some(live) = self
@@ -425,7 +426,7 @@ impl QueryExecutor {
         };
         logs.extend(live);
         logs.extend(
-            self.remote_logs(start_ns, end_ns)
+            self.remote_logs(start_ns, end_ns, &listed)
                 .await
                 .into_iter()
                 .filter(|l| keep(l)),
@@ -482,6 +483,7 @@ impl QueryExecutor {
                 .await;
             blocks
         };
+        let listed = blocks.clone();
         if !blocks.is_empty() {
             let (_, stats) = Scanner::scan_logs_counted_prefiltered(
                 blocks,
@@ -502,7 +504,7 @@ impl QueryExecutor {
                 return Err(blocks_truncated_error());
             }
         }
-        for log in self.remote_logs(start_ns, end_ns).await {
+        for log in self.remote_logs(start_ns, end_ns, &listed).await {
             count(&log);
         }
         let groups = std::mem::take(&mut *groups.lock().unwrap_or_else(|e| e.into_inner()));
@@ -554,6 +556,7 @@ impl QueryExecutor {
             // One guard over both, as for the logs.
             let idx = self.index.read().await;
             let blocks = idx.query(start_ns, end_ns, Some(&name));
+            let listed = blocks.clone();
             let room = self.max_raw_samples.saturating_sub(read);
             let live = self
                 .buffer
@@ -589,7 +592,9 @@ impl QueryExecutor {
                 points
             };
             points.extend(live);
-            let remote = self.remote_points_for(&name, start_ns, end_ns, None).await;
+            let remote = self
+                .remote_points_for(&name, start_ns, end_ns, None, &listed)
+                .await;
             read = read.saturating_add(remote.len());
             budget.take(remote.len())?;
             if read > self.max_raw_samples {

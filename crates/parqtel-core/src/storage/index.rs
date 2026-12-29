@@ -741,11 +741,13 @@ pub enum BufferedRows {
 }
 
 impl BufferedRows {
-    /// Hides these rows from queries that also read blocks.
-    pub async fn hide(self) {
+    /// Hides these rows, held by `block`, from queries that also read blocks.
+    pub async fn hide(self, block: &std::path::Path) {
+        let name = block.file_name().unwrap_or_default().to_string_lossy();
+        let name: std::sync::Arc<str> = name.into();
         match self {
-            Self::Logs(buffer, ranges) => buffer.hide_flushed_logs(&ranges).await,
-            Self::Metrics(buffer, runs) => buffer.hide_flushed_metrics(&runs),
+            Self::Logs(buffer, ranges) => buffer.hide_flushed_logs(&ranges, name).await,
+            Self::Metrics(buffer, runs) => buffer.hide_flushed_metrics(&runs, name),
         }
     }
 }

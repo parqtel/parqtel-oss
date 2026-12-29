@@ -40,6 +40,10 @@ pub struct RemoteBufferRequest {
     pub since_ns: i64,
     pub start_ns: i64,
     pub end_ns: i64,
+    /// File names of the blocks the query scans. A writer leaves out the rows
+    /// those hold, which it still buffers for a moment after publishing them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listed: Vec<String>,
     /// Upper bound on returned rows, so one writer cannot flood a reader.
     pub limit: usize,
 }

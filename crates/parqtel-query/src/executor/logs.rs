@@ -120,7 +120,7 @@ impl QueryExecutor {
             (blocks, live)
         };
         // Not under the guard: this is a network call.
-        for log in self.remote_logs(start_ns, end_ns).await {
+        for log in self.remote_logs(start_ns, end_ns, &blocks).await {
             if keep(&log) {
                 live.count(log.timestamp_ns, start_ns, end_ns);
                 live.logs.push(log);

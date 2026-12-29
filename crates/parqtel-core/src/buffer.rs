@@ -180,7 +180,7 @@ struct Ordered<T> {
     seqs: VecDeque<u64>,
     next: u64,
     /// Sequence ranges `[from, to)` that a listed block already holds.
-    hidden: Vec<(u64, u64)>,
+    hidden: Vec<(u64, u64, Arc<str>)>,
 }
 
 impl<T: Clone> Ordered<T> {
@@ -212,21 +212,26 @@ impl<T: Clone> Ordered<T> {
     fn drain_seqs(&mut self, from: u64, to: u64) -> Vec<T> {
         let start = self.seqs.partition_point(|&s| s < from);
         let end = self.seqs.partition_point(|&s| s < to);
-        self.hidden.retain(|&(f, t)| f < from || t > to);
+        self.hidden.retain(|(f, t, _)| *f < from || *t > to);
         self.seqs.drain(start..end);
         self.rows.drain(start..end).collect()
     }
 
     /// The rows no listed block holds.
     fn unflushed(&self) -> impl Iterator<Item = &T> {
+        self.outside(|_| true)
+    }
+
+    /// The rows not held by a block `has` accepts.
+    fn outside<'a>(&'a self, has: impl Fn(&str) -> bool + 'a) -> impl Iterator<Item = &'a T> {
         self.rows
             .iter()
             .zip(&self.seqs)
-            .filter(|(_, seq)| {
+            .filter(move |(_, seq)| {
                 !self
                     .hidden
                     .iter()
-                    .any(|(from, to)| (from..to).contains(seq))
+                    .any(|(from, to, block)| (from..to).contains(seq) && has(block))
             })
             .map(|(row, _)| row)
     }
@@ -257,8 +262,11 @@ pub struct MemoryBuffer {
     limits: Arc<BufferLimits>,
     usage: Arc<BufferUsage>,
     /// Metric `(shard, epoch)` runs that a listed block already holds.
-    hidden: Arc<std::sync::RwLock<std::collections::HashSet<(u16, u64)>>>,
+    hidden: Arc<std::sync::RwLock<HiddenRuns>>,
 }
+
+/// Per hidden `(shard, epoch)` run, the name of the block that holds it.
+type HiddenRuns = HashMap<(u16, u64), Arc<str>>;
 
 fn map_shard(name: &str) -> usize {
     static STATE: std::sync::OnceLock<ahash::RandomState> = std::sync::OnceLock::new();
@@ -459,21 +467,56 @@ impl MemoryBuffer {
     /// Hides the metric points of each `(shard, epoch)` run from
     /// [`Self::visit_metrics_filtered`] and [`Self::scan_metrics_bounded`],
     /// whose callers also read blocks.
-    pub fn hide_flushed_metrics(&self, runs: &[(u16, u64)]) {
+    pub fn hide_flushed_metrics(&self, runs: &[(u16, u64)], block: Arc<str>) {
         self.hidden
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .extend(runs);
+            .extend(runs.iter().map(|run| (*run, block.clone())));
     }
 
-    /// The slot's points that no listed block holds, as index ranges.
-    fn unflushed_points(&self, slot: &Slot) -> Vec<(usize, usize)> {
+    /// The log rows in the window that no block named in `listed` holds: what a
+    /// reader scanning those blocks still needs from this writer.
+    pub async fn scan_logs_outside(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        listed: &std::collections::HashSet<String>,
+    ) -> Vec<LogRecord> {
+        let buf = self.logs.read().await;
+        buf.outside(|block| listed.contains(block))
+            .filter(|l| l.timestamp_ns >= start_ns && l.timestamp_ns <= end_ns)
+            .cloned()
+            .collect()
+    }
+
+    /// As [`Self::scan_logs_outside`], for one metric's points.
+    pub async fn scan_metrics_outside(
+        &self,
+        metric_name: &str,
+        start_ns: i64,
+        end_ns: i64,
+        listed: &std::collections::HashSet<String>,
+    ) -> Vec<DataPoint> {
+        let mut out = Vec::new();
+        let has = |block: &str| listed.contains(block);
+        self.visit_points(metric_name, start_ns, end_ns, None, &has, |p| {
+            out.push(p.clone())
+        })
+        .await;
+        out
+    }
+
+    /// The slot's points that no block `has` accepts holds, as index ranges.
+    fn points_outside(&self, slot: &Slot, has: &dyn Fn(&str) -> bool) -> Vec<(usize, usize)> {
         let hidden = self.hidden.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         let mut from = 0;
         if !hidden.is_empty() {
             for (i, mark) in slot.marks.iter().enumerate() {
-                if hidden.contains(&(mark.shard, mark.epoch)) {
+                if hidden
+                    .get(&(mark.shard, mark.epoch))
+                    .is_some_and(|b| has(b))
+                {
                     if mark.start > from {
                         out.push((from, mark.start));
                     }
@@ -726,7 +769,7 @@ impl MemoryBuffer {
     ) -> (Vec<DataPoint>, u64) {
         let mut out = Vec::new();
         let considered = self
-            .visit_points(metric_name, start_ns, end_ns, filter, true, |dp| {
+            .visit_points(metric_name, start_ns, end_ns, filter, &|_| false, |dp| {
                 out.push(dp.clone())
             })
             .await;
@@ -743,7 +786,7 @@ impl MemoryBuffer {
         filter: Option<&crate::storage::scanner::SeriesFilter>,
         visit: impl FnMut(&DataPoint),
     ) -> u64 {
-        self.visit_points(metric_name, start_ns, end_ns, filter, false, visit)
+        self.visit_points(metric_name, start_ns, end_ns, filter, &|_| true, visit)
             .await
     }
 
@@ -753,7 +796,7 @@ impl MemoryBuffer {
         start_ns: i64,
         end_ns: i64,
         filter: Option<&crate::storage::scanner::SeriesFilter>,
-        flushed_too: bool,
+        has: &(dyn Fn(&str) -> bool + Send + Sync),
         mut visit: impl FnMut(&DataPoint),
     ) -> u64 {
         let map = self.metrics[map_shard(metric_name)].read().await;
@@ -779,10 +822,7 @@ impl MemoryBuffer {
         let mut considered = 0u64;
         // Address of the previous point's handle and the verdict for it.
         let mut last: Option<(usize, bool)> = None;
-        let runs = match flushed_too {
-            true => vec![(0, slot.points.len())],
-            false => self.unflushed_points(slot),
-        };
+        let runs = self.points_outside(slot, has);
         for dp in runs.iter().flat_map(|&(a, b)| &slot.points[a..b]) {
             if dp.timestamp_ns < start_ns || dp.timestamp_ns > end_ns {
                 continue;
@@ -879,7 +919,7 @@ impl MemoryBuffer {
         };
         let mut out = Vec::new();
         for dp in self
-            .unflushed_points(slot)
+            .points_outside(slot, &|_| true)
             .into_iter()
             .flat_map(|(a, b)| &slot.points[a..b])
             .filter(|dp| dp.timestamp_ns >= start_ns && dp.timestamp_ns <= end_ns)
@@ -1056,12 +1096,14 @@ impl MemoryBuffer {
     /// [`Self::scan_logs_top`] and [`Self::scan_logs_bounded`], whose callers
     /// also read blocks. [`Self::scan_logs`] still returns them until
     /// [`Self::drop_flushed_logs`].
-    pub async fn hide_flushed_logs(&self, ranges: &[(u64, u64)]) {
+    pub async fn hide_flushed_logs(&self, ranges: &[(u64, u64)], block: Arc<str>) {
         let logs = &mut *self.logs.write().await;
         // A range already dropped would never be cleared again.
-        logs.hidden.extend(ranges.iter().filter(|(from, to)| {
-            logs.seqs.partition_point(|s| s < from) < logs.seqs.partition_point(|s| s < to)
-        }));
+        for &(from, to) in ranges {
+            if logs.seqs.partition_point(|&s| s < from) < logs.seqs.partition_point(|&s| s < to) {
+                logs.hidden.push((from, to, block.clone()));
+            }
+        }
     }
 
     /// As [`Self::drop_flushed_logs`], for spans.
