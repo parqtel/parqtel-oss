@@ -62,6 +62,23 @@ pub struct SignalStats {
     pub bytes: u64,
 }
 
+/// The file names a writer may leave out: those of blocks the query reads.
+/// None past the scan limit, where scans differ in which blocks they drop and
+/// naming a dropped one would lose its rows.
+// shortcut: a truncated answer can then repeat a just-published row.
+fn listed_names(
+    blocks: &[parqtel_core::models::storage::BlockMetadata],
+    limit: usize,
+) -> Vec<String> {
+    if blocks.len() > limit {
+        return Vec::new();
+    }
+    blocks
+        .iter()
+        .filter_map(|b| Some(b.path.file_name()?.to_string_lossy().into_owned()))
+        .collect()
+}
+
 impl QueryExecutor {
     /// Default instant-selector lookback: the Prometheus lookback-delta.
     const DEFAULT_LOOKBACK_NS: i64 = 5 * 60 * 1_000_000_000;
@@ -245,16 +262,7 @@ impl QueryExecutor {
             since_ns: 0,
             start_ns,
             end_ns,
-            // The scan reads at most this many, the newest.
-            listed: {
-                let mut newest: Vec<_> = blocks.iter().collect();
-                newest.sort_by_key(|b| std::cmp::Reverse(b.end_timestamp_ns));
-                newest
-                    .iter()
-                    .take(parqtel_core::Scanner::max_scan_blocks())
-                    .filter_map(|b| Some(b.path.file_name()?.to_string_lossy().into_owned()))
-                    .collect()
-            },
+            listed: listed_names(blocks, parqtel_core::Scanner::max_scan_blocks()),
             limit: crate::remote::MAX_BUFFER_ROWS,
         };
         match remote.fetch(request).await {
