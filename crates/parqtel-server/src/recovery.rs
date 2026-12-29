@@ -127,7 +127,11 @@ pub(crate) async fn recover_wal(
             parqtel_core::wal::commit_position(data_dir, signal, through)?;
         }
     }
-    let outcomes = replay_all_wals(config, metrics, logs, traces, &durable).await?;
+    let outcomes = replay_all_wals(config, metrics, logs, traces, &durable).await;
+    // Before a failed signal is reported: the others' blocks are rebuilt.
+    // shortcut: a crash before this leaves the set-aside file for good.
+    delete_rebuilt(&durable.set_aside);
+    let outcomes = outcomes?;
     for (signal, outcome) in &outcomes {
         if outcome.records == 0 {
             continue;
@@ -185,7 +189,7 @@ fn untagged_blocks(index: &BlockIndex) -> Vec<String> {
 async fn verified_recovery_spans(
     manifest: Option<&parqtel_core::storage::CatalogManifest>,
     config: &Config,
-    indexes: [(&IndexRef, &str, &std::path::Path); 3],
+    indexes: [(&IndexRef, &'static str, &std::path::Path); 3],
     store: std::sync::Arc<dyn parqtel_core::storage::BlockStore>,
 ) -> anyhow::Result<DurableSpans> {
     let mut durable = DurableSpans::default();
@@ -202,11 +206,13 @@ async fn verified_recovery_spans(
         .flat_map(|manifest| &manifest.blocks)
         .map(|block| (block.key.as_str(), block))
         .collect();
-    for ((index, signal, data_dir), spans) in
-        indexes
-            .into_iter()
-            .zip([&mut durable.metrics, &mut durable.traces, &mut durable.logs])
-    {
+    for (index, signal, data_dir) in indexes {
+        let spans = match signal {
+            "metrics" => &mut durable.metrics,
+            "traces" => &mut durable.traces,
+            "logs" => &mut durable.logs,
+            _ => anyhow::bail!("unknown WAL signal {signal}"),
+        };
         let wal_enabled = if signal == "logs" {
             config.ingest.log_wal_enabled
         } else {
@@ -245,6 +251,13 @@ async fn verified_recovery_spans(
                 // never held it: the stage uploaded and the node died before the
                 // listing, and the catalog task publishes it under its existing
                 // identity next.
+                // At or below the commit this writer published, a block may
+                // have been compacted away since, even if the local commit fell
+                // back behind it: treat it like a listed one.
+                let listed = key.is_some_and(|key| published.contains_key(key))
+                    || manifest
+                        .and_then(|m| m.writer_commits.get(node_id.as_str())?.get(signal))
+                        .is_some_and(|&published| range.1 <= published);
                 let expected_size = match key.and_then(|key| published.get(key)) {
                     None => Some(block.size_bytes),
                     Some(entry)
@@ -259,7 +272,7 @@ async fn verified_recovery_spans(
                     // Another writer, signal, range or size: a real conflict.
                     Some(_) => None,
                 };
-                (block.path.clone(), range, expected_size)
+                (block.path.clone(), range, expected_size, listed)
             })
             .collect();
         if pending.is_empty() {
@@ -267,10 +280,12 @@ async fn verified_recovery_spans(
         }
         let store = store.clone();
         let cache_dir = cache_dir.clone();
-        *spans = tokio::task::spawn_blocking(move || {
+        let wal_dir = data_dir.to_path_buf();
+        let (covered, unpublished) = tokio::task::spawn_blocking(move || {
+            let (mut covered, mut unpublished) = (Vec::new(), Vec::new());
             pending
                 .into_iter()
-                .map(|(path, range, expected_size)| {
+                .try_for_each(|(path, range, expected_size, listed)| {
                     if path.starts_with(&cache_dir) || !path.is_file() {
                         anyhow::bail!(
                             "cannot verify provenance of WAL-backed block {}",
@@ -284,12 +299,22 @@ async fn verified_recovery_spans(
                         );
                     };
                     let Some(object) = store.head(&path)? else {
-                        // Retirement deletes the object and the entry together,
-                        // which looks the same as a stage that never uploaded.
-                        anyhow::bail!(
-                            "WAL-backed block {} is missing from the bucket",
-                            path.display()
-                        );
+                        // Past the writer's commit nothing retires a block, so
+                        // one the catalog never listed was never uploaded and
+                        // the WAL still holds its rows. A listed one that is
+                        // gone was lost some other way.
+                        let until = match listed {
+                            true => None,
+                            false => replayed_to(&wal_dir, signal, range.1)?,
+                        };
+                        let Some(until) = until else {
+                            anyhow::bail!(
+                                "WAL-backed block {} is missing from the bucket",
+                                path.display()
+                            );
+                        };
+                        unpublished.push((path, until));
+                        return Ok(());
                     };
                     if object.size_bytes != size {
                         anyhow::bail!(
@@ -297,13 +322,79 @@ async fn verified_recovery_spans(
                             path.display()
                         );
                     }
-                    Ok(range)
-                })
-                .collect::<anyhow::Result<Vec<_>>>()
+                    covered.push(range);
+                    Ok(())
+                })?;
+            // Only now that every block has been checked: a startup that halts
+            // leaves all of them in place.
+            for (path, _) in &unpublished {
+                let mut aside = path.clone().into_os_string();
+                aside.push(SET_ASIDE_SUFFIX);
+                std::fs::rename(path, &aside)?;
+                // Its index files; the block itself has just moved.
+                store.discard_local(path)?;
+                tracing::warn!(
+                    path = %path.display(),
+                    "block never reached the bucket; rebuilding it from the write-ahead log"
+                );
+            }
+            anyhow::Ok((covered, unpublished))
         })
         .await??;
+        *spans = covered;
+        for (path, until) in unpublished {
+            index.write().await.remove(&path);
+            let mut aside = path.into_os_string();
+            aside.push(SET_ASIDE_SUFFIX);
+            durable.set_aside.push(SetAside {
+                path: aside.into(),
+                data_dir: data_dir.to_path_buf(),
+                signal,
+                until,
+            });
+        }
     }
     Ok(durable)
+}
+
+/// The checkpoint a replay reaches once it has rebuilt a block ending at `to`:
+/// `None` unless the frames from the checkpoint read back, unbroken, that far.
+fn replayed_to(data_dir: &std::path::Path, signal: &str, to: u64) -> anyhow::Result<Option<u64>> {
+    let dir = parqtel_core::wal::signal_dir(data_dir, signal);
+    if !dir.exists() {
+        return Ok(None);
+    }
+    let commit = parqtel_core::wal::read_commit(data_dir, signal);
+    let mut previous = commit;
+    let mut expected = None;
+    for (seq, len) in parqtel_core::wal::segment_lengths(&dir)? {
+        if seq < commit.0 >> 32 {
+            continue;
+        }
+        if expected.is_some_and(|expected| seq != expected) {
+            return Ok(None);
+        }
+        expected = Some(seq + 1);
+        // A block flushed as the WAL rolled over ends where this segment starts,
+        // which is no frame's end: replay stops at the last frame before it.
+        if to == (seq << 32) | 1 {
+            return Ok((previous > commit).then_some(previous.0));
+        }
+        let mut cursor = parqtel_core::wal::FrameCursor::open(&dir, seq, len, previous)?;
+        while let Some(frame) = cursor.next_frame()? {
+            if frame.end.0 >= to {
+                return Ok((frame.end.0 == to).then_some(to));
+            }
+        }
+        previous = cursor.previous_end();
+        if cursor
+            .stop()
+            .is_some_and(|stop| stop != parqtel_core::wal::FrameStop::Clean)
+        {
+            return Ok(None);
+        }
+    }
+    Ok(None)
 }
 
 /// What a WAL replay did, for the startup log and `/api/v1/stats`.
@@ -658,6 +749,38 @@ pub(crate) struct DurableSpans {
     pub logs: Vec<(u64, u64)>,
     pub metrics: Vec<(u64, u64)>,
     pub traces: Vec<(u64, u64)>,
+    /// Blocks that never reached the bucket, moved out of the way for the
+    /// replay to rebuild.
+    set_aside: Vec<SetAside>,
+}
+
+#[derive(Debug, Clone)]
+struct SetAside {
+    path: std::path::PathBuf,
+    data_dir: std::path::PathBuf,
+    signal: &'static str,
+    /// The WAL commit at which its rows are durable again.
+    until: u64,
+}
+
+/// Suffix of a set-aside block; reconcile only adopts `.parquet` files.
+const SET_ASIDE_SUFFIX: &str = ".unpublished";
+
+/// Deletes the set-aside blocks the WAL commit has passed. One it has not, say
+/// because the WAL no longer holds its frames, stays for a person to recover.
+fn delete_rebuilt(set_aside: &[SetAside]) {
+    for block in set_aside {
+        let commit = parqtel_core::wal::read_commit(&block.data_dir, block.signal);
+        if commit.0 < block.until {
+            tracing::warn!(
+                signal = block.signal,
+                path = %block.path.display(),
+                "block was not rebuilt from the write-ahead log; keeping it"
+            );
+        } else if let Err(e) = std::fs::remove_file(&block.path) {
+            tracing::warn!(path = %block.path.display(), error = %e, "set-aside block not deleted");
+        }
+    }
 }
 
 impl DurableSpans {
@@ -1186,6 +1309,81 @@ mod tests {
         );
     }
 
+    /// Crash after the block rename, before its upload, on a shared bucket: the
+    /// restart rebuilds the block from the WAL and drops the local file.
+    #[tokio::test]
+    async fn a_block_that_never_reached_the_bucket_is_rebuilt_from_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = vec![
+            test_log(10, labels("a"), labels("r")),
+            test_log(20, labels("b"), labels("r")),
+        ];
+        write_wal(dir.path(), "logs", &rows);
+        let log_blocks = dir.path().to_path_buf();
+        let service = |tx| {
+            LogIngestionService::new(
+                LogBlockConfig {
+                    data_dir: log_blocks.clone(),
+                    ..Default::default()
+                },
+                tx,
+            )
+        };
+        let (tx, index) = real_log_index(&log_blocks);
+        replay_logs(dir.path(), &service(tx), 100_000, &[])
+            .await
+            .unwrap();
+        parqtel_core::wal::commit_position(
+            dir.path(),
+            "logs",
+            parqtel_core::wal::WalPosition::START,
+        )
+        .unwrap();
+        let lost = index.read().await.blocks[0].path.clone();
+
+        let mut config = parqtel_core::Config::default();
+        config.logs.data_dir = log_blocks.clone();
+        config.object_store.enabled = true;
+        config.ingest.wal_enabled = true;
+        config.ingest.log_wal_enabled = true;
+        let empty = Arc::new(tokio::sync::RwLock::new(parqtel_core::BlockIndex::new(
+            &log_blocks,
+        )));
+        let durable = verified_recovery_spans(
+            Some(&Default::default()),
+            &config,
+            [
+                (&empty, "metrics", &dir.path().join("m")),
+                (&empty, "traces", &dir.path().join("t")),
+                (&index, "logs", &log_blocks),
+            ],
+            Arc::new(FakeBucket::default()),
+        )
+        .await
+        .unwrap();
+        assert!(durable.logs.is_empty());
+        assert!(index.read().await.blocks.is_empty());
+        assert!(!lost.exists());
+
+        let (tx, rebuilt) = real_log_index(&log_blocks);
+        assert_eq!(
+            replay_logs(dir.path(), &service(tx), 100_000, &durable.logs)
+                .await
+                .unwrap(),
+            (2, 0, 0),
+            "both rows are written again"
+        );
+        let rebuilt = rebuilt.read().await;
+        assert_eq!(rebuilt.total_blocks(), 1);
+        assert_eq!(rebuilt.blocks[0].row_count, 2);
+        super::delete_rebuilt(&durable.set_aside);
+        assert!(std::fs::read_dir(&log_blocks).unwrap().all(|entry| !entry
+            .unwrap()
+            .path()
+            .to_string_lossy()
+            .ends_with(".unpublished")));
+    }
+
     /// Crash after the block rename, before its sidecar and checkpoint saves.
     /// The block is on disk with its WAL span in the footer, but neither the
     /// index nor the checkpoint knows it. On restart, startup adopts the block
@@ -1631,6 +1829,7 @@ mod tests {
 
         // Exactly what `serve` passes: the spans the live index holds.
         let durable = DurableSpans {
+            set_aside: Vec::new(),
             logs: DurableSpans::from_index(&*log_index.read().await),
             ..Default::default()
         };
@@ -2364,6 +2563,7 @@ mod tests {
             parqtel_core::storage::IndexReceipt::Durable { .. }
         ));
         let durable = DurableSpans {
+            set_aside: Vec::new(),
             metrics: DurableSpans::from_index(&*metric_index.read().await),
             ..Default::default()
         };
@@ -2439,6 +2639,7 @@ mod tests {
             parqtel_core::storage::IndexReceipt::Durable { .. }
         ));
         let durable = DurableSpans {
+            set_aside: Vec::new(),
             traces: DurableSpans::from_index(&*trace_index.read().await),
             ..Default::default()
         };
@@ -2841,14 +3042,9 @@ mod tests {
         )));
 
         let bucket = Arc::new(FakeBucket::default());
-        let owned = owned_manifest(&config, &staged);
-        let empty_manifest = parqtel_core::storage::CatalogManifest::default();
-        for (manifest, expected) in [
-            (&owned, "is missing from the bucket"),
-            // No entry and no object: the stage never uploaded.
-            (&empty_manifest, "is missing from the bucket"),
-        ] {
-            let error = verified_recovery_spans(
+        let unlisted = parqtel_core::storage::CatalogManifest::default();
+        let spans = |manifest| {
+            verified_recovery_spans(
                 Some(manifest),
                 &config,
                 [
@@ -2858,12 +3054,63 @@ mod tests {
                 ],
                 bucket.clone(),
             )
-            .await
-            .unwrap_err();
-            assert!(error.to_string().contains(expected), "{error}");
-        }
-        assert!(bucket.uploads.lock().unwrap().is_empty());
+        };
+        // Listed, then gone: not something a crash before the upload does.
+        let owned = owned_manifest(&config, &staged);
+        let error = spans(&owned).await.unwrap_err();
+        assert!(
+            error.to_string().contains("is missing from the bucket"),
+            "{error}"
+        );
         assert!(staged.is_file());
+
+        // Nor is one at or below the commit this writer published: it may
+        // have been compacted away.
+        let mut settled = parqtel_core::storage::CatalogManifest::default();
+        settled
+            .writer_commits
+            .entry(config.server.resolved_node_id())
+            .or_default()
+            .insert("metrics".into(), 100);
+        assert!(spans(&settled).await.is_err());
+        // Nor when the WAL cannot rebuild it.
+        assert!(spans(&unlisted).await.is_err());
+        assert!(staged.is_file());
+        write_wal(&data_dir, "metrics", &["frame"]);
+        let wal_dir = parqtel_core::wal::signal_dir(&data_dir, "metrics");
+        let (seq, len) = parqtel_core::wal::segment_lengths(&wal_dir).unwrap()[0];
+        let end = parqtel_core::wal::FrameCursor::open(
+            &wal_dir,
+            seq,
+            len,
+            parqtel_core::wal::WalPosition::START,
+        )
+        .unwrap()
+        .next_frame()
+        .unwrap()
+        .unwrap()
+        .end;
+        let mut index_guard = index.write().await;
+        *index_guard = parqtel_core::BlockIndex::new(&data_dir);
+        index_guard.add(block_at(&staged, Some((0, end.0))));
+        drop(index_guard);
+
+        // No entry and no object: the upload never happened, so the block is
+        // set aside and its frames are left uncovered for the replay.
+        let durable = spans(&unlisted).await.unwrap();
+        assert!(durable.metrics.is_empty());
+        assert!(index.read().await.blocks.is_empty());
+        assert!(!staged.exists());
+        let aside = data_dir.join("m_l0_1_2_staged.parquet.unpublished");
+        assert!(aside.is_file());
+        assert!(bucket.uploads.lock().unwrap().is_empty());
+
+        // Kept until the WAL commit passes its range.
+        super::delete_rebuilt(&durable.set_aside);
+        assert!(aside.is_file(), "nothing was replayed");
+        parqtel_core::wal::commit_position(&data_dir, "metrics", end).unwrap();
+        super::delete_rebuilt(&durable.set_aside);
+        assert!(!aside.exists());
     }
 
     /// A block the bucket already holds is a HEAD, not an upload: the retry
@@ -2945,6 +3192,26 @@ mod tests {
         assert!(error
             .to_string()
             .contains("cannot verify catalog ownership"));
+    }
+
+    #[test]
+    fn a_block_ending_at_a_segment_rollover_can_be_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = parqtel_core::wal::WalWriter::open_with_segment_limit(
+            dir.path(),
+            "metrics",
+            parqtel_core::wal::WalSyncMode::None,
+            std::time::Duration::ZERO,
+            1,
+        )
+        .unwrap();
+        let frame = wal.append(&"frame").unwrap().0;
+        let rolled = wal.position().0;
+        assert_ne!(rolled, frame);
+        let reached = |to| super::replayed_to(dir.path(), "metrics", to).unwrap();
+        assert_eq!(reached(rolled), Some(frame));
+        assert_eq!(reached(frame), Some(frame));
+        assert_eq!(reached(frame + 1), None, "past the log");
     }
 
     /// Local mode has no bucket to consult, so the check must cost nothing.
