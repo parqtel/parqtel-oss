@@ -109,6 +109,13 @@ fn plan_sync(
     plan
 }
 
+/// The sources a block on this node's disk replaced. Read from the file itself:
+/// the block store would look in the bucket, which may not hold it yet.
+fn local_sources(path: &std::path::Path) -> parqtel_core::Result<Vec<std::path::PathBuf>> {
+    let file = std::fs::File::open(path)?;
+    parqtel_core::storage::read_compacted_sources_from(&file)
+}
+
 /// Whether the bucket holds the block at `path`, uploading it first if it is a
 /// merge whose upload never finished: its sources are all still listed, and
 /// discarding it would leave them to be withdrawn once their local copies go.
@@ -120,7 +127,7 @@ fn in_bucket(
     if store.head(path)?.is_some() {
         return Ok(true);
     }
-    let sources = match parqtel_core::storage::read_compacted_sources(path) {
+    let sources = match local_sources(path) {
         Ok(sources) => sources,
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "block footer unreadable");
@@ -364,7 +371,7 @@ pub(crate) fn spawn_catalog_sync_task(
                 let sources = tokio::task::spawn_blocking(move || {
                     let mut names = Vec::new();
                     for path in unlisted {
-                        for source in parqtel_core::storage::read_compacted_sources(&path)? {
+                        for source in local_sources(&path)? {
                             names.extend(source.to_str().map(str::to_string));
                         }
                     }
@@ -552,14 +559,11 @@ fn fetch_filters(paths: Vec<std::path::PathBuf>) {
     });
 }
 
-/// How long an object outlives its retirement, for scans on other nodes.
-const DELETE_GRACE: Duration = Duration::from_secs(5 * 60);
-
 /// Deletes the objects compaction and retention are done with, once the catalog
 /// no longer lists them.
 async fn delete_unlisted(catalog: &parqtel_core::storage::ObjectCatalog) {
     let store = parqtel_core::storage::block_store::store();
-    let pending = store.deferred_deletes(DELETE_GRACE);
+    let pending = store.deferred_deletes();
     if pending.is_empty() {
         return;
     }
@@ -1436,12 +1440,13 @@ mod receipt_tests {
     /// Killed between renaming a merged block and uploading it.
     #[test]
     fn a_merge_that_never_finished_uploading_is_uploaded() {
-        use parqtel_core::storage::{BlockStore, LocalBlockStore};
+        use parqtel_core::storage::BlockStore;
         #[derive(Debug, Default)]
         struct Bucket(std::sync::Mutex<Vec<std::path::PathBuf>>);
         impl BlockStore for Bucket {
-            fn open(&self, key: &std::path::Path) -> parqtel_core::Result<std::fs::File> {
-                LocalBlockStore.open(key)
+            // Like a bucket, it cannot serve what was never uploaded.
+            fn open(&self, _: &std::path::Path) -> parqtel_core::Result<std::fs::File> {
+                Err(parqtel_core::Error::Io(std::io::ErrorKind::NotFound.into()))
             }
             fn delete(&self, _: &std::path::Path) -> parqtel_core::Result<bool> {
                 Ok(false)
