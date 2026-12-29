@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// Prefix of a download in progress inside the cache directory. Eviction never
 /// treats such a file as a cache entry.
@@ -95,9 +95,10 @@ pub trait BlockStore: Send + Sync + std::fmt::Debug {
         Vec::new()
     }
 
-    /// Deletes a deferred object. The caller has seen that the catalog no
-    /// longer lists it; it never will again, so a late delete is harmless.
-    fn delete_deferred(&self, _name: &str) -> Result<()> {
+    /// Deletes a deferred object once the catalog has not listed it for
+    /// `grace`, so a query on another node can finish reading it. `listed` says
+    /// whether the catalog lists it now, which starts the wait over.
+    fn delete_deferred(&self, _name: &str, _listed: bool, _grace: Duration) -> Result<()> {
         Ok(())
     }
 
@@ -318,6 +319,8 @@ pub fn client(config: &ObjectStoreConfig) -> Result<Arc<dyn object_store::Object
 
 /// Under the cache directory; eviction looks at files only, not directories.
 const DEFERRED_DIR: &str = "deferred";
+/// How long a retired block stays readable for queries already planned on it.
+pub const DELETE_GRACE: Duration = Duration::from_secs(5 * 60);
 
 /// Object-storage store backed by `object_store`, with a bounded local read
 /// cache. `open` materialises a cache file because Parquet reading needs
@@ -865,14 +868,32 @@ impl BlockStore for ObjectBlockStore {
             .collect()
     }
 
-    fn delete_deferred(&self, name: &str) -> Result<()> {
+    fn delete_deferred(&self, name: &str, listed: bool, grace: Duration) -> Result<()> {
+        // The marker's age is the time since the catalog was last seen to list
+        // the object, and it survives a restart.
+        let marker = self.cache_dir.join(DEFERRED_DIR).join(name);
+        if listed {
+            File::options()
+                .write(true)
+                .open(&marker)?
+                .set_modified(SystemTime::now())?;
+            return Ok(());
+        }
+        if fs::metadata(&marker)?
+            .modified()?
+            .elapsed()
+            .unwrap_or_default()
+            < grace
+        {
+            return Ok(());
+        }
         let object_key = self.key(Path::new(name));
         self.delete_sidecar_objects(Path::new(name));
         match self.block_on(async { self.store.delete(&object_key).await })? {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
         }
-        match fs::remove_file(self.cache_dir.join(DEFERRED_DIR).join(name)) {
+        match fs::remove_file(marker) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(Error::Io(e)),
@@ -1313,7 +1334,35 @@ mod object_tests {
             ["block.parquet"],
             "after a restart"
         );
-        store.delete_deferred("block.parquet").unwrap();
+        let grace = Duration::from_secs(60);
+        let marker = dir.path().join("cache/deferred/block.parquet");
+        let age = || {
+            File::options()
+                .write(true)
+                .open(&marker)
+                .unwrap()
+                .set_modified(SystemTime::now() - grace * 2)
+                .unwrap()
+        };
+        let sweep = |listed| {
+            store
+                .delete_deferred("block.parquet", listed, grace)
+                .unwrap()
+        };
+        sweep(false);
+        assert!(
+            store.head(&src).unwrap().is_some(),
+            "inside the grace period"
+        );
+        age();
+        sweep(true);
+        sweep(false);
+        assert!(
+            store.head(&src).unwrap().is_some(),
+            "listing restarts the wait"
+        );
+        age();
+        sweep(false);
         assert!(store.head(&src).unwrap().is_none());
         assert!(store.deferred_deletes().is_empty());
     }

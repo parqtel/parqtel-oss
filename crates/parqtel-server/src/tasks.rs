@@ -629,7 +629,7 @@ fn fetch_filters(paths: Vec<std::path::PathBuf>) {
 }
 
 /// Deletes the objects compaction and retention are done with, once the catalog
-/// no longer lists them.
+/// has not listed them for the query grace period.
 async fn delete_unlisted(catalog: &parqtel_core::storage::ObjectCatalog) {
     let store = parqtel_core::storage::block_store::store();
     let pending = store.deferred_deletes();
@@ -643,8 +643,9 @@ async fn delete_unlisted(catalog: &parqtel_core::storage::ObjectCatalog) {
         Err(e) => return tracing::warn!(error = %e, "catalog read failed; deletes wait"),
     };
     let deleted = tokio::task::spawn_blocking(move || {
-        for name in pending.iter().filter(|name| !listed.contains(*name)) {
-            if let Err(e) = store.delete_deferred(name) {
+        let grace = parqtel_core::storage::block_store::DELETE_GRACE;
+        for name in &pending {
+            if let Err(e) = store.delete_deferred(name, listed.contains(name), grace) {
                 tracing::warn!(key = %name, error = %e, "block delete failed; retrying");
             }
         }
