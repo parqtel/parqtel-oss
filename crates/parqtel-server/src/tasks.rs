@@ -1205,6 +1205,7 @@ mod receipt_tests {
             wal_range: Some(range),
             services: None,
             log_counts: None,
+            source_crc: None,
         }
     }
 

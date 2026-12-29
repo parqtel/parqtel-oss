@@ -595,11 +595,13 @@ impl BlockBuilder {
             ROLLUP_FOOTER_KEY,
             serde_json::to_string(&info).map_err(Error::Serde)?,
         );
-        self.writer.close_and_sync()?;
+        let source_crc = self.writer.close_and_sync()?;
         std::fs::rename(&self.tmp.path, &self.final_path)?;
         self.tmp.keep = true;
         sync_parent_dir(&self.final_path)?;
-        Ok(block_meta(&self.final_path, &info, self.rows as usize))
+        let mut meta = block_meta(&self.final_path, &info, self.rows as usize);
+        meta.source_crc = Some(source_crc);
+        Ok(meta)
     }
 }
 
@@ -617,6 +619,7 @@ fn block_meta(path: &Path, info: &RollupInfo, rows: usize) -> BlockMetadata {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     }
 }
 
@@ -1365,6 +1368,7 @@ mod cancel_tests {
             signal_type: crate::models::storage::SignalType::Metrics,
             wal_range: None,
             log_counts: None,
+            source_crc: None,
         };
         let read = cancel_on_drop(async {
             carry_cancel(move || read_tier(&[block], "up", &[(0, 2)], None, &RowBudget::new(10)))

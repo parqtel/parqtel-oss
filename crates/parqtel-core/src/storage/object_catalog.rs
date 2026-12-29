@@ -100,6 +100,9 @@ pub struct CatalogBlock {
     pub services: Option<BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_counts: Option<Vec<crate::models::storage::LogCount>>,
+    /// `BlockMetadata::source_crc`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_crc: Option<u32>,
 }
 
 impl CatalogBlock {
@@ -122,6 +125,7 @@ impl CatalogBlock {
             writer: None,
             services: meta.services.clone(),
             log_counts: meta.log_counts.clone(),
+            source_crc: meta.source_crc,
         })
     }
 
@@ -141,6 +145,7 @@ impl CatalogBlock {
             wal_range: self.wal_range,
             services: self.services.clone(),
             log_counts: self.log_counts.clone(),
+            source_crc: self.source_crc,
         }
     }
 }
@@ -476,6 +481,7 @@ mod tests {
             writer: None,
             services: None,
             log_counts: None,
+            source_crc: None,
         }
     }
 

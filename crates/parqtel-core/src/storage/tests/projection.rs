@@ -48,6 +48,7 @@ fn projection_does_not_change_decoded_points() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     };
 
     let projected =

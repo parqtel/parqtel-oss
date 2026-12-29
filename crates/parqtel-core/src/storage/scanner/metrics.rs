@@ -495,12 +495,7 @@ async fn prune_series_blocks(
     let (blocks, metric, selectors) = tokio::task::spawn_blocking(move || {
         let _permit = permit.enter();
         let blocks = super::retain_blocks(blocks, |b| {
-            crate::storage::block_filter::rules_out_series(
-                &b.path,
-                b.size_bytes,
-                &metric,
-                &selectors,
-            )
+            crate::storage::block_filter::rules_out_series(&b.path, b.source(), &metric, &selectors)
         });
         (blocks, metric, selectors)
     })

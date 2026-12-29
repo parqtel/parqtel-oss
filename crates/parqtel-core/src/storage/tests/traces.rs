@@ -31,6 +31,7 @@ async fn trace_id_filter_runs_before_span_limit() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     };
 
     let unfiltered = Scanner::scan_traces(vec![meta.clone()], 0, i64::MAX, 200)
@@ -143,6 +144,7 @@ async fn trace_id_lookup_over_many_row_groups_returns_every_span() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     };
     // 503 spans in groups of 50 is 11 groups; the three target spans are the
     // last rows, all in group 10, so pruning must leave far fewer than 11.
@@ -236,6 +238,7 @@ async fn trace_id_set_pruning_keeps_a_group_if_any_id_may_be_in_it() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     };
 
     let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
@@ -336,6 +339,7 @@ async fn narrow_trace_window_matches_full_scan_filter() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     };
     let window = Scanner::scan_traces(vec![meta], 50, 75, 1000)
         .await
@@ -372,6 +376,7 @@ fn trace_block(
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     }
 }
 
@@ -614,6 +619,7 @@ async fn trace_by_id_over_retention() {
             wal_range: None,
             services: None,
             log_counts: None,
+            source_crc: None,
         });
     }
     let newest = metas.last().unwrap().end_timestamp_ns;

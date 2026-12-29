@@ -6,8 +6,8 @@
 //! label pairs. Terms are hashed as in [`super::log_index`]. The file is only a
 //! hint: without it, or when it does not look right, the footer is asked.
 //!
-//! Every index file beside a block starts with that block's size, so a file left
-//! over from another block is not believed.
+//! Every index file beside a block starts with that block's [`Source`], so a
+//! file written for another block is not believed.
 
 use super::log_index::{necessary_terms, pair_hash, probes};
 use super::scanner::LogColumnPrefilter;
@@ -63,9 +63,9 @@ pub fn sidecars_of(block: &Path) -> [PathBuf; 2] {
 }
 
 /// Writes the files a log block's index yields.
-pub fn write_log(block: &Path, size: u64, index: &super::log_index::LogIndexTable) {
-    write(block, size, &index.block_filter);
-    store(&super::term_index::path_of(block), size, &index.terms);
+pub fn write_log(block: &Path, source: Source, index: &super::log_index::LogIndexTable) {
+    write(block, source, &index.block_filter);
+    store(&super::term_index::path_of(block), source, &index.terms);
 }
 
 /// The label a metric's name is held under; no series carries it as a label.
@@ -91,21 +91,52 @@ pub fn of_series(table: &SeriesTable) -> Vec<u8> {
 }
 
 /// Writes the filter of a block already in place. A failure costs speed only.
-pub fn write(block: &Path, size: u64, contents: &[u8]) {
-    store(&path_of(block), size, contents);
+pub fn write(block: &Path, source: Source, contents: &[u8]) {
+    store(&path_of(block), source, contents);
 }
 
-/// The contents of an index file written for a block of `size` bytes.
-pub(super) fn read_for(path: &Path, size: u64) -> Option<Vec<u8>> {
+/// Which block an index file was written for.
+#[derive(Debug, Clone, Copy)]
+pub struct Source {
+    pub size: u64,
+    /// CRC32 of the block, where it is known.
+    pub crc: Option<u32>,
+}
+
+/// Version, the block's size, whether its CRC is known, and the CRC.
+const BINDING: usize = 17;
+const BINDING_MAGIC: &[u8; 4] = b"PQB1";
+
+impl Source {
+    fn binding(self) -> [u8; BINDING] {
+        let mut out = [0; BINDING];
+        out[..4].copy_from_slice(BINDING_MAGIC);
+        out[4..12].copy_from_slice(&self.size.to_le_bytes());
+        out[12] = u8::from(self.crc.is_some());
+        out[13..].copy_from_slice(&self.crc.unwrap_or(0).to_le_bytes());
+        out
+    }
+
+    /// Whether a file starting with `header` is for this block. Without a CRC of
+    /// its own, a block can only be told apart by size.
+    fn matches(self, header: &[u8]) -> bool {
+        let want = self.binding();
+        let compared = if self.crc.is_some() { BINDING } else { 12 };
+        header.len() == BINDING && header[..compared] == want[..compared]
+    }
+}
+
+/// The contents of an index file written for `source`.
+pub(super) fn read_for(path: &Path, source: Source) -> Option<Vec<u8>> {
     let mut bytes = std::fs::read(path).ok()?;
-    if bytes.get(..8)? != size.to_le_bytes() {
+    if !source.matches(bytes.get(..BINDING)?) {
         return None;
     }
-    bytes.drain(..8);
+    bytes.drain(..BINDING);
     Some(bytes)
 }
 
-pub(super) fn store(path: &Path, size: u64, contents: &[u8]) {
+pub(super) fn store(path: &Path, source: Source, contents: &[u8]) {
     if contents.is_empty() {
         return;
     }
@@ -113,7 +144,7 @@ pub(super) fn store(path: &Path, size: u64, contents: &[u8]) {
     tmp.push(".tmp");
     let written = std::fs::File::create(&tmp)
         .and_then(|mut file| {
-            file.write_all(&size.to_le_bytes())?;
+            file.write_all(&source.binding())?;
             file.write_all(contents)
         })
         .and_then(|()| std::fs::rename(&tmp, path));
@@ -140,14 +171,14 @@ struct Filter {
 }
 
 /// Whether the block has a filter file that reads back.
-pub fn is_intact(block: &Path, size: u64) -> bool {
-    load(block, size).is_some()
+pub fn is_intact(block: &Path, source: Source) -> bool {
+    load(block, source).is_some()
 }
 
 /// The filter of the block, `None` when the file is missing or not intact: only
 /// an intact filter may rule a block out.
-fn load(block: &Path, size: u64) -> Option<Filter> {
-    let mut bytes = read_for(&path_of(block), size)?;
+fn load(block: &Path, source: Source) -> Option<Filter> {
+    let mut bytes = read_for(&path_of(block), source)?;
     let header = bytes.get(..HEADER)?;
     let bits_log2 = header[4];
     let records = u64::from_le_bytes(header[5..13].try_into().ok()?);
@@ -178,7 +209,7 @@ fn holds_all(filter: &Filter, terms: &[u64]) -> bool {
 
 /// The records and body words of a log block that provably holds none of
 /// `needles` in any body, `None` when it might hold one. Needles are folded.
-pub fn without_words(block: &Path, size: u64, needles: &[String]) -> Option<(u64, u64)> {
+pub fn without_words(block: &Path, source: Source, needles: &[String]) -> Option<(u64, u64)> {
     let terms: Vec<Vec<u64>> = needles
         .iter()
         .map(|needle| {
@@ -194,24 +225,24 @@ pub fn without_words(block: &Path, size: u64, needles: &[String]) -> Option<(u64
     if terms.iter().any(Vec::is_empty) {
         return None;
     }
-    let filter = load(block, size)?;
+    let filter = load(block, source)?;
     (!terms.iter().any(|t| holds_all(&filter, t))).then_some((filter.records, filter.words))
 }
 
 /// Whether the filter proves the block holds no row meeting `pre`.
-pub fn rules_out(block: &Path, size: u64, pre: &LogColumnPrefilter) -> bool {
+pub fn rules_out(block: &Path, source: Source, pre: &LogColumnPrefilter) -> bool {
     let terms = necessary_terms(pre, false);
     if terms.is_empty() {
         return false;
     }
-    load(block, size).is_some_and(|filter| !holds_all(&filter, &terms))
+    load(block, source).is_some_and(|filter| !holds_all(&filter, &terms))
 }
 
 /// Whether the filter proves the block holds no series of `metric` that any of
 /// `selectors` wants. An empty `metric` means every metric.
 pub fn rules_out_series(
     block: &Path,
-    size: u64,
+    source: Source,
     metric: &str,
     selectors: &[SeriesSelector],
 ) -> bool {
@@ -231,13 +262,20 @@ pub fn rules_out_series(
     if terms.is_empty() || terms.iter().any(Vec::is_empty) {
         return false;
     }
-    load(block, size).is_some_and(|filter| terms.iter().all(|t| !holds_all(&filter, t)))
+    load(block, source).is_some_and(|filter| terms.iter().all(|t| !holds_all(&filter, t)))
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    fn source(size: u64, crc: u32) -> Source {
+        Source {
+            size,
+            crc: Some(crc),
+        }
+    }
     use crate::models::logs::LogRecord;
     use crate::storage::log_index::LogIndexBuilder;
 
@@ -265,22 +303,44 @@ mod tests {
             ..Default::default()
         };
         let absent = body("timeout");
-        assert!(!rules_out(&block, 7, &absent), "no file, no verdict");
+        assert!(
+            !rules_out(&block, source(7, 1), &absent),
+            "no file, no verdict"
+        );
 
-        write(&block, 7, &filter);
-        assert!(!rules_out(&block, 8, &absent), "another block's file");
-        assert!(rules_out(&block, 7, &absent));
-        assert!(!rules_out(&block, 7, &body("declined")));
-        assert!(!rules_out(&block, 7, &pair("trace_id", &"01".repeat(16))));
-        assert!(rules_out(&block, 7, &pair("trace_id", &"0f".repeat(16))));
+        write(&block, source(7, 1), &filter);
+        assert!(!rules_out(&block, source(8, 1), &absent), "another size");
+        assert!(!rules_out(&block, source(7, 2), &absent), "another block");
+        assert!(rules_out(&block, source(7, 1), &absent));
+        assert!(!rules_out(&block, source(7, 1), &body("declined")));
+        assert!(!rules_out(
+            &block,
+            source(7, 1),
+            &pair("trace_id", &"01".repeat(16))
+        ));
+        assert!(rules_out(
+            &block,
+            source(7, 1),
+            &pair("trace_id", &"0f".repeat(16))
+        ));
         // Span ids are not held, so they are never ruled out here.
-        assert!(!rules_out(&block, 7, &pair("span_id", &"0f".repeat(8))));
+        assert!(!rules_out(
+            &block,
+            source(7, 1),
+            &pair("span_id", &"0f".repeat(8))
+        ));
 
-        write(&block, 7, &filter[..filter.len() - 1]);
-        assert!(!rules_out(&block, 7, &absent), "a short file is ignored");
+        write(&block, source(7, 1), &filter[..filter.len() - 1]);
+        assert!(
+            !rules_out(&block, source(7, 1), &absent),
+            "a short file is ignored"
+        );
         let mut damaged = filter.clone();
         *damaged.last_mut().unwrap() ^= 1;
-        write(&block, 7, &damaged);
-        assert!(!rules_out(&block, 7, &absent), "a damaged file is ignored");
+        write(&block, source(7, 1), &damaged);
+        assert!(
+            !rules_out(&block, source(7, 1), &absent),
+            "a damaged file is ignored"
+        );
     }
 }

@@ -122,7 +122,7 @@ fn frequencies(block: &BlockMetadata, index: &TermIndex, needle: &str) -> Result
 fn usable(block: &BlockMetadata, start_ns: i64, end_ns: i64) -> Option<TermIndex> {
     let inside = block.start_timestamp_ns >= start_ns && block.end_timestamp_ns <= end_ns;
     let index = inside
-        .then(|| TermIndex::load(&block.path, block.size_bytes))
+        .then(|| TermIndex::load(&block.path, block.source()))
         .flatten()?;
     (index.timestamps.len() == block.row_count).then_some(index)
 }
@@ -180,7 +180,7 @@ fn rank_indexed(
     let mut best: Vec<Ranked> = Vec::new();
     for (number, block) in blocks.iter().enumerate() {
         check_cancelled()?;
-        let Some(index) = TermIndex::load(&block.path, block.size_bytes) else {
+        let Some(index) = TermIndex::load(&block.path, block.source()) else {
             return Err(Error::SourceChanged(format!(
                 "block {:?} changed while being searched",
                 block.path
@@ -242,7 +242,7 @@ fn split(
             .then(|| {
                 parqtel_core::storage::block_filter::without_words(
                     &block.path,
-                    block.size_bytes,
+                    block.source(),
                     terms,
                 )
             })
@@ -560,7 +560,12 @@ mod tests {
             let path = dir.path().join(name);
             let mut builder = LogIndexBuilder::new();
             builder.push_row(at, 9, body, &Default::default(), &Default::default());
-            parqtel_core::storage::block_filter::write(&path, 0, &builder.finish().block_filter);
+            let source = parqtel_core::storage::block_filter::Source { size: 0, crc: None };
+            parqtel_core::storage::block_filter::write(
+                &path,
+                source,
+                &builder.finish().block_filter,
+            );
             BlockMetadata {
                 path,
                 start_timestamp_ns: at,
@@ -574,6 +579,7 @@ mod tests {
                 wal_range: None,
                 services: None,
                 log_counts: None,
+                source_crc: None,
             }
         };
         let blocks = vec![
@@ -607,6 +613,7 @@ mod tests {
             signal_type: parqtel_core::models::storage::SignalType::Logs,
             wal_range: None,
             log_counts: None,
+            source_crc: None,
         };
         // The flag is set as soon as this scope ends, as on a deadline.
         let (measure, rank) = cancel_on_drop(async {

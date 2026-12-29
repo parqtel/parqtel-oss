@@ -569,6 +569,7 @@ async fn sql_trace_id_or_skips_blocks_without_those_traces() {
             wal_range: None,
             services: None,
             log_counts: None,
+            source_crc: None,
         });
     }
     let exec = QueryExecutor::with_trace_index(
@@ -616,6 +617,7 @@ fn disk_spans(spans: &[parqtel_core::Span]) -> (QueryExecutor, tempfile::TempDir
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     });
     let exec = QueryExecutor::with_trace_index(
         Arc::new(RwLock::new(BlockIndex::new(dir.path()))),

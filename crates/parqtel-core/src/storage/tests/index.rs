@@ -127,6 +127,7 @@ fn reconcile_drops_entries_whose_file_vanished() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     });
     assert_eq!(index.total_blocks(), 1);
 
@@ -213,6 +214,7 @@ async fn test_index_persistence() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     });
 
     // `add` is in-memory only; persistence is the store's job.
@@ -242,6 +244,7 @@ async fn test_index_query_time_range() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     });
     index.add(BlockMetadata {
         path: dir.path().join("b2.parquet"),
@@ -256,6 +259,7 @@ async fn test_index_query_time_range() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     });
 
     assert_eq!(index.query(150, 250, None).len(), 1);
@@ -281,6 +285,7 @@ async fn test_index_remove() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     });
     assert_eq!(index.total_blocks(), 1);
     index.remove(&path);
@@ -304,6 +309,7 @@ async fn test_index_stats() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     });
     assert_eq!(index.total_rows(), 10);
     assert_eq!(index.total_bytes(), 500);
@@ -359,6 +365,7 @@ async fn reconcile_recovers_services_from_the_series_table() {
             wal_range: None,
             services: Some(BTreeSet::from([service.to_string()])),
             log_counts: None,
+            source_crc: None,
         });
     }
     let source = Arc::new(RwLock::new(source));
@@ -402,6 +409,7 @@ fn span_block(name: &str, start: i64, end: i64) -> BlockMetadata {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     }
 }
 

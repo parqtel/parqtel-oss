@@ -41,6 +41,11 @@ pub struct BlockMetadata {
     /// those need not open it. `None` means unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_counts: Option<Vec<LogCount>>,
+    /// CRC32 of the block's bytes, taken as it was written; `None` for a block
+    /// adopted from disk or written before the field. Index files beside the
+    /// block are bound to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_crc: Option<u32>,
 }
 
 /// How many rows of a log block share a service and severity.
@@ -57,6 +62,14 @@ pub struct LogCount {
 const MAX_LOG_COUNTS: usize = 256;
 
 impl BlockMetadata {
+    /// What index files beside this block are bound to.
+    pub fn source(&self) -> crate::storage::block_filter::Source {
+        crate::storage::block_filter::Source {
+            size: self.size_bytes,
+            crc: self.source_crc,
+        }
+    }
+
     /// The [`Self::log_counts`] of a block holding `logs`.
     pub fn count_logs(logs: &[crate::models::logs::LogRecord]) -> Option<Vec<LogCount>> {
         let mut counts = std::collections::BTreeMap::new();
