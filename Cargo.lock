@@ -3132,6 +3132,7 @@ name = "parqtel-server"
 version = "0.6.3"
 dependencies = [
  "anyhow",
+ "arrow",
  "async-stream",
  "async-trait",
  "axum 0.7.9",
@@ -3158,6 +3159,7 @@ dependencies = [
  "parqtel-ingest",
  "parqtel-pipeline",
  "parqtel-query",
+ "parquet",
  "pprof",
  "prost 0.13.5",
  "rdkafka",

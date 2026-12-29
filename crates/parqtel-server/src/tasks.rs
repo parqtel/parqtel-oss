@@ -320,6 +320,38 @@ pub(crate) fn spawn_catalog_sync_task(
             // A block whose metadata could not be rebuilt, or that another
             // writer owns, is not ours to publish.
             plan.publish.retain(|key| blocks_by_key.contains_key(key));
+            // A compactor killed between writing a merged block and listing it
+            // no longer remembers the sources, so the block's footer does:
+            // listing it without retiring them would serve their rows twice.
+            if ownership.is_compactor() {
+                let unlisted: Vec<std::path::PathBuf> = plan
+                    .publish
+                    .iter()
+                    .filter(|key| !manifest_keys.contains(*key) && !published_keys.contains(*key))
+                    .filter_map(|key| path_by_key.get(key).map(|(_, path)| path.clone()))
+                    .collect();
+                let sources = tokio::task::spawn_blocking(move || {
+                    let mut names = Vec::new();
+                    for path in unlisted {
+                        for source in parqtel_core::storage::read_compacted_sources(&path)? {
+                            names.extend(source.to_str().map(str::to_string));
+                        }
+                    }
+                    parqtel_core::Result::Ok(names)
+                })
+                .await;
+                match sources {
+                    Ok(Ok(names)) => plan.retire.extend(names),
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "merge sources unreadable; skipping catalog sync");
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "merge source read failed; skipping catalog sync");
+                        continue;
+                    }
+                }
+            }
             // Retired/compacted sources and retention-expired merges leave the
             // index; forgetting them here keeps the remembered set bounded.
             published_keys.retain(|key| index_keys.contains(key));
@@ -1263,5 +1295,87 @@ mod receipt_tests {
             .all(|b| b.writer.as_deref() == Some("node-a")));
         // Listed, but past the writer's published commit, so unretirable.
         assert_eq!(parqtel_core::storage::unsettled_keys(&manifest).len(), 2);
+    }
+
+    /// A block whose footer says it replaced `sources`, as compaction writes it.
+    fn write_merged(path: &std::path::Path, sources: &[&str]) {
+        use arrow::array::{ArrayRef, Int64Array};
+        use parquet::file::metadata::KeyValue;
+        let column: ArrayRef = Arc::new(Int64Array::from(vec![0]));
+        let batch = arrow::record_batch::RecordBatch::try_from_iter([("x", column)]).unwrap();
+        let footer = KeyValue::new(
+            "parqtel.compacted_sources".to_string(),
+            serde_json::to_string(sources).unwrap(),
+        );
+        let properties = parquet::file::properties::WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![footer]))
+            .build();
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(file, batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    /// A compactor killed after writing a merged block, before the tick that
+    /// publishes it: the restart has the block on disk and nothing adopted.
+    #[tokio::test]
+    async fn a_merge_published_after_a_restart_retires_its_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(ObjectCatalog::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "p",
+        ));
+        let sources = ["m_l0_a.parquet", "m_l0_b.parquet"];
+        let listed = sources.map(|name| {
+            let meta = block(dir.path().join(name), (0, 0));
+            let mut entry = parqtel_core::storage::CatalogBlock::from_metadata(&meta).unwrap();
+            entry.wal_range = None;
+            entry.writer = Some("writer".into());
+            entry
+        });
+        catalog.add_blocks(listed.to_vec()).await.unwrap();
+
+        let merged = dir.path().join("m_l1_c.parquet");
+        write_merged(&merged, &sources);
+        let mut fresh = parqtel_core::BlockIndex::new(dir.path());
+        fresh.add(block(merged, (0, 0)));
+        let indexes = [
+            fresh,
+            parqtel_core::BlockIndex::new(&dir.path().join("t")),
+            parqtel_core::BlockIndex::new(&dir.path().join("l")),
+        ];
+        let stores = indexes.each_ref();
+        let stores = stores.map(|i| Arc::new(parqtel_core::BlockIndexStore::new(i)));
+        let task = super::spawn_catalog_sync_task(
+            catalog.clone(),
+            indexes.map(|i| Arc::new(tokio::sync::RwLock::new(i))),
+            stores,
+            [
+                dir.path().into(),
+                dir.path().join("t"),
+                dir.path().join("l"),
+            ],
+            1,
+            Some("compactor".into()),
+            true,
+            Arc::new(parqtel_core::OwnershipRegistry::compactor()),
+            None,
+        );
+
+        let keys = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let manifest = catalog.manifest().await.unwrap().unwrap();
+                let keys: Vec<String> = manifest.blocks.iter().map(|b| b.key.clone()).collect();
+                if keys.iter().any(|k| k == "m_l1_c.parquet") {
+                    return keys;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        assert_eq!(keys, ["m_l1_c.parquet"], "its rows must be listed once");
     }
 }
