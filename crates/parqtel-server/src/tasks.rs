@@ -331,27 +331,22 @@ pub(crate) fn spawn_catalog_sync_task(
                     .filter_map(|key| path_by_key.get(key).map(|(_, path)| path.clone()))
                     .collect();
                 let sources = tokio::task::spawn_blocking(move || {
-                    let (mut names, mut unreadable) = (Vec::new(), Vec::new());
+                    let mut names = Vec::new();
                     for path in unlisted {
-                        match parqtel_core::storage::read_compacted_sources(&path) {
-                            Ok(sources) => names.extend(
-                                sources
-                                    .iter()
-                                    .filter_map(|source| source.to_str().map(str::to_string)),
-                            ),
-                            Err(e) => {
-                                tracing::warn!(path = %path.display(), error = %e, "merge sources unreadable; not listing the block");
-                                unreadable.extend(path.file_name().and_then(|n| n.to_str()).map(str::to_string));
-                            }
+                        for source in parqtel_core::storage::read_compacted_sources(&path)? {
+                            names.extend(source.to_str().map(str::to_string));
                         }
                     }
-                    (names, unreadable)
+                    parqtel_core::Result::Ok(names)
                 })
                 .await;
+                // The plan already retires the sources this merge replaced, so
+                // without the whole list nothing of this tick may be published.
                 match sources {
-                    Ok((names, unreadable)) => {
-                        plan.publish.retain(|key| !unreadable.contains(key));
-                        plan.retire.extend(names);
+                    Ok(Ok(names)) => plan.retire.extend(names),
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "merge sources unreadable; skipping catalog sync");
+                        continue;
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "merge source read failed; skipping catalog sync");
@@ -1323,6 +1318,85 @@ mod receipt_tests {
             parquet::arrow::ArrowWriter::try_new(file, batch.schema(), Some(properties)).unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
+    }
+
+    /// The merge has replaced its adopted sources in the index, but its footer
+    /// cannot be read: retiring them without listing it would hide their rows.
+    #[tokio::test]
+    async fn an_unreadable_merge_leaves_its_sources_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(ObjectCatalog::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "p",
+        ));
+        let sources = ["m_l0_a.parquet", "m_l0_b.parquet"];
+        let listed = sources.map(|name| {
+            let meta = block(dir.path().join(name), (0, 0));
+            let mut entry = parqtel_core::storage::CatalogBlock::from_metadata(&meta).unwrap();
+            entry.wal_range = None;
+            entry.writer = Some("writer".into());
+            entry
+        });
+        catalog.add_blocks(listed.to_vec()).await.unwrap();
+
+        let dirs = [
+            dir.path().into(),
+            dir.path().join("t"),
+            dir.path().join("l"),
+        ];
+        let indexes = dirs.clone().map(|d: std::path::PathBuf| {
+            Arc::new(tokio::sync::RwLock::new(parqtel_core::BlockIndex::new(&d)))
+        });
+        let mut stores = Vec::new();
+        for index in &indexes {
+            stores.push(Arc::new(parqtel_core::BlockIndexStore::new(
+                &*index.read().await,
+            )));
+        }
+        let task = super::spawn_catalog_sync_task(
+            catalog.clone(),
+            indexes.clone(),
+            stores.try_into().ok().unwrap(),
+            dirs,
+            1,
+            Some("compactor".into()),
+            true,
+            Arc::new(parqtel_core::OwnershipRegistry::compactor()),
+            None,
+        );
+        let listed_keys = || async {
+            let manifest = catalog.manifest().await.unwrap().unwrap();
+            let mut keys: Vec<String> = manifest.blocks.iter().map(|b| b.key.clone()).collect();
+            keys.sort();
+            keys
+        };
+        let pause = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
+        while indexes[0].read().await.blocks.len() < 2 {
+            pause(50).await;
+        }
+
+        let merged = dir.path().join("m_l1_c.parquet");
+        std::fs::write(&merged, b"not parquet").unwrap();
+        {
+            let mut index = indexes[0].write().await;
+            for name in sources {
+                index.remove(&dir.path().join(name));
+            }
+            index.add(block(merged.clone(), (0, 0)));
+        }
+        pause(2500).await;
+        assert_eq!(listed_keys().await, sources);
+
+        // Readable again: the next tick swaps the sources for the merge.
+        write_merged(&merged, &sources);
+        for _ in 0..100 {
+            if listed_keys().await == ["m_l1_c.parquet"] {
+                break;
+            }
+            pause(50).await;
+        }
+        task.abort();
+        assert_eq!(listed_keys().await, ["m_l1_c.parquet"]);
     }
 
     /// A compactor killed after writing a merged block, before the tick that
