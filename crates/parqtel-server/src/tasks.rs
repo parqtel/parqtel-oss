@@ -154,10 +154,12 @@ fn in_bucket(
 
 /// Every block the listed `merges` say they replaced, by file name. Their
 /// footers are read through the store: another node wrote most of them.
+/// The flag is false if a footer could not be read.
 fn merged_away(
     store: &dyn parqtel_core::storage::BlockStore,
     merges: &std::collections::BTreeMap<std::path::PathBuf, u64>,
-) -> parqtel_core::Result<std::collections::HashSet<std::path::PathBuf>> {
+) -> parqtel_core::Result<(std::collections::HashSet<std::path::PathBuf>, bool)> {
+    let mut all_read = true;
     let mut names = std::collections::HashSet::new();
     for (path, size) in merges {
         // Listed but gone: it proves nothing, and must not stall the sync.
@@ -170,11 +172,13 @@ fn merged_away(
             .and_then(|block| parqtel_core::storage::read_compacted_sources_from(&block));
         match sources {
             Ok(sources) => names.extend(sources),
-            // Nor may a damaged one: a duplicate can be repaired.
-            Err(e) => tracing::warn!(path = %path.display(), error = %e, "block footer unreadable"),
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "block footer unreadable");
+                all_read = false;
+            }
         }
     }
-    Ok(names)
+    Ok((names, all_read))
 }
 
 /// The task ends when every sender is gone.
@@ -389,7 +393,7 @@ pub(crate) fn spawn_catalog_sync_task(
                 }
                 let in_bucket = match tokio::task::spawn_blocking(move || {
                     let store = parqtel_core::storage::block_store::store();
-                    let merged_away = merged_away(store.as_ref(), &covering)?;
+                    let (merged_away, all_read) = merged_away(store.as_ref(), &covering)?;
                     paths
                         .iter()
                         .map(|(path, rows)| {
@@ -397,9 +401,21 @@ pub(crate) fn spawn_catalog_sync_task(
                             if path.file_name().is_some_and(|name| {
                                 merged_away.contains(std::path::Path::new(name))
                             }) {
-                                return Ok(false);
+                                return Ok(Some(false));
                             }
-                            in_bucket(store.as_ref(), path, *rows, &listed)
+                            // It may be in the merge that could not be read:
+                            // neither list nor drop it until that is known.
+                            // shortcut: any failed read defers every unlisted
+                            // block; narrow by time range if a damaged merge
+                            // ever holds back unrelated ones.
+                            let unlisted = path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .is_some_and(|name| !listed.contains_key(name));
+                            if !all_read && unlisted {
+                                return Ok(None);
+                            }
+                            in_bucket(store.as_ref(), path, *rows, &listed).map(Some)
                         })
                         .collect::<parqtel_core::Result<Vec<_>>>()
                 })
@@ -416,7 +432,11 @@ pub(crate) fn spawn_catalog_sync_task(
                     }
                 };
                 for (slot, present) in slots.into_iter().zip(in_bucket) {
-                    local_entries[slot].2 = present;
+                    match present {
+                        Some(present) => local_entries[slot].2 = present,
+                        // Left out of this tick's plan altogether.
+                        None => local_entries[slot].1 = false,
+                    }
                 }
             }
 
@@ -1698,5 +1718,74 @@ mod receipt_tests {
         assert_eq!(keys, ["m_l0_orphan.parquet", "m_l1_merged.parquet"]);
         assert!(orphan.exists());
         assert!(!retired.exists());
+    }
+
+    /// A merge whose footer cannot be read may or may not hold a block: the
+    /// block is neither listed nor dropped until the read succeeds.
+    #[tokio::test]
+    async fn an_unread_merge_footer_defers_the_blocks_it_covers() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(ObjectCatalog::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "p",
+        ));
+        let retired = dir.path().join("m_l0_retired.parquet");
+        write_merged(&retired, &[]);
+        let merged = dir.path().join("m_l1_merged.parquet");
+        std::fs::write(&merged, b"unreadable").unwrap();
+        let mut entry =
+            parqtel_core::storage::CatalogBlock::from_metadata(&block(merged.clone(), (0, 0)))
+                .unwrap();
+        entry.wal_range = None;
+        entry.writer = Some("compactor".into());
+        catalog.add_blocks(vec![entry]).await.unwrap();
+
+        let mut fresh = parqtel_core::BlockIndex::new(dir.path());
+        fresh.add(block(retired.clone(), (0, 10)));
+        let indexes = [
+            fresh,
+            parqtel_core::BlockIndex::new(&dir.path().join("t")),
+            parqtel_core::BlockIndex::new(&dir.path().join("l")),
+        ];
+        let stores = indexes.each_ref();
+        let stores = stores.map(|i| Arc::new(parqtel_core::BlockIndexStore::new(i)));
+        let task = super::spawn_catalog_sync_task(
+            catalog.clone(),
+            indexes.map(|i| Arc::new(tokio::sync::RwLock::new(i))),
+            stores,
+            [
+                dir.path().into(),
+                dir.path().join("t"),
+                dir.path().join("l"),
+            ],
+            1,
+            Some("writer".into()),
+            true,
+            Arc::new(parqtel_core::OwnershipRegistry::scoped()),
+            None,
+        );
+        let listed = || async {
+            let manifest = catalog.manifest().await.unwrap().unwrap();
+            manifest
+                .blocks
+                .iter()
+                .map(|b| b.key.clone())
+                .collect::<Vec<_>>()
+        };
+
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert_eq!(listed().await, ["m_l1_merged.parquet"]);
+        assert!(retired.exists());
+
+        write_merged(&merged, &["m_l0_retired.parquet"]);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while retired.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        assert_eq!(listed().await, ["m_l1_merged.parquet"]);
     }
 }
