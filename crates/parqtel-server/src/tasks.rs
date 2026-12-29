@@ -696,6 +696,11 @@ pub(crate) fn spawn_index_task(
                 let mut idx = index.write().await;
                 contention.record_index_lock_wait(started.elapsed());
                 idx.add(pending.meta);
+                // Under the same lock, so a query that lists the block does
+                // not also read its rows from the buffer.
+                if let Some(rows) = pending.buffered {
+                    rows.hide().await;
+                }
             }
             store.mark_dirty();
             let Some(ack) = pending.durable else {
@@ -1350,6 +1355,282 @@ mod receipt_tests {
             log_counts: None,
             source_crc: None,
         }
+    }
+
+    /// A real flush, held between the index listing the block and the flush
+    /// dropping its rows: queries then must count each row once.
+    #[tokio::test]
+    async fn a_query_during_a_flush_counts_each_row_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = parqtel_core::BlockIndex::new(dir.path());
+        let store = Arc::new(parqtel_core::BlockIndexStore::new(&fresh));
+        let index = Arc::new(tokio::sync::RwLock::new(fresh));
+        let (index_tx, index_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _task = spawn_index_task(
+            index_rx,
+            index.clone(),
+            store,
+            Arc::new(parqtel_core::ContentionMetrics::new()),
+            None,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PendingIndex>();
+        let buffer = parqtel_core::MemoryBuffer::new();
+        let wal = parqtel_core::wal::WalWriter::open(
+            dir.path(),
+            "logs",
+            parqtel_core::wal::WalSyncMode::Always,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        let service = parqtel_ingest::LogIngestionService::with_wal(
+            parqtel_core::config::LogBlockConfig {
+                data_dir: dir.path().to_path_buf(),
+                block_duration_secs: 0,
+                ..Default::default()
+            },
+            tx,
+            Some(wal),
+        )
+        .with_memory_buffer(buffer.clone());
+        let executor = parqtel_query::QueryExecutor::with_buffer(
+            Arc::new(tokio::sync::RwLock::new(parqtel_core::BlockIndex::new(
+                dir.path(),
+            ))),
+            index,
+            buffer,
+            dir.path().join("traces"),
+        );
+        let count = || async {
+            let found = executor
+                .latest_logs(0, i64::MAX, "", None, 10, true)
+                .await
+                .unwrap();
+            let counted = executor
+                .query_logs(0, i64::MAX, vec![], 10, true, None, None)
+                .await
+                .unwrap();
+            (found.logs.len(), counted.total_logs_count)
+        };
+        let logs = (1..=2)
+            .map(|ts| {
+                parqtel_core::LogRecord::new(
+                    ts,
+                    ts,
+                    9,
+                    "INFO".into(),
+                    "x".into(),
+                    Default::default(),
+                    Default::default(),
+                    [0; 16],
+                    [0; 8],
+                    0,
+                    String::new(),
+                    String::new(),
+                )
+            })
+            .collect();
+        service.ingest_logs(logs).await.unwrap();
+        service.check_and_flush().await.unwrap();
+
+        // Forward to the index task, keeping the flush waiting for its answer.
+        let mut pending = rx.recv().await.unwrap();
+        let (mine, listed) = tokio::sync::oneshot::channel();
+        let theirs = pending.durable.replace(mine).unwrap();
+        index_tx.send(pending).unwrap();
+        let receipt = listed.await.unwrap();
+
+        assert_eq!(count().await, (2, 2), "during the flush");
+        theirs.send(receipt).unwrap();
+        service.shutdown().await.unwrap();
+        assert_eq!(count().await, (2, 2), "after the flush");
+    }
+
+    /// The same window for a metrics flush.
+    #[tokio::test]
+    async fn a_query_during_a_metrics_flush_reads_each_point_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = parqtel_core::BlockIndex::new(dir.path());
+        let store = Arc::new(parqtel_core::BlockIndexStore::new(&fresh));
+        let index = Arc::new(tokio::sync::RwLock::new(fresh));
+        let (index_tx, index_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _task = spawn_index_task(
+            index_rx,
+            index.clone(),
+            store,
+            Arc::new(parqtel_core::ContentionMetrics::new()),
+            None,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PendingIndex>();
+        let buffer = parqtel_core::MemoryBuffer::new();
+        let wal = parqtel_core::wal::WalWriter::open(
+            dir.path(),
+            "metrics",
+            parqtel_core::wal::WalSyncMode::Always,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        let service = Arc::new(
+            parqtel_ingest::IngestionService::with_shards(
+                parqtel_core::config::BlockConfig {
+                    data_dir: dir.path().to_path_buf(),
+                    block_duration_secs: 3600,
+                    ..Default::default()
+                },
+                tx,
+                1,
+                Some(wal),
+            )
+            .with_memory_buffer(buffer.clone()),
+        );
+        let executor = parqtel_query::QueryExecutor::with_buffer(
+            index,
+            Arc::new(tokio::sync::RwLock::new(parqtel_core::BlockIndex::new(
+                dir.path(),
+            ))),
+            buffer,
+            dir.path().join("traces"),
+        );
+        let samples = || async {
+            let plan = parqtel_query::QueryPlan::new(
+                "up".into(),
+                vec![],
+                0,
+                4000,
+                None,
+                10,
+                100,
+                None,
+                None,
+            )
+            .unwrap();
+            let found = executor.execute(plan).await.unwrap();
+            found.series.iter().map(|s| s.samples.len()).sum::<usize>()
+        };
+        let points = [1000, 2000]
+            .map(|ts| parqtel_core::DataPoint {
+                timestamp_ns: ts,
+                value: parqtel_core::MetricValue::Double(1.0),
+                labels: Default::default(),
+            })
+            .to_vec();
+        service
+            .ingest_metrics(vec![parqtel_core::Metric {
+                name: "up".into(),
+                kind: parqtel_core::MetricKind::Gauge,
+                data_points: points,
+                ..Default::default()
+            }])
+            .await
+            .unwrap();
+        let flushing = tokio::spawn({
+            let service = service.clone();
+            async move { service.shutdown().await }
+        });
+
+        let mut pending = rx.recv().await.unwrap();
+        let (mine, listed) = tokio::sync::oneshot::channel();
+        let theirs = pending.durable.replace(mine).unwrap();
+        index_tx.send(pending).unwrap();
+        let receipt = listed.await.unwrap();
+
+        assert_eq!(samples().await, 2, "during the flush");
+        theirs.send(receipt).unwrap();
+        flushing.await.unwrap().unwrap();
+        assert_eq!(samples().await, 2, "after the flush");
+    }
+
+    /// As above, for the metric runs a block holds.
+    #[tokio::test]
+    async fn a_listed_block_hides_its_buffered_points() {
+        let buffer = parqtel_core::MemoryBuffer::new();
+        let point = |ts| parqtel_core::DataPoint {
+            timestamp_ns: ts,
+            value: parqtel_core::MetricValue::Double(1.0),
+            labels: Default::default(),
+        };
+        buffer
+            .push_metrics_tagged("up", &[point(1), point(2)], 0, 1)
+            .await;
+        buffer.push_metrics_tagged("up", &[point(3)], 1, 1).await;
+        buffer.push_metrics_tagged("up", &[point(4)], 0, 2).await;
+
+        parqtel_core::storage::BufferedRows::Metrics(buffer.clone(), vec![(0, 1)])
+            .hide()
+            .await;
+
+        let visible = |buffer: parqtel_core::MemoryBuffer| async move {
+            let mut seen = Vec::new();
+            buffer
+                .visit_metrics_filtered("up", 0, 10, None, |p| seen.push(p.timestamp_ns))
+                .await;
+            let bounded = buffer.scan_metrics_bounded("up", 0, 10, 10).await.unwrap();
+            assert_eq!(seen.len(), bounded.len());
+            seen
+        };
+        assert_eq!(visible(buffer.clone()).await, [3, 4]);
+        // Reader fan-out does not read the block, so it keeps the points.
+        let (all, _) = buffer.scan_metrics_filtered("up", 0, 10, None).await;
+        assert_eq!(all.len(), 4);
+        buffer.drop_epoch_metrics(0, 1).await;
+        assert_eq!(visible(buffer).await, [3, 4]);
+    }
+
+    /// Between a block being listed and its rows being dropped from the
+    /// buffer, a query must count them once.
+    #[tokio::test]
+    async fn a_listed_block_hides_its_buffered_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = parqtel_core::BlockIndex::new(dir.path());
+        let store = Arc::new(parqtel_core::BlockIndexStore::new(&fresh));
+        let index = Arc::new(tokio::sync::RwLock::new(fresh));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let _task = spawn_index_task(
+            rx,
+            index.clone(),
+            store,
+            Arc::new(parqtel_core::ContentionMetrics::new()),
+            None,
+        );
+        let buffer = parqtel_core::MemoryBuffer::new();
+        let log = |ts| {
+            parqtel_core::LogRecord::new(
+                ts,
+                ts,
+                9,
+                "INFO".into(),
+                "x".into(),
+                Default::default(),
+                Default::default(),
+                [0; 16],
+                [0; 8],
+                0,
+                String::new(),
+                String::new(),
+            )
+        };
+        let flushed = buffer.push_logs(&[log(1), log(2)]).await.unwrap();
+        buffer.push_logs(&[log(3)]).await;
+
+        let (mut pending, receipt) =
+            PendingIndex::tracked(block(dir.path().join("l.parquet"), (0, 1)));
+        pending.buffered = Some(parqtel_core::storage::BufferedRows::Logs(
+            buffer.clone(),
+            vec![flushed],
+        ));
+        tx.send(pending).unwrap();
+        receipt.await.unwrap();
+
+        let visible = buffer.scan_logs_bounded(0, 10, 10, |_| true).await.unwrap();
+        assert_eq!(visible.len(), 1, "only the unflushed row");
+        let mut counted = 0;
+        buffer
+            .scan_logs_top(0, 10, 10, true, |_| true, |_| counted += 1)
+            .await;
+        assert_eq!(counted, 1);
+        // Tail and reader fan-out do not read the block, so they keep the rows.
+        assert_eq!(buffer.scan_logs(0, 10).await.len(), 3);
+        buffer.drop_flushed_logs(flushed.0, flushed.1).await;
+        assert_eq!(buffer.scan_logs(0, 10).await.len(), 1);
     }
 
     #[tokio::test]

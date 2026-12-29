@@ -298,10 +298,12 @@ impl BlockRotator {
     fn publish_tracked(
         &self,
         meta: BlockMetadata,
+        buffered: parqtel_core::storage::BufferedRows,
         contention: Option<&ContentionMetrics>,
     ) -> tokio::sync::oneshot::Receiver<parqtel_core::storage::IndexReceipt> {
         record_block_written(&meta, contention, SignalType::Metrics);
-        let (pending, receipt) = PendingIndex::tracked(meta);
+        let (mut pending, receipt) = PendingIndex::tracked(meta);
+        pending.buffered = Some(buffered);
         let _ = self.metadata_tx.send(pending);
         receipt
     }
@@ -427,8 +429,12 @@ impl BlockRotator {
                 match &buffer {
                     // The rows leave the buffer once the index holds the block,
                     // or a query between the two would see neither.
-                    Some(_) => {
-                        let receipt = self.publish_tracked(meta, contention.as_deref());
+                    Some(buffer) => {
+                        let held = parqtel_core::storage::BufferedRows::Metrics(
+                            buffer.clone(),
+                            vec![(idx as u16, first_epoch + n as u64)],
+                        );
+                        let receipt = self.publish_tracked(meta, held, contention.as_deref());
                         retire.push((first_epoch + n as u64, receipt));
                     }
                     None => self.publish(meta, contention.as_deref()),

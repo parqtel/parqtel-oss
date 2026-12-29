@@ -727,6 +727,36 @@ pub struct PendingIndex {
     /// covers this block. `Ok` only after the sidecar generation holding it is
     /// durable; `Err` when the save failed or never ran.
     pub durable: Option<tokio::sync::oneshot::Sender<IndexReceipt>>,
+    /// The buffered rows the block holds, to hide as the index lists it.
+    pub buffered: Option<BufferedRows>,
+}
+
+/// Rows still in the memory buffer that a new block also holds.
+#[derive(Clone)]
+pub enum BufferedRows {
+    /// Buffer sequence ranges `[from, to)` of log records.
+    Logs(crate::MemoryBuffer, Vec<(u64, u64)>),
+    /// The `(writer shard, epoch)` runs of metric points.
+    Metrics(crate::MemoryBuffer, Vec<(u16, u64)>),
+}
+
+impl BufferedRows {
+    /// Hides these rows from queries that also read blocks.
+    pub async fn hide(self) {
+        match self {
+            Self::Logs(buffer, ranges) => buffer.hide_flushed_logs(&ranges).await,
+            Self::Metrics(buffer, runs) => buffer.hide_flushed_metrics(&runs),
+        }
+    }
+}
+
+impl std::fmt::Debug for BufferedRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Logs(_, ranges) => f.debug_tuple("Logs").field(ranges).finish(),
+            Self::Metrics(_, runs) => f.debug_tuple("Metrics").field(runs).finish(),
+        }
+    }
 }
 
 /// The shared durability receipt for one block.
@@ -754,6 +784,7 @@ impl PendingIndex {
         Self {
             meta,
             durable: None,
+            buffered: None,
         }
     }
 
@@ -764,6 +795,7 @@ impl PendingIndex {
             Self {
                 meta,
                 durable: Some(tx),
+                buffered: None,
             },
             rx,
         )

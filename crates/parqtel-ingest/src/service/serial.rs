@@ -3,7 +3,7 @@
 
 use super::common::{record_block_written, INDEX_DURABILITY_TIMEOUT};
 use crate::writer::{BlockMetadata, LogWriter, TraceWriter};
-use parqtel_core::storage::{IndexReceipt, PendingIndex};
+use parqtel_core::storage::{BufferedRows, IndexReceipt, PendingIndex};
 use parqtel_core::wal::{WalPosition, WalWriter};
 use parqtel_core::MemoryBuffer;
 use parqtel_core::{
@@ -39,6 +39,11 @@ pub trait RowWriter: Send + 'static {
         from: u64,
         to: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+    /// What the index must hide as it lists a block holding `ranges`. `None`
+    /// for signals whose queries deduplicate.
+    fn buffered_rows(_buffer: &MemoryBuffer, _ranges: &[(u64, u64)]) -> Option<BufferedRows> {
+        None
+    }
 }
 
 impl RowWriter for LogWriter {
@@ -77,6 +82,9 @@ impl RowWriter for LogWriter {
         to: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(buffer.drop_flushed_logs(from, to))
+    }
+    fn buffered_rows(buffer: &MemoryBuffer, ranges: &[(u64, u64)]) -> Option<BufferedRows> {
+        Some(BufferedRows::Logs(buffer.clone(), ranges.to_vec()))
     }
 }
 
@@ -269,10 +277,12 @@ impl<W: RowWriter> SerialRotator<W> {
     fn publish_tracked(
         &self,
         meta: BlockMetadata,
+        buffered: Option<BufferedRows>,
         contention: Option<&ContentionMetrics>,
     ) -> tokio::sync::oneshot::Receiver<IndexReceipt> {
         record_block_written(&meta, contention, W::SIGNAL);
-        let (pending, receipt) = PendingIndex::tracked(meta);
+        let (mut pending, receipt) = PendingIndex::tracked(meta);
+        pending.buffered = buffered;
         let _ = self.metadata_tx.send(pending);
         receipt
     }
@@ -342,7 +352,11 @@ impl<W: RowWriter> SerialRotator<W> {
                     // The rows leave the buffer only once the index holds the
                     // block, or a query between the two would see neither.
                     Some(buffer) => {
-                        let receipt = self.publish_tracked(meta, contention.map(|c| c.as_ref()));
+                        let receipt = self.publish_tracked(
+                            meta,
+                            W::buffered_rows(&buffer, &ranges),
+                            contention.map(|c| c.as_ref()),
+                        );
                         tokio::spawn(async move {
                             let _ = tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, receipt).await;
                             drop_ranges::<W>(&buffer, &ranges).await;
@@ -478,13 +492,14 @@ async fn serial_flush<W: RowWriter>(job: FlushJob<W>) {
     }
 
     // Sidecar durable before the WAL moves; see the metrics flush for why.
-    let (pending, durable) = match wal.is_some() {
+    let (mut pending, durable) = match wal.is_some() {
         true => {
             let (p, r) = PendingIndex::tracked(metadata);
             (p, Some(r))
         }
         false => (PendingIndex::untracked(metadata), None),
     };
+    pending.buffered = buffer.as_ref().and_then(|b| W::buffered_rows(b, &owned));
     let _ = metadata_tx.send(pending);
     if let Some(durable) = durable {
         // Bounded, and on timeout the WAL stays uncommitted so replay recovers

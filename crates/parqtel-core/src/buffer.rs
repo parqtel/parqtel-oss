@@ -179,6 +179,8 @@ struct Ordered<T> {
     /// Sequence number of each row; strictly increasing.
     seqs: VecDeque<u64>,
     next: u64,
+    /// Sequence ranges `[from, to)` that a listed block already holds.
+    hidden: Vec<(u64, u64)>,
 }
 
 impl<T: Clone> Ordered<T> {
@@ -187,6 +189,7 @@ impl<T: Clone> Ordered<T> {
             rows: VecDeque::with_capacity(capacity),
             seqs: VecDeque::with_capacity(capacity),
             next: 0,
+            hidden: Vec::new(),
         }
     }
 
@@ -209,11 +212,27 @@ impl<T: Clone> Ordered<T> {
     fn drain_seqs(&mut self, from: u64, to: u64) -> Vec<T> {
         let start = self.seqs.partition_point(|&s| s < from);
         let end = self.seqs.partition_point(|&s| s < to);
+        self.hidden.retain(|&(f, t)| f < from || t > to);
         self.seqs.drain(start..end);
         self.rows.drain(start..end).collect()
     }
 
+    /// The rows no listed block holds.
+    fn unflushed(&self) -> impl Iterator<Item = &T> {
+        self.rows
+            .iter()
+            .zip(&self.seqs)
+            .filter(|(_, seq)| {
+                !self
+                    .hidden
+                    .iter()
+                    .any(|(from, to)| (from..to).contains(seq))
+            })
+            .map(|(row, _)| row)
+    }
+
     fn take(&mut self) -> Vec<T> {
+        self.hidden.clear();
         self.seqs.clear();
         Vec::from(std::mem::take(&mut self.rows))
     }
@@ -237,6 +256,8 @@ pub struct MemoryBuffer {
     spans: Arc<RwLock<Ordered<Span>>>,
     limits: Arc<BufferLimits>,
     usage: Arc<BufferUsage>,
+    /// Metric `(shard, epoch)` runs that a listed block already holds.
+    hidden: Arc<std::sync::RwLock<std::collections::HashSet<(u16, u64)>>>,
 }
 
 fn map_shard(name: &str) -> usize {
@@ -298,6 +319,7 @@ impl MemoryBuffer {
                 policy,
             }),
             usage: Arc::new(BufferUsage::default()),
+            hidden: Default::default(),
         }
     }
 
@@ -434,6 +456,35 @@ impl MemoryBuffer {
         }
     }
 
+    /// Hides the metric points of each `(shard, epoch)` run from
+    /// [`Self::visit_metrics_filtered`] and [`Self::scan_metrics_bounded`],
+    /// whose callers also read blocks.
+    pub fn hide_flushed_metrics(&self, runs: &[(u16, u64)]) {
+        self.hidden
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(runs);
+    }
+
+    /// The slot's points that no listed block holds, as index ranges.
+    fn unflushed_points(&self, slot: &Slot) -> Vec<(usize, usize)> {
+        let hidden = self.hidden.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        let mut from = 0;
+        if !hidden.is_empty() {
+            for (i, mark) in slot.marks.iter().enumerate() {
+                if hidden.contains(&(mark.shard, mark.epoch)) {
+                    if mark.start > from {
+                        out.push((from, mark.start));
+                    }
+                    from = slot.marks.get(i + 1).map_or(slot.points.len(), |m| m.start);
+                }
+            }
+        }
+        out.push((from, slot.points.len()));
+        out
+    }
+
     /// Removes the points of every writer epoch that a durable block holds.
     ///
     /// `sealed[shard]` is the highest epoch of that shard to remove (`0` for
@@ -487,6 +538,12 @@ impl MemoryBuffer {
             });
         }
         // Freed on the blocking pool, as `drain_offloaded` does.
+        // Only now that the points are gone: un-hiding first would let a query
+        // read them beside their block.
+        self.hidden
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&(shard, epoch)| sealed.get(shard as usize).is_none_or(|&s| epoch > s));
         Self::offload_drop(freed).await;
     }
 
@@ -538,6 +595,11 @@ impl MemoryBuffer {
                 !slot.points.is_empty()
             });
         }
+        // After the points, as in `drop_sealed_metrics`.
+        self.hidden
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(shard, epoch));
         Self::offload_drop(freed).await;
     }
 
@@ -724,7 +786,7 @@ impl MemoryBuffer {
     ) -> (Vec<DataPoint>, u64) {
         let mut out = Vec::new();
         let considered = self
-            .visit_metrics_filtered(metric_name, start_ns, end_ns, filter, |dp| {
+            .visit_points(metric_name, start_ns, end_ns, filter, true, |dp| {
                 out.push(dp.clone())
             })
             .await;
@@ -739,6 +801,19 @@ impl MemoryBuffer {
         start_ns: i64,
         end_ns: i64,
         filter: Option<&crate::storage::scanner::SeriesFilter>,
+        visit: impl FnMut(&DataPoint),
+    ) -> u64 {
+        self.visit_points(metric_name, start_ns, end_ns, filter, false, visit)
+            .await
+    }
+
+    async fn visit_points(
+        &self,
+        metric_name: &str,
+        start_ns: i64,
+        end_ns: i64,
+        filter: Option<&crate::storage::scanner::SeriesFilter>,
+        flushed_too: bool,
         mut visit: impl FnMut(&DataPoint),
     ) -> u64 {
         let map = self.metrics[map_shard(metric_name)].read().await;
@@ -764,7 +839,11 @@ impl MemoryBuffer {
         let mut considered = 0u64;
         // Address of the previous point's handle and the verdict for it.
         let mut last: Option<(usize, bool)> = None;
-        for dp in &slot.points {
+        let runs = match flushed_too {
+            true => vec![(0, slot.points.len())],
+            false => self.unflushed_points(slot),
+        };
+        for dp in runs.iter().flat_map(|&(a, b)| &slot.points[a..b]) {
             if dp.timestamp_ns < start_ns || dp.timestamp_ns > end_ns {
                 continue;
             }
@@ -800,7 +879,7 @@ impl MemoryBuffer {
             .collect()
     }
 
-    /// As [`Self::scan_logs`] for the rows meeting `keep`, but refuses (`None`)
+    /// As [`Self::scan_logs`] for the unflushed rows meeting `keep`, but refuses (`None`)
     /// once more than `max` of them match.
     /// Clones only the first `max` matches, so a large window cannot exhaust memory.
     pub async fn scan_logs_bounded(
@@ -813,8 +892,7 @@ impl MemoryBuffer {
         let buf = self.logs.read().await;
         let mut out = Vec::new();
         for l in buf
-            .rows
-            .iter()
+            .unflushed()
             .filter(|l| l.timestamp_ns >= start_ns && l.timestamp_ns <= end_ns && keep(l))
         {
             if out.len() == max {
@@ -860,9 +938,10 @@ impl MemoryBuffer {
             return Some(Vec::new());
         };
         let mut out = Vec::new();
-        for dp in slot
-            .points
-            .iter()
+        for dp in self
+            .unflushed_points(slot)
+            .into_iter()
+            .flat_map(|(a, b)| &slot.points[a..b])
             .filter(|dp| dp.timestamp_ns >= start_ns && dp.timestamp_ns <= end_ns)
         {
             if out.len() == max {
@@ -892,8 +971,7 @@ impl MemoryBuffer {
     {
         let buf = self.logs.read().await;
         let matches = buf
-            .rows
-            .iter()
+            .unflushed()
             .enumerate()
             .filter(|(_, l)| l.timestamp_ns >= start_ns && l.timestamp_ns <= end_ns && keep(l))
             .inspect(|(_, l)| on_match(l.timestamp_ns));
@@ -1032,6 +1110,18 @@ impl MemoryBuffer {
         let bytes: usize = dropped.iter().map(log_row_bytes).sum();
         self.usage.remove(1, dropped.len(), bytes);
         Self::offload_drop(dropped).await;
+    }
+
+    /// Hides the log rows of each sequence range from
+    /// [`Self::scan_logs_top`] and [`Self::scan_logs_bounded`], whose callers
+    /// also read blocks. [`Self::scan_logs`] still returns them until
+    /// [`Self::drop_flushed_logs`].
+    pub async fn hide_flushed_logs(&self, ranges: &[(u64, u64)]) {
+        let logs = &mut *self.logs.write().await;
+        // A range already dropped would never be cleared again.
+        logs.hidden.extend(ranges.iter().filter(|(from, to)| {
+            logs.seqs.partition_point(|s| s < from) < logs.seqs.partition_point(|s| s < to)
+        }));
     }
 
     /// As [`Self::drop_flushed_logs`], for spans.

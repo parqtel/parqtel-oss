@@ -363,19 +363,15 @@ impl QueryExecutor {
         };
         let unflushed;
         let (blocks, elsewhere) = {
-            let all = {
-                let idx = self.log_index.read().await;
-                idx.query(start_ns, end_ns, None)
-            };
             // Unflushed rows are read once, and here: a later read would miss
             // rows a flush moved into a block this list does not have.
             // shortcut: copies every buffered record the clauses allow.
-            unflushed = self
-                .live_logs(start_ns, end_ns, usize::MAX, true, |log| {
+            let (all, live) = self
+                .logs_snapshot(start_ns, end_ns, usize::MAX, true, |log| {
                     clauses.matches(log, &HashMap::new())
                 })
-                .await
-                .logs;
+                .await;
+            unflushed = live.logs;
             // Field clauses decide which records count, so only a block's rows
             // can answer then.
             if clauses.is_empty() {

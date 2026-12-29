@@ -216,7 +216,7 @@ async fn encode_publish_commit(
     // Publish, wait for the sidecar to be durable, then commit the WAL.
     // Committing first leaves a crash window in which the block is on disk,
     // absent from the sidecar and already marked recovered.
-    let (pending, durable) = match wal {
+    let (mut pending, durable) = match wal {
         Some(_) => {
             let (p, r) = PendingIndex::tracked(metadata);
             (p, Some(r))
@@ -224,6 +224,13 @@ async fn encode_publish_commit(
         // No WAL: nothing is committed, so there is nothing to order.
         None => (PendingIndex::untracked(metadata), None),
     };
+    pending.buffered = buffer.as_ref().map(|buffer| {
+        let runs = (0u16..).zip(&sealed).filter(|(_, epoch)| **epoch > 0);
+        parqtel_core::storage::BufferedRows::Metrics(
+            buffer.clone(),
+            runs.map(|(shard, epoch)| (shard, *epoch)).collect(),
+        )
+    });
     let _ = metadata_tx.send(pending);
     // Keys this job's commit made durable. Registered after the WAL lock is released.
     let mut released_keys: Vec<String> = Vec::new();

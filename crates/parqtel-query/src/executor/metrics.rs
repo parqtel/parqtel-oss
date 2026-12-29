@@ -235,10 +235,8 @@ impl QueryExecutor {
                 // left the buffer.
                 let mut attempt = 0;
                 let scan = loop {
-                    let blocks = {
-                        let idx = self.index.read().await;
-                        idx.query(scan_start, scan_end, Some(name))
-                    };
+                    let idx = self.index.read().await;
+                    let blocks = idx.query(scan_start, scan_end, Some(name));
                     // A rollup may widen the step after an earlier metric was read.
                     let on_grid = plan.is_none() && (groups.len() == 1 || self.rollups.is_none());
                     let grid = grid.filter(|_| on_grid);
@@ -251,6 +249,7 @@ impl QueryExecutor {
                             grid,
                             start_ns,
                             window_ns,
+                            idx,
                         )
                         .await;
                     match Scanner::scan_series(
@@ -444,10 +443,8 @@ impl QueryExecutor {
         let mut attempt = 0;
         let mut blocks_count;
         let scan = loop {
-            let blocks = {
-                let idx = self.index.read().await;
-                idx.query(plan.start_ns, plan.end_ns, Some(&plan.metric_name))
-            };
+            let idx = self.index.read().await;
+            let blocks = idx.query(plan.start_ns, plan.end_ns, Some(&plan.metric_name));
             blocks_count = blocks.len();
             let buffered = self
                 .buffered_series(
@@ -458,6 +455,7 @@ impl QueryExecutor {
                     None,
                     plan.start_ns,
                     window_ns,
+                    idx,
                 )
                 .await;
             match Scanner::scan_series(
