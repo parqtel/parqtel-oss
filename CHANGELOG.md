@@ -87,6 +87,7 @@ build cannot reach a registry or the release page.
 - leave SQL ILIKE to DataFusion
 - do not panic on an oversized per-principal scan limit
 - tie a block's index files to the block they describe
+- bind index files to the block's checksum
 
 #### Performance
 
