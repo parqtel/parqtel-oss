@@ -246,6 +246,10 @@ With object storage enabled, the catalog task then:
 3. adopts remote keys into the local index;
 4. materialises a block only when a query first opens it.
 
+A writer that died between writing a flushed block and uploading it rebuilds
+the block from its write-ahead log at startup and deletes the local file. A block
+the catalog lists but the bucket no longer holds still halts startup.
+
 Remote blocks that this node adopted are **not** republished as local. This
 prevents a reader from resurrecting a block the writer has retired.
 
