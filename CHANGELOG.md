@@ -112,6 +112,7 @@ build cannot reach a registry or the release page.
 - keep a retired object readable for the grace period
 - start the delete grace period when a block is seen unlisted
 - keep a retired object readable for the grace period (#165)
+- bound the size of a pipeline stats table
 
 #### Performance
 
