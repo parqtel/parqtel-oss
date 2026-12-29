@@ -290,8 +290,7 @@ fn build_field_clause(
             if let Some(level) = level {
                 // A level covers four severity numbers, `WARN` being 13 to 16.
                 let (op, bound) = match op {
-                    // `>=` and `:` keep reading FATAL as ERROR.
-                    FieldOp::Ge => return Ok(Some(Clause::SeverityMin(value))),
+                    FieldOp::Ge => (CmpOp::Ge, level),
                     FieldOp::Gt => (CmpOp::Ge, level + 4),
                     FieldOp::Lt => (CmpOp::Lt, level),
                     _ => (CmpOp::Lt, level + 4),

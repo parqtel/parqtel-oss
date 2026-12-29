@@ -329,11 +329,11 @@ fn clause_and_term_semantics_are_pinned() {
         // exists
         ("attr.http_status_code:*", true),
         ("attr.nonexistent:*", false),
-        // Severity maps to severity_number. The record is 17, and the
-        // severity table tops out at 17, so ERROR and FATAL both hold.
+        // Severity maps to severity_number. The record is 17: ERROR, not
+        // FATAL.
         ("severity>=ERROR", true),
         ("severity>=WARN", true),
-        ("severity>=FATAL", true),
+        ("severity>=FATAL", false),
         ("severity>=TRACE", true),
         ("severity>=INFO", true),
         // negation
@@ -747,7 +747,8 @@ fn a_group_inside_an_and_still_constrains() {
         ("severity>=WARN", [false, true, true]),
         ("severity<WARN", [true, false, false]),
         ("severity<=FATAL", [true, true, true]),
-        ("severity>=FATAL", [false, false, true]),
+        ("severity>=FATAL", [false, false, false]),
+        ("severity<FATAL severity>=FATAL", [false, false, false]),
     ] {
         let got = [&info, &warn, &error].map(|l| matches(query, l));
         assert_eq!(got, want, "{query}");
