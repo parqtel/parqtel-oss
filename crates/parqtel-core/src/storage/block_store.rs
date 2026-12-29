@@ -90,8 +90,10 @@ pub trait BlockStore: Send + Sync + std::fmt::Debug {
     /// [`Self::delete_deferred`], for a node whose catalog is shared.
     fn defer_deletes(&self) {}
 
-    /// Names of the objects waiting for [`Self::delete_deferred`].
-    fn deferred_deletes(&self) -> Vec<String> {
+    /// Names of the objects that have waited `grace` for
+    /// [`Self::delete_deferred`]: a node reading an older catalog may still be
+    /// scanning one.
+    fn deferred_deletes(&self, _grace: std::time::Duration) -> Vec<String> {
         Vec::new()
     }
 
@@ -805,7 +807,12 @@ impl BlockStore for ObjectBlockStore {
         if let (true, Some(name)) = (self.defer.load(Ordering::Relaxed), key.file_name()) {
             let dir = self.cache_dir.join(DEFERRED_DIR);
             fs::create_dir_all(&dir)?;
-            File::create(dir.join(name))?;
+            // Asked again, the marker keeps its age.
+            match File::create_new(dir.join(name)) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
             return Ok(true);
         }
         let object_key = self.key(key);
@@ -856,11 +863,17 @@ impl BlockStore for ObjectBlockStore {
         self.defer.store(true, Ordering::Relaxed);
     }
 
-    fn deferred_deletes(&self) -> Vec<String> {
+    fn deferred_deletes(&self, grace: std::time::Duration) -> Vec<String> {
         let Ok(dir) = fs::read_dir(self.cache_dir.join(DEFERRED_DIR)) else {
             return Vec::new();
         };
+        let waited = |entry: &fs::DirEntry| {
+            let marked = entry.metadata().and_then(|m| m.modified());
+            // An age that cannot be read does not hold the delete back for ever.
+            marked.map_or(true, |at| at.elapsed().is_ok_and(|age| age >= grace))
+        };
         dir.flatten()
+            .filter(waited)
             .filter_map(|entry| entry.file_name().into_string().ok())
             .collect()
     }
@@ -1284,6 +1297,8 @@ mod object_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_deferred_delete_keeps_the_object_until_asked_again() {
+        use std::time::Duration;
+        const HOUR: Duration = Duration::from_secs(3600);
         let dir = tempfile::tempdir().unwrap();
         let bucket = Arc::new(object_store::memory::InMemory::new());
         let open = || {
@@ -1305,17 +1320,18 @@ mod object_tests {
         store.delete(&src).unwrap();
         assert!(!src.exists(), "the local copy goes at once");
         assert!(store.head(&src).unwrap().is_some());
-        assert_eq!(store.deferred_deletes(), ["block.parquet"]);
+        assert!(store.deferred_deletes(HOUR).is_empty(), "too young");
+        assert_eq!(store.deferred_deletes(Duration::ZERO), ["block.parquet"]);
 
         let store = open();
         assert_eq!(
-            store.deferred_deletes(),
+            store.deferred_deletes(Duration::ZERO),
             ["block.parquet"],
             "after a restart"
         );
         store.delete_deferred("block.parquet").unwrap();
         assert!(store.head(&src).unwrap().is_none());
-        assert!(store.deferred_deletes().is_empty());
+        assert!(store.deferred_deletes(Duration::ZERO).is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -109,6 +109,36 @@ fn plan_sync(
     plan
 }
 
+/// Whether the bucket holds the block at `path`, uploading it first if it is a
+/// merge whose upload never finished: its sources are all still listed, and
+/// discarding it would leave them to be withdrawn once their local copies go.
+fn in_bucket(
+    store: &dyn parqtel_core::storage::BlockStore,
+    path: &std::path::Path,
+    listed: &std::collections::HashSet<String>,
+) -> parqtel_core::Result<bool> {
+    if store.head(path)?.is_some() {
+        return Ok(true);
+    }
+    let sources = match parqtel_core::storage::read_compacted_sources(path) {
+        Ok(sources) => sources,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "block footer unreadable");
+            return Ok(false);
+        }
+    };
+    let key = path.file_name().and_then(|name| name.to_str());
+    let unfinished = !sources.is_empty()
+        && key.is_some_and(|key| !listed.contains(key))
+        && sources
+            .iter()
+            .all(|source| source.to_str().is_some_and(|name| listed.contains(name)));
+    if unfinished {
+        store.publish(path)?;
+    }
+    Ok(unfinished)
+}
+
 /// The task ends when every sender is gone.
 /// Pushes local block metadata into the shared manifest and adopts blocks
 /// other nodes published. Local indexes remain authoritative for this node;
@@ -285,11 +315,12 @@ pub(crate) fn spawn_catalog_sync_task(
                 // Catalog writes replace this writer's entries. Omitting an
                 // unverified key would withdraw it, so skip the whole tick
                 // rather than publish a partial snapshot.
+                let listed = manifest_keys.clone();
                 let in_bucket = match tokio::task::spawn_blocking(move || {
                     let store = parqtel_core::storage::block_store::store();
                     paths
                         .iter()
-                        .map(|path| store.head(path).map(|object| object.is_some()))
+                        .map(|path| in_bucket(store.as_ref(), path, &listed))
                         .collect::<parqtel_core::Result<Vec<_>>>()
                 })
                 .await
@@ -521,11 +552,14 @@ fn fetch_filters(paths: Vec<std::path::PathBuf>) {
     });
 }
 
+/// How long an object outlives its retirement, for scans on other nodes.
+const DELETE_GRACE: Duration = Duration::from_secs(5 * 60);
+
 /// Deletes the objects compaction and retention are done with, once the catalog
 /// no longer lists them.
 async fn delete_unlisted(catalog: &parqtel_core::storage::ObjectCatalog) {
     let store = parqtel_core::storage::block_store::store();
-    let pending = store.deferred_deletes();
+    let pending = store.deferred_deletes(DELETE_GRACE);
     if pending.is_empty() {
         return;
     }
@@ -1397,6 +1431,54 @@ mod receipt_tests {
         }
         task.abort();
         assert_eq!(listed_keys().await, ["m_l1_c.parquet"]);
+    }
+
+    /// Killed between renaming a merged block and uploading it.
+    #[test]
+    fn a_merge_that_never_finished_uploading_is_uploaded() {
+        use parqtel_core::storage::{BlockStore, LocalBlockStore};
+        #[derive(Debug, Default)]
+        struct Bucket(std::sync::Mutex<Vec<std::path::PathBuf>>);
+        impl BlockStore for Bucket {
+            fn open(&self, key: &std::path::Path) -> parqtel_core::Result<std::fs::File> {
+                LocalBlockStore.open(key)
+            }
+            fn delete(&self, _: &std::path::Path) -> parqtel_core::Result<bool> {
+                Ok(false)
+            }
+            fn head(
+                &self,
+                key: &std::path::Path,
+            ) -> parqtel_core::Result<Option<parqtel_core::storage::BlockObject>> {
+                let held = self.0.lock().unwrap().iter().any(|k| k == key);
+                Ok(held.then(|| parqtel_core::storage::BlockObject {
+                    key: key.into(),
+                    size_bytes: 1,
+                }))
+            }
+            fn list(
+                &self,
+                _: &std::path::Path,
+            ) -> parqtel_core::Result<Vec<parqtel_core::storage::BlockObject>> {
+                Ok(Vec::new())
+            }
+            fn publish(&self, key: &std::path::Path) -> parqtel_core::Result<()> {
+                self.0.lock().unwrap().push(key.into());
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let merged = dir.path().join("m_l1_c.parquet");
+        write_merged(&merged, &["m_l0_a.parquet", "m_l0_b.parquet"]);
+        let listed = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect();
+        let bucket = Bucket::default();
+        // A source already retired: the merge was published once and since removed.
+        let gone = listed(&["m_l0_a.parquet"]);
+        assert!(!super::in_bucket(&bucket, &merged, &gone).unwrap());
+        assert!(bucket.0.lock().unwrap().is_empty());
+        let both = listed(&["m_l0_a.parquet", "m_l0_b.parquet"]);
+        assert!(super::in_bucket(&bucket, &merged, &both).unwrap());
+        assert_eq!(*bucket.0.lock().unwrap(), [merged]);
     }
 
     /// A compactor killed after writing a merged block, before the tick that
