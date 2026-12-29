@@ -117,6 +117,8 @@ build cannot reach a registry or the release page.
 - apply grouped filters and severity comparisons in log search
 - treat FATAL as above ERROR in strict severity comparisons
 - make every FATAL severity comparison mean 21 and above
+- apply grouped filters and severity comparisons in log search (#167)
+- count rows once while a block is being flushed
 
 #### Performance
 
