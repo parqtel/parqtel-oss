@@ -106,6 +106,7 @@ fn metadata(path: &std::path::Path, rows: usize) -> BlockMetadata {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     }
 }
 

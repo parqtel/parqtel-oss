@@ -53,6 +53,7 @@ fn filtered_scan_block(dir: &std::path::Path, rows: usize) -> BlockMetadata {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     }
 }
 
@@ -72,6 +73,7 @@ async fn test_scanner_missing_file() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     };
     let results = Scanner::scan(vec![b1], "m1".into(), 0, 300, None)
         .await
@@ -194,6 +196,7 @@ async fn test_scanner_reads_real_metrics() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     };
     let points = Scanner::scan(vec![meta], "cpu".into(), 0, 3000, None)
         .await

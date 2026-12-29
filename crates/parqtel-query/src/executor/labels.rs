@@ -215,6 +215,7 @@ mod tests {
             wal_range: None,
             services: None::<BTreeSet<String>>,
             log_counts: None,
+            source_crc: None,
         }
     }
 

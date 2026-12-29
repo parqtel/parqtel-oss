@@ -85,6 +85,7 @@ fn raw_block(
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     });
 }
 

@@ -86,6 +86,8 @@ build cannot reach a registry or the release page.
 - stop block pruning and footer prefetch with their query
 - leave SQL ILIKE to DataFusion
 - do not panic on an oversized per-principal scan limit
+- tie a block's index files to the block they describe
+- bind index files to the block's checksum
 
 #### Performance
 
@@ -113,6 +115,7 @@ build cannot reach a registry or the release page.
 - read only the span columns SQL projects
 - judge spans on a few columns and pass scans one request (#154)
 - bound allocator memory and cheapen step volume counting
+- halve allocator memory on the full-day dashboard query (#157)
 
 #### Refactoring
 

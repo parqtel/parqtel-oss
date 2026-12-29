@@ -20,6 +20,7 @@ async fn test_scanner_logs_missing_file() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     };
     let results = Scanner::scan_logs(vec![b1], 0, 300).await.unwrap();
     assert!(results.is_empty());
@@ -67,6 +68,7 @@ async fn test_log_prefilter_does_not_change_scan_results() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     };
 
     // The row filter is the full predicate: severity, body, and a label test
@@ -193,6 +195,7 @@ async fn test_exact_log_prefilter_matches_row_by_row_scan() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     };
     let severe: LogRowFilter = Arc::new(|l: &LogRecord| {
         l.severity_number >= 13 && l.body.to_ascii_lowercase().contains("timeout")
@@ -324,6 +327,7 @@ async fn test_log_skip_index_does_not_change_scan_results() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     };
 
     let plain_path = dir.path().join("plain.parquet");
@@ -513,6 +517,7 @@ async fn test_scanner_reads_real_logs() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     };
     let logs = Scanner::scan_logs(vec![meta], 0, 2000).await.unwrap();
     assert_eq!(logs.len(), 1);
@@ -564,6 +569,7 @@ async fn test_latest_scan_matches_counted_scan_and_stops_early() {
             wal_range: None,
             services: None,
             log_counts: None,
+            source_crc: None,
         });
     }
     let errors: LogRowFilter = Arc::new(|l: &LogRecord| l.severity_number >= 17);
@@ -654,6 +660,7 @@ async fn test_counts_from_the_block_index_match_the_rows() {
             end_timestamp_ns: logs[89].timestamp_ns,
             row_count: logs.len(),
             size_bytes: 0,
+            source_crc: None,
             metric_names: HashSet::new(),
             label_names: HashSet::new(),
             label_values: Default::default(),

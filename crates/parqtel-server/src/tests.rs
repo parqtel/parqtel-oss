@@ -455,6 +455,7 @@ async fn internal_buffer_endpoint_requires_the_token_and_returns_late_rows() {
             wal_range: None,
             services: None,
             log_counts: None,
+            source_crc: None,
         });
     let app = build_router(state);
 
@@ -539,6 +540,7 @@ fn write_cpu_block(
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     }
 }
 
@@ -831,6 +833,7 @@ async fn trace_index_is_persisted_like_every_other_signal() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     });
 
     // persist_blocking does filesystem I/O, so it belongs off the runtime thread.
@@ -1234,6 +1237,7 @@ async fn a_missing_block_marks_the_response() {
             wal_range: None,
             services: None,
             log_counts: None,
+            source_crc: None,
         });
     let req = Request::builder()
         .uri("/api/v1/query_range?query=gone&start=0&end=60&step=15s")
@@ -3301,6 +3305,7 @@ fn dataset_block(
         wal_range: None,
         services: services.map(|s| s.iter().map(|v| v.to_string()).collect()),
         log_counts: None,
+        source_crc: None,
     }
 }
 

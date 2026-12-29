@@ -273,6 +273,7 @@ mod tests {
             wal_range: None,
             services: None,
             log_counts: None,
+            source_crc: None,
         };
         let json = serde_json::to_string(&meta).unwrap();
         let decoded: BlockMetadata = serde_json::from_str(&json).unwrap();

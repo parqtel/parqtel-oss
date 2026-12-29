@@ -960,6 +960,7 @@ mod tests {
             wal_range: None,
             services: None,
             log_counts: None,
+            source_crc: None,
         };
         let mut logs = BlockIndex::new(dir.path());
         logs.add(block("logs_a.parquet", SignalType::Logs));
@@ -997,6 +998,7 @@ mod tests {
             wal_range: None,
             services: None,
             log_counts: None,
+            source_crc: None,
         };
         // Start one hour ago so the age is clearly non-zero.
         let one_hour_ago_ns =
@@ -1054,6 +1056,7 @@ mod tests {
             wal_range: None,
             services: None,
             log_counts: None,
+            source_crc: None,
         };
         let before = parqtel_core::Scanner::scan_metrics_snapshot();
         parqtel_core::Scanner::scan(

@@ -151,7 +151,7 @@ impl ParquetStorageEngine {
         let final_path = self.config.data_dir.join(&filename);
         let tmp_path = self.config.data_dir.join(format!(".tmp_{}", filename));
 
-        write_block_file(
+        let source_crc = write_block_file(
             &tmp_path,
             chunk,
             &self.config.compression,
@@ -176,6 +176,7 @@ impl ParquetStorageEngine {
             wal_range: None,
             services: None,
             log_counts: None,
+            source_crc: Some(source_crc),
         })
     }
 
@@ -214,7 +215,7 @@ impl ParquetStorageEngine {
         let final_path = self.log_config.data_dir.join(&filename);
         let tmp_path = self.log_config.data_dir.join(format!(".tmp_{}", filename));
 
-        write_block_file(
+        let source_crc = write_block_file(
             &tmp_path,
             chunk,
             &self.log_config.compression,
@@ -239,6 +240,7 @@ impl ParquetStorageEngine {
             wal_range: None,
             services: None,
             log_counts: BlockMetadata::count_logs(logs),
+            source_crc: Some(source_crc),
         })
     }
 }

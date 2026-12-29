@@ -7,6 +7,7 @@
 //! other. A phrase matches as a substring, spacing included, so positions only
 //! narrow the rows whose bodies have to be read.
 
+use super::block_filter::{read_for, Source};
 use crate::error::{Error, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -184,13 +185,13 @@ fn checked(bytes: &[u8]) -> bool {
 impl TermIndex {
     /// Whether nothing is left to write: the block's index reads back, or the
     /// block was found too large to have one.
-    pub fn is_settled(block: &Path) -> bool {
-        std::fs::read(path_of(block)).is_ok_and(|bytes| bytes == TOO_LARGE || checked(&bytes))
+    pub fn is_settled(block: &Path, source: Source) -> bool {
+        read_for(&path_of(block), source).is_some_and(|bytes| bytes == TOO_LARGE || checked(&bytes))
     }
 
     /// The index of the block, `None` when there is none or it is not intact.
-    pub fn load(block: &Path) -> Option<Self> {
-        let bytes = std::fs::read(path_of(block)).ok()?;
+    pub fn load(block: &Path, source: Source) -> Option<Self> {
+        let bytes = read_for(&path_of(block), source)?;
         if !checked(&bytes) {
             return None;
         }
@@ -363,6 +364,15 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    const SOURCE: Source = Source {
+        size: 7,
+        crc: Some(1),
+    };
+    const OTHER: Source = Source {
+        size: 7,
+        crc: Some(2),
+    };
+
     #[test]
     fn a_block_over_the_limit_is_left_unindexed() {
         let mut builder = TermIndexBuilder::with_limit(3);
@@ -372,8 +382,11 @@ mod tests {
         assert!(builder.terms.is_empty());
         let dir = tempfile::tempdir().unwrap();
         let block = dir.path().join("b.parquet");
-        std::fs::write(path_of(&block), builder.finish()).unwrap();
-        assert!(TermIndex::load(&block).is_none());
+        std::fs::write(&block, b"parquet").unwrap();
+        crate::storage::block_filter::store(&path_of(&block), SOURCE, &builder.finish());
+        assert!(TermIndex::load(&block, SOURCE).is_none());
+        assert!(TermIndex::is_settled(&block, SOURCE));
+        assert!(!TermIndex::is_settled(&block, OTHER));
     }
 
     #[test]
@@ -391,8 +404,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let block = dir.path().join("b.parquet");
         let mut bytes = builder.finish();
-        std::fs::write(path_of(&block), &bytes).unwrap();
-        let index = TermIndex::load(&block).unwrap();
+        crate::storage::block_filter::store(&path_of(&block), SOURCE, &bytes);
+        assert!(
+            TermIndex::load(&block, OTHER).is_none(),
+            "another block's file"
+        );
+        let index = TermIndex::load(&block, SOURCE).unwrap();
         assert_eq!(index.timestamps, [10, 9, 8, 7]);
         assert_eq!(index.lengths, [3, 0, 4, 2]);
         for needle in ["timeout", "out", "überlauf", "absent", ","] {
@@ -435,7 +452,7 @@ mod tests {
         }
 
         *bytes.last_mut().unwrap() ^= 1;
-        std::fs::write(path_of(&block), &bytes).unwrap();
-        assert!(TermIndex::load(&block).is_none());
+        crate::storage::block_filter::store(&path_of(&block), SOURCE, &bytes);
+        assert!(TermIndex::load(&block, SOURCE).is_none());
     }
 }

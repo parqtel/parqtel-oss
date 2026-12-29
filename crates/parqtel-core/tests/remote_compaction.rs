@@ -79,6 +79,7 @@ fn remote_only_block(
         wal_range: Some(wal_range),
         services: None,
         log_counts: None,
+        source_crc: None,
     }
 }
 

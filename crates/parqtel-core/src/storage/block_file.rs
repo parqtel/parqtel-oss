@@ -152,9 +152,27 @@ pub(crate) fn sync_parent_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The block file, taking the CRC32 of the bytes as they are written.
+struct Checksummed {
+    file: File,
+    crc: crc32fast::Hasher,
+}
+
+impl std::io::Write for Checksummed {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.file.write(buf)?;
+        self.crc.update(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 /// Incremental Parquet block writer used by streaming compaction.
 pub(crate) struct BlockFileWriter {
-    writer: ArrowWriter<File>,
+    writer: ArrowWriter<Checksummed>,
     sync_file: File,
     /// Index texts (footer key, text) written as regions when the file closes,
     /// after the last row group.
@@ -183,6 +201,10 @@ impl BlockFileWriter {
         );
         let file = File::create(path)?;
         let sync_file = file.try_clone()?;
+        let file = Checksummed {
+            file,
+            crc: Default::default(),
+        };
         let writer = ArrowWriter::try_new(file, schema, Some(properties))
             .map_err(|e| Error::Parquet(e.to_string()))?;
         let mut this = Self {
@@ -255,22 +277,27 @@ impl BlockFileWriter {
             .map_err(|e| Error::Parquet(e.to_string()))
     }
 
-    pub(crate) fn close(mut self) -> Result<()> {
+    /// Finishes the file and returns the CRC32 of its bytes.
+    pub(crate) fn close(mut self) -> Result<u32> {
         self.write_regions()?;
-        self.writer
-            .close()
+        let file = self
+            .writer
+            .into_inner()
             .map_err(|e| Error::Parquet(e.to_string()))?;
-        Ok(())
+        Ok(file.crc.finalize())
     }
 
-    pub(crate) fn close_and_sync(mut self) -> Result<()> {
+    /// [`Self::close`], and waits for the file to reach disk.
+    pub(crate) fn close_and_sync(mut self) -> Result<u32> {
         self.write_regions()?;
         let Self {
             writer, sync_file, ..
         } = self;
-        writer.close().map_err(|e| Error::Parquet(e.to_string()))?;
+        let file = writer
+            .into_inner()
+            .map_err(|e| Error::Parquet(e.to_string()))?;
         sync_file.sync_all()?;
-        Ok(())
+        Ok(file.crc.finalize())
     }
 }
 
@@ -289,7 +316,7 @@ pub fn write_block_file(
     row_group_size: usize,
     wal_range: Option<(u64, u64)>,
     index: Option<FooterIndex<'_>>,
-) -> Result<()> {
+) -> Result<u32> {
     let mut writer = BlockFileWriter::create(
         path,
         record_batch.schema(),

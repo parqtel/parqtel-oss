@@ -647,19 +647,23 @@ impl Compactor {
             compacted_sources,
         )?;
         writer.write(&record_batch)?;
-        writer.close_and_sync()?;
+        let source_crc = writer.close_and_sync()?;
 
         fs::rename(&tmp_path, &final_path)?;
         sync_parent_dir(&final_path)?;
         crate::storage::block_store::store().publish(&final_path)?;
+        let size_bytes = fs::metadata(&final_path)?.len();
+        let source = crate::storage::block_filter::Source {
+            size: size_bytes,
+            crc: Some(source_crc),
+        };
         if let Some(index) = &log_index {
-            crate::storage::block_filter::write_log(&final_path, index);
+            crate::storage::block_filter::write_log(&final_path, source, index);
         }
         if let Some(table) = &series {
             let filter = crate::storage::block_filter::of_series(table);
-            crate::storage::block_filter::write(&final_path, &filter);
+            crate::storage::block_filter::write(&final_path, source, &filter);
         }
-        let size_bytes = fs::metadata(&final_path)?.len();
         tracing::debug!(
             signal = ?signal_type,
             row_count = row_count,
@@ -682,6 +686,7 @@ impl Compactor {
             wal_range,
             services: None,
             log_counts,
+            source_crc: Some(source_crc),
         })
     }
 }

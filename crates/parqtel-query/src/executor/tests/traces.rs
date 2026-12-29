@@ -48,6 +48,7 @@ fn block(dir: &Path, name: &str, spans: &[Span]) -> BlockMetadata {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     }
 }
 

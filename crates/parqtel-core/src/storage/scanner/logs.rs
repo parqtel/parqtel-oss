@@ -51,7 +51,7 @@ async fn prune_blocks(
     let (blocks, pre) = tokio::task::spawn_blocking(move || {
         let _permit = permit.enter();
         let blocks = super::retain_blocks(blocks, |b| {
-            crate::storage::block_filter::rules_out(&b.path, &pre)
+            crate::storage::block_filter::rules_out(&b.path, b.source(), &pre)
         });
         (blocks, pre)
     })
@@ -1342,6 +1342,7 @@ mod tests {
             wal_range: None,
             services: None,
             log_counts: None,
+            source_crc: None,
         };
         assert!(Scanner::backfill_filter(&meta).unwrap());
         let body = |needle: &str| LogColumnPrefilter {
@@ -1351,10 +1352,12 @@ mod tests {
         };
         assert!(!crate::storage::block_filter::rules_out(
             &path,
+            meta.source(),
             &body("declined")
         ));
         assert!(crate::storage::block_filter::rules_out(
             &path,
+            meta.source(),
             &body("refunded")
         ));
     }
@@ -1393,6 +1396,7 @@ mod tests {
                     wal_range: None,
                     services: None,
                     log_counts: None,
+                    source_crc: None,
                 }
             })
             .collect();

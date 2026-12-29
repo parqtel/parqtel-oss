@@ -36,6 +36,7 @@ fn block(key: &str) -> CatalogBlock {
         writer: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     }
 }
 
