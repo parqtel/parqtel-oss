@@ -100,7 +100,7 @@ async fn no_writer_configured_means_no_fan_out() {
     let log_index = Arc::new(RwLock::new(BlockIndex::new(&dir.path().join("logs"))));
     let exec = QueryExecutor::new(index, log_index, dir.path().join("traces"));
     let rows = exec
-        .remote_rows(RemoteSignal::Logs, None, 0, 1000, &[])
+        .remote_rows(RemoteSignal::Logs, None, 0, 1000, &[], true)
         .await;
     assert!(rows.logs.is_empty());
     assert!(rows.points.is_empty() && rows.spans.is_empty());
@@ -259,4 +259,34 @@ async fn a_reader_names_the_blocks_it_scans() {
         listed(RemoteSignal::Metrics),
         Some(vec!["m.parquet".into()])
     );
+}
+
+/// Past the scan limit only blocks every scan order keeps are named, so a query
+/// that pruning brings within the limit still names the fresh ones.
+#[test]
+fn only_blocks_no_scan_can_drop_are_named() {
+    let at = |name: &str, start: i64, end: i64| parqtel_core::BlockMetadata {
+        path: name.into(),
+        start_timestamp_ns: start,
+        end_timestamp_ns: end,
+        row_count: 1,
+        size_bytes: 1,
+        metric_names: Default::default(),
+        label_names: Default::default(),
+        label_values: Default::default(),
+        signal_type: Default::default(),
+        wal_range: None,
+        services: None,
+        log_counts: None,
+        source_crc: None,
+    };
+    let names = super::super::listed_names;
+    // Index order is by start time.
+    let three = [at("old", 0, 9), at("mid", 10, 19), at("new", 20, 29)];
+    assert_eq!(names(&three, 3, true), ["old", "mid", "new"]);
+    assert_eq!(names(&three, 2, true), ["mid", "new"]);
+    assert_eq!(names(&three, 2, false), ["mid"]);
+    // A block with one late, old row is dropped by the index order.
+    let late = [at("late", 0, 99), at("mid", 10, 19), at("new", 20, 29)];
+    assert_eq!(names(&late, 2, true), ["new"]);
 }
