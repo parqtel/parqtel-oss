@@ -113,6 +113,10 @@ build cannot reach a registry or the release page.
 - start the delete grace period when a block is seen unlisted
 - keep a retired object readable for the grace period (#165)
 - bound the size of a pipeline stats table
+- score the rows a ranked log search measured
+- apply grouped filters and severity comparisons in log search
+- treat FATAL as above ERROR in strict severity comparisons
+- make every FATAL severity comparison mean 21 and above
 
 #### Performance
 
@@ -142,6 +146,7 @@ build cannot reach a registry or the release page.
 - bound allocator memory and cheapen step volume counting
 - halve allocator memory on the full-day dashboard query (#157)
 - count log records in the scan for stats count()
+- count log records in the scan for stats count() (#166)
 
 #### Refactoring
 

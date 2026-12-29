@@ -1,6 +1,6 @@
 //! Matching prepared queries against trace spans.
 
-use super::ast::{Clause, CmpOp, SearchQuery, SearchTerm};
+use super::ast::{Atom, Clause, CmpOp, Predicate, SearchQuery, SearchTerm};
 use super::logs::wildcard_to_regex_ci;
 use super::prepared::contains_ci;
 
@@ -13,6 +13,7 @@ use super::prepared::contains_ci;
 pub struct PreparedSpanQuery {
     clauses: Vec<PreparedSpanClause>,
     terms: Vec<PreparedSpanTerm>,
+    trees: Vec<SpanTree>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,19 +72,23 @@ impl PreparedSpanQuery {
         Self {
             clauses: q.clauses.iter().map(PreparedSpanClause::prepare).collect(),
             terms: q.terms.iter().map(PreparedSpanTerm::prepare).collect(),
+            trees: q.trees.iter().map(SpanTree::new).collect(),
         }
     }
 
     /// Whether the query constrains anything.
     pub fn is_empty(&self) -> bool {
-        self.clauses.is_empty() && self.terms.is_empty()
+        self.clauses.is_empty() && self.terms.is_empty() && self.trees.is_empty()
     }
 
     /// What [`Self::matches`] looks at.
     pub(crate) fn columns(&self) -> parqtel_core::storage::SpanColumns {
         use parqtel_core::storage::SpanColumns;
         // Terms search the attributes as well as the name.
-        if self.terms.is_empty() && self.clauses.iter().all(PreparedSpanClause::core_only) {
+        if self.trees.is_empty()
+            && self.terms.is_empty()
+            && self.clauses.iter().all(PreparedSpanClause::core_only)
+        {
             SpanColumns::Core
         } else {
             SpanColumns::Attributes
@@ -92,7 +97,41 @@ impl PreparedSpanQuery {
 
     /// Evaluates against one span.
     pub fn matches(&self, s: &parqtel_core::Span) -> bool {
-        self.clauses.iter().all(|c| c.matches(s)) && self.terms.iter().all(|t| t.matches(s))
+        self.clauses.iter().all(|c| c.matches(s))
+            && self.terms.iter().all(|t| t.matches(s))
+            && self.trees.iter().all(|t| t.matches(s))
+    }
+}
+
+/// A prepared [`SearchQuery::trees`] entry.
+#[derive(Debug, Clone)]
+enum SpanTree {
+    And(Vec<SpanTree>),
+    Or(Vec<SpanTree>),
+    Not(Box<SpanTree>),
+    Clause(PreparedSpanClause),
+    Term(PreparedSpanTerm),
+}
+
+impl SpanTree {
+    fn new(pred: &Predicate) -> Self {
+        match pred {
+            Predicate::And(parts) => Self::And(parts.iter().map(Self::new).collect()),
+            Predicate::Or(parts) => Self::Or(parts.iter().map(Self::new).collect()),
+            Predicate::Not(inner) => Self::Not(Box::new(Self::new(inner))),
+            Predicate::Atom(Atom::Clause(c)) => Self::Clause(PreparedSpanClause::prepare(c)),
+            Predicate::Atom(Atom::Term(t)) => Self::Term(PreparedSpanTerm::prepare(t)),
+        }
+    }
+
+    fn matches(&self, s: &parqtel_core::Span) -> bool {
+        match self {
+            Self::And(parts) => parts.iter().all(|p| p.matches(s)),
+            Self::Or(parts) => parts.iter().any(|p| p.matches(s)),
+            Self::Not(inner) => !inner.matches(s),
+            Self::Clause(c) => c.matches(s),
+            Self::Term(t) => t.matches(s),
+        }
     }
 }
 
@@ -111,6 +150,10 @@ impl PreparedSpanClause {
                 field: field.clone(),
                 regex: regex::Regex::new(regex).ok(),
             },
+            // A severity condition, which spans do not have.
+            Clause::Cmp { field, .. } if field == "severity_number" => {
+                PreparedSpanClause::AlwaysTrue
+            }
             Clause::Cmp { field, op, value } => PreparedSpanClause::Cmp {
                 field: field.clone(),
                 op: *op,

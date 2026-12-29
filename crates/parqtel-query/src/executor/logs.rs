@@ -14,7 +14,7 @@ use std::time::Instant;
 /// Matching unflushed log rows, local buffer and remote writers together.
 pub(super) struct LiveLogs {
     /// The first `limit` matches of each source in the requested order.
-    logs: Vec<parqtel_core::LogRecord>,
+    pub(super) logs: Vec<parqtel_core::LogRecord>,
     /// Every match, returned or not.
     matched: usize,
     /// The 60 volume buckets over the query window.
@@ -228,27 +228,15 @@ impl QueryExecutor {
         limit: usize,
         order_desc: bool,
     ) -> Result<LogQueryResult> {
-        use crate::logql::{Predicate, PreparedLogQuery, PreparedPredicate};
+        use crate::logql::PreparedLogQuery;
         let start_time = Instant::now();
         let extra = std::collections::HashMap::new();
-        // The same split as a counted search: OR and NOT need the predicate tree.
-        let tree = matchers
-            .is_none()
-            .then(|| crate::logql::parse_predicate(query.trim()).ok())
-            .flatten()
-            .filter(|p| matches!(p, Predicate::Or(_) | Predicate::Not(_)));
-        let (keep, prefilter): (parqtel_core::storage::LogRowFilter, _) = match (matchers, tree) {
-            (Some(matchers), _) => {
+        let (keep, prefilter): (parqtel_core::storage::LogRowFilter, _) = match matchers {
+            Some(matchers) => {
                 let prefilter = matcher_prefilter(&matchers, None, None);
                 (matcher_filter(matchers, None, None), prefilter)
             }
-            (None, Some(pred)) => {
-                let prepared = PreparedPredicate::new(&pred);
-                let prefilter = prepared.column_prefilter_without_extra();
-                let keep = move |log: &parqtel_core::LogRecord| prepared.matches(log, &extra);
-                (std::sync::Arc::new(keep), prefilter)
-            }
-            (None, None) => {
+            None => {
                 let prepared = PreparedLogQuery::new(&crate::logql::parse_search(query));
                 let prefilter = prepared.column_prefilter_without_extra();
                 let keep = move |log: &parqtel_core::LogRecord| prepared.matches(log, &extra);
@@ -288,34 +276,6 @@ impl QueryExecutor {
             truncated_blocks: stats.truncated_blocks,
             cost: stats.cost,
         })
-    }
-
-    /// ParqtelQL search with a boolean predicate tree (OR support).
-    /// AND-only shapes use the flat SearchQuery path via search_logs.
-    pub async fn search_logs_predicate(
-        &self,
-        start_ns: i64,
-        end_ns: i64,
-        pred: &crate::logql::Predicate,
-        limit: usize,
-        order_desc: bool,
-    ) -> Result<LogQueryResult> {
-        // Prepared once, then applied to every row: compiling the query's
-        // regexes and lowercasing its needles in the row loop costs a regex
-        // compilation per clause per row.
-        let prepared = crate::logql::PreparedPredicate::new(pred);
-        let prefilter = prepared.column_prefilter_without_extra();
-        let extra = std::collections::HashMap::new();
-        let keep = move |log: &parqtel_core::LogRecord| prepared.matches(log, &extra);
-        self.logs_matching(
-            start_ns,
-            end_ns,
-            limit,
-            order_desc,
-            std::sync::Arc::new(keep),
-            prefilter,
-        )
-        .await
     }
 
     /// ParqtelQL search over logs: the parsed clauses and terms.

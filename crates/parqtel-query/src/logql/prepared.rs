@@ -189,7 +189,15 @@ impl PreparedPredicate {
     }
 
     pub(super) fn prefilter(&self, bare_ok: bool) -> ColumnPrefilter {
-        self.0.pushdown(bare_ok).log_columns()
+        self.pushdown(bare_ok).log_columns()
+    }
+
+    pub(super) fn pushdown(&self, bare_ok: bool) -> Pushdown {
+        self.0.pushdown(bare_ok)
+    }
+
+    pub(super) fn matches_row(&self, row: &LogRow<'_>) -> bool {
+        self.0.matches(row)
     }
 
     /// Evaluates against one log record.
@@ -238,6 +246,11 @@ impl PreparedClause {
     pub(super) fn pushdown(&self, bare_ok: bool) -> Pushdown {
         match self {
             PreparedClause::SeverityMin(min) => Pushdown::MinSeverity(*min),
+            PreparedClause::Cmp {
+                field,
+                op: CmpOp::Ge,
+                value,
+            } if field == "severity_number" => Pushdown::MinSeverity(value.ceil() as i32),
             PreparedClause::BodyContains {
                 needle,
                 negate: false,

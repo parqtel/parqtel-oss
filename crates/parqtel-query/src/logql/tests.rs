@@ -329,11 +329,11 @@ fn clause_and_term_semantics_are_pinned() {
         // exists
         ("attr.http_status_code:*", true),
         ("attr.nonexistent:*", false),
-        // Severity maps to severity_number. The record is 17, and the
-        // severity table tops out at 17, so ERROR and FATAL both hold.
+        // Severity maps to severity_number. The record is 17: ERROR, not
+        // FATAL.
         ("severity>=ERROR", true),
         ("severity>=WARN", true),
-        ("severity>=FATAL", true),
+        ("severity>=FATAL", false),
         ("severity>=TRACE", true),
         ("severity>=INFO", true),
         // negation
@@ -708,4 +708,54 @@ fn proximity_needs_the_words_in_order_and_close() {
 
     let field = parse_search("body:\"refused\"~1");
     assert_eq!(field.clauses.len(), 1, "a field value keeps its meaning");
+}
+
+#[test]
+fn a_group_inside_an_and_still_constrains() {
+    let log = |service: &str, body: &str, severity: i32| {
+        parqtel_core::LogRecord::new(
+            1,
+            1,
+            severity,
+            String::new(),
+            body.into(),
+            LabelSet::default(),
+            LabelSet::try_from_iter(vec![("service.name", service)]).unwrap(),
+            [0; 16],
+            [0; 8],
+            0,
+            String::new(),
+            String::new(),
+        )
+    };
+    let matches = |query: &str, record: &parqtel_core::LogRecord| {
+        PreparedLogQuery::new(&parse_search(query)).matches(record, &Default::default())
+    };
+    for query in [
+        "timeout (service=api OR service=web)",
+        "timeout NOT (service=db OR service=batch)",
+    ] {
+        assert!(matches(query, &log("api", "a timeout", 9)), "{query}");
+        assert!(!matches(query, &log("db", "a timeout", 9)), "{query}");
+        assert!(!matches(query, &log("api", "fine", 9)), "{query}");
+    }
+    let (info, warn, error) = (log("a", "x", 9), log("a", "x", 16), log("a", "x", 17));
+    for (query, want) in [
+        ("severity<ERROR", [true, true, false]),
+        ("severity<=WARN", [true, true, false]),
+        ("severity>WARN", [false, false, true]),
+        ("severity>=WARN", [false, true, true]),
+        ("severity<WARN", [true, false, false]),
+        ("severity<=FATAL", [true, true, true]),
+        ("severity>=FATAL", [false, false, false]),
+        ("severity<FATAL severity>=FATAL", [false, false, false]),
+    ] {
+        let got = [&info, &warn, &error].map(|l| matches(query, l));
+        assert_eq!(got, want, "{query}");
+    }
+    assert!(matches("1.5*", &log("a", "took 1.5s", 9)));
+    assert!(!matches("1.5*", &log("a", "took 1x5s", 9)));
+    let zero = PreparedLogQuery::new(&parse_search(&format!("trace_id={}", "0".repeat(32))));
+    assert!(zero.matches(&info, &Default::default()));
+    assert!(zero.column_prefilter_without_extra().attr_equals.is_empty());
 }

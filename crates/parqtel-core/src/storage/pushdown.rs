@@ -73,7 +73,12 @@ impl Pushdown {
                     }
                 }
                 Pushdown::Pair(name, value) => {
-                    pre.attr_equals.push((name.clone(), value.clone()));
+                    // The all-zero id means "none", which indexes do not record.
+                    let no_id = matches!(name.as_str(), "trace_id" | "span_id")
+                        && value.bytes().all(|b| b == b'0');
+                    if !no_id {
+                        pre.attr_equals.push((name.clone(), value.clone()));
+                    }
                     pre.exact = false;
                 }
                 _ => pre.exact = false,

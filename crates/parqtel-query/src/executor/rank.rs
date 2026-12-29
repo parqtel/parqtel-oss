@@ -313,6 +313,7 @@ impl QueryExecutor {
         let full = Arc::new(PreparedLogQuery::new(&parsed));
         // Without field clauses or wildcards a block's word index can answer.
         let words = (parsed.clauses.is_empty()
+            && parsed.trees.is_empty()
             && parsed
                 .terms
                 .iter()
@@ -333,6 +334,7 @@ impl QueryExecutor {
         let clauses = Arc::new(PreparedLogQuery::new(&SearchQuery {
             clauses: parsed.clauses,
             terms: Vec::new(),
+            trees: parsed.trees,
         }));
         // Only the clauses may reject a row early, and every other row must
         // reach the closure that counts it.
@@ -359,11 +361,21 @@ impl QueryExecutor {
                 false
             })
         };
+        let unflushed;
         let (blocks, elsewhere) = {
             let all = {
                 let idx = self.log_index.read().await;
                 idx.query(start_ns, end_ns, None)
             };
+            // Unflushed rows are read once, and here: a later read would miss
+            // rows a flush moved into a block this list does not have.
+            // shortcut: copies every buffered record the clauses allow.
+            unflushed = self
+                .live_logs(start_ns, end_ns, usize::MAX, true, |log| {
+                    clauses.matches(log, &HashMap::new())
+                })
+                .await
+                .logs;
             // Field clauses decide which records count, so only a block's rows
             // can answer then.
             if clauses.is_empty() {
@@ -406,8 +418,15 @@ impl QueryExecutor {
             corpus.docs += elsewhere.0;
             corpus.words += elsewhere.1;
         }
-        self.visit_logs(start_ns, end_ns, blocks.clone(), measure, prefilter.clone())
-            .await?;
+        self.visit_logs(
+            start_ns,
+            end_ns,
+            &unflushed,
+            blocks.clone(),
+            measure,
+            prefilter.clone(),
+        )
+        .await?;
 
         let (docs, average, idf) = {
             let corpus = lock(&corpus);
@@ -444,7 +463,7 @@ impl QueryExecutor {
         let mut stats = if docs == 0 {
             Default::default()
         } else {
-            self.visit_logs(start_ns, end_ns, blocks, score, prefilter)
+            self.visit_logs(start_ns, end_ns, &unflushed, blocks, score, prefilter)
                 .await?
         };
         stats.truncated_blocks += dropped;
@@ -507,17 +526,20 @@ impl QueryExecutor {
         ))
     }
 
-    /// Passes every buffered and stored row the prefilter allows to `visit`.
+    /// Passes the `unflushed` rows, and every stored row the prefilter allows,
+    /// to `visit`.
     async fn visit_logs(
         &self,
         start_ns: i64,
         end_ns: i64,
+        unflushed: &[parqtel_core::LogRecord],
         blocks: Vec<BlockMetadata>,
         visit: LogRowFilter,
         prefilter: LogColumnPrefilter,
     ) -> Result<parqtel_core::storage::LogScanStats> {
-        self.live_logs(start_ns, end_ns, 0, true, |log| visit(log))
-            .await;
+        for log in unflushed {
+            visit(log);
+        }
         let (_, stats) = Scanner::scan_logs_counted_prefiltered(
             blocks,
             LogScan {

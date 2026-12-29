@@ -167,3 +167,48 @@ async fn a_log_pipeline_over_budget_stops_before_the_writers() {
     run("fetch logs | filter needle").await.unwrap();
     assert_eq!(remote.requests.lock().unwrap().len(), 1);
 }
+
+/// A writer that flushes right after it is first asked.
+struct FlushingWriter(Mutex<Vec<parqtel_core::LogRecord>>);
+
+impl RemoteBuffer for FlushingWriter {
+    fn fetch(&self, _: RemoteBufferRequest) -> RemoteFuture<'_> {
+        Box::pin(async move {
+            Ok(RemoteBufferRows {
+                logs: std::mem::take(&mut *self.0.lock().unwrap()),
+                ..Default::default()
+            })
+        })
+    }
+}
+
+/// Both passes of a ranked search must see the same unflushed rows: a record
+/// counted in the corpus but gone when scoring would drop out of the result.
+#[tokio::test]
+async fn ranked_search_scores_the_rows_it_measured() {
+    let record = parqtel_core::LogRecord::new(
+        2000,
+        2000,
+        9,
+        "INFO".into(),
+        "disk full".into(),
+        labels(&[]),
+        labels(&[("service.name", "api")]),
+        [0; 16],
+        [0; 8],
+        0,
+        String::new(),
+        String::new(),
+    );
+    let dir = tempdir().unwrap();
+    let index = Arc::new(RwLock::new(BlockIndex::new(dir.path())));
+    let log_index = Arc::new(RwLock::new(BlockIndex::new(&dir.path().join("logs"))));
+    let exec = QueryExecutor::new(index, log_index, dir.path().join("traces"))
+        .with_remote_buffer(Arc::new(FlushingWriter(Mutex::new(vec![record]))));
+
+    let (result, scores) = exec.ranked_logs(0, 4000, "disk", 10).await.unwrap();
+
+    assert_eq!(result.total_logs_count, 1);
+    assert_eq!(result.logs.len(), 1);
+    assert!(scores[0] > 0.0);
+}
