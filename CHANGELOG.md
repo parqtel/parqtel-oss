@@ -97,6 +97,7 @@ build cannot reach a registry or the release page.
 - close three gaps in the storage contract (#160)
 - rebuild a block that never reached the bucket
 - rebuild only what cannot have been retired and the WAL holds
+- rebuild a block flushed as the WAL rolled over
 
 #### Performance
 
