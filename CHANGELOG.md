@@ -105,6 +105,7 @@ build cannot reach a registry or the release page.
 - upload an unfinished second-level merge too
 - close the remaining segment contract gaps (#162)
 - do not relist a retired block after a writer restart
+- log a retired block dropped at restart and note the upgrade case
 
 #### Performance
 
