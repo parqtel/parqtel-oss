@@ -106,6 +106,7 @@ build cannot reach a registry or the release page.
 - close the remaining segment contract gaps (#162)
 - do not relist a merged-away block after a writer restart
 - read merge footers by range
+- defer blocks a merge footer could not rule out
 
 #### Performance
 
