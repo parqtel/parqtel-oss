@@ -92,6 +92,7 @@ build cannot reach a registry or the release page.
 - check a word index's rows and positions before trusting it
 - retire a merge's sources when it is listed after a restart
 - delete a merge's sources once, not on every pass
+- skip only the unreadable merge, and forget removed outputs
 
 #### Performance
 
