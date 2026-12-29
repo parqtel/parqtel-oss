@@ -120,6 +120,7 @@ build cannot reach a registry or the release page.
 - apply grouped filters and severity comparisons in log search (#167)
 - count rows once while a block is being flushed
 - keep rows buffered until the index lists their block
+- drop only the buffered runs a listed block holds
 
 #### Performance
 
