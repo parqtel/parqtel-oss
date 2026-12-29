@@ -116,6 +116,7 @@ build cannot reach a registry or the release page.
 - score the rows a ranked log search measured
 - apply grouped filters and severity comparisons in log search
 - treat FATAL as above ERROR in strict severity comparisons
+- make every FATAL severity comparison mean 21 and above
 
 #### Performance
 
