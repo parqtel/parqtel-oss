@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// Prefix of a download in progress inside the cache directory. Eviction never
 /// treats such a file as a cache entry.
@@ -869,22 +869,20 @@ impl BlockStore for ObjectBlockStore {
     }
 
     fn delete_deferred(&self, name: &str, listed: bool, grace: Duration) -> Result<()> {
-        // The marker's age is the time since the catalog was last seen to list
-        // the object, and it survives a restart.
+        // An empty marker has not been seen unlisted yet. The first sweep that
+        // sees it unlisted writes to it, and its modification time then counts
+        // the grace period, across restarts too. Time spent before that, when
+        // sweeps may have been skipped, does not count.
         let marker = self.cache_dir.join(DEFERRED_DIR).join(name);
-        if listed {
-            File::options()
-                .write(true)
-                .open(&marker)?
-                .set_modified(SystemTime::now())?;
+        let state = fs::metadata(&marker)?;
+        if listed || state.len() == 0 {
+            let mut file = File::options().write(true).truncate(true).open(&marker)?;
+            if !listed {
+                file.write_all(b"1")?;
+            }
             return Ok(());
         }
-        if fs::metadata(&marker)?
-            .modified()?
-            .elapsed()
-            .unwrap_or_default()
-            < grace
-        {
+        if state.modified()?.elapsed().unwrap_or_default() < grace {
             return Ok(());
         }
         let object_key = self.key(Path::new(name));
@@ -1341,7 +1339,7 @@ mod object_tests {
                 .write(true)
                 .open(&marker)
                 .unwrap()
-                .set_modified(SystemTime::now() - grace * 2)
+                .set_modified(std::time::SystemTime::now() - grace * 2)
                 .unwrap()
         };
         let sweep = |listed| {
@@ -1349,6 +1347,12 @@ mod object_tests {
                 .delete_deferred("block.parquet", listed, grace)
                 .unwrap()
         };
+        age();
+        sweep(false);
+        assert!(
+            store.head(&src).unwrap().is_some(),
+            "time before the first unlisted sweep does not count"
+        );
         sweep(false);
         assert!(
             store.head(&src).unwrap().is_some(),
