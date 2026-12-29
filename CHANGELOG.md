@@ -94,6 +94,8 @@ build cannot reach a registry or the release page.
 - delete a merge's sources once, not on every pass
 - skip only the unreadable merge, and forget removed outputs
 - publish nothing while a merged block cannot be read
+- close three gaps in the storage contract (#160)
+- rebuild a block that never reached the bucket
 
 #### Performance
 
