@@ -119,6 +119,7 @@ build cannot reach a registry or the release page.
 - make every FATAL severity comparison mean 21 and above
 - apply grouped filters and severity comparisons in log search (#167)
 - count rows once while a block is being flushed
+- keep rows buffered until the index lists their block
 
 #### Performance
 
