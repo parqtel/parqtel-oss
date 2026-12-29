@@ -102,6 +102,7 @@ async fn test_log_prefilter_does_not_change_scan_results() {
                     keep_newest: newest,
                     filter: Some(filter.clone()),
                     prefilter: None,
+                    project: None,
                 },
             },
         )
@@ -117,6 +118,7 @@ async fn test_log_prefilter_does_not_change_scan_results() {
                     keep_newest: newest,
                     filter: Some(filter.clone()),
                     prefilter: Some(pre.clone()),
+                    project: None,
                 },
             },
         )
@@ -247,6 +249,7 @@ async fn test_exact_log_prefilter_matches_row_by_row_scan() {
                     keep_newest: newest,
                     filter: Some(filter.clone()),
                     prefilter: None,
+                    project: None,
                 },
             },
         )
@@ -262,6 +265,7 @@ async fn test_exact_log_prefilter_matches_row_by_row_scan() {
                     keep_newest: newest,
                     filter: Some(filter.clone()),
                     prefilter: Some(exact.clone()),
+                    project: None,
                 },
             },
         )
@@ -456,6 +460,7 @@ async fn test_log_skip_index_does_not_change_scan_results() {
                         keep_newest: newest,
                         filter: Some(filter.clone()),
                         prefilter: None,
+                        project: None,
                     },
                 },
             )
@@ -471,6 +476,7 @@ async fn test_log_skip_index_does_not_change_scan_results() {
                         keep_newest: newest,
                         filter: Some(filter.clone()),
                         prefilter: Some(pre.clone()),
+                        project: None,
                     },
                 },
             )
@@ -591,6 +597,7 @@ async fn test_latest_scan_matches_counted_scan_and_stops_early() {
                     keep_newest: newest,
                     filter: Some(errors.clone()),
                     prefilter: None,
+                    project: None,
                 },
             },
         )
@@ -606,6 +613,7 @@ async fn test_latest_scan_matches_counted_scan_and_stops_early() {
                     keep_newest: newest,
                     filter: Some(errors.clone()),
                     prefilter: None,
+                    project: None,
                 },
             },
         )
@@ -698,6 +706,7 @@ async fn test_counts_from_the_block_index_match_the_rows() {
                     keep_newest: true,
                     filter: Some(filter.clone()),
                     prefilter: None,
+                    project: None,
                 },
             },
         )
@@ -713,6 +722,7 @@ async fn test_counts_from_the_block_index_match_the_rows() {
                     keep_newest: true,
                     filter: Some(filter.clone()),
                     prefilter: Some(exact.clone()),
+                    project: None,
                 },
             },
         )

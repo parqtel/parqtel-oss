@@ -448,6 +448,97 @@ fn finish_stats(
     })
 }
 
+/// `stats count()` accumulated row by row: what [`finish_stats`] returns for
+/// count aggregations, without holding the rows.
+#[derive(Default)]
+pub(crate) struct Counts {
+    interval_ns: Option<i64>,
+    budget: usize,
+    /// Group key (as `finish_stats` orders it) to key and count per bucket.
+    groups: std::collections::BTreeMap<String, (Vec<Json>, std::collections::BTreeMap<i64, u64>)>,
+    buckets: std::collections::BTreeSet<i64>,
+    rows: usize,
+    full: bool,
+}
+
+impl Counts {
+    pub(crate) fn new(budget: usize, interval_ns: Option<i64>) -> Self {
+        Self {
+            interval_ns: interval_ns.map(|i| i.max(1)),
+            budget,
+            ..Default::default()
+        }
+    }
+
+    /// Whether both the rows and the result's cells exceed `budget`; rows stop
+    /// being counted from then on. Either one within it bounds what is held, and
+    /// a query that fit before rows were counted in place still does.
+    pub(crate) fn over_budget(&self) -> bool {
+        self.full
+    }
+
+    pub(crate) fn add(&mut self, row: &Row, by: &[String]) {
+        if self.full {
+            return;
+        }
+        let key: Vec<Json> = by
+            .iter()
+            .map(|f| row.fields.get(f).cloned().unwrap_or(Json::Null))
+            .collect();
+        let bucket = self
+            .interval_ns
+            .map_or(0, |i| row.ts_ns().div_euclid(i) * i);
+        let key_str = serde_json::to_string(&key).unwrap_or_default();
+        let group = self
+            .groups
+            .entry(key_str)
+            .or_insert_with(|| (key, Default::default()));
+        *group.1.entry(bucket).or_default() += 1;
+        self.buckets.insert(bucket);
+        self.rows += 1;
+        let cells = self.groups.len().saturating_mul(self.buckets.len());
+        self.full = self.rows > self.budget && cells > self.budget;
+    }
+
+    pub(crate) fn into_table(self, aggs: &[AggSpec], by: &[String]) -> PipelineResult {
+        let mut columns = by.to_vec();
+        columns.extend(aggs.iter().map(default_agg_name));
+        let cells = |n: u64| std::iter::repeat_n(json!(n), aggs.len());
+        if self.interval_ns.is_none() {
+            let rows = self
+                .groups
+                .into_values()
+                .map(|(mut key, counts)| {
+                    key.extend(cells(counts.values().sum()));
+                    key
+                })
+                .collect();
+            return PipelineResult::Table {
+                columns,
+                rows,
+                timeseries: None,
+            };
+        }
+        let timestamps: Vec<i64> = self.buckets.into_iter().collect();
+        let series = self
+            .groups
+            .into_values()
+            .map(|(key, counts)| {
+                let values = timestamps
+                    .iter()
+                    .map(|ts| cells(counts.get(ts).copied().unwrap_or(0)).collect())
+                    .collect();
+                (by.iter().cloned().zip(key).collect(), values)
+            })
+            .collect();
+        PipelineResult::Table {
+            columns,
+            rows: Vec::new(),
+            timeseries: Some(TimeseriesTable { timestamps, series }),
+        }
+    }
+}
+
 fn default_agg_name(agg: &AggSpec) -> String {
     agg.alias.clone().unwrap_or_else(|| match &agg.field {
         Some(f) => format!("{}_{}", agg_name(&agg.func), f),

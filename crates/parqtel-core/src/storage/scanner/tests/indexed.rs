@@ -708,6 +708,7 @@ fn a_damaged_log_index_is_ignored() {
             false,
             None,
             None,
+            None,
             0,
             &mut Default::default(),
         )

@@ -1,7 +1,7 @@
 //! Row sources for pipeline queries.
 
 use super::QueryExecutor;
-use crate::pipeline_exec::{apply_stage, PreparedRowPredicate, Row, StageOutcome};
+use crate::pipeline_exec::{apply_stage, Counts, PreparedRowPredicate, Row, StageOutcome};
 use parqtel_core::storage::Pushdown;
 use parqtel_core::storage::SpanColumns;
 use parqtel_core::storage::{LogParts, LogScan};
@@ -47,6 +47,22 @@ impl QueryExecutor {
             .collect();
         let rest = &pipeline.stages[after_fetch + leading.len()..];
         let pushed = (!leading.is_empty()).then_some(crate::logql::Predicate::And(leading));
+
+        // Counting needs no rows: see `count_logs`.
+        if let Some(Stage::Stats {
+            aggs,
+            by,
+            interval_ns,
+        }) = rest.first()
+        {
+            if !matches!(signal.as_str(), "metrics" | "traces")
+                && aggs.iter().all(|a| a.func == crate::pipeline::AggFn::Count)
+            {
+                return self
+                    .count_logs(start_ns, end_ns, &pushed, aggs, by, *interval_ns)
+                    .await;
+            }
+        }
 
         let mut rows: Vec<Row> = match signal.as_str() {
             "metrics" => self.fetch_metric_rows(start_ns, end_ns, &pushed).await?,
@@ -364,14 +380,7 @@ impl QueryExecutor {
             std::sync::Arc::new(move |l| filter.as_ref().is_none_or(|f| f.matches(&log_row(l))))
         };
         let max = self.max_pipeline_rows;
-        // Never exact: the filter has the last word on every row.
-        let mut pushed = Pushdown::And(vec![
-            Pushdown::Opaque,
-            first_filter
-                .as_ref()
-                .map_or(Pushdown::Opaque, pipeline_pushdown),
-        ])
-        .log_columns();
+        let mut pushed = pipeline_prefilter(first_filter);
         if let Some(pred) = first_filter {
             filter_columns(pred, &mut pushed.residual);
         }
@@ -404,16 +413,13 @@ impl QueryExecutor {
                         keep_newest: true,
                         filter: Some(keep.clone()),
                         prefilter: Some(pushed),
+                        project: None,
                     },
                 },
             )
             .await?;
             if stats.truncated_blocks > 0 {
-                return Err(Error::Validation(
-                    "pipeline range holds more log blocks than one scan reads \
-                     (query.max_scan_blocks); narrow the time range"
-                        .into(),
-                ));
+                return Err(blocks_truncated_error());
             }
             self.check_pipeline_rows(live.len().saturating_add(stats.total_matched))?;
             disk
@@ -427,6 +433,86 @@ impl QueryExecutor {
         );
         self.check_pipeline_rows(logs.len())?;
         Ok(logs.iter().map(log_row).collect())
+    }
+
+    /// `stats count()` over logs, counted while scanning. Blocks decode only the
+    /// columns the filter and `by` read, and the row budget bounds the groups
+    /// rather than the records.
+    async fn count_logs(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        first_filter: &Option<crate::logql::Predicate>,
+        aggs: &[crate::pipeline::AggSpec],
+        by: &[String],
+        interval_ns: Option<i64>,
+    ) -> Result<crate::pipeline_exec::PipelineResult> {
+        let filter = first_filter.as_ref().map(PreparedRowPredicate::new);
+        let mut columns = vec!["timestamp_ns"];
+        if let Some(pred) = first_filter {
+            filter_columns(pred, &mut columns);
+        }
+        by.iter().for_each(|f| field_columns(f, &mut columns));
+
+        // shortcut: one lock for all scan threads; keep a map per block if
+        // counting shows contention.
+        let groups = std::sync::Arc::new(std::sync::Mutex::new(Counts::new(
+            self.max_pipeline_rows,
+            interval_ns,
+        )));
+        let count: parqtel_core::storage::scanner::LogRowFilter = {
+            let groups = groups.clone();
+            let by = by.to_vec();
+            std::sync::Arc::new(move |log| {
+                let row = log_row(log);
+                if filter.as_ref().is_none_or(|f| f.matches(&row)) {
+                    let mut groups = groups.lock().unwrap_or_else(|e| e.into_inner());
+                    groups.add(&row, &by);
+                }
+                // Nothing is kept.
+                false
+            })
+        };
+        let blocks = {
+            let idx = self.log_index.read().await;
+            idx.query(start_ns, end_ns, None)
+        };
+        // The buffer before the blocks, as in `fetch_log_rows`.
+        self.buffer
+            .scan_logs_top(start_ns, end_ns, 0, true, |l| count(l), |_| {})
+            .await;
+        if !blocks.is_empty() {
+            let (_, stats) = Scanner::scan_logs_counted_prefiltered(
+                blocks,
+                LogScan {
+                    start_ns,
+                    end_ns,
+                    limit: 0,
+                    signal: LogParts {
+                        keep_newest: true,
+                        filter: Some(count.clone()),
+                        prefilter: Some(pipeline_prefilter(first_filter)),
+                        project: Some(columns),
+                    },
+                },
+            )
+            .await?;
+            if stats.truncated_blocks > 0 {
+                return Err(blocks_truncated_error());
+            }
+        }
+        for log in self.remote_logs(start_ns, end_ns).await {
+            count(&log);
+        }
+        let groups = std::mem::take(&mut *groups.lock().unwrap_or_else(|e| e.into_inner()));
+        if groups.over_budget() {
+            return Err(Error::Validation(format!(
+                "pipeline builds more than {} groups (query.max_pipeline_rows); \
+                 narrow the time range or group by fewer fields",
+                self.max_pipeline_rows
+            )));
+        }
+        Ok(groups.into_table(aggs, by))
     }
 
     /// Metrics → rows: one row per data point (G9a).
@@ -564,22 +650,37 @@ fn log_row(l: &parqtel_core::LogRecord) -> Row {
     Row { fields }
 }
 
+fn blocks_truncated_error() -> Error {
+    Error::Validation(
+        "pipeline range holds more log blocks than one scan reads \
+         (query.max_scan_blocks); narrow the time range"
+            .into(),
+    )
+}
+
+/// What a log block scan may skip for the leading filter. Never exact: the
+/// filter has the last word on every row.
+fn pipeline_prefilter(
+    first_filter: &Option<crate::logql::Predicate>,
+) -> parqtel_core::storage::LogColumnPrefilter {
+    Pushdown::And(vec![
+        Pushdown::Opaque,
+        first_filter
+            .as_ref()
+            .map_or(Pushdown::Opaque, pipeline_pushdown),
+    ])
+    .log_columns()
+}
+
 /// The block columns the fields `pred` names come from in [`log_row`].
 fn filter_columns(pred: &crate::logql::Predicate, columns: &mut Vec<&'static str>) {
     use crate::logql::{Atom, Clause, Predicate};
-    let mut add = |wanted: &[&'static str]| {
-        for column in wanted {
-            if !columns.contains(column) {
-                columns.push(column);
-            }
-        }
-    };
     let clause = match pred {
         Predicate::And(parts) | Predicate::Or(parts) => {
             return parts.iter().for_each(|p| filter_columns(p, columns));
         }
         Predicate::Not(inner) => return filter_columns(inner, columns),
-        Predicate::Atom(Atom::Term(_)) => return add(&["body"]),
+        Predicate::Atom(Atom::Term(_)) => return field_columns("body", columns),
         Predicate::Atom(Atom::Clause(clause)) => clause,
     };
     let field = match clause {
@@ -587,7 +688,7 @@ fn filter_columns(pred: &crate::logql::Predicate, columns: &mut Vec<&'static str
             let inner = Predicate::Atom(Atom::Clause((**inner).clone()));
             return filter_columns(&inner, columns);
         }
-        Clause::SeverityMin(_) => return add(&["severity_number"]),
+        Clause::SeverityMin(_) => return field_columns("severity_number", columns),
         Clause::Eq { field, .. }
         | Clause::Ne { field, .. }
         | Clause::Re { field, .. }
@@ -595,14 +696,23 @@ fn filter_columns(pred: &crate::logql::Predicate, columns: &mut Vec<&'static str
         | Clause::Range { field, .. }
         | Clause::Exists { field } => field,
     };
-    match field.as_str() {
-        "body" => add(&["body"]),
-        "severity" => add(&["severity_text"]),
-        "severity_number" => add(&["severity_number"]),
-        "trace_id" => add(&["trace_id"]),
-        // Always read.
-        "timestamp_ns" => add(&["timestamp_ns"]),
-        _ => add(&parqtel_core::storage::LOG_LABEL_COLUMNS),
+    field_columns(field, columns);
+}
+
+/// The block columns a field of [`log_row`] comes from.
+fn field_columns(field: &str, columns: &mut Vec<&'static str>) {
+    let wanted: &[&'static str] = match field {
+        "body" => &["body"],
+        "severity" => &["severity_text"],
+        "severity_number" => &["severity_number"],
+        "trace_id" => &["trace_id"],
+        "timestamp_ns" => &["timestamp_ns"],
+        _ => &parqtel_core::storage::LOG_LABEL_COLUMNS,
+    };
+    for column in wanted {
+        if !columns.contains(column) {
+            columns.push(column);
+        }
     }
 }
 

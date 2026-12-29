@@ -198,7 +198,7 @@ async fn pipeline_row_budget_fails_instead_of_truncating() {
     let (exec, _dir) = with_logs(logs).await;
     let exec = exec.with_max_pipeline_rows(10);
 
-    let over = parse_pipeline("fetch logs | stats count()").unwrap();
+    let over = parse_pipeline("fetch logs | stats count(), sum(severity_number)").unwrap();
     let err = exec
         .execute_pipeline(&over, 0, i64::MAX)
         .await
@@ -562,4 +562,58 @@ async fn a_label_filter_decodes_only_its_matches() {
     })
     .await;
     assert_eq!(cost.rows_decoded, 1, "{cost:?}");
+}
+
+#[tokio::test]
+async fn counting_in_the_scan_matches_counting_rows() {
+    let logs: Vec<_> = (0..40)
+        .map(|i| {
+            let service = if i % 3 == 0 { "api" } else { "web" };
+            let body = if i % 4 == 0 { "boom" } else { "fine" };
+            let mut log = log(1_000 + i * 1_000_000_000, body, service);
+            let pod = format!("p{}", i % 5);
+            log.attributes =
+                parqtel_core::LabelSet::try_from_iter([("pod", pod.as_str())]).unwrap();
+            log
+        })
+        .collect();
+    let (exec, _dir) = with_logs(logs.clone()).await;
+    let mut live = logs[..5].to_vec();
+    live.iter_mut().for_each(|l| l.timestamp_ns += 1);
+    exec.memory_buffer().push_logs(&live).await;
+    let queries = [
+        "fetch logs | stats count()",
+        "fetch logs | stats count() as n, count() by service",
+        "fetch logs | filter body = boom | stats count() by body, service.name",
+        "fetch logs | filter service = api | stats count() by severity_number",
+        "fetch logs | stats count() by service interval=20s",
+        "fetch logs | stats count() by pod, attr.pod",
+        "fetch logs | filter pod = p1 | stats count() by severity, trace_id",
+    ];
+    // What `stats` makes of the fetched rows.
+    let all = parse_pipeline("fetch logs").unwrap();
+    let PipelineResult::Rows(fetched) = exec.execute_pipeline(&all, 0, i64::MAX).await.unwrap()
+    else {
+        panic!("fetch returns rows");
+    };
+    assert_eq!(fetched.len(), 45);
+    // More rows than this: only the groups count against the budget.
+    let exec = exec.with_max_pipeline_rows(8);
+    for query in queries {
+        let parsed = parse_pipeline(query).unwrap();
+        let expected = crate::pipeline_exec::run_stages(&parsed, || Ok(fetched.clone())).unwrap();
+        let got = exec.execute_pipeline(&parsed, 0, i64::MAX).await.unwrap();
+        assert_eq!(format!("{got:?}"), format!("{expected:?}"), "{query}");
+    }
+    let by_time = parse_pipeline("fetch logs | stats count() by pod interval=1s").unwrap();
+    let error = exec
+        .execute_pipeline(&by_time, 0, i64::MAX)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("groups"), "{error}");
+    // Few enough rows: the result may have more cells than the budget.
+    let exec = exec.with_max_pipeline_rows(45);
+    let got = exec.execute_pipeline(&by_time, 0, i64::MAX).await;
+    assert!(got.is_ok(), "{got:?}");
 }
