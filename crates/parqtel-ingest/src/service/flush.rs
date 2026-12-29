@@ -216,13 +216,13 @@ async fn encode_publish_commit(
     // Publish, wait for the sidecar to be durable, then commit the WAL.
     // Committing first leaves a crash window in which the block is on disk,
     // absent from the sidecar and already marked recovered.
-    let (mut pending, durable) = match wal {
-        Some(_) => {
+    // The WAL commit and the buffer drop both wait for the index to answer.
+    let (mut pending, durable) = match wal.is_some() || buffer.is_some() {
+        true => {
             let (p, r) = PendingIndex::tracked(metadata);
             (p, Some(r))
         }
-        // No WAL: nothing is committed, so there is nothing to order.
-        None => (PendingIndex::untracked(metadata), None),
+        false => (PendingIndex::untracked(metadata), None),
     };
     pending.buffered = buffer.as_ref().map(|buffer| {
         let runs = (0u16..).zip(&sealed).filter(|(_, epoch)| **epoch > 0);
@@ -234,12 +234,15 @@ async fn encode_publish_commit(
     let _ = metadata_tx.send(pending);
     // Keys this job's commit made durable. Registered after the WAL lock is released.
     let mut released_keys: Vec<String> = Vec::new();
+    let mut listed = true;
     if let Some(durable) = durable {
         // Bounded: a wedged index task must not stall ingest, and committing
         // while the index is behind is exactly the window this handshake
         // closes. On timeout we do NOT commit, so the rows stay in the WAL and a
         // replay restores them into a fresh block.
-        match tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, durable).await {
+        let answer = tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, durable).await;
+        listed = matches!(answer, Ok(Ok(_)));
+        match answer {
             Ok(Ok(IndexReceipt::Durable { .. })) => {
                 // The WAL lock is taken before `FlushOrder` is consulted, and held through
                 // the commit and the registration. Two jobs can therefore never commit out of
@@ -292,6 +295,11 @@ async fn encode_publish_commit(
     // when a flush was merely *scheduled* - would leave the rows in neither the
     // buffer nor a block, and they would be invisible to every query until the
     // block landed. Only the rows this block holds leave; newer ones stay.
+    // Unanswered, this block's rows stay until a later flush's drop covers them.
+    let sealed = match listed {
+        true => sealed,
+        false => vec![0; sealed.len()],
+    };
     release_buffer_drops(&order, seq, sealed, buffer).await;
     Ok(())
 }

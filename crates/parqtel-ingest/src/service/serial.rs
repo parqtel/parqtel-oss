@@ -358,8 +358,12 @@ impl<W: RowWriter> SerialRotator<W> {
                             contention.map(|c| c.as_ref()),
                         );
                         tokio::spawn(async move {
-                            let _ = tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, receipt).await;
-                            drop_ranges::<W>(&buffer, &ranges).await;
+                            // Only an answer says the index lists the block.
+                            if let Ok(Ok(_)) =
+                                tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, receipt).await
+                            {
+                                drop_ranges::<W>(&buffer, &ranges).await;
+                            }
                         });
                     }
                     None => self.publish(meta, contention.map(|c| c.as_ref())),
@@ -491,8 +495,9 @@ async fn serial_flush<W: RowWriter>(job: FlushJob<W>) {
         guard.count_rows(metadata.row_count as u64);
     }
 
-    // Sidecar durable before the WAL moves; see the metrics flush for why.
-    let (mut pending, durable) = match wal.is_some() {
+    // Sidecar durable before the WAL moves; see the metrics flush for why. The
+    // buffer also needs the answer: it says the index lists the block.
+    let (mut pending, durable) = match wal.is_some() || buffer.is_some() {
         true => {
             let (p, r) = PendingIndex::tracked(metadata);
             (p, Some(r))
@@ -501,10 +506,24 @@ async fn serial_flush<W: RowWriter>(job: FlushJob<W>) {
     };
     pending.buffered = buffer.as_ref().and_then(|b| W::buffered_rows(b, &owned));
     let _ = metadata_tx.send(pending);
-    if let Some(durable) = durable {
+    let mut listed = true;
+    if let Some(mut durable) = durable {
         // Bounded, and on timeout the WAL stays uncommitted so replay recovers
         // the rows.
-        match tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, durable).await {
+        let answer = tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, &mut durable).await;
+        listed = matches!(answer, Ok(Ok(_)));
+        if answer.is_err() {
+            // The block may still be listed later; its rows leave then.
+            if let Some(buffer) = buffer.clone() {
+                let owned = owned.clone();
+                tokio::spawn(async move {
+                    if durable.await.is_ok() {
+                        drop_ranges::<W>(&buffer, &owned).await;
+                    }
+                });
+            }
+        }
+        match answer {
             Ok(Ok(IndexReceipt::Durable { .. })) => {
                 if let Some(wal) = &wal {
                     if let Err(e) = wal.lock().await.commit(covered) {
@@ -529,9 +548,9 @@ async fn serial_flush<W: RowWriter>(job: FlushJob<W>) {
             ),
         }
     }
-    // The block is in the in-memory index whatever the receipt said, so its
-    // rows leave the buffer; otherwise queries would see each of them twice.
-    if let Some(buffer) = &buffer {
+    // The index listed the block, whatever it said about saving it, so its rows
+    // leave the buffer. Unanswered, they stay: nothing else holds them yet.
+    if let (Some(buffer), true) = (&buffer, listed) {
         drop_ranges::<W>(buffer, &owned).await;
     }
     tracing::debug!(

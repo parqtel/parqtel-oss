@@ -1361,6 +1361,11 @@ mod receipt_tests {
     /// dropping its rows: queries then must count each row once.
     #[tokio::test]
     async fn a_query_during_a_flush_counts_each_row_once() {
+        logs_flush_window(true).await;
+        logs_flush_window(false).await;
+    }
+
+    async fn logs_flush_window(with_wal: bool) {
         let dir = tempfile::tempdir().unwrap();
         let fresh = parqtel_core::BlockIndex::new(dir.path());
         let store = Arc::new(parqtel_core::BlockIndexStore::new(&fresh));
@@ -1389,7 +1394,7 @@ mod receipt_tests {
                 ..Default::default()
             },
             tx,
-            Some(wal),
+            with_wal.then_some(wal),
         )
         .with_memory_buffer(buffer.clone());
         let executor = parqtel_query::QueryExecutor::with_buffer(
@@ -1434,6 +1439,9 @@ mod receipt_tests {
 
         // Forward to the index task, keeping the flush waiting for its answer.
         let mut pending = rx.recv().await.unwrap();
+        // Long enough for a flush that does not wait to drop its rows.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(count().await, (2, 2), "before the block is listed");
         let (mine, listed) = tokio::sync::oneshot::channel();
         let theirs = pending.durable.replace(mine).unwrap();
         index_tx.send(pending).unwrap();
@@ -1448,6 +1456,11 @@ mod receipt_tests {
     /// The same window for a metrics flush.
     #[tokio::test]
     async fn a_query_during_a_metrics_flush_reads_each_point_once() {
+        metrics_flush_window(true).await;
+        metrics_flush_window(false).await;
+    }
+
+    async fn metrics_flush_window(with_wal: bool) {
         let dir = tempfile::tempdir().unwrap();
         let fresh = parqtel_core::BlockIndex::new(dir.path());
         let store = Arc::new(parqtel_core::BlockIndexStore::new(&fresh));
@@ -1478,7 +1491,7 @@ mod receipt_tests {
                 },
                 tx,
                 1,
-                Some(wal),
+                with_wal.then_some(wal),
             )
             .with_memory_buffer(buffer.clone()),
         );
@@ -1528,6 +1541,9 @@ mod receipt_tests {
         });
 
         let mut pending = rx.recv().await.unwrap();
+        // Long enough for a flush that does not wait to drop its rows.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(samples().await, 2, "before the block is listed");
         let (mine, listed) = tokio::sync::oneshot::channel();
         let theirs = pending.durable.replace(mine).unwrap();
         index_tx.send(pending).unwrap();
