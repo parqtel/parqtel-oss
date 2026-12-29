@@ -108,6 +108,8 @@ build cannot reach a registry or the release page.
 - read merge footers by range
 - defer blocks a merge footer could not rule out
 - skip the sync tick on an unreadable merge footer
+- do not relist a merged-away block after a writer restart (#164)
+- keep a retired object readable for the grace period
 
 #### Performance
 
