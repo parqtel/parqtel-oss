@@ -127,8 +127,11 @@ pub(crate) async fn recover_wal(
             parqtel_core::wal::commit_position(data_dir, signal, through)?;
         }
     }
-    let outcomes = replay_all_wals(config, metrics, logs, traces, &durable).await?;
+    let outcomes = replay_all_wals(config, metrics, logs, traces, &durable).await;
+    // Before a failed signal is reported: the others' blocks are rebuilt.
+    // shortcut: a crash before this leaves the set-aside file for good.
     delete_rebuilt(&durable.set_aside);
+    let outcomes = outcomes?;
     for (signal, outcome) in &outcomes {
         if outcome.records == 0 {
             continue;
@@ -248,7 +251,13 @@ async fn verified_recovery_spans(
                 // never held it: the stage uploaded and the node died before the
                 // listing, and the catalog task publishes it under its existing
                 // identity next.
-                let listed = key.is_some_and(|key| published.contains_key(key));
+                // At or below the commit this writer published, a block may
+                // have been compacted away since, even if the local commit fell
+                // back behind it: treat it like a listed one.
+                let listed = key.is_some_and(|key| published.contains_key(key))
+                    || manifest
+                        .and_then(|m| m.writer_commits.get(node_id.as_str())?.get(signal))
+                        .is_some_and(|&published| range.1 <= published);
                 let expected_size = match key.and_then(|key| published.get(key)) {
                     None => Some(block.size_bytes),
                     Some(entry)
@@ -271,6 +280,7 @@ async fn verified_recovery_spans(
         }
         let store = store.clone();
         let cache_dir = cache_dir.clone();
+        let wal_dir = data_dir.to_path_buf();
         let (covered, unpublished) = tokio::task::spawn_blocking(move || {
             let (mut covered, mut unpublished) = (Vec::new(), Vec::new());
             pending
@@ -293,7 +303,7 @@ async fn verified_recovery_spans(
                         // one the catalog never listed was never uploaded and
                         // the WAL still holds its rows. A listed one that is
                         // gone was lost some other way.
-                        if listed {
+                        if listed || !wal_reaches(&wal_dir, signal, range.1)? {
                             anyhow::bail!(
                                 "WAL-backed block {} is missing from the bucket",
                                 path.display()
@@ -341,6 +351,40 @@ async fn verified_recovery_spans(
         }
     }
     Ok(durable)
+}
+
+/// Whether the frames from the checkpoint read back, unbroken, as far as `to`.
+fn wal_reaches(data_dir: &std::path::Path, signal: &str, to: u64) -> anyhow::Result<bool> {
+    let dir = parqtel_core::wal::signal_dir(data_dir, signal);
+    if !dir.exists() {
+        return Ok(false);
+    }
+    let commit = parqtel_core::wal::read_commit(data_dir, signal);
+    let mut previous = commit;
+    let mut expected = None;
+    for (seq, len) in parqtel_core::wal::segment_lengths(&dir)? {
+        if seq < commit.0 >> 32 {
+            continue;
+        }
+        if expected.is_some_and(|expected| seq != expected) {
+            return Ok(false);
+        }
+        expected = Some(seq + 1);
+        let mut cursor = parqtel_core::wal::FrameCursor::open(&dir, seq, len, previous)?;
+        while let Some(frame) = cursor.next_frame()? {
+            if frame.end.0 >= to {
+                return Ok(frame.end.0 == to);
+            }
+        }
+        previous = cursor.previous_end();
+        if cursor
+            .stop()
+            .is_some_and(|stop| stop != parqtel_core::wal::FrameStop::Clean)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(false)
 }
 
 /// What a WAL replay did, for the startup log and `/api/v1/stats`.
@@ -2988,6 +3032,7 @@ mod tests {
         )));
 
         let bucket = Arc::new(FakeBucket::default());
+        let unlisted = parqtel_core::storage::CatalogManifest::default();
         let spans = |manifest| {
             verified_recovery_spans(
                 Some(manifest),
@@ -3009,9 +3054,40 @@ mod tests {
         );
         assert!(staged.is_file());
 
+        // Nor is one at or below the commit this writer published: it may
+        // have been compacted away.
+        let mut settled = parqtel_core::storage::CatalogManifest::default();
+        settled
+            .writer_commits
+            .entry(config.server.resolved_node_id())
+            .or_default()
+            .insert("metrics".into(), 100);
+        assert!(spans(&settled).await.is_err());
+        // Nor when the WAL cannot rebuild it.
+        assert!(spans(&unlisted).await.is_err());
+        assert!(staged.is_file());
+        write_wal(&data_dir, "metrics", &["frame"]);
+        let wal_dir = parqtel_core::wal::signal_dir(&data_dir, "metrics");
+        let (seq, len) = parqtel_core::wal::segment_lengths(&wal_dir).unwrap()[0];
+        let end = parqtel_core::wal::FrameCursor::open(
+            &wal_dir,
+            seq,
+            len,
+            parqtel_core::wal::WalPosition::START,
+        )
+        .unwrap()
+        .next_frame()
+        .unwrap()
+        .unwrap()
+        .end;
+        let mut index_guard = index.write().await;
+        *index_guard = parqtel_core::BlockIndex::new(&data_dir);
+        index_guard.add(block_at(&staged, Some((0, end.0))));
+        drop(index_guard);
+
         // No entry and no object: the upload never happened, so the block is
         // set aside and its frames are left uncovered for the replay.
-        let durable = spans(&Default::default()).await.unwrap();
+        let durable = spans(&unlisted).await.unwrap();
         assert!(durable.metrics.is_empty());
         assert!(index.read().await.blocks.is_empty());
         assert!(!staged.exists());
@@ -3022,12 +3098,7 @@ mod tests {
         // Kept until the WAL commit passes its range.
         super::delete_rebuilt(&durable.set_aside);
         assert!(aside.is_file(), "nothing was replayed");
-        parqtel_core::wal::commit_position(
-            &data_dir,
-            "metrics",
-            parqtel_core::wal::WalPosition(100),
-        )
-        .unwrap();
+        parqtel_core::wal::commit_position(&data_dir, "metrics", end).unwrap();
         super::delete_rebuilt(&durable.set_aside);
         assert!(!aside.exists());
     }
