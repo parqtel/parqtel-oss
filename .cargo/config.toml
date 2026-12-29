@@ -1,0 +1,5 @@
+[env]
+# One jemalloc arena per CPU instead of four. Queries free large buffers from
+# many threads, and each arena holds on to its own freed pages: eight clients on
+# an 8-CPU machine peaked at 3.5 GB with the default and 1.7 GB with this.
+JEMALLOC_SYS_WITH_MALLOC_CONF = "narenas_ratio:1"

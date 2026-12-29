@@ -398,17 +398,38 @@ fn add_run_volume(volume: &mut [u64; 60], timestamps: &[i64], start_ns: i64, win
     if window_ns <= 0 {
         return;
     }
-    let mut at = timestamps.partition_point(|&t| t < start_ns);
+    let mut at = match timestamps.first() {
+        Some(&first) if first >= start_ns => 0,
+        _ => timestamps.partition_point(|&t| t < start_ns),
+    };
+    let Some(&last) = timestamps.last() else {
+        return;
+    };
     while at < timestamps.len() {
         let bucket = ((timestamps[at] - start_ns) / window_ns).clamp(0, 59);
-        let next = if bucket == 59 {
+        let end = start_ns + (bucket + 1) * window_ns;
+        let next = if bucket == 59 || last < end {
             timestamps.len()
         } else {
-            let end = start_ns + (bucket + 1) * window_ns;
-            at + timestamps[at..].partition_point(|&t| t < end)
+            at + before(&timestamps[at..], end)
         };
         volume[bucket as usize] += (next - at) as u64;
         at = next;
+    }
+}
+
+/// How many of the ordered `times` are before `end`, given that the first one is
+/// and the last one is not. Evenly spaced samples are found by proportion, which
+/// two comparisons confirm; anything else is searched.
+fn before(times: &[i64], end: i64) -> usize {
+    let (first, last) = (times[0], times[times.len() - 1]);
+    let guess = ((i128::from(end) - i128::from(first)) * (times.len() - 1) as i128
+        / (i128::from(last) - i128::from(first))) as usize
+        + 1;
+    if guess < times.len() && times[guess - 1] < end && times[guess] >= end {
+        guess
+    } else {
+        times.partition_point(|&t| t < end)
     }
 }
 
@@ -1243,6 +1264,8 @@ impl Scanner {
                         Ok(block) => return Ok(Some(block)),
                         Err(e @ Error::Validation(_)) => return Err(e),
                         Err(error) => {
+                            // A cancelled query is not a bad series table.
+                            check_cancelled()?;
                             tracing::warn!(path = ?meta.path, "indexed block read failed; reading the block without its series table: {error}");
                         }
                     }
@@ -1499,5 +1522,30 @@ impl Scanner {
             ));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{add_run_volume, add_volume};
+
+    #[test]
+    fn run_volume_matches_counting_one_sample_at_a_time() {
+        let even: Vec<i64> = (0..500).map(|i| i * 15).collect();
+        let uneven: Vec<i64> = (0..500).map(|i| i * i / 7).collect();
+        let repeated: Vec<i64> = (0..500).map(|i| i / 9 * 100).collect();
+        for times in [&even[..], &uneven, &repeated, &even[..1], &[]] {
+            for start in [-1000, 0, 1, 997, 40_000] {
+                for window in [0, 1, 14, 15, 16, 100, 125, 100_000] {
+                    let (mut fast, mut slow) = ([0; 60], [0; 60]);
+                    add_run_volume(&mut fast, times, start, window);
+                    times
+                        .iter()
+                        .filter(|&&t| t >= start)
+                        .for_each(|&t| add_volume(&mut slow, t, start, window));
+                    assert_eq!(fast, slow, "start {start} window {window}");
+                }
+            }
+        }
     }
 }

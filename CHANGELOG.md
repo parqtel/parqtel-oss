@@ -41,6 +41,7 @@ build cannot reach a registry or the release page.
 - explain log counts and fix the pipeline explain schema
 - report the work of a query on every route (#150)
 - limit the scan slots one principal may hold
+- limit the scan slots one principal may hold (#156)
 
 #### Bug Fixes
 
@@ -111,6 +112,7 @@ build cannot reach a registry or the release page.
 - judge spans on a few columns and pass scans one request
 - read only the span columns SQL projects
 - judge spans on a few columns and pass scans one request (#154)
+- bound allocator memory and cheapen step volume counting
 
 #### Refactoring
 
@@ -126,6 +128,9 @@ build cannot reach a registry or the release page.
 
 #### Upgrade notes
 
+- The server builds now use one jemalloc arena per CPU instead of four, which
+  roughly halved peak memory under concurrent metric queries in our test.
+  `_RJEM_MALLOC_CONF` still overrides it at run time.
 - In log pipelines, `body`, `severity`, `severity_number`, `timestamp_ns` and
   `trace_id` are always the record's own fields. An attribute of the same name
   no longer replaces them; `attr.<name>` still reads it.
