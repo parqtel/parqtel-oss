@@ -107,6 +107,7 @@ build cannot reach a registry or the release page.
 - do not relist a merged-away block after a writer restart
 - read merge footers by range
 - defer blocks a merge footer could not rule out
+- skip the sync tick on an unreadable merge footer
 
 #### Performance
 
