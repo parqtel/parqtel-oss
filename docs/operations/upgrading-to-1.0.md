@@ -35,6 +35,13 @@ filter file for each older log and metric block; queries work meanwhile.
    short: a 0.6.3 node does not know the lease, and may briefly see a catalog
    change that was never committed.
 
+Upgrade writers that are running and healthy. A restarted writer drops its
+local copy of a block that its recorded WAL commit covers and the catalog does
+not list, and logs `block was retired; dropping the local copy` with the path.
+The object stays in the bucket. A writer on the old version that crashed twice
+while publishing a block can leave one that was never listed: if the log names a
+block the compactor did not retire, its rows are missing from queries.
+
 ## Rolling back
 
 Stop the new version and start 0.6.3 on the same data.

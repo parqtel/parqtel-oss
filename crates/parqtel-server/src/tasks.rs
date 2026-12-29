@@ -159,6 +159,10 @@ fn publishable(
         .filter_map(|source| listed.get(source.to_str()?))
         .sum();
     if stored {
+        if held == 0 {
+            // Named so an operator can list it again: the object is untouched.
+            tracing::info!(path = %path.display(), "block was retired; dropping the local copy");
+        }
         return Ok(held > 0);
     }
     let unfinished = held > 0 && held == rows && !is_listed;
