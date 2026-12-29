@@ -307,7 +307,7 @@ impl BlockWriter {
         let tmp_path = self.config.data_dir.join(format!(".tmp_{}", filename));
 
         fs::create_dir_all(&self.config.data_dir)?;
-        write_block_file(
+        let source_crc = write_block_file(
             &tmp_path,
             chunk,
             &self.config.compression,
@@ -318,11 +318,16 @@ impl BlockWriter {
         )?;
         fs::rename(&tmp_path, &final_path)?;
         publish_or_discard(&final_path)?;
+        let size_bytes = fs::metadata(&final_path)?.len();
+        let source = parqtel_core::storage::block_filter::Source {
+            size: size_bytes,
+            crc: Some(source_crc),
+        };
         parqtel_core::storage::block_filter::write(
             &final_path,
+            source,
             &parqtel_core::storage::block_filter::of_series(&series),
         );
-        let size_bytes = fs::metadata(&final_path)?.len();
         self.batches.clear();
         self.rows = 0;
         self.epoch += 1;
@@ -340,6 +345,7 @@ impl BlockWriter {
             signal_type: parqtel_core::models::storage::SignalType::Metrics,
             wal_range: self.wal_range,
             log_counts: None,
+            source_crc: Some(source_crc),
         })
     }
 }
@@ -452,7 +458,7 @@ impl LogWriter {
         let tmp_path = self.config.data_dir.join(format!(".tmp_{}", filename));
 
         fs::create_dir_all(&self.config.data_dir)?;
-        write_block_file(
+        let source_crc = write_block_file(
             &tmp_path,
             chunk,
             &self.config.compression,
@@ -463,13 +469,18 @@ impl LogWriter {
         )?;
         fs::rename(&tmp_path, &final_path)?;
         publish_or_discard(&final_path)?;
-        parqtel_core::storage::block_filter::write_log(&final_path, &skip_index);
         let size_bytes = fs::metadata(&final_path)?.len();
+        let source = parqtel_core::storage::block_filter::Source {
+            size: size_bytes,
+            crc: Some(source_crc),
+        };
+        parqtel_core::storage::block_filter::write_log(&final_path, source, &skip_index);
         let log_counts = BlockMetadata::count_logs(&self.buffer);
         self.buffer.clear();
 
         Ok(BlockMetadata {
             log_counts,
+            source_crc: Some(source_crc),
             path: final_path,
             start_timestamp_ns: start_ts,
             end_timestamp_ns: end_ts,
@@ -563,7 +574,7 @@ impl TraceWriter {
         let tmp_path = self.config.data_dir.join(format!(".tmp_{}", filename));
 
         fs::create_dir_all(&self.config.data_dir)?;
-        write_block_file(
+        let source_crc = write_block_file(
             &tmp_path,
             chunk,
             &self.config.compression,
@@ -590,6 +601,7 @@ impl TraceWriter {
             wal_range: self.wal_range,
             services: None,
             log_counts: None,
+            source_crc: Some(source_crc),
         })
     }
 }
@@ -854,6 +866,9 @@ mod tests {
         let meta = writer.flush().unwrap();
         assert!(meta.path.exists());
         assert_eq!(meta.row_count, 1);
+        // The filter was written for this block: nothing to write again.
+        assert!(meta.source_crc.is_some());
+        assert!(!parqtel_core::storage::Scanner::backfill_filter(&meta).unwrap());
     }
 
     /// A flushed metric block names the services it holds, taken from the resource

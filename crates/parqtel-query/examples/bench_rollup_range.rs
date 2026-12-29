@@ -160,6 +160,7 @@ async fn fixture(dir: &Path) -> Result<(), Box<dyn Error>> {
             wal_range: None,
             services: None,
             log_counts: None,
+            source_crc: None,
         });
         block_start += BLOCK_NS;
     }

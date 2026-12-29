@@ -29,6 +29,7 @@ async fn test_retention_policy_deletes_expired_blocks() {
             wal_range: None,
             services: None,
             log_counts: None,
+            source_crc: None,
         });
     }
 
@@ -70,6 +71,7 @@ async fn test_retention_keeps_entry_when_the_file_cannot_be_deleted() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     });
 
     let index = Arc::new(RwLock::new(index));
@@ -101,6 +103,7 @@ async fn test_retention_noop_leaves_no_sidecar() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     });
     let index = Arc::new(RwLock::new(index));
     let store = Arc::new(BlockIndexStore::at_path(dir.path().join("index.json")));
@@ -144,6 +147,7 @@ async fn test_maintenance_handle_shutdown_persists() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     });
     store.mark_dirty();
 
@@ -186,6 +190,7 @@ async fn test_scoped_retention_keeps_foreign_blocks() {
             wal_range: None,
             services: None,
             log_counts: None,
+            source_crc: None,
         });
     }
 
@@ -236,6 +241,7 @@ async fn retention_keeps_a_block_past_its_writers_commit() {
                 wal_range: Some((0, 10)),
                 services: None,
                 log_counts: None,
+                source_crc: None,
             });
         }
         ownership.own("settled.parquet");
@@ -282,6 +288,7 @@ async fn retention_keeps_a_forward_held_block_until_it_is_acked() {
         wal_range: Some((0, 10)),
         services: None,
         log_counts: None,
+        source_crc: None,
     });
 
     let ledger_path = dir.path().join("forward").join("metrics").join("ledger");

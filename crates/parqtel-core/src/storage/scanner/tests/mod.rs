@@ -90,6 +90,7 @@ async fn over_limit_scan_reports_truncated_blocks() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     };
     let blocks = vec![meta("a.parquet"), meta("b.parquet"), meta("c.parquet")];
     let scan = Scanner::scan_filtered_with_limit(

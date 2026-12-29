@@ -65,6 +65,7 @@ fn block(dir: &std::path::Path, n: usize) -> BlockMetadata {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     }
 }
 

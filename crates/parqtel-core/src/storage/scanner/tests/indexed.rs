@@ -67,6 +67,7 @@ fn block_meta(path: std::path::PathBuf) -> BlockMetadata {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     }
 }
 
@@ -123,6 +124,41 @@ fn write_indexed(path: &std::path::Path, ms: &[Metric]) {
     .unwrap();
 }
 
+/// Two blocks of one size and row count: only the checksum tells their index
+/// files apart, and a swapped one must not rule a match out.
+#[test]
+fn a_filter_moved_between_equal_sized_blocks_is_not_believed() {
+    let dir = tempfile::tempdir().unwrap();
+    let block = |name: &str| {
+        let path = dir.path().join(name);
+        write_indexed(&path, &metrics());
+        let mut meta = block_meta(path);
+        meta.source_crc = Some(crc32fast::hash(&std::fs::read(&meta.path).unwrap()));
+        meta
+    };
+    let (mine, other) = (block("a.parquet"), block("b.parquet"));
+    // Same bytes, so stand in for a different block of the same size.
+    let mut other = other;
+    other.source_crc = mine.source_crc.map(|crc| !crc);
+    assert!(Scanner::backfill_filter(&mine).unwrap());
+    let path = crate::storage::block_filter::path_of;
+    std::fs::copy(path(&mine.path), path(&other.path)).unwrap();
+
+    let absent = [SeriesSelector::all()];
+    let ruled_out = |meta: &BlockMetadata| {
+        crate::storage::block_filter::rules_out_series(
+            &meta.path,
+            meta.source(),
+            "scan.gone",
+            &absent,
+        )
+    };
+    assert!(ruled_out(&mine));
+    assert!(!ruled_out(&other), "another block's file");
+    assert!(Scanner::backfill_filter(&other).unwrap(), "written again");
+    assert!(ruled_out(&other));
+}
+
 #[tokio::test]
 async fn a_filter_file_keeps_a_block_without_the_series_from_being_opened() {
     let dir = tempfile::tempdir().unwrap();
@@ -140,7 +176,7 @@ async fn a_filter_file_keeps_a_block_without_the_series_from_being_opened() {
         .collect();
     let (_, table) = StorageModel::metric_runs_to_block(&runs).unwrap();
     let filter = crate::storage::block_filter::of_series(&table);
-    crate::storage::block_filter::write(&path, &filter);
+    crate::storage::block_filter::write(&path, SOURCE, &filter);
 
     let ruled_out = |metric: &str, pairs: &[(&str, &str)]| {
         let selector = SeriesSelector {
@@ -150,7 +186,7 @@ async fn a_filter_file_keeps_a_block_without_the_series_from_being_opened() {
                 .collect(),
             ..SeriesSelector::all()
         };
-        crate::storage::block_filter::rules_out_series(&path, metric, &[selector])
+        crate::storage::block_filter::rules_out_series(&path, SOURCE, metric, &[selector])
     };
     assert!(ruled_out("scan.gone", &[]));
     assert!(ruled_out("scan.cpu", &[("host", "nowhere")]));
@@ -163,6 +199,9 @@ async fn a_filter_file_keeps_a_block_without_the_series_from_being_opened() {
         "every metric, no matcher: nothing to prove"
     );
 }
+
+const SOURCE: crate::storage::block_filter::Source =
+    crate::storage::block_filter::Source { size: 7, crc: None };
 
 #[test]
 fn backfill_writes_a_missing_filter_once() {
@@ -179,14 +218,22 @@ fn backfill_writes_a_missing_filter_once() {
     std::fs::write(&filter, &written[..written.len() - 1]).unwrap();
     assert!(Scanner::backfill_filter(&meta).unwrap());
     assert_eq!(std::fs::read(&filter).unwrap(), written);
+
+    // So is one left over from a block of another size.
+    let mut other = meta.clone();
+    other.size_bytes += 1;
+    assert!(Scanner::backfill_filter(&other).unwrap());
+    assert!(Scanner::backfill_filter(&meta).unwrap());
     let gone = SeriesSelector::all();
     assert!(crate::storage::block_filter::rules_out_series(
         &path,
+        meta.source(),
         "scan.gone",
         std::slice::from_ref(&gone)
     ));
     assert!(!crate::storage::block_filter::rules_out_series(
         &path,
+        meta.source(),
         "scan.cpu",
         &[gone]
     ));
@@ -650,6 +697,7 @@ fn a_damaged_log_index_is_ignored() {
             wal_range: None,
             services: None,
             log_counts: None,
+            source_crc: None,
         };
         let (got, stats, _) = Scanner::scan_log_block_filtered(
             meta,

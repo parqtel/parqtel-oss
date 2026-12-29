@@ -354,6 +354,7 @@ async fn test_pruned_scan_matches_full_scan() {
         wal_range: None,
         services: None,
         log_counts: None,
+        source_crc: None,
     };
 
     let all = Scanner::scan(vec![meta.clone()], "prune.cpu".into(), 0, i64::MAX, None)

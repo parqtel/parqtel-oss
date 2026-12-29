@@ -843,7 +843,7 @@ fn write_metric_compaction(
     temp_path: &Path,
     wal_range: Option<(u64, u64)>,
     compacted_sources: &[PathBuf],
-) -> Result<()> {
+) -> Result<u32> {
     let mut cursors = sources
         .iter()
         .map(MetricDataCursor::new)
@@ -1005,14 +1005,19 @@ fn compact_metric_blocks(
     fs::create_dir_all(&config.data_dir)?;
     let _temp = TempBlock(temp_path.clone());
 
-    write_metric_compaction(&sources, &plan, config, &temp_path, wal_range, &superseded)?;
+    let source_crc =
+        write_metric_compaction(&sources, &plan, config, &temp_path, wal_range, &superseded)?;
     validate_compacted_file(&temp_path, &plan)?;
     fs::rename(&temp_path, &final_path)?;
     sync_parent_dir(&final_path)?;
     crate::storage::block_store::store().publish(&final_path)?;
-    let filter = crate::storage::block_filter::of_series(&plan.table);
-    crate::storage::block_filter::write(&final_path, &filter);
     let size_bytes = fs::metadata(&final_path)?.len();
+    let filter = crate::storage::block_filter::of_series(&plan.table);
+    let source = crate::storage::block_filter::Source {
+        size: size_bytes,
+        crc: Some(source_crc),
+    };
+    crate::storage::block_filter::write(&final_path, source, &filter);
     let row_count = usize::try_from(plan.total_rows)
         .map_err(|_| Error::Internal("compacted row count exceeds usize".into()))?;
     Ok(BlockMetadata {
@@ -1028,6 +1033,7 @@ fn compact_metric_blocks(
         wal_range,
         services: plan.services,
         log_counts: None,
+        source_crc: Some(source_crc),
     })
 }
 
@@ -2086,7 +2092,7 @@ fn compact_log_blocks(
         writer.ok_or_else(|| Error::Internal("log compaction produced no rows".into()))?;
     let index = index_builder.finish();
     writer.append_index(LOG_INDEX_FOOTER_KEY, index.to_footer_value()?);
-    writer.close_and_sync()?;
+    let source_crc = writer.close_and_sync()?;
 
     let final_path =
         config
@@ -2099,8 +2105,12 @@ fn compact_log_blocks(
     fs::rename(&temp_path, &final_path)?;
     sync_parent_dir(&final_path)?;
     crate::storage::block_store::store().publish(&final_path)?;
-    crate::storage::block_filter::write_log(&final_path, &index);
     let size_bytes = fs::metadata(&final_path)?.len();
+    let source = crate::storage::block_filter::Source {
+        size: size_bytes,
+        crc: Some(source_crc),
+    };
+    crate::storage::block_filter::write_log(&final_path, source, &index);
     let owned: Vec<BlockMetadata> = blocks.to_vec();
     Ok(BlockMetadata {
         path: final_path,
@@ -2119,6 +2129,7 @@ fn compact_log_blocks(
         wal_range,
         services: BlockMetadata::union_services(&owned),
         log_counts: None,
+        source_crc: Some(source_crc),
     })
 }
 
@@ -2303,7 +2314,7 @@ fn compact_trace_blocks(
         &superseded,
     )?;
     writer.write(&batch)?;
-    writer.close_and_sync()?;
+    let source_crc = writer.close_and_sync()?;
     fs::rename(&temp_path, &final_path)?;
     sync_parent_dir(&final_path)?;
     crate::storage::block_store::store().publish(&final_path)?;
@@ -2324,6 +2335,7 @@ fn compact_trace_blocks(
         wal_range,
         services: BlockMetadata::union_services(blocks),
         log_counts: None,
+        source_crc: Some(source_crc),
     })
 }
 
@@ -2427,6 +2439,7 @@ mod tests {
             wal_range: Some(wal_range),
             services: None,
             log_counts: None,
+            source_crc: None,
         }
     }
 
@@ -2465,6 +2478,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(merged.row_count, 8);
+        assert!(
+            !Scanner::backfill_filter(&merged).unwrap(),
+            "filter is bound"
+        );
         assert_eq!(merged.wal_range, Some((0, 8)));
         assert!(merged
             .path
@@ -2631,6 +2648,7 @@ mod tests {
             wal_range,
             services: None,
             log_counts: None,
+            source_crc: None,
         };
 
         let error = compact_metric_blocks(
@@ -2699,6 +2717,7 @@ mod tests {
             wal_range: None,
             services: None,
             log_counts: None,
+            source_crc: None,
         };
 
         let error = normalize_legacy_metric_block(&block, &config).unwrap_err();
