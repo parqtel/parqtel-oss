@@ -100,7 +100,9 @@ pub fn read_compacted_sources(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// As [`read_compacted_sources`], for a block that is already open.
-pub fn read_compacted_sources_from(file: &File) -> Result<Vec<PathBuf>> {
+pub fn read_compacted_sources_from<R: parquet::file::reader::ChunkReader>(
+    file: &R,
+) -> Result<Vec<PathBuf>> {
     let metadata = parquet::file::metadata::ParquetMetaDataReader::new()
         .parse_and_finish(file)
         .map_err(|e| Error::Parquet(e.to_string()))?;
