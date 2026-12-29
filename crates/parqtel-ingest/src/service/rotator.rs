@@ -1,7 +1,7 @@
 //! Sharded metric writer: concurrent ingest into per-shard writers, merged into
 //! one block per flush.
 
-use super::common::{record_block_written, shard_for, unix_millis, INDEX_DURABILITY_TIMEOUT};
+use super::common::{record_block_written, shard_for, unix_millis};
 use super::flush::{run_flush_job, FlushJob, FlushOrder};
 use crate::writer::{BlockMetadata, BlockWriter};
 use parqtel_core::storage::forward_ledger::ForwardLedger;
@@ -298,10 +298,12 @@ impl BlockRotator {
     fn publish_tracked(
         &self,
         meta: BlockMetadata,
+        buffered: parqtel_core::storage::BufferedRows,
         contention: Option<&ContentionMetrics>,
     ) -> tokio::sync::oneshot::Receiver<parqtel_core::storage::IndexReceipt> {
         record_block_written(&meta, contention, SignalType::Metrics);
-        let (pending, receipt) = PendingIndex::tracked(meta);
+        let (mut pending, receipt) = PendingIndex::tracked(meta);
+        pending.buffered = Some(buffered);
         let _ = self.metadata_tx.send(pending);
         receipt
     }
@@ -359,7 +361,7 @@ impl BlockRotator {
     /// The buffer is fed **inside** the shard lock, next to the writer, so for
     /// every metric the buffer holds points in exactly the order the writer
     /// does. That is what lets a finished block remove precisely its own points
-    /// (see `MemoryBuffer::drop_sealed_metrics`) and leave newer ones queryable.
+    /// (see `MemoryBuffer::drop_epoch_metrics`) and leave newer ones queryable.
     pub async fn push_buffered(
         &self,
         metric: Metric,
@@ -427,27 +429,24 @@ impl BlockRotator {
                 match &buffer {
                     // The rows leave the buffer once the index holds the block,
                     // or a query between the two would see neither.
-                    Some(_) => {
-                        let receipt = self.publish_tracked(meta, contention.as_deref());
+                    Some(buffer) => {
+                        let held = parqtel_core::storage::BufferedRows::Metrics(
+                            buffer.clone(),
+                            vec![(idx as u16, first_epoch + n as u64)],
+                        );
+                        let receipt = self.publish_tracked(meta, held, contention.as_deref());
                         retire.push((first_epoch + n as u64, receipt));
                     }
                     None => self.publish(meta, contention.as_deref()),
                 }
             }
             if let (Some(buffer), false) = (buffer.clone(), retire.is_empty()) {
-                // In block order: answering a later block first must not retire
-                // an earlier block's rows before the index holds it.
                 tokio::spawn(async move {
                     for (epoch, receipt) in retire {
-                        // Any answer means the index added the block. A timeout
-                        // or a dropped receipt says nothing, so those rows stay
-                        // visible: a later flush of this shard retires them.
-                        if let Ok(Ok(_)) =
-                            tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, receipt).await
-                        {
-                            // Only this block's epoch: an earlier epoch may be a
-                            // background flush that is still encoding.
-                            buffer.drop_epoch_metrics(idx as u16, epoch).await;
+                        // Any answer means the index added the block; a dropped
+                        // receipt says nothing, so those rows stay.
+                        if receipt.await.is_ok() {
+                            buffer.drop_epoch_metrics(&[(idx as u16, epoch)]).await;
                         }
                     }
                 });

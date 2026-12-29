@@ -584,6 +584,8 @@ impl SqlSources {
         budget: &mut Budget,
     ) -> Result<Vec<LogRecord>> {
         let last = end_ns - 1;
+        // As for metrics: one guard over the buffer read and the block list.
+        let idx = self.log_index.read().await;
         let live = self
             .buffer
             .scan_logs_bounded(start_ns, last, budget.remaining(), |_| true)
@@ -591,10 +593,8 @@ impl SqlSources {
             .ok_or_else(|| budget.exceeded())?;
         budget.charge(live.len())?;
 
-        let blocks = {
-            let idx = self.log_index.read().await;
-            idx.query(start_ns, last, None)
-        };
+        let blocks = idx.query(start_ns, last, None);
+        drop(idx);
         budget.charge_blocks(blocks.len())?;
         let remaining = budget.remaining();
         // One row past the allowance: enough to prove the budget is exceeded

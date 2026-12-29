@@ -384,12 +384,10 @@ impl QueryExecutor {
         if let Some(pred) = first_filter {
             filter_columns(pred, &mut pushed.residual);
         }
-        let blocks = {
-            let idx = self.log_index.read().await;
-            idx.query(start_ns, end_ns, None)
-        };
-        // The buffer is read before the blocks are scanned: a flush that lands
-        // during the scan empties it of rows the block list does not have.
+        // Listed and read under one guard: a flush cannot list its block in
+        // between, so each row is seen once.
+        let idx = self.log_index.read().await;
+        let blocks = idx.query(start_ns, end_ns, None);
         // shortcut: the filter builds a row per buffered record under the
         // buffer's read lock; match on the record itself if ingest stalls show.
         let Some(live) = self
@@ -399,6 +397,7 @@ impl QueryExecutor {
         else {
             return Err(self.row_budget_error());
         };
+        drop(idx);
         let mut logs = if blocks.is_empty() {
             Vec::new()
         } else {
@@ -474,14 +473,15 @@ impl QueryExecutor {
                 false
             })
         };
+        // One guard over both, as in `fetch_log_rows`.
         let blocks = {
             let idx = self.log_index.read().await;
-            idx.query(start_ns, end_ns, None)
+            let blocks = idx.query(start_ns, end_ns, None);
+            self.buffer
+                .scan_logs_top(start_ns, end_ns, 0, true, |l| count(l), |_| {})
+                .await;
+            blocks
         };
-        // The buffer before the blocks, as in `fetch_log_rows`.
-        self.buffer
-            .scan_logs_top(start_ns, end_ns, 0, true, |l| count(l), |_| {})
-            .await;
         if !blocks.is_empty() {
             let (_, stats) = Scanner::scan_logs_counted_prefiltered(
                 blocks,
@@ -551,17 +551,16 @@ impl QueryExecutor {
             ))
         };
         for name in names {
-            let blocks = {
-                let idx = self.index.read().await;
-                idx.query(start_ns, end_ns, Some(&name))
-            };
-            // Buffer first, for the same reason as the logs.
+            // One guard over both, as for the logs.
+            let idx = self.index.read().await;
+            let blocks = idx.query(start_ns, end_ns, Some(&name));
             let room = self.max_raw_samples.saturating_sub(read);
             let live = self
                 .buffer
                 .scan_metrics_bounded(&name, start_ns, end_ns, room)
                 .await
                 .ok_or_else(over)?;
+            drop(idx);
             read = read.saturating_add(live.len());
             // Charged too, so later blocks have only what is really left.
             budget.take(live.len())?;

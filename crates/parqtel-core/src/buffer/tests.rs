@@ -263,11 +263,11 @@ async fn drop_sealed_keeps_points_from_later_epochs() {
     // The flush sealed epoch 1; these arrive during its encode.
     buf.push_metrics_tagged("m", &[pt(4), pt(5)], 0, 2).await;
 
-    buf.drop_sealed_metrics(&[1]).await;
+    buf.drop_epoch_metrics(&[(0, 1)]).await;
     assert_eq!(stamps(&buf, "m").await, vec![4, 5]);
 
     // The next flush seals epoch 2 and empties the metric.
-    buf.drop_sealed_metrics(&[2]).await;
+    buf.drop_epoch_metrics(&[(0, 2)]).await;
     assert!(stamps(&buf, "m").await.is_empty());
     assert!(buf.metric_names().await.is_empty());
     assert_eq!(buf.stats().await.0, 0);
@@ -282,17 +282,17 @@ async fn drop_epoch_removes_only_that_epoch() {
     buf.push_metrics_tagged("m", &[pt(3), pt(4)], 0, 2).await;
     buf.push_metrics_tagged("m", &[pt(5)], 0, 3).await;
 
-    buf.drop_epoch_metrics(0, 2).await;
+    buf.drop_epoch_metrics(&[(0, 2)]).await;
     assert_eq!(stamps(&buf, "m").await, vec![1, 2, 5]);
     assert_eq!(buf.stats().await.0, 3, "usage follows the removed points");
 
-    // Marks stayed consistent: a bounded drop of epoch 1 now takes exactly 1, 2.
-    buf.drop_sealed_metrics(&[1]).await;
+    // Marks stayed consistent: dropping epoch 1 now takes exactly 1, 2.
+    buf.drop_epoch_metrics(&[(0, 1)]).await;
     assert_eq!(stamps(&buf, "m").await, vec![5]);
 
     // Another shard's epoch of the same number is not touched.
     buf.push_metrics_tagged("n", &[pt(7)], 1, 3).await;
-    buf.drop_epoch_metrics(0, 3).await;
+    buf.drop_epoch_metrics(&[(0, 3)]).await;
     assert_eq!(stamps(&buf, "n").await, vec![7]);
     assert!(stamps(&buf, "m").await.is_empty());
 }
@@ -306,11 +306,11 @@ async fn drop_sealed_is_per_shard() {
     buf.push_metrics_tagged("b", &[pt(2)], 1, 1).await;
     buf.push_metrics_tagged("b", &[pt(3)], 1, 2).await;
 
-    buf.drop_sealed_metrics(&[1, 0]).await;
+    buf.drop_epoch_metrics(&[(0, 1)]).await;
     assert!(stamps(&buf, "a").await.is_empty());
     assert_eq!(stamps(&buf, "b").await, vec![2, 3]);
 
-    buf.drop_sealed_metrics(&[0, 1]).await;
+    buf.drop_epoch_metrics(&[(1, 1)]).await;
     assert_eq!(stamps(&buf, "b").await, vec![3]);
 }
 
@@ -319,7 +319,7 @@ async fn drop_sealed_is_per_shard() {
 async fn untracked_points_ignore_sealed_epochs() {
     let buf = MemoryBuffer::new();
     buf.push_metrics("m", &[pt(1)]).await;
-    buf.drop_sealed_metrics(&[u64::MAX, u64::MAX]).await;
+    buf.drop_epoch_metrics(&[(0, 0), (1, 0)]).await;
     assert_eq!(stamps(&buf, "m").await, vec![1]);
     buf.drain_offloaded(SignalType::Metrics).await;
     assert!(stamps(&buf, "m").await.is_empty());

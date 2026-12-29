@@ -270,6 +270,9 @@ impl QueryExecutor {
         grid: Option<parqtel_core::storage::scanner::StepGrid>,
         volume_start_ns: i64,
         volume_window_ns: i64,
+        // Held since the block list was taken, so no flush lists a block in
+        // between; released before any network call.
+        listed: tokio::sync::RwLockReadGuard<'_, parqtel_core::storage::BlockIndex>,
     ) -> parqtel_core::storage::scanner::BufferedSeries {
         let mut out = parqtel_core::storage::scanner::BufferedSeries::new(
             grid,
@@ -285,10 +288,12 @@ impl QueryExecutor {
         }
         // A reader merges the writers' unflushed seconds, which needs the local
         // points themselves to tell duplicates apart.
-        let (mut points, considered) = self
+        let mut points = Vec::new();
+        let considered = self
             .buffer
-            .scan_metrics_filtered(name, start_ns, end_ns, filter)
+            .visit_metrics_filtered(name, start_ns, end_ns, filter, |p| points.push(p.clone()))
             .await;
+        drop(listed);
         let remote = self.remote_points_for(name, start_ns, end_ns, filter).await;
         out.rows_considered = considered + Self::merge_remote_points(&mut points, remote) as u64;
         for point in &points {

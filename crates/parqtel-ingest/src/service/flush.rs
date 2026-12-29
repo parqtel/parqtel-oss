@@ -39,8 +39,6 @@ pub(super) struct FlushOrder {
     /// Keys released by the frontier whose WAL commit has not succeeded yet, in seq order.
     /// They ride along on the next successful commit. See [`FlushOrder::wal_complete`].
     pub(super) wal_unregistered: Vec<String>,
-    pub(super) drop_frontier: u64,
-    pub(super) drop_done: std::collections::BTreeMap<u64, Vec<u64>>,
 }
 
 impl FlushOrder {
@@ -81,27 +79,6 @@ impl FlushOrder {
     pub(super) fn wal_committed(&mut self, keys: &[String]) {
         self.wal_unregistered.drain(..keys.len());
     }
-
-    /// Records the buffer epochs flush `seq` sealed (all zero when it failed),
-    /// returning the per-shard epochs that may now be dropped, if the frontier
-    /// moved. Epochs only grow, so the result is the element-wise maximum.
-    pub(super) fn drop_complete(&mut self, seq: u64, sealed: Vec<u64>) -> Option<Vec<u64>> {
-        self.drop_done.insert(seq, sealed);
-        let mut released: Option<Vec<u64>> = None;
-        while let Some(s) = self.drop_done.remove(&self.drop_frontier) {
-            released = Some(match released {
-                None => s,
-                Some(mut acc) => {
-                    for (a, b) in acc.iter_mut().zip(&s) {
-                        *a = (*a).max(*b);
-                    }
-                    acc
-                }
-            });
-            self.drop_frontier += 1;
-        }
-        released
-    }
 }
 
 /// One block's worth of rows handed to the flush worker.
@@ -133,40 +110,6 @@ pub(super) struct FlushJob {
 /// *scheduled* would remove rows from the memory buffer before they exist in any
 /// block, leaving them invisible to queries - in neither place.
 pub(super) async fn run_flush_job(
-    job: FlushJob,
-    metadata_tx: &mpsc::UnboundedSender<PendingIndex>,
-    wal: Option<&Arc<Mutex<WalWriter>>>,
-    buffer: &Option<MemoryBuffer>,
-) -> Result<()> {
-    let (seq, order, shards) = (job.seq, Arc::clone(&job.order), job.sealed.len());
-    let result = encode_publish_commit(job, metadata_tx, wal, buffer).await;
-    if result.is_err() {
-        // The block never landed, so nothing may leave the buffer on its
-        // account - but later flushes' drops are queued behind this one and must
-        // not wait for ever.
-        release_buffer_drops(&order, seq, vec![0; shards], buffer).await;
-    }
-    result
-}
-
-/// Marks flush `seq` as done with the buffer and drops whatever that frees up,
-/// in flush order. See [`FlushOrder`].
-async fn release_buffer_drops(
-    order: &Arc<std::sync::Mutex<FlushOrder>>,
-    seq: u64,
-    sealed: Vec<u64>,
-    buffer: &Option<MemoryBuffer>,
-) {
-    let released = order
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .drop_complete(seq, sealed);
-    if let (Some(buffer), Some(sealed)) = (buffer, released) {
-        buffer.drop_sealed_metrics(&sealed).await;
-    }
-}
-
-async fn encode_publish_commit(
     job: FlushJob,
     metadata_tx: &mpsc::UnboundedSender<PendingIndex>,
     wal: Option<&Arc<Mutex<WalWriter>>>,
@@ -216,23 +159,45 @@ async fn encode_publish_commit(
     // Publish, wait for the sidecar to be durable, then commit the WAL.
     // Committing first leaves a crash window in which the block is on disk,
     // absent from the sidecar and already marked recovered.
-    let (pending, durable) = match wal {
-        Some(_) => {
+    // The WAL commit and the buffer drop both wait for the index to answer.
+    let (mut pending, durable) = match wal.is_some() || buffer.is_some() {
+        true => {
             let (p, r) = PendingIndex::tracked(metadata);
             (p, Some(r))
         }
-        // No WAL: nothing is committed, so there is nothing to order.
-        None => (PendingIndex::untracked(metadata), None),
+        false => (PendingIndex::untracked(metadata), None),
     };
+    let runs: Vec<(u16, u64)> = (0u16..)
+        .zip(&sealed)
+        .filter(|(_, epoch)| **epoch > 0)
+        .map(|(shard, epoch)| (shard, *epoch))
+        .collect();
+    pending.buffered = buffer
+        .as_ref()
+        .map(|buffer| parqtel_core::storage::BufferedRows::Metrics(buffer.clone(), runs.clone()));
     let _ = metadata_tx.send(pending);
     // Keys this job's commit made durable. Registered after the WAL lock is released.
     let mut released_keys: Vec<String> = Vec::new();
-    if let Some(durable) = durable {
+    let mut listed = true;
+    if let Some(mut durable) = durable {
         // Bounded: a wedged index task must not stall ingest, and committing
         // while the index is behind is exactly the window this handshake
         // closes. On timeout we do NOT commit, so the rows stay in the WAL and a
         // replay restores them into a fresh block.
-        match tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, durable).await {
+        let answer = tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, &mut durable).await;
+        listed = matches!(answer, Ok(Ok(_)));
+        if answer.is_err() {
+            // The block may still be listed later; its rows leave then.
+            if let Some(buffer) = buffer.clone() {
+                let runs = runs.clone();
+                tokio::spawn(async move {
+                    if durable.await.is_ok() {
+                        buffer.drop_epoch_metrics(&runs).await;
+                    }
+                });
+            }
+        }
+        match answer {
             Ok(Ok(IndexReceipt::Durable { .. })) => {
                 // The WAL lock is taken before `FlushOrder` is consulted, and held through
                 // the commit and the registration. Two jobs can therefore never commit out of
@@ -285,7 +250,10 @@ async fn encode_publish_commit(
     // when a flush was merely *scheduled* - would leave the rows in neither the
     // buffer nor a block, and they would be invisible to every query until the
     // block landed. Only the rows this block holds leave; newer ones stay.
-    release_buffer_drops(&order, seq, sealed, buffer).await;
+    // Unanswered, the rows stay: nothing else holds them yet.
+    if let (Some(buffer), true) = (buffer, listed) {
+        buffer.drop_epoch_metrics(&runs).await;
+    }
     Ok(())
 }
 

@@ -21,6 +21,16 @@ pub(super) struct LiveLogs {
     buckets: Vec<u64>,
 }
 
+impl LiveLogs {
+    fn count(&mut self, timestamp_ns: i64, start_ns: i64, end_ns: i64) {
+        self.matched += 1;
+        let width = volume_width(start_ns, end_ns);
+        if let Some(bucket) = volume_bucket(timestamp_ns, start_ns, width) {
+            self.buckets[bucket] += 1;
+        }
+    }
+}
+
 /// Row predicate of a selector search: severity, then body, then matchers.
 fn matcher_filter(
     matchers: Vec<crate::matcher::LabelMatcher>,
@@ -91,7 +101,35 @@ fn order_and_limit(logs: &mut Vec<parqtel_core::LogRecord>, order_desc: bool, li
 }
 
 impl QueryExecutor {
-    pub(super) async fn live_logs(
+    /// The blocks and the matching unflushed rows of one moment. A flush
+    /// cannot list its block between the two, so each row is seen once.
+    pub(super) async fn logs_snapshot(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        limit: usize,
+        order_desc: bool,
+        keep: impl Fn(&parqtel_core::LogRecord) -> bool,
+    ) -> (Vec<parqtel_core::models::storage::BlockMetadata>, LiveLogs) {
+        let (blocks, mut live) = {
+            let idx = self.log_index.read().await;
+            let blocks = idx.query(start_ns, end_ns, None);
+            let live = self
+                .local_logs(start_ns, end_ns, limit, order_desc, &keep)
+                .await;
+            (blocks, live)
+        };
+        // Not under the guard: this is a network call.
+        for log in self.remote_logs(start_ns, end_ns).await {
+            if keep(&log) {
+                live.count(log.timestamp_ns, start_ns, end_ns);
+                live.logs.push(log);
+            }
+        }
+        (blocks, live)
+    }
+
+    async fn local_logs(
         &self,
         start_ns: i64,
         end_ns: i64,
@@ -99,31 +137,18 @@ impl QueryExecutor {
         order_desc: bool,
         keep: impl Fn(&parqtel_core::LogRecord) -> bool,
     ) -> LiveLogs {
-        let window_ns = volume_width(start_ns, end_ns);
-        let mut matched = 0usize;
-        let mut buckets = vec![0u64; VOLUME_BUCKETS];
-        let mut count = |timestamp_ns: i64| {
-            matched += 1;
-            if let Some(bucket) = volume_bucket(timestamp_ns, start_ns, window_ns) {
-                buckets[bucket] += 1;
-            }
+        let mut live = LiveLogs {
+            logs: Vec::new(),
+            matched: 0,
+            buckets: vec![0u64; VOLUME_BUCKETS],
         };
-        let mut logs = self
+        live.logs = self
             .buffer
-            .scan_logs_top(start_ns, end_ns, limit, order_desc, &keep, &mut count)
+            .scan_logs_top(start_ns, end_ns, limit, order_desc, &keep, |ts| {
+                live.count(ts, start_ns, end_ns)
+            })
             .await;
-        // Reader tier: the writers still hold the unflushed seconds.
-        for log in self.remote_logs(start_ns, end_ns).await {
-            if keep(&log) {
-                count(log.timestamp_ns);
-                logs.push(log);
-            }
-        }
-        LiveLogs {
-            logs,
-            matched,
-            buckets,
-        }
+        live
     }
 
     /// Executes a log query and returns matching [`parqtel_core::LogRecord`]s.
@@ -163,13 +188,9 @@ impl QueryExecutor {
         prefilter: LogColumnPrefilter,
     ) -> Result<LogQueryResult> {
         let start_time = Instant::now();
-        let blocks = {
-            let idx = self.log_index.read().await;
-            idx.query(start_ns, end_ns, None)
-        };
         // Unflushed logs: only the rows that can be returned are copied out.
-        let live = self
-            .live_logs(start_ns, end_ns, limit, order_desc, |l| keep(l))
+        let (blocks, live) = self
+            .logs_snapshot(start_ns, end_ns, limit, order_desc, |l| keep(l))
             .await;
         let mut result = LogQueryResult {
             logs: live.logs,
@@ -243,12 +264,8 @@ impl QueryExecutor {
                 (std::sync::Arc::new(keep), prefilter)
             }
         };
-        let blocks = {
-            let idx = self.log_index.read().await;
-            idx.query(start_ns, end_ns, None)
-        };
-        let live = self
-            .live_logs(start_ns, end_ns, limit, order_desc, |l| keep(l))
+        let (blocks, live) = self
+            .logs_snapshot(start_ns, end_ns, limit, order_desc, |l| keep(l))
             .await;
         let (mut logs, stats) = Scanner::scan_logs_latest(
             blocks,
