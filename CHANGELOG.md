@@ -115,6 +115,7 @@ build cannot reach a registry or the release page.
 - bound the size of a pipeline stats table
 - score the rows a ranked log search measured
 - apply grouped filters and severity comparisons in log search
+- treat FATAL as above ERROR in strict severity comparisons
 
 #### Performance
 
