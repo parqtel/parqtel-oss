@@ -33,7 +33,9 @@ after that wait, and a clean shutdown releases it. A catalog change counts only
 once the publisher's lease object lists it, and a takeover rewrites that object,
 so a replaced process cannot publish however long it was paused. It stops and
 reports not ready. A block object is deleted only once the catalog no longer
-lists it, so a replaced process cannot delete what is still in use. Pending
+lists it, so a replaced process cannot delete what is still in use, and only
+after it has gone unlisted for five minutes, so a query on another node can
+finish reading it. Pending
 deletes are kept under `deferred/` in the cache directory and resume after a
 restart. A node that loses that directory in the window leaves the object
 behind, and a writer that returns much later could list it again, so give the
@@ -233,8 +235,10 @@ Compaction and retention operate through the same `BlockStore`:
   `POST /internal/v1/buffer` (`query.writer_endpoints`), so object storage alone
   does not decide query recency.
 
-An abandoned source remains readable until the grace period ends. This is
-intentional: a query already running against it must still find it.
+Retention also keeps an expired object for five minutes after the catalog drops
+it. A merged source therefore stays in the bucket for at least ten minutes, and
+longer while compaction passes or catalog ticks are delayed. This
+is intentional: a query already running against it must still find it.
 
 ## Restart and multi-node behaviour
 

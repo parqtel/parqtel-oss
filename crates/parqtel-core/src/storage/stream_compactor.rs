@@ -30,7 +30,7 @@ const LEVEL_ONE_WINDOW_NS: i64 = 5 * 60 * 1_000_000_000;
 const LEVEL_TWO_WINDOW_NS: i64 = 2 * 60 * 60 * 1_000_000_000;
 const LOG_LEVEL_ONE_WINDOW_NS: i64 = 30 * 60 * 1_000_000_000;
 const LOG_LEVEL_TWO_WINDOW_NS: i64 = 6 * 60 * 60 * 1_000_000_000;
-const SOURCE_DELETE_GRACE: Duration = Duration::from_secs(5 * 60);
+const SOURCE_DELETE_GRACE: Duration = crate::storage::block_store::DELETE_GRACE;
 const TRACE_WINDOW_NS: i64 = 60 * 60 * 1_000_000_000;
 /// A trace group is sorted in memory, so one merge reads at most this many rows.
 /// shortcut: a fixed cap, raise it with a streaming external sort. A window whose
