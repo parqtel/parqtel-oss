@@ -111,6 +111,7 @@ build cannot reach a registry or the release page.
 - do not relist a merged-away block after a writer restart (#164)
 - keep a retired object readable for the grace period
 - start the delete grace period when a block is seen unlisted
+- keep a retired object readable for the grace period (#165)
 
 #### Performance
 
@@ -139,6 +140,7 @@ build cannot reach a registry or the release page.
 - judge spans on a few columns and pass scans one request (#154)
 - bound allocator memory and cheapen step volume counting
 - halve allocator memory on the full-day dashboard query (#157)
+- count log records in the scan for stats count()
 
 #### Refactoring
 
