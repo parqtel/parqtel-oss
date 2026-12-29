@@ -14,7 +14,7 @@ use std::time::Instant;
 /// Matching unflushed log rows, local buffer and remote writers together.
 pub(super) struct LiveLogs {
     /// The first `limit` matches of each source in the requested order.
-    logs: Vec<parqtel_core::LogRecord>,
+    pub(super) logs: Vec<parqtel_core::LogRecord>,
     /// Every match, returned or not.
     matched: usize,
     /// The 60 volume buckets over the query window.
