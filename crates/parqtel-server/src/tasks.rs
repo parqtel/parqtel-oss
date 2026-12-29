@@ -156,15 +156,19 @@ fn in_bucket(
 /// footers are read through the store: another node wrote most of them.
 fn merged_away(
     store: &dyn parqtel_core::storage::BlockStore,
-    merges: &std::collections::BTreeSet<std::path::PathBuf>,
+    merges: &std::collections::BTreeMap<std::path::PathBuf, u64>,
 ) -> parqtel_core::Result<std::collections::HashSet<std::path::PathBuf>> {
     let mut names = std::collections::HashSet::new();
-    for path in merges {
+    for (path, size) in merges {
         // Listed but gone: it proves nothing, and must not stall the sync.
         if store.head(path)?.is_none() {
             continue;
         }
-        match parqtel_core::storage::read_compacted_sources(path) {
+        // By range, so a large merge is not downloaded for its footer.
+        let sources = store
+            .open_source(path, *size)
+            .and_then(|block| parqtel_core::storage::read_compacted_sources_from(&block));
+        match sources {
             Ok(sources) => names.extend(sources),
             // Nor may a damaged one: a duplicate can be repaired.
             Err(e) => tracing::warn!(path = %path.display(), error = %e, "block footer unreadable"),
@@ -358,7 +362,7 @@ pub(crate) fn spawn_catalog_sync_task(
                 // Listed blocks that cover an unlisted one may be the merge
                 // that replaced it. Few ticks have any: a flush is listed
                 // before its WAL commit moves.
-                let mut covering = std::collections::BTreeSet::new();
+                let mut covering = std::collections::BTreeMap::new();
                 for (_, path, _) in &head_requests {
                     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                         continue;
@@ -377,7 +381,10 @@ pub(crate) fn spawn_catalog_sync_task(
                                     && block.start_timestamp_ns <= own.start_timestamp_ns
                                     && block.end_timestamp_ns >= own.start_timestamp_ns
                             })
-                            .map(|block| dirs[block.signal_type.index()].join(&block.key)),
+                            .map(|block| {
+                                let dir = &dirs[block.signal_type.index()];
+                                (dir.join(&block.key), block.size_bytes)
+                            }),
                     );
                 }
                 let in_bucket = match tokio::task::spawn_blocking(move || {

@@ -1117,7 +1117,7 @@ fn collect_superseded_sources(sources: &[SourceTable]) -> Result<Vec<PathBuf>> {
     collect_superseded_paths(&blocks)
 }
 
-pub(super) fn collect_superseded_paths(blocks: &[BlockMetadata]) -> Result<Vec<PathBuf>> {
+fn collect_superseded_paths(blocks: &[BlockMetadata]) -> Result<Vec<PathBuf>> {
     let mut paths = BTreeSet::new();
     for block in blocks {
         let name = block
