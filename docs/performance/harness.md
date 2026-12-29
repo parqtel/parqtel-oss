@@ -12,12 +12,13 @@ python3 scripts/bench/harness.py --bin target/release/parqtel --scale full      
 ```
 
 `--from-bin <older binary>` checks an upgrade and a rollback: the older server
-ingests, `--bin` takes over its data directory after `kill -9`, then the older one
-takes it back.
+ingests, `--bin` takes over its data directory after `kill -9` and ingests a tenth
+more, then the older one takes it back and must answer for both.
 
-Checked at 1 M records from 0.6.3: every answer matched after the upgrade. After
-rolling back, every answer matched except the non-ASCII term, which 0.6.3 cannot
-find (0 of 1004); that is the bug fixed here, and the data is intact.
+Checked from 0.6.3 at 1 M records, and at 200 k with a tenth more written after
+the upgrade: every answer matched after the upgrade. After rolling back, every
+answer matched, the newer records included, except the non-ASCII term, which
+0.6.3 cannot find. That is the bug fixed here, and the data is intact.
 
 `--url` points it at a server that is already running (it writes data there), and
 `--out` saves a JSON report. `scripts/checks/scale_cycle.py` covers writers,

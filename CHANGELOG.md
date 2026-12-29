@@ -98,6 +98,11 @@ build cannot reach a registry or the release page.
 - rebuild a block that never reached the bucket
 - rebuild only what cannot have been retired and the WAL holds
 - rebuild a block flushed as the WAL rolled over
+- rebuild a block that never reached the bucket (#161)
+- finish an interrupted merge upload and delay replaced deletes
+- rebuild index files cut with another analyzer
+- read an unfinished merge from disk and drop the delete grace
+- upload an unfinished second-level merge too
 
 #### Performance
 

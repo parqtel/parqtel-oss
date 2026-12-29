@@ -250,6 +250,8 @@ A writer that died between writing a flushed block and uploading it rebuilds
 the block from its write-ahead log at startup and deletes the local file. A block
 the catalog lists but the bucket no longer holds still halts startup.
 
+A merged block whose upload never finished is uploaded at startup.
+
 Remote blocks that this node adopted are **not** republished as local. This
 prevents a reader from resurrecting a block the writer has retired.
 

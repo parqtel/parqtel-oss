@@ -214,15 +214,16 @@ class Expected:
         return sorted(self.newest[name], reverse=True)[: self.limit]
 
 
-def ingest(client, seed, count, base_ns, expected, workers):
+def ingest(client, seed, count, base_ns, expected, workers, first=0, first_tick=0):
     def send(start):
-        records = [log_record(seed, i, base_ns) for i in range(start, min(start + BATCH, count))]
+        end = min(start + BATCH, first + count)
+        records = [log_record(seed, i, base_ns) for i in range(start, end)]
         for path, payload in (("/v1/logs", log_payload), ("/v1/traces", span_payload)):
             client.post(path, payload(records))
         return records
 
     started = time.perf_counter()
-    starts = range(0, count, BATCH)
+    starts = range(first, first + count, BATCH)
     with futures.ThreadPoolExecutor(workers) as pool:
         # Submit a bounded window so memory does not grow with the scale.
         for window in range(0, len(starts), workers * 4):
@@ -231,7 +232,7 @@ def ingest(client, seed, count, base_ns, expected, workers):
                     expected.add(rec)
     seconds = time.perf_counter() - started
     ticks = max(2, count // (SERIES * 100))
-    for tick in range(ticks):
+    for tick in range(first_tick, first_tick + ticks):
         ts = base_ns + tick * NS
         client.post("/v1/metrics", metric_payload(tick, ts, 0, SERIES))
     return {
@@ -240,7 +241,7 @@ def ingest(client, seed, count, base_ns, expected, workers):
         "points": ticks * SERIES,
         "seconds": round(seconds, 3),
         "log_and_span_items_per_sec": round(2 * count / seconds),
-    }, ticks
+    }, first_tick + ticks
 
 
 def checks(client, expected, base_ns, ticks):
@@ -401,7 +402,7 @@ def main():
     parser.add_argument(
         "--from-bin",
         help="older server that ingests; --bin then takes over its data directory "
-        "(upgrade), and the older one takes it back (rollback)",
+        "(upgrade) and ingests a tenth more, and the older one takes it back (rollback)",
     )
     args = parser.parse_args()
     count = args.count or SCALES[args.scale]
@@ -434,6 +435,12 @@ def main():
             server.wait()
             server = start_server(binary, data_dir, port)
             phases[phase] = measure(run_list, args.requests, args.concurrency)
+            if phase == "upgraded":
+                # The older binary must also read what the newer one writes.
+                _, ticks = ingest(
+                    client, args.seed, count // 10, base_ns, expected, args.workers, count, ticks
+                )
+                run_list = checks(client, expected, base_ns, ticks)
     finally:
         if server:
             server.terminate()

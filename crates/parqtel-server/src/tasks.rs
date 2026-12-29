@@ -109,6 +109,49 @@ fn plan_sync(
     plan
 }
 
+/// The sources a block on this node's disk replaced. Read from the file itself:
+/// the block store would look in the bucket, which may not hold it yet.
+fn local_sources(path: &std::path::Path) -> parqtel_core::Result<Vec<std::path::PathBuf>> {
+    let file = std::fs::File::open(path)?;
+    parqtel_core::storage::read_compacted_sources_from(&file)
+}
+
+/// Whether the bucket holds the block at `path`, uploading it first if it is a
+/// merge whose upload never finished: its sources are still listed, and
+/// discarding it would leave them to be withdrawn once their local copies go.
+///
+/// A merge names its inputs and their long retired ancestors alike. It keeps
+/// every row, so it is unfinished when the named blocks still `listed` (rows by
+/// key) hold exactly its `rows`: fewer mean it was listed once and an input has
+/// gone since.
+fn in_bucket(
+    store: &dyn parqtel_core::storage::BlockStore,
+    path: &std::path::Path,
+    rows: usize,
+    listed: &std::collections::HashMap<String, usize>,
+) -> parqtel_core::Result<bool> {
+    if store.head(path)?.is_some() {
+        return Ok(true);
+    }
+    let sources = match local_sources(path) {
+        Ok(sources) => sources,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "block footer unreadable");
+            return Ok(false);
+        }
+    };
+    let held: usize = sources
+        .iter()
+        .filter_map(|source| listed.get(source.to_str()?))
+        .sum();
+    let key = path.file_name().and_then(|name| name.to_str());
+    let unfinished = held > 0 && held == rows && key.is_some_and(|key| !listed.contains_key(key));
+    if unfinished {
+        store.publish(path)?;
+    }
+    Ok(unfinished)
+}
+
 /// The task ends when every sender is gone.
 /// Pushes local block metadata into the shared manifest and adopts blocks
 /// other nodes published. Local indexes remain authoritative for this node;
@@ -235,7 +278,7 @@ pub(crate) fn spawn_catalog_sync_task(
                 std::collections::HashMap::new();
             let mut path_by_key: std::collections::HashMap<String, (usize, std::path::PathBuf)> =
                 std::collections::HashMap::new();
-            let mut head_requests: Vec<(usize, std::path::PathBuf)> = Vec::new();
+            let mut head_requests: Vec<(usize, std::path::PathBuf, usize)> = Vec::new();
             for (signal, index) in indexes.iter().enumerate() {
                 let idx = index.read().await;
                 for block in &idx.blocks {
@@ -257,7 +300,7 @@ pub(crate) fn spawn_catalog_sync_task(
                     let slot = local_entries.len();
                     local_entries.push((block.path.clone(), locally_produced, false));
                     if locally_produced && !published_keys.contains(&name) {
-                        head_requests.push((slot, block.path.clone()));
+                        head_requests.push((slot, block.path.clone(), block.row_count));
                     }
                     if !locally_produced || foreign_keys.contains(&name) {
                         continue;
@@ -279,17 +322,23 @@ pub(crate) fn spawn_catalog_sync_task(
             // retention delete that happened while the node was down. New
             // flushes publish before this tick, so they still ship.
             if !head_requests.is_empty() {
-                let slots: Vec<usize> = head_requests.iter().map(|(slot, _)| *slot).collect();
-                let paths: Vec<std::path::PathBuf> =
-                    head_requests.iter().map(|(_, path)| path.clone()).collect();
+                let slots: Vec<usize> = head_requests.iter().map(|(slot, ..)| *slot).collect();
+                let paths: Vec<(std::path::PathBuf, usize)> = head_requests
+                    .iter()
+                    .map(|(_, path, rows)| (path.clone(), *rows))
+                    .collect();
                 // Catalog writes replace this writer's entries. Omitting an
                 // unverified key would withdraw it, so skip the whole tick
                 // rather than publish a partial snapshot.
+                let listed: std::collections::HashMap<String, usize> = remote_blocks
+                    .iter()
+                    .map(|block| (block.key.clone(), block.row_count))
+                    .collect();
                 let in_bucket = match tokio::task::spawn_blocking(move || {
                     let store = parqtel_core::storage::block_store::store();
                     paths
                         .iter()
-                        .map(|path| store.head(path).map(|object| object.is_some()))
+                        .map(|(path, rows)| in_bucket(store.as_ref(), path, *rows, &listed))
                         .collect::<parqtel_core::Result<Vec<_>>>()
                 })
                 .await
@@ -333,7 +382,7 @@ pub(crate) fn spawn_catalog_sync_task(
                 let sources = tokio::task::spawn_blocking(move || {
                     let mut names = Vec::new();
                     for path in unlisted {
-                        for source in parqtel_core::storage::read_compacted_sources(&path)? {
+                        for source in local_sources(&path)? {
                             names.extend(source.to_str().map(str::to_string));
                         }
                     }
@@ -1397,6 +1446,69 @@ mod receipt_tests {
         }
         task.abort();
         assert_eq!(listed_keys().await, ["m_l1_c.parquet"]);
+    }
+
+    /// Killed between renaming a merged block and uploading it.
+    #[test]
+    fn a_merge_that_never_finished_uploading_is_uploaded() {
+        use parqtel_core::storage::BlockStore;
+        #[derive(Debug, Default)]
+        struct Bucket(std::sync::Mutex<Vec<std::path::PathBuf>>);
+        impl BlockStore for Bucket {
+            // Like a bucket, it cannot serve what was never uploaded.
+            fn open(&self, _: &std::path::Path) -> parqtel_core::Result<std::fs::File> {
+                Err(parqtel_core::Error::Io(std::io::ErrorKind::NotFound.into()))
+            }
+            fn delete(&self, _: &std::path::Path) -> parqtel_core::Result<bool> {
+                Ok(false)
+            }
+            fn head(
+                &self,
+                key: &std::path::Path,
+            ) -> parqtel_core::Result<Option<parqtel_core::storage::BlockObject>> {
+                let held = self.0.lock().unwrap().iter().any(|k| k == key);
+                Ok(held.then(|| parqtel_core::storage::BlockObject {
+                    key: key.into(),
+                    size_bytes: 1,
+                }))
+            }
+            fn list(
+                &self,
+                _: &std::path::Path,
+            ) -> parqtel_core::Result<Vec<parqtel_core::storage::BlockObject>> {
+                Ok(Vec::new())
+            }
+            fn publish(&self, key: &std::path::Path) -> parqtel_core::Result<()> {
+                self.0.lock().unwrap().push(key.into());
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // A second-level merge of 20 rows: its inputs and, as compaction
+        // records them, the inputs' own long retired sources.
+        let merged = dir.path().join("m_l2_e.parquet");
+        write_merged(
+            &merged,
+            &[
+                "m_l0_a.parquet",
+                "m_l0_b.parquet",
+                "m_l1_c.parquet",
+                "m_l1_d.parquet",
+            ],
+        );
+        let listed = |keys: &[(&str, usize)]| {
+            keys.iter()
+                .map(|(key, rows)| (key.to_string(), *rows))
+                .collect()
+        };
+        let bucket = Bucket::default();
+        // An input already retired: the merge was published once and since removed.
+        let gone = listed(&[("m_l1_c.parquet", 8)]);
+        assert!(!super::in_bucket(&bucket, &merged, 20, &gone).unwrap());
+        assert!(bucket.0.lock().unwrap().is_empty());
+        let both = listed(&[("m_l1_c.parquet", 8), ("m_l1_d.parquet", 12)]);
+        assert!(super::in_bucket(&bucket, &merged, 20, &both).unwrap());
+        assert_eq!(*bucket.0.lock().unwrap(), [merged]);
     }
 
     /// A compactor killed after writing a merged block, before the tick that

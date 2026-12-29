@@ -87,6 +87,16 @@ fn fold(c: char) -> char {
     }
 }
 
+/// Identifies how text is folded and split, so that an index built with other
+/// rules is rebuilt: the version of the rules here, and of the Unicode tables
+/// they follow.
+pub(crate) const ANALYZER: u32 = {
+    /// Bump when [`fold`] or the splitting into words changes.
+    const RULES: u8 = 1;
+    let (major, minor, patch) = char::UNICODE_VERSION;
+    u32::from_le_bytes([RULES, major, minor, patch])
+};
+
 /// Folds a search needle the way the text it is compared with is folded.
 /// `str::to_lowercase` differs for characters such as `İ` and the Kelvin sign.
 pub fn fold_case(text: &str) -> String {
@@ -249,5 +259,19 @@ mod tests {
         // hide from the trigram index.
         assert!(!contains_ci("5 \u{212A}", "k"));
         assert!(!contains_ci("uber", "über"));
+    }
+
+    /// A failure here means the rules changed: bump `ANALYZER`'s `RULES`.
+    #[test]
+    fn the_analyzer_rules_have_not_changed_under_their_version() {
+        let sample = "AbC ǅǈ İK Σς ẞß ΐ Ⅻ \u{212A}\u{2003}x\u{a0}y";
+        let words: Vec<String> = super::fold_case(sample)
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            words,
+            ["abc", "ǆǉ", "İk", "σσ", "ßß", "ΐ", "ⅻ", "\u{212A}", "x", "y"]
+        );
     }
 }
