@@ -331,20 +331,27 @@ pub(crate) fn spawn_catalog_sync_task(
                     .filter_map(|key| path_by_key.get(key).map(|(_, path)| path.clone()))
                     .collect();
                 let sources = tokio::task::spawn_blocking(move || {
-                    let mut names = Vec::new();
+                    let (mut names, mut unreadable) = (Vec::new(), Vec::new());
                     for path in unlisted {
-                        for source in parqtel_core::storage::read_compacted_sources(&path)? {
-                            names.extend(source.to_str().map(str::to_string));
+                        match parqtel_core::storage::read_compacted_sources(&path) {
+                            Ok(sources) => names.extend(
+                                sources
+                                    .iter()
+                                    .filter_map(|source| source.to_str().map(str::to_string)),
+                            ),
+                            Err(e) => {
+                                tracing::warn!(path = %path.display(), error = %e, "merge sources unreadable; not listing the block");
+                                unreadable.extend(path.file_name().and_then(|n| n.to_str()).map(str::to_string));
+                            }
                         }
                     }
-                    parqtel_core::Result::Ok(names)
+                    (names, unreadable)
                 })
                 .await;
                 match sources {
-                    Ok(Ok(names)) => plan.retire.extend(names),
-                    Ok(Err(e)) => {
-                        tracing::warn!(error = %e, "merge sources unreadable; skipping catalog sync");
-                        continue;
+                    Ok((names, unreadable)) => {
+                        plan.publish.retain(|key| !unreadable.contains(key));
+                        plan.retire.extend(names);
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "merge source read failed; skipping catalog sync");
@@ -352,6 +359,7 @@ pub(crate) fn spawn_catalog_sync_task(
                     }
                 }
             }
+
             // Retired/compacted sources and retention-expired merges leave the
             // index; forgetting them here keeps the remembered set bounded.
             published_keys.retain(|key| index_keys.contains(key));

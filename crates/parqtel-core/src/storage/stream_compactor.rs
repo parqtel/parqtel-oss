@@ -1662,6 +1662,7 @@ fn prune_compacted_sources(data_dir: &Path) -> Result<usize> {
     static PRUNED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     let pruned = || PRUNED.lock().unwrap_or_else(|e| e.into_inner());
+    pruned().retain(|output| output.exists());
     let now = std::time::SystemTime::now();
     let mut deleted = 0usize;
     for entry in fs::read_dir(data_dir)? {
