@@ -281,11 +281,16 @@ fn build_field_clause(
         FieldOp::Gt | FieldOp::Ge | FieldOp::Lt | FieldOp::Le => {
             // `severity >= WARN` style: threshold on the severity word.
             let level = (field == "severity" || field == "severity_text")
-                .then(|| severity_rank(&value))
+                // Compared, FATAL is its own level above ERROR.
+                .then(|| match value.eq_ignore_ascii_case("FATAL") {
+                    true => Some(21),
+                    false => severity_rank(&value),
+                })
                 .flatten();
             if let Some(level) = level {
                 // A level covers four severity numbers, `WARN` being 13 to 16.
                 let (op, bound) = match op {
+                    // `>=` and `:` keep reading FATAL as ERROR.
                     FieldOp::Ge => return Ok(Some(Clause::SeverityMin(value))),
                     FieldOp::Gt => (CmpOp::Ge, level + 4),
                     FieldOp::Lt => (CmpOp::Lt, level),

@@ -746,6 +746,8 @@ fn a_group_inside_an_and_still_constrains() {
         ("severity>WARN", [false, false, true]),
         ("severity>=WARN", [false, true, true]),
         ("severity<WARN", [true, false, false]),
+        ("severity<=FATAL", [true, true, true]),
+        ("severity>=FATAL", [false, false, true]),
     ] {
         let got = [&info, &warn, &error].map(|l| matches(query, l));
         assert_eq!(got, want, "{query}");

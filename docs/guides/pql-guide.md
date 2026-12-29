@@ -217,7 +217,8 @@ Write numeric comparisons as `field>500`. `field:>500` is not a comparison: the
 `>500` after the colon is read as a literal value. A severity
 level covers its four severity numbers: `severity>WARN` means ERROR and above,
 `severity<=WARN` means below ERROR, and `severity:WARN` means `>= WARN`.
-`FATAL` ranks the same as `ERROR`. Field equality on logs is case-sensitive; on
+With `>`, `<` and `<=`, `FATAL`
+is 21 and above; `>=FATAL` and `severity:FATAL` mean `>= ERROR`. Field equality on logs is case-sensitive; on
 spans it ignores case. A numeric range works on any numeric log field but only
 on `duration` and `duration_ms` for spans.
 
