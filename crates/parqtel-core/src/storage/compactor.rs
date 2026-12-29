@@ -246,6 +246,9 @@ impl Compactor {
                 return Ok(None);
             }
             let label_values = union_label_values(&to_compact, MAX_LABEL_VALUES_PER_FIELD);
+            // Recorded so a writer restarting later, or a restart between this
+            // merge and the delete below, knows these blocks were replaced.
+            let sources = super::stream_compactor::collect_superseded_paths(&to_compact)?;
             let mut merged = Self::write_merged(
                 &config,
                 signal_type,
@@ -253,6 +256,7 @@ impl Compactor {
                 all_logs,
                 all_spans,
                 label_values,
+                &sources,
             )?;
             merged.services = BlockMetadata::union_services(&to_compact);
             Ok(Some(merged))
@@ -480,6 +484,7 @@ impl Compactor {
         all_logs: Vec<LogRecord>,
         all_spans: Vec<Span>,
         label_values: LabelValues,
+        sources: &[std::path::PathBuf],
     ) -> Result<BlockMetadata> {
         Self::write_merged_with_provenance(
             config,
@@ -490,7 +495,7 @@ impl Compactor {
             label_values,
             None,
             None,
-            &[],
+            sources,
         )
     }
 

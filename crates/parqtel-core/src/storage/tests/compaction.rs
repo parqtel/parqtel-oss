@@ -300,6 +300,12 @@ async fn test_compactor_merges_small_blocks() {
     Compactor::compact_once(&index, &store, &config)
         .await
         .unwrap();
+    // The output says what it replaced, so a restart cannot serve it twice.
+    let merged = index.read().await.blocks[0].path.clone();
+    assert_eq!(
+        crate::storage::block_file::read_compacted_sources(&merged).unwrap(),
+        [std::path::PathBuf::from("b1.parquet"), "b2.parquet".into()]
+    );
 
     let idx = index.read().await;
     assert_eq!(idx.total_blocks(), 1);
