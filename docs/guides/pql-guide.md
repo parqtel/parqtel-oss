@@ -214,8 +214,9 @@ body:timeout                          # explicit body-contains search
 ```
 
 Write numeric comparisons as `field>500`. `field:>500` is not a comparison: the
-`>500` after the colon is read as a literal value. Every severity comparison
-(`>`, `<`, `<=`) is treated as `>=`, and `severity:WARN` also means `>= WARN`.
+`>500` after the colon is read as a literal value. A severity
+level covers its four severity numbers: `severity>WARN` means ERROR and above,
+`severity<=WARN` means below ERROR, and `severity:WARN` means `>= WARN`.
 `FATAL` ranks the same as `ERROR`. Field equality on logs is case-sensitive; on
 spans it ignores case. A numeric range works on any numeric log field but only
 on `duration` and `duration_ms` for spans.

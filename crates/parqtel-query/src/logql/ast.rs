@@ -7,6 +7,8 @@ pub struct SearchQuery {
     pub clauses: Vec<Clause>,
     /// Free-text terms for body search (must all appear, case-insensitive).
     pub terms: Vec<SearchTerm>,
+    /// Conjuncts the flat lists cannot express (`OR`, `NOT` of a group).
+    pub trees: Vec<Predicate>,
 }
 
 /// Boolean predicate tree OR of ANDs of atoms.
@@ -80,6 +82,6 @@ pub struct SearchTerm {
 
 impl SearchQuery {
     pub fn is_empty(&self) -> bool {
-        self.clauses.is_empty() && self.terms.is_empty()
+        self.clauses.is_empty() && self.terms.is_empty() && self.trees.is_empty()
     }
 }

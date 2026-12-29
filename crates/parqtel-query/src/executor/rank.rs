@@ -313,6 +313,7 @@ impl QueryExecutor {
         let full = Arc::new(PreparedLogQuery::new(&parsed));
         // Without field clauses or wildcards a block's word index can answer.
         let words = (parsed.clauses.is_empty()
+            && parsed.trees.is_empty()
             && parsed
                 .terms
                 .iter()
@@ -333,6 +334,7 @@ impl QueryExecutor {
         let clauses = Arc::new(PreparedLogQuery::new(&SearchQuery {
             clauses: parsed.clauses,
             terms: Vec::new(),
+            trees: parsed.trees,
         }));
         // Only the clauses may reject a row early, and every other row must
         // reach the closure that counts it.

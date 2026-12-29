@@ -20,10 +20,13 @@ pub fn parse_search(query: &str) -> SearchQuery {
             return q;
         }
     }
-    // AND-only queries flatten into SearchQuery (backward-compatible);
-    // anything with OR/NOT/grouping keeps the full tree.
+    // ANDed atoms flatten into the lists; other shapes are kept as trees.
     match parse_predicate(trimmed) {
-        Ok(pred) => flatten_and(&pred).unwrap_or_default(),
+        Ok(pred) => {
+            let mut q = SearchQuery::default();
+            collect_and(&pred, &mut q);
+            q
+        }
         Err(_) => {
             // Lenient fallback: treat the whole input as body terms.
             let mut q = SearchQuery::default();
@@ -170,40 +173,23 @@ impl TreeParser {
 
 /// Flattens an AND-only tree into a SearchQuery. Returns None when the
 /// tree contains OR/Not (the caller must use the tree path).
-fn flatten_and(pred: &Predicate) -> Option<SearchQuery> {
-    let mut q = SearchQuery::default();
-    if !collect_and(pred, &mut q) {
-        return None;
-    }
-    Some(q)
-}
-
-fn collect_and(pred: &Predicate, q: &mut SearchQuery) -> bool {
+fn collect_and(pred: &Predicate, q: &mut SearchQuery) {
     match pred {
-        Predicate::And(parts) => parts.iter().all(|p| collect_and(p, q)),
-        Predicate::Atom(Atom::Clause(c)) => {
-            q.clauses.push(c.clone());
-            true
-        }
-        Predicate::Atom(Atom::Term(t)) => {
-            q.terms.push(t.clone());
-            true
-        }
-        Predicate::Or(_) => false,
+        Predicate::And(parts) => parts.iter().for_each(|p| collect_and(p, q)),
+        Predicate::Atom(Atom::Clause(c)) => q.clauses.push(c.clone()),
+        Predicate::Atom(Atom::Term(t)) => q.terms.push(t.clone()),
+        Predicate::Or(_) => q.trees.push(pred.clone()),
         Predicate::Not(inner) => match &**inner {
-            // NOT of a single clause flattens to the inverted clause.
+            // NOT of a single atom flattens to its inverse.
             Predicate::Atom(Atom::Clause(cl)) => {
                 q.clauses.push(Clause::Not(Box::new(cl.clone())));
-                true
             }
             Predicate::Atom(Atom::Term(t)) => {
                 let mut t = t.clone();
                 t.negate = !t.negate;
                 q.terms.push(t);
-                true
             }
-            // NOT of compound nodes requires the tree path.
-            _ => false,
+            _ => q.trees.push(pred.clone()),
         },
     }
 }
@@ -294,11 +280,22 @@ fn build_field_clause(
         })),
         FieldOp::Gt | FieldOp::Ge | FieldOp::Lt | FieldOp::Le => {
             // `severity >= WARN` style: threshold on the severity word.
-            if (field == "severity" || field == "severity_text") && severity_rank(&value).is_some()
-            {
-                // >= maps to SeverityMin; other comparisons approximate to
-                // SeverityMin too (a documented simplification).
-                return Ok(Some(Clause::SeverityMin(value)));
+            let level = (field == "severity" || field == "severity_text")
+                .then(|| severity_rank(&value))
+                .flatten();
+            if let Some(level) = level {
+                // A level covers four severity numbers, `WARN` being 13 to 16.
+                let (op, bound) = match op {
+                    FieldOp::Ge => return Ok(Some(Clause::SeverityMin(value))),
+                    FieldOp::Gt => (CmpOp::Ge, level + 4),
+                    FieldOp::Lt => (CmpOp::Lt, level),
+                    _ => (CmpOp::Lt, level + 4),
+                };
+                return Ok(Some(Clause::Cmp {
+                    field: "severity_number".into(),
+                    op,
+                    value: f64::from(bound),
+                }));
             }
             let n: f64 = value.parse().map_err(|_| {
                 Error::Validation(format!("field {field} needs a number after {op:?}"))

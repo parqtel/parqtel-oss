@@ -20,6 +20,7 @@ fn is_hex_of(text: &str, bytes: &[u8]) -> bool {
 pub struct PreparedLogQuery {
     pub(super) clauses: Vec<PreparedClause>,
     pub(super) terms: Vec<PreparedTerm>,
+    trees: Vec<PreparedPredicate>,
 }
 
 impl PreparedLogQuery {
@@ -28,12 +29,13 @@ impl PreparedLogQuery {
         Self {
             clauses: q.clauses.iter().map(PreparedClause::prepare).collect(),
             terms: q.terms.iter().map(PreparedTerm::prepare).collect(),
+            trees: q.trees.iter().map(PreparedPredicate::new).collect(),
         }
     }
 
     /// Whether the query constrains anything.
     pub fn is_empty(&self) -> bool {
-        self.clauses.is_empty() && self.terms.is_empty()
+        self.clauses.is_empty() && self.terms.is_empty() && self.trees.is_empty()
     }
 
     /// Number of regexes compiled while preparing this query.
@@ -72,7 +74,8 @@ impl PreparedLogQuery {
     pub(super) fn prefilter(&self, bare_ok: bool) -> ColumnPrefilter {
         let clauses = self.clauses.iter().map(|c| c.pushdown(bare_ok));
         let terms = self.terms.iter().map(|t| t.pushdown());
-        Pushdown::And(clauses.chain(terms).collect()).log_columns()
+        let trees = self.trees.iter().map(|t| t.pushdown(bare_ok));
+        Pushdown::And(clauses.chain(terms).chain(trees).collect()).log_columns()
     }
 
     /// Evaluates against one log record.
@@ -82,7 +85,9 @@ impl PreparedLogQuery {
     }
 
     fn matches_row(&self, row: &LogRow<'_>) -> bool {
-        self.clauses.iter().all(|c| c.matches(row)) && self.terms.iter().all(|t| t.matches(row))
+        self.clauses.iter().all(|c| c.matches(row))
+            && self.terms.iter().all(|t| t.matches(row))
+            && self.trees.iter().all(|t| t.matches_row(row))
     }
 }
 
@@ -258,7 +263,7 @@ pub(super) fn wildcard_to_regex_ci(pattern: &str) -> Option<regex::Regex> {
         match c {
             '*' => re.push_str(".*"),
             '?' => re.push('.'),
-            c => re.push(c),
+            c => re.push_str(&regex::escape(c.encode_utf8(&mut [0; 4]))),
         }
     }
     regex::Regex::new(&re).ok()

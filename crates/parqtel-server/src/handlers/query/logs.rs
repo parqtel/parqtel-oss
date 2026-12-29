@@ -134,54 +134,13 @@ pub async fn query_logs(
     }
     if !selector_shape || params.severity_min.is_some() || params.search.is_some() {
         // ParqtelQL path (severity_min/search params fold into clauses).
-        // Boolean shapes (OR / NOT / grouping) take the predicate-tree path.
-        match parqtel_query::logql::parse_predicate(params.query.trim()) {
-            Ok(pred)
-                if matches!(
-                    &pred,
-                    parqtel_query::logql::Predicate::Or(_)
-                        | parqtel_query::logql::Predicate::Not(_)
-                ) =>
-            {
-                let result = state
-                    .inner
-                    .query_executor
-                    .search_logs_predicate(start_ns, end_ns, &pred, limit, order_desc)
-                    .await;
-                return match result {
-                    Ok(result) => {
-                        let warnings =
-                            truncation_warnings(result.scanned_blocks, result.truncated_blocks);
-                        let truncated = result.truncated_blocks;
-                        let explain = params.explain.then(|| explain(&result));
-                        let response = (
-                            StatusCode::OK,
-                            Json(json!({
-                                "status": "success",
-                                "warnings": warnings,
-                                "data": {
-                                    "explain": explain,
-                                    "logs": result.logs,
-                                    "total_matched": result.total_logs_count,
-                                    "truncated": result.total_logs_count > limit,
-                                    "volume_summary": result.volume_summary,
-                                    "language": "parqtelql",
-                                }
-                            })),
-                        )
-                            .into_response();
-                        with_truncation_header(response, truncated)
-                    }
-                    Err(e) => map_error(e),
-                };
-            }
-            _ => {}
-        }
         let mut q = parqtel_query::logql::parse_search(&params.query);
         if let Some(min) = &params.severity_min {
-            q.clauses.push(parqtel_query::logql::Clause::SeverityMin(
-                severity_word(*min).to_string(),
-            ));
+            q.clauses.push(parqtel_query::logql::Clause::Cmp {
+                field: "severity_number".into(),
+                op: parqtel_query::logql::CmpOp::Ge,
+                value: f64::from(*min),
+            });
         }
         if let Some(text) = &params.search {
             q.terms.push(parqtel_query::logql::SearchTerm {
@@ -347,18 +306,6 @@ async fn latest(
             with_truncation_header(response, truncated)
         }
         Err(e) => map_error(e),
-    }
-}
-
-/// Maps a numeric severity_min (OTel number) back to a rank word for
-/// ParqtelQL SeverityMin clauses.
-fn severity_word(min: i32) -> &'static str {
-    match min {
-        i if i >= 17 => "ERROR",
-        i if i >= 13 => "WARN",
-        i if i >= 9 => "INFO",
-        i if i >= 5 => "DEBUG",
-        _ => "TRACE",
     }
 }
 
