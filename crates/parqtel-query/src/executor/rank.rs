@@ -528,6 +528,7 @@ impl QueryExecutor {
                     keep_newest: true,
                     filter: Some(visit),
                     prefilter: Some(prefilter),
+                    project: None,
                 },
             },
         )

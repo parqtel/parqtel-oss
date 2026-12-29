@@ -611,6 +611,7 @@ impl SqlSources {
                     keep_newest: false,
                     filter: None,
                     prefilter: Some(pushed),
+                    project: None,
                 },
             },
         )

@@ -194,6 +194,7 @@ impl QueryExecutor {
                         keep_newest: order_desc,
                         filter: Some(keep),
                         prefilter: Some(prefilter),
+                        project: None,
                     },
                 },
             )
@@ -271,6 +272,7 @@ impl QueryExecutor {
                     keep_newest: order_desc,
                     filter: Some(keep),
                     prefilter: Some(prefilter),
+                    project: None,
                 },
             },
         )

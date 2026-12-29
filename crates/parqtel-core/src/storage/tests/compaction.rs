@@ -1091,6 +1091,7 @@ async fn log_compaction_merges_in_time_order_and_keeps_scans_equal() {
                 keep_newest: false,
                 filter: Some(filter.clone()),
                 prefilter: Some(prefilter.clone()),
+                project: None,
             },
         },
     )
@@ -1106,6 +1107,7 @@ async fn log_compaction_merges_in_time_order_and_keeps_scans_equal() {
                 keep_newest: false,
                 filter: Some(filter),
                 prefilter: Some(prefilter),
+                project: None,
             },
         },
     )

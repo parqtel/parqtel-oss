@@ -227,6 +227,10 @@ pub struct LogParts {
     pub filter: Option<LogRowFilter>,
     /// Conditions every matching row meets, used to skip data.
     pub prefilter: Option<LogColumnPrefilter>,
+    /// Decode only these columns, for a `filter` that keeps nothing: the
+    /// others read as empty. `None` decodes records whole. The prefilter must
+    /// then have no `residual`, or the filter would see a row twice.
+    pub project: Option<Vec<&'static str>>,
 }
 
 /// Aggregate statistics for a counted log scan: the true match count
@@ -545,6 +549,7 @@ impl Scanner {
                     keep_newest: true,
                     filter: None,
                     prefilter: None,
+                    project: None,
                 },
             },
         )
@@ -575,6 +580,7 @@ impl Scanner {
                     keep_newest,
                     filter,
                     prefilter,
+                    project,
                 },
         } = scan;
         let window_ns = super::volume_width(start_ns, end_ns);
@@ -625,6 +631,7 @@ impl Scanner {
             .map(|(block, window)| {
                 let filter = filter.clone();
                 let prefilter = prefilter.clone();
+                let project = project.clone();
                 async move {
                     let waiting = std::time::Instant::now();
                     let permit = acquire_scan_slot().await?;
@@ -641,6 +648,7 @@ impl Scanner {
                             keep_newest,
                             filter,
                             prefilter,
+                            project,
                             window_ns,
                             &mut cost,
                         )
@@ -706,6 +714,7 @@ impl Scanner {
                     keep_newest,
                     filter: filter.clone(),
                     prefilter: prefilter.clone(),
+                    project: None,
                 },
             },
         )
@@ -722,6 +731,7 @@ impl Scanner {
                     keep_newest,
                     filter,
                     prefilter: prefilter.clone(),
+                    project: None,
                 },
             },
         ))
@@ -867,6 +877,7 @@ impl Scanner {
                     keep_newest,
                     filter,
                     prefilter,
+                    project: _,
                 },
         } = scan;
         let mut stats = LogScanStats {
@@ -943,6 +954,7 @@ impl Scanner {
                                 keep_newest,
                                 filter,
                                 prefilter,
+                                None,
                                 0,
                                 &mut cost,
                             )
@@ -1004,6 +1016,7 @@ impl Scanner {
         keep_newest: bool,
         filter: Option<LogRowFilter>,
         prefilter: Option<LogColumnPrefilter>,
+        project: Option<Vec<&'static str>>,
         window_ns: i64,
         cost: &mut LogScanCost,
     ) -> Result<(Vec<LogRecord>, usize, Vec<u64>)> {
@@ -1082,11 +1095,17 @@ impl Scanner {
             reader_builder.with_row_filter(RowFilter::new(predicates))
         };
 
+        let mut reader_builder = reader_builder.with_batch_size(SCAN_BATCH_ROWS);
+        if let Some(names) = &project {
+            let schema = reader_builder.parquet_schema();
+            let mask = ProjectionMask::leaves(schema, project_present(schema, names));
+            reader_builder = reader_builder.with_projection(mask);
+        }
         let reader = reader_builder
-            .with_batch_size(SCAN_BATCH_ROWS)
             .build()
             .map_err(|e| Error::Parquet(e.to_string()))?;
 
+        let mut partial_cache = HashMap::new();
         let mut kept: std::collections::VecDeque<LogRecord> = std::collections::VecDeque::new();
         let mut matched = 0usize;
         let mut buckets = vec![0u64; 60];
@@ -1115,8 +1134,11 @@ impl Scanner {
                 if timestamp_ns < start_ns || timestamp_ns > end_ns {
                     continue;
                 }
-                let log =
-                    StorageModel::row_to_log(&record_batch, row, &mut attr_cache, &mut res_cache)?;
+                let log = if project.is_some() {
+                    StorageModel::row_to_log_partial(&record_batch, row, &mut partial_cache)?
+                } else {
+                    StorageModel::row_to_log(&record_batch, row, &mut attr_cache, &mut res_cache)?
+                };
                 if let Some(f) = &filter {
                     if !f(&log) {
                         continue;
