@@ -103,6 +103,8 @@ build cannot reach a registry or the release page.
 - rebuild index files cut with another analyzer
 - read an unfinished merge from disk and drop the delete grace
 - upload an unfinished second-level merge too
+- close the remaining segment contract gaps (#162)
+- do not relist a merged-away block after a writer restart
 
 #### Performance
 
