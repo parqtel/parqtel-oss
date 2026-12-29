@@ -103,9 +103,10 @@ pub struct Source {
     pub crc: Option<u32>,
 }
 
-/// Version, the block's size, whether its CRC is known, and the CRC.
-const BINDING: usize = 17;
-const BINDING_MAGIC: &[u8; 4] = b"PQB1";
+/// Version, the block's size, whether its CRC is known, the CRC, and the
+/// analyzer the file's words were cut with.
+const BINDING: usize = 21;
+const BINDING_MAGIC: &[u8; 4] = b"PQB2";
 
 impl Source {
     fn binding(self) -> [u8; BINDING] {
@@ -113,7 +114,8 @@ impl Source {
         out[..4].copy_from_slice(BINDING_MAGIC);
         out[4..12].copy_from_slice(&self.size.to_le_bytes());
         out[12] = u8::from(self.crc.is_some());
-        out[13..].copy_from_slice(&self.crc.unwrap_or(0).to_le_bytes());
+        out[13..17].copy_from_slice(&self.crc.unwrap_or(0).to_le_bytes());
+        out[17..].copy_from_slice(&crate::text::ANALYZER.to_le_bytes());
         out
     }
 
@@ -121,8 +123,8 @@ impl Source {
     /// its own, a block can only be told apart by size.
     fn matches(self, header: &[u8]) -> bool {
         let want = self.binding();
-        let compared = if self.crc.is_some() { BINDING } else { 12 };
-        header.len() == BINDING && header[..compared] == want[..compared]
+        let block = if self.crc.is_some() { 17 } else { 12 };
+        header.len() == BINDING && header[..block] == want[..block] && header[17..] == want[17..]
     }
 }
 
@@ -278,6 +280,18 @@ mod tests {
     }
     use crate::models::logs::LogRecord;
     use crate::storage::log_index::LogIndexBuilder;
+
+    #[test]
+    fn a_file_cut_with_another_analyzer_is_not_believed() {
+        let source = Source {
+            size: 7,
+            crc: Some(1),
+        };
+        let mut header = source.binding();
+        assert!(source.matches(&header));
+        header[BINDING - 1] ^= 1;
+        assert!(!source.matches(&header));
+    }
 
     #[test]
     fn rules_out_only_what_the_block_cannot_hold() {
