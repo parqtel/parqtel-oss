@@ -617,3 +617,30 @@ async fn counting_in_the_scan_matches_counting_rows() {
     let got = exec.execute_pipeline(&by_time, 0, i64::MAX).await;
     assert!(got.is_ok(), "{got:?}");
 }
+
+#[tokio::test]
+async fn a_sparse_stats_table_is_bounded_on_both_paths() {
+    // 2,100 groups, each in its own second: 4.41 M cells from 2,100 rows.
+    let logs: Vec<_> = (0..2_100)
+        .map(|i| {
+            let mut log = log(1_000 + i * 1_000_000_000, "x", "web");
+            let pod = i.to_string();
+            log.attributes =
+                parqtel_core::LabelSet::try_from_iter([("pod", pod.as_str())]).unwrap();
+            log
+        })
+        .collect();
+    let (exec, _dir) = with_logs(logs).await;
+    for query in [
+        "fetch logs | stats count() by pod interval=1s",
+        "fetch logs | stats count(), sum(severity_number) by pod interval=1s",
+    ] {
+        let parsed = parse_pipeline(query).unwrap();
+        let error = exec
+            .execute_pipeline(&parsed, 0, i64::MAX)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("groups"), "{query}: {error}");
+    }
+}

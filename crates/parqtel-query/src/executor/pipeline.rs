@@ -458,6 +458,7 @@ impl QueryExecutor {
         // counting shows contention.
         let groups = std::sync::Arc::new(std::sync::Mutex::new(Counts::new(
             self.max_pipeline_rows,
+            aggs.len(),
             interval_ns,
         )));
         let count: parqtel_core::storage::scanner::LogRowFilter = {
@@ -507,8 +508,8 @@ impl QueryExecutor {
         let groups = std::mem::take(&mut *groups.lock().unwrap_or_else(|e| e.into_inner()));
         if groups.over_budget() {
             return Err(Error::Validation(format!(
-                "pipeline builds more than {} groups (query.max_pipeline_rows); \
-                 narrow the time range or group by fewer fields",
+                "pipeline builds too many result groups (query.max_pipeline_rows={}); \
+                 narrow the time range, widen the interval or group by fewer fields",
                 self.max_pipeline_rows
             )));
         }

@@ -402,6 +402,10 @@ fn finish_stats(
             bucket_ids.insert(snap(row.ts_ns()), ());
         }
         let timestamps: Vec<i64> = bucket_ids.keys().copied().collect();
+        let cells = groups.len().saturating_mul(timestamps.len());
+        if cells.saturating_mul(aggs.len()) > MAX_STATS_CELLS {
+            return Err(too_many_cells());
+        }
 
         let mut series = Vec::new();
         for (key, group_rows) in groups.values() {
@@ -448,12 +452,24 @@ fn finish_stats(
     })
 }
 
+/// Most values (groups × time buckets × aggregations) one `stats` table holds.
+/// Sparse input makes the table far larger than the rows it came from.
+const MAX_STATS_CELLS: usize = 4_000_000;
+
+fn too_many_cells() -> Error {
+    Error::Validation(format!(
+        "stats would build more than {MAX_STATS_CELLS} values (groups x time buckets x \
+         aggregations); widen the interval, group by fewer fields or narrow the range"
+    ))
+}
+
 /// `stats count()` accumulated row by row: what [`finish_stats`] returns for
 /// count aggregations, without holding the rows.
 #[derive(Default)]
 pub(crate) struct Counts {
     interval_ns: Option<i64>,
     budget: usize,
+    aggs: usize,
     /// Group key (as `finish_stats` orders it) to key and count per bucket.
     groups: std::collections::BTreeMap<String, (Vec<Json>, std::collections::BTreeMap<i64, u64>)>,
     buckets: std::collections::BTreeSet<i64>,
@@ -462,8 +478,9 @@ pub(crate) struct Counts {
 }
 
 impl Counts {
-    pub(crate) fn new(budget: usize, interval_ns: Option<i64>) -> Self {
+    pub(crate) fn new(budget: usize, aggs: usize, interval_ns: Option<i64>) -> Self {
         Self {
+            aggs,
             interval_ns: interval_ns.map(|i| i.max(1)),
             budget,
             ..Default::default()
@@ -497,7 +514,8 @@ impl Counts {
         self.buckets.insert(bucket);
         self.rows += 1;
         let cells = self.groups.len().saturating_mul(self.buckets.len());
-        self.full = self.rows > self.budget && cells > self.budget;
+        self.full = cells.saturating_mul(self.aggs) > MAX_STATS_CELLS
+            || (self.rows > self.budget && cells > self.budget);
     }
 
     pub(crate) fn into_table(self, aggs: &[AggSpec], by: &[String]) -> PipelineResult {
