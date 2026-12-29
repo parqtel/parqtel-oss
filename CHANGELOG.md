@@ -113,6 +113,7 @@ build cannot reach a registry or the release page.
 - read only the span columns SQL projects
 - judge spans on a few columns and pass scans one request (#154)
 - bound allocator memory and cheapen step volume counting
+- halve allocator memory on the full-day dashboard query (#157)
 
 #### Refactoring
 
