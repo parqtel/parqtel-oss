@@ -121,10 +121,9 @@ fn frequencies(block: &BlockMetadata, index: &TermIndex, needle: &str) -> Result
 /// The index of a block wholly inside the range that agrees with its rows.
 fn usable(block: &BlockMetadata, start_ns: i64, end_ns: i64) -> Option<TermIndex> {
     let inside = block.start_timestamp_ns >= start_ns && block.end_timestamp_ns <= end_ns;
-    let index = inside
-        .then(|| TermIndex::load(&block.path, block.source()))
-        .flatten()?;
-    (index.timestamps.len() == block.row_count).then_some(index)
+    inside
+        .then(|| TermIndex::load(&block.path, block.source(), block.row_count))
+        .flatten()
 }
 
 /// Adds the indexed blocks to the corpus and separates them from the rest.
@@ -180,7 +179,7 @@ fn rank_indexed(
     let mut best: Vec<Ranked> = Vec::new();
     for (number, block) in blocks.iter().enumerate() {
         check_cancelled()?;
-        let Some(index) = TermIndex::load(&block.path, block.source()) else {
+        let Some(index) = TermIndex::load(&block.path, block.source(), block.row_count) else {
             return Err(Error::SourceChanged(format!(
                 "block {:?} changed while being searched",
                 block.path

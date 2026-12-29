@@ -1656,6 +1656,13 @@ fn read_normalization_points(
 }
 
 fn prune_compacted_sources(data_dir: &Path) -> Result<usize> {
+    // Outputs whose sources are gone. With an object store every delete leaves a
+    // marker that is acted on each catalog tick, so asking again every pass
+    // would delete the same objects for as long as the output lives.
+    static PRUNED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let pruned = || PRUNED.lock().unwrap_or_else(|e| e.into_inner());
+    pruned().retain(|output| output.exists());
     let now = std::time::SystemTime::now();
     let mut deleted = 0usize;
     for entry in fs::read_dir(data_dir)? {
@@ -1677,17 +1684,24 @@ fn prune_compacted_sources(data_dir: &Path) -> Result<usize> {
                 continue;
             }
         };
-        if now.duration_since(modified).unwrap_or_default() < SOURCE_DELETE_GRACE {
+        if now.duration_since(modified).unwrap_or_default() < SOURCE_DELETE_GRACE
+            || pruned().contains(&path)
+        {
             continue;
         }
+        let mut failed = false;
         for source in read_compacted_sources(&path)? {
             match crate::storage::block_store::delete(&data_dir.join(source)) {
                 Ok(true) => deleted += 1,
                 Ok(false) => {}
                 Err(error) => {
+                    failed = true;
                     tracing::warn!(path = ?path, error = %error, "cannot remove superseded source block")
                 }
             }
+        }
+        if !failed {
+            pruned().insert(path);
         }
     }
     if deleted > 0 {
@@ -2441,6 +2455,39 @@ mod tests {
             log_counts: None,
             source_crc: None,
         }
+    }
+
+    #[test]
+    fn sources_of_a_merge_are_deleted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("m_l0_source.parquet");
+        std::fs::write(&source, b"x").unwrap();
+        let output = dir.path().join("m_l1_output.parquet");
+        let batch = arrow::record_batch::RecordBatch::try_from_iter([(
+            "x",
+            std::sync::Arc::new(arrow::array::Int64Array::from(vec![0])) as arrow::array::ArrayRef,
+        )])
+        .unwrap();
+        let mut writer = BlockFileWriter::create(
+            &output,
+            batch.schema(),
+            "zstd",
+            None,
+            8,
+            None,
+            None,
+            std::slice::from_ref(&source),
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let old = std::time::SystemTime::now() - SOURCE_DELETE_GRACE * 2;
+        let file = std::fs::File::options().write(true).open(&output).unwrap();
+        file.set_modified(old).unwrap();
+
+        assert_eq!(prune_compacted_sources(dir.path()).unwrap(), 1);
+        std::fs::write(&source, b"x").unwrap();
+        assert_eq!(prune_compacted_sources(dir.path()).unwrap(), 0);
     }
 
     #[test]

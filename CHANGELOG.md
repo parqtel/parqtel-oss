@@ -88,6 +88,12 @@ build cannot reach a registry or the release page.
 - do not panic on an oversized per-principal scan limit
 - tie a block's index files to the block they describe
 - bind index files to the block's checksum
+- bind a block's index files to its checksum (#159)
+- check a word index's rows and positions before trusting it
+- retire a merge's sources when it is listed after a restart
+- delete a merge's sources once, not on every pass
+- skip only the unreadable merge, and forget removed outputs
+- publish nothing while a merged block cannot be read
 
 #### Performance
 

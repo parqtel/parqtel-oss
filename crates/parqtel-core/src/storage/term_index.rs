@@ -189,19 +189,34 @@ impl TermIndex {
         read_for(&path_of(block), source).is_some_and(|bytes| bytes == TOO_LARGE || checked(&bytes))
     }
 
-    /// The index of the block, `None` when there is none or it is not intact.
-    pub fn load(block: &Path, source: Source) -> Option<Self> {
-        let bytes = read_for(&path_of(block), source)?;
+    /// The index of the block of `rows` records, `None` when there is none or it
+    /// is not intact.
+    ///
+    /// A file whose CRC holds but whose contents do not is removed, so that
+    /// backfill writes it again without having to unpack every file it checks.
+    // shortcut: a node that backfills but never searches keeps such a file.
+    pub fn load(block: &Path, source: Source, rows: usize) -> Option<Self> {
+        let path = path_of(block);
+        let bytes = read_for(&path, source)?;
         if !checked(&bytes) {
             return None;
         }
-        Self::parse(zstd::decode_all(&bytes[HEADER..]).ok()?)
+        let index = zstd::decode_all(&bytes[HEADER..])
+            .ok()
+            .and_then(|data| Self::parse(data, rows));
+        if index.is_none() {
+            tracing::warn!(path = %path.display(), "malformed word index removed");
+            let _ = std::fs::remove_file(&path);
+        }
+        index
     }
 
-    fn parse(data: Vec<u8>) -> Option<Self> {
+    /// Checks everything the readers rely on: each row is one of the block's and
+    /// each position is inside its row, both ascending.
+    fn parse(data: Vec<u8>, expected: usize) -> Option<Self> {
         let mut at = 0;
         let rows = usize::try_from(get(&data, &mut at)?).ok()?;
-        if rows > data.len() {
+        if rows != expected || rows > data.len() {
             return None;
         }
         let mut timestamps = Vec::with_capacity(rows);
@@ -224,12 +239,30 @@ impl TermIndex {
             at = word.end;
             let postings = get(&data, &mut at)?;
             words.push((word, at, postings));
-            for _ in 0..postings {
-                get(&data, &mut at)?;
-                for _ in 0..get(&data, &mut at)? {
-                    get(&data, &mut at)?;
+            let mut row = 0u64;
+            for nth in 0..postings {
+                let step = get(&data, &mut at)?;
+                if nth > 0 && step == 0 {
+                    return None;
+                }
+                row = row.checked_add(step)?;
+                let length = u64::from(*lengths.get(usize::try_from(row).ok()?)?);
+                let occurrences = get(&data, &mut at)?;
+                if occurrences == 0 || occurrences > length {
+                    return None;
+                }
+                let mut position = 0u64;
+                for nth in 0..occurrences {
+                    let step = get(&data, &mut at)?;
+                    position = position.checked_add(step)?;
+                    if (nth > 0 && step == 0) || position >= length {
+                        return None;
+                    }
                 }
             }
+        }
+        if at != data.len() {
+            return None;
         }
         Some(Self {
             timestamps,
@@ -384,9 +417,47 @@ mod tests {
         let block = dir.path().join("b.parquet");
         std::fs::write(&block, b"parquet").unwrap();
         crate::storage::block_filter::store(&path_of(&block), SOURCE, &builder.finish());
-        assert!(TermIndex::load(&block, SOURCE).is_none());
+        assert!(TermIndex::load(&block, SOURCE, 3).is_none());
         assert!(TermIndex::is_settled(&block, SOURCE));
         assert!(!TermIndex::is_settled(&block, OTHER));
+    }
+
+    #[test]
+    fn a_malformed_index_with_a_good_crc_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let block = dir.path().join("b.parquet");
+        let store = |body: &[u64]| {
+            let mut raw = Vec::new();
+            body.iter().for_each(|&v| put(&mut raw, v));
+            let packed = zstd::encode_all(raw.as_slice(), 3).unwrap();
+            let mut file = MAGIC.to_vec();
+            file.extend_from_slice(&crc32fast::hash(&packed).to_le_bytes());
+            file.extend_from_slice(&packed);
+            crate::storage::block_filter::store(&path_of(&block), SOURCE, &file);
+        };
+        // Two rows of two words; then one word, "" (length 0), in some postings.
+        let head = [2, 0, 0, 2, 2, 1, 0];
+        let good: &[u64] = &[2, 0, 1, 1, 1, 1, 1];
+        let bad: [(&str, &[u64]); 7] = [
+            ("row past the block", &[1, 2, 1, 0]),
+            ("row repeated", &[2, 0, 1, 0, 0, 1, 1]),
+            ("row overflows", &[2, 1, 1, 0, u64::MAX, 1, 0]),
+            ("position past the row", &[1, 0, 1, 2]),
+            ("position repeated", &[1, 0, 2, 1, 0]),
+            ("position overflows", &[1, 0, 2, 1, u64::MAX]),
+            ("trailing bytes", &[1, 0, 1, 0, 0]),
+        ];
+        store(&[&head[..], good].concat());
+        assert!(TermIndex::load(&block, SOURCE, 2).is_some());
+        for (what, postings) in bad {
+            store(&[&head[..], postings].concat());
+            assert!(TermIndex::is_settled(&block, SOURCE), "{what}");
+            assert!(TermIndex::load(&block, SOURCE, 2).is_none(), "{what}");
+            assert!(!TermIndex::is_settled(&block, SOURCE), "{what}: rewrite");
+        }
+        store(&[&head[..], good].concat());
+        assert!(TermIndex::load(&block, SOURCE, 3).is_none(), "row count");
+        assert!(!TermIndex::is_settled(&block, SOURCE));
     }
 
     #[test]
@@ -406,10 +477,10 @@ mod tests {
         let mut bytes = builder.finish();
         crate::storage::block_filter::store(&path_of(&block), SOURCE, &bytes);
         assert!(
-            TermIndex::load(&block, OTHER).is_none(),
+            TermIndex::load(&block, OTHER, 4).is_none(),
             "another block's file"
         );
-        let index = TermIndex::load(&block, SOURCE).unwrap();
+        let index = TermIndex::load(&block, SOURCE, 4).unwrap();
         assert_eq!(index.timestamps, [10, 9, 8, 7]);
         assert_eq!(index.lengths, [3, 0, 4, 2]);
         for needle in ["timeout", "out", "überlauf", "absent", ","] {
@@ -453,6 +524,6 @@ mod tests {
 
         *bytes.last_mut().unwrap() ^= 1;
         crate::storage::block_filter::store(&path_of(&block), SOURCE, &bytes);
-        assert!(TermIndex::load(&block, SOURCE).is_none());
+        assert!(TermIndex::load(&block, SOURCE, 4).is_none());
     }
 }
