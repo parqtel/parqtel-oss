@@ -65,13 +65,7 @@ pub fn unsettled_keys(manifest: &CatalogManifest) -> HashSet<String> {
             let (Some((_, to)), Some(writer)) = (block.wal_range, block.writer.as_deref()) else {
                 return false;
             };
-            let committed = manifest
-                .writer_commits
-                .get(writer)
-                .and_then(|signals| signals.get(signal_name(block.signal_type)))
-                .copied()
-                .unwrap_or(0);
-            to > committed
+            to > manifest.committed(writer, block.signal_type).unwrap_or(0)
         })
         .map(|block| block.key.clone())
         .collect()
@@ -171,6 +165,16 @@ pub struct CatalogManifest {
     /// `add` that arrives after that fold's listing; the next fold replaces them.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub tombstones: BTreeSet<String>,
+}
+
+impl CatalogManifest {
+    /// The WAL position `writer` has recorded for `signal`, if it has any.
+    pub fn committed(&self, writer: &str, signal: SignalType) -> Option<u64> {
+        self.writer_commits
+            .get(writer)?
+            .get(signal_name(signal))
+            .copied()
+    }
 }
 
 /// What a conditional manifest read found.

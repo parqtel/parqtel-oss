@@ -74,8 +74,8 @@ fn plan_sync(
         } else if *in_bucket {
             plan.publish.push(name.to_string());
         } else {
-            // The block was deleted while this node was down; publishing it
-            // would resurrect a key compaction already accounted for.
+            // The block was deleted or retired while this node was down;
+            // publishing it would resurrect rows compaction already holds.
             plan.prune_local.push(path.clone());
         }
     }
@@ -116,40 +116,80 @@ fn local_sources(path: &std::path::Path) -> parqtel_core::Result<Vec<std::path::
     parqtel_core::storage::read_compacted_sources_from(&file)
 }
 
-/// Whether the bucket holds the block at `path`, uploading it first if it is a
-/// merge whose upload never finished: its sources are still listed, and
-/// discarding it would leave them to be withdrawn once their local copies go.
+/// Whether the unlisted or listed block at `path` still belongs in the catalog,
+/// uploading it first if it is a merge whose upload never finished: its sources
+/// are still listed, and discarding it would leave them to be withdrawn once
+/// their local copies go.
 ///
 /// A merge names its inputs and their long retired ancestors alike. It keeps
 /// every row, so it is unfinished when the named blocks still `listed` (rows by
 /// key) hold exactly its `rows`: fewer mean it was listed once and an input has
 /// gone since.
-fn in_bucket(
+///
+/// `settled` says the writer's recorded WAL commit covers the block, so it was
+/// listed before. Unlisted now, it was retired and only its object is waiting to
+/// be deleted: listing it again would serve its rows twice. A merge is the
+/// exception while a source is listed, because listing it retires them.
+///
+/// shortcut: a block with no WAL range (WAL off, or a merge over a gap) cannot
+/// be told apart and is listed again; needs a durable list of published keys.
+fn publishable(
     store: &dyn parqtel_core::storage::BlockStore,
     path: &std::path::Path,
     rows: usize,
     listed: &std::collections::HashMap<String, usize>,
+    settled: bool,
 ) -> parqtel_core::Result<bool> {
-    if store.head(path)?.is_some() {
+    let key = path.file_name().and_then(|name| name.to_str());
+    let is_listed = key.is_some_and(|key| listed.contains_key(key));
+    let stored = store.head(path)?.is_some();
+    if stored && (is_listed || !settled) {
         return Ok(true);
     }
     let sources = match local_sources(path) {
         Ok(sources) => sources,
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "block footer unreadable");
-            return Ok(false);
+            // A block the bucket holds stays: a duplicate can be repaired.
+            return Ok(stored);
         }
     };
     let held: usize = sources
         .iter()
         .filter_map(|source| listed.get(source.to_str()?))
         .sum();
-    let key = path.file_name().and_then(|name| name.to_str());
-    let unfinished = held > 0 && held == rows && key.is_some_and(|key| !listed.contains_key(key));
+    if stored {
+        return Ok(held > 0);
+    }
+    let unfinished = held > 0 && held == rows && !is_listed;
     if unfinished {
         store.publish(path)?;
     }
     Ok(unfinished)
+}
+
+/// Keys of the indexed blocks that `node`'s recorded WAL commit covers.
+async fn indexes_settled(
+    indexes: &[Arc<RwLock<BlockIndex>>; 3],
+    manifest: &parqtel_core::storage::CatalogManifest,
+    node: &str,
+) -> std::collections::HashSet<String> {
+    let mut settled = std::collections::HashSet::new();
+    for index in indexes {
+        for block in &index.read().await.blocks {
+            let covered = block.wal_range.is_some_and(|(_, to)| {
+                manifest
+                    .committed(node, block.signal_type)
+                    .is_some_and(|committed| to <= committed)
+            });
+            if let Some(name) = block.path.file_name().and_then(|name| name.to_str()) {
+                if covered {
+                    settled.insert(name.to_string());
+                }
+            }
+        }
+    }
+    settled
 }
 
 /// The task ends when every sender is gone.
@@ -227,23 +267,24 @@ pub(crate) fn spawn_catalog_sync_task(
                     .map(|manifest| parqtel_core::storage::unsettled_keys(manifest))
                     .unwrap_or_default(),
             );
-            // This writer's real WAL checkpoint, published only after it moved.
-            // A compactor reads it to learn which of our blocks it may retire.
-            if let (true, Some(dirs), Some(node)) = (publish_local, &wal_dirs, &node_id) {
-                let mut commits = std::collections::BTreeMap::new();
+            // This writer's real WAL checkpoint, read before the index snapshot
+            // so every block it covers is in it. It is recorded only once those
+            // blocks are listed: a restart takes a covered block the catalog
+            // does not list for retired.
+            let mut commits = std::collections::BTreeMap::new();
+            if let (true, Some(dirs)) = (publish_local, &wal_dirs) {
                 for (dir, signal) in dirs.iter().zip(["metrics", "traces", "logs"]) {
                     let position = parqtel_core::wal::read_commit(dir, signal).0;
                     if position > recorded_commits.get(signal).copied().unwrap_or(0) {
                         commits.insert(signal.to_string(), position);
                     }
                 }
-                if !commits.is_empty() {
-                    match catalog.record_commits(node, &commits).await {
-                        Ok(()) => recorded_commits.extend(commits),
-                        Err(e) => tracing::warn!(error = %e, "catalog commit record failed"),
-                    }
-                }
             }
+            // Blocks of ours the recorded commit covers, by key: each was listed.
+            let settled: std::collections::HashSet<String> = match (&remote, &node_id) {
+                (Some(manifest), Some(node)) => indexes_settled(&indexes, manifest, node).await,
+                _ => Default::default(),
+            };
             let (remote_blocks, manifest_keys, foreign_keys) = match remote {
                 Some(manifest) => {
                     let keys = manifest
@@ -278,7 +319,7 @@ pub(crate) fn spawn_catalog_sync_task(
                 std::collections::HashMap::new();
             let mut path_by_key: std::collections::HashMap<String, (usize, std::path::PathBuf)> =
                 std::collections::HashMap::new();
-            let mut head_requests: Vec<(usize, std::path::PathBuf, usize)> = Vec::new();
+            let mut head_requests: Vec<(usize, std::path::PathBuf, usize, bool)> = Vec::new();
             for (signal, index) in indexes.iter().enumerate() {
                 let idx = index.read().await;
                 for block in &idx.blocks {
@@ -300,7 +341,12 @@ pub(crate) fn spawn_catalog_sync_task(
                     let slot = local_entries.len();
                     local_entries.push((block.path.clone(), locally_produced, false));
                     if locally_produced && !published_keys.contains(&name) {
-                        head_requests.push((slot, block.path.clone(), block.row_count));
+                        head_requests.push((
+                            slot,
+                            block.path.clone(),
+                            block.row_count,
+                            settled.contains(&name),
+                        ));
                     }
                     if !locally_produced || foreign_keys.contains(&name) {
                         continue;
@@ -323,9 +369,9 @@ pub(crate) fn spawn_catalog_sync_task(
             // flushes publish before this tick, so they still ship.
             if !head_requests.is_empty() {
                 let slots: Vec<usize> = head_requests.iter().map(|(slot, ..)| *slot).collect();
-                let paths: Vec<(std::path::PathBuf, usize)> = head_requests
+                let paths: Vec<(std::path::PathBuf, usize, bool)> = head_requests
                     .iter()
-                    .map(|(_, path, rows)| (path.clone(), *rows))
+                    .map(|(_, path, rows, settled)| (path.clone(), *rows, *settled))
                     .collect();
                 // Catalog writes replace this writer's entries. Omitting an
                 // unverified key would withdraw it, so skip the whole tick
@@ -338,7 +384,9 @@ pub(crate) fn spawn_catalog_sync_task(
                     let store = parqtel_core::storage::block_store::store();
                     paths
                         .iter()
-                        .map(|(path, rows)| in_bucket(store.as_ref(), path, *rows, &listed))
+                        .map(|(path, rows, settled)| {
+                            publishable(store.as_ref(), path, *rows, &listed, *settled)
+                        })
                         .collect::<parqtel_core::Result<Vec<_>>>()
                 })
                 .await
@@ -480,6 +528,13 @@ pub(crate) fn spawn_catalog_sync_task(
                         tracing::warn!(error = %e, "catalog publish failed");
                         continue;
                     }
+                }
+            }
+
+            if let (false, Some(node)) = (commits.is_empty(), &node_id) {
+                match catalog.record_commits(node, &commits).await {
+                    Ok(()) => recorded_commits.extend(commits),
+                    Err(e) => tracing::warn!(error = %e, "catalog commit record failed"),
                 }
             }
 
@@ -1504,11 +1559,16 @@ mod receipt_tests {
         let bucket = Bucket::default();
         // An input already retired: the merge was published once and since removed.
         let gone = listed(&[("m_l1_c.parquet", 8)]);
-        assert!(!super::in_bucket(&bucket, &merged, 20, &gone).unwrap());
+        assert!(!super::publishable(&bucket, &merged, 20, &gone, false).unwrap());
         assert!(bucket.0.lock().unwrap().is_empty());
         let both = listed(&[("m_l1_c.parquet", 8), ("m_l1_d.parquet", 12)]);
-        assert!(super::in_bucket(&bucket, &merged, 20, &both).unwrap());
-        assert_eq!(*bucket.0.lock().unwrap(), [merged]);
+        assert!(super::publishable(&bucket, &merged, 20, &both, false).unwrap());
+        assert_eq!(*bucket.0.lock().unwrap(), std::slice::from_ref(&merged));
+        // Covered by the recorded commit and unlisted: the block was retired,
+        // unless its sources are still listed and listing it retires them.
+        assert!(!super::publishable(&bucket, &merged, 20, &listed(&[]), true).unwrap());
+        assert!(super::publishable(&bucket, &merged, 20, &both, true).unwrap());
+        assert!(super::publishable(&bucket, &merged, 20, &gone, false).unwrap());
     }
 
     /// A compactor killed after writing a merged block, before the tick that
@@ -1571,5 +1631,67 @@ mod receipt_tests {
         .unwrap();
         task.abort();
         assert_eq!(keys, ["m_l1_c.parquet"], "its rows must be listed once");
+    }
+
+    /// A writer that restarts after the compactor retired its block, while the
+    /// object is still in the bucket, must not list it again. A block past the
+    /// recorded commit was never listed and still is.
+    #[tokio::test]
+    async fn a_restarted_writer_does_not_relist_a_retired_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(ObjectCatalog::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "p",
+        ));
+        catalog
+            .record_commits("writer", &[("metrics".to_string(), 10)].into())
+            .await
+            .unwrap();
+
+        let retired = dir.path().join("m_l0_retired.parquet");
+        let pending = dir.path().join("m_l0_pending.parquet");
+        write_merged(&retired, &[]);
+        write_merged(&pending, &[]);
+        let mut fresh = parqtel_core::BlockIndex::new(dir.path());
+        fresh.add(block(retired.clone(), (0, 10)));
+        fresh.add(block(pending.clone(), (10, 20)));
+        let indexes = [
+            fresh,
+            parqtel_core::BlockIndex::new(&dir.path().join("t")),
+            parqtel_core::BlockIndex::new(&dir.path().join("l")),
+        ];
+        let stores = indexes.each_ref();
+        let stores = stores.map(|i| Arc::new(parqtel_core::BlockIndexStore::new(i)));
+        let task = super::spawn_catalog_sync_task(
+            catalog.clone(),
+            indexes.map(|i| Arc::new(tokio::sync::RwLock::new(i))),
+            stores,
+            [
+                dir.path().into(),
+                dir.path().join("t"),
+                dir.path().join("l"),
+            ],
+            1,
+            Some("writer".into()),
+            true,
+            Arc::new(parqtel_core::OwnershipRegistry::scoped()),
+            None,
+        );
+
+        let keys = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let manifest = catalog.manifest().await.unwrap().unwrap();
+                let keys: Vec<String> = manifest.blocks.iter().map(|b| b.key.clone()).collect();
+                if !keys.is_empty() && !retired.exists() {
+                    return keys;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        assert_eq!(keys, ["m_l0_pending.parquet"]);
+        assert!(pending.exists());
     }
 }
