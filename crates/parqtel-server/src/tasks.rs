@@ -1555,6 +1555,111 @@ mod receipt_tests {
         assert_eq!(samples().await, 2, "after the flush");
     }
 
+    /// A flush whose block was never acknowledged keeps its rows, even when a
+    /// later flush of the same shard finishes.
+    #[tokio::test]
+    async fn a_later_flush_does_not_drop_an_unlisted_blocks_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = parqtel_core::BlockIndex::new(dir.path());
+        let store = Arc::new(parqtel_core::BlockIndexStore::new(&fresh));
+        let index = Arc::new(tokio::sync::RwLock::new(fresh));
+        let (index_tx, index_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _task = spawn_index_task(
+            index_rx,
+            index.clone(),
+            store,
+            Arc::new(parqtel_core::ContentionMetrics::new()),
+            None,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PendingIndex>();
+        let buffer = parqtel_core::MemoryBuffer::new();
+        let wal = parqtel_core::wal::WalWriter::open(
+            dir.path(),
+            "metrics",
+            parqtel_core::wal::WalSyncMode::Always,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        let service = parqtel_ingest::IngestionService::with_shards(
+            parqtel_core::config::BlockConfig {
+                data_dir: dir.path().to_path_buf(),
+                block_duration_secs: 0,
+                ..Default::default()
+            },
+            tx,
+            1,
+            Some(wal),
+        )
+        .with_memory_buffer(buffer.clone());
+        service.start_flush_worker(2);
+        let executor = parqtel_query::QueryExecutor::with_buffer(
+            index,
+            Arc::new(tokio::sync::RwLock::new(parqtel_core::BlockIndex::new(
+                dir.path(),
+            ))),
+            buffer.clone(),
+            dir.path().join("traces"),
+        );
+        let samples = || async {
+            let plan = parqtel_query::QueryPlan::new(
+                "up".into(),
+                vec![],
+                0,
+                4000,
+                None,
+                10,
+                100,
+                None,
+                None,
+            )
+            .unwrap();
+            let found = executor.execute(plan).await.unwrap();
+            found.series.iter().map(|s| s.samples.len()).sum::<usize>()
+        };
+        // With no block duration, each ingest schedules its own flush.
+        for ts in [1000, 2000] {
+            service
+                .ingest_metrics(vec![parqtel_core::Metric {
+                    name: "up".into(),
+                    kind: parqtel_core::MetricKind::Gauge,
+                    data_points: vec![parqtel_core::DataPoint {
+                        timestamp_ns: ts,
+                        value: parqtel_core::MetricValue::Double(1.0),
+                        labels: Default::default(),
+                    }],
+                    ..Default::default()
+                }])
+                .await
+                .unwrap();
+        }
+        let mut first = rx.recv().await.unwrap();
+        let mut second = rx.recv().await.unwrap();
+        if first.meta.start_timestamp_ns != 1000 {
+            std::mem::swap(&mut first, &mut second);
+        }
+
+        // The first flush gets no answer; the second one does.
+        first.durable = None;
+        index_tx.send(second).unwrap();
+        for _ in 0..500 {
+            if buffer
+                .scan_metrics_filtered("up", 0, 4000, None)
+                .await
+                .0
+                .len()
+                < 2
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(samples().await, 2, "the first block is not listed yet");
+
+        index_tx.send(first).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(samples().await, 2, "both blocks listed");
+    }
+
     /// As above, for the metric runs a block holds.
     #[tokio::test]
     async fn a_listed_block_hides_its_buffered_points() {
@@ -1587,7 +1692,7 @@ mod receipt_tests {
         // Reader fan-out does not read the block, so it keeps the points.
         let (all, _) = buffer.scan_metrics_filtered("up", 0, 10, None).await;
         assert_eq!(all.len(), 4);
-        buffer.drop_epoch_metrics(0, 1).await;
+        buffer.drop_epoch_metrics(&[(0, 1)]).await;
         assert_eq!(visible(buffer).await, [3, 4]);
     }
 

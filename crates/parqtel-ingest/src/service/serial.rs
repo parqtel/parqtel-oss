@@ -359,9 +359,7 @@ impl<W: RowWriter> SerialRotator<W> {
                         );
                         tokio::spawn(async move {
                             // Only an answer says the index lists the block.
-                            if let Ok(Ok(_)) =
-                                tokio::time::timeout(INDEX_DURABILITY_TIMEOUT, receipt).await
-                            {
+                            if receipt.await.is_ok() {
                                 drop_ranges::<W>(&buffer, &ranges).await;
                             }
                         });

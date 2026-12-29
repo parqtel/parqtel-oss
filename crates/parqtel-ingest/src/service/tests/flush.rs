@@ -231,21 +231,6 @@ async fn test_trace_flush_keeps_spans_that_arrived_during_the_encode() {
     assert!(block_file_count(dir.path()) >= 1);
 }
 
-/// Buffer drops follow the same order: a later flush finishing first must
-/// not remove rows before the earlier block holding the older ones landed.
-#[test]
-fn test_buffer_drops_are_released_in_flush_order() {
-    let mut f = FlushOrder::default();
-    let (a, b) = (f.begin(), f.begin());
-    assert_eq!(f.drop_complete(b, vec![0, 4]), None);
-    // Releasing the earlier flush frees both, merged element-wise.
-    assert_eq!(f.drop_complete(a, vec![3, 2]), Some(vec![3, 4]));
-    // A failed flush completes with nothing to drop, unblocking the rest.
-    let (c, d) = (f.begin(), f.begin());
-    assert_eq!(f.drop_complete(d, vec![5, 5]), None);
-    assert_eq!(f.drop_complete(c, vec![0, 0]), Some(vec![5, 5]));
-}
-
 /// Without a WAL the worker must refuse to start.
 ///
 /// Its contract is "the rows are already logged, so nothing is lost if this
