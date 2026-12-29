@@ -303,13 +303,17 @@ async fn verified_recovery_spans(
                         // one the catalog never listed was never uploaded and
                         // the WAL still holds its rows. A listed one that is
                         // gone was lost some other way.
-                        if listed || !wal_reaches(&wal_dir, signal, range.1)? {
+                        let until = match listed {
+                            true => None,
+                            false => replayed_to(&wal_dir, signal, range.1)?,
+                        };
+                        let Some(until) = until else {
                             anyhow::bail!(
                                 "WAL-backed block {} is missing from the bucket",
                                 path.display()
                             );
-                        }
-                        unpublished.push((path, range));
+                        };
+                        unpublished.push((path, until));
                         return Ok(());
                     };
                     if object.size_bytes != size {
@@ -338,7 +342,7 @@ async fn verified_recovery_spans(
         })
         .await??;
         *spans = covered;
-        for (path, range) in unpublished {
+        for (path, until) in unpublished {
             index.write().await.remove(&path);
             let mut aside = path.into_os_string();
             aside.push(SET_ASIDE_SUFFIX);
@@ -346,18 +350,19 @@ async fn verified_recovery_spans(
                 path: aside.into(),
                 data_dir: data_dir.to_path_buf(),
                 signal,
-                until: range.1,
+                until,
             });
         }
     }
     Ok(durable)
 }
 
-/// Whether the frames from the checkpoint read back, unbroken, as far as `to`.
-fn wal_reaches(data_dir: &std::path::Path, signal: &str, to: u64) -> anyhow::Result<bool> {
+/// The checkpoint a replay reaches once it has rebuilt a block ending at `to`:
+/// `None` unless the frames from the checkpoint read back, unbroken, that far.
+fn replayed_to(data_dir: &std::path::Path, signal: &str, to: u64) -> anyhow::Result<Option<u64>> {
     let dir = parqtel_core::wal::signal_dir(data_dir, signal);
     if !dir.exists() {
-        return Ok(false);
+        return Ok(None);
     }
     let commit = parqtel_core::wal::read_commit(data_dir, signal);
     let mut previous = commit;
@@ -367,13 +372,18 @@ fn wal_reaches(data_dir: &std::path::Path, signal: &str, to: u64) -> anyhow::Res
             continue;
         }
         if expected.is_some_and(|expected| seq != expected) {
-            return Ok(false);
+            return Ok(None);
         }
         expected = Some(seq + 1);
+        // A block flushed as the WAL rolled over ends where this segment starts,
+        // which is no frame's end: replay stops at the last frame before it.
+        if to == (seq << 32) | 1 {
+            return Ok((previous > commit).then_some(previous.0));
+        }
         let mut cursor = parqtel_core::wal::FrameCursor::open(&dir, seq, len, previous)?;
         while let Some(frame) = cursor.next_frame()? {
             if frame.end.0 >= to {
-                return Ok(frame.end.0 == to);
+                return Ok((frame.end.0 == to).then_some(to));
             }
         }
         previous = cursor.previous_end();
@@ -381,10 +391,10 @@ fn wal_reaches(data_dir: &std::path::Path, signal: &str, to: u64) -> anyhow::Res
             .stop()
             .is_some_and(|stop| stop != parqtel_core::wal::FrameStop::Clean)
         {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// What a WAL replay did, for the startup log and `/api/v1/stats`.
@@ -3182,6 +3192,26 @@ mod tests {
         assert!(error
             .to_string()
             .contains("cannot verify catalog ownership"));
+    }
+
+    #[test]
+    fn a_block_ending_at_a_segment_rollover_can_be_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = parqtel_core::wal::WalWriter::open_with_segment_limit(
+            dir.path(),
+            "metrics",
+            parqtel_core::wal::WalSyncMode::None,
+            std::time::Duration::ZERO,
+            1,
+        )
+        .unwrap();
+        let frame = wal.append(&"frame").unwrap().0;
+        let rolled = wal.position().0;
+        assert_ne!(rolled, frame);
+        let reached = |to| super::replayed_to(dir.path(), "metrics", to).unwrap();
+        assert_eq!(reached(rolled), Some(frame));
+        assert_eq!(reached(frame), Some(frame));
+        assert_eq!(reached(frame + 1), None, "past the log");
     }
 
     /// Local mode has no bucket to consult, so the check must cost nothing.
