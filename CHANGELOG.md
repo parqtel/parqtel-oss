@@ -102,6 +102,7 @@ build cannot reach a registry or the release page.
 - finish an interrupted merge upload and delay replaced deletes
 - rebuild index files cut with another analyzer
 - read an unfinished merge from disk and drop the delete grace
+- upload an unfinished second-level merge too
 
 #### Performance
 
