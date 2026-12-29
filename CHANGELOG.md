@@ -110,6 +110,7 @@ build cannot reach a registry or the release page.
 - skip the sync tick on an unreadable merge footer
 - do not relist a merged-away block after a writer restart (#164)
 - keep a retired object readable for the grace period
+- start the delete grace period when a block is seen unlisted
 
 #### Performance
 
