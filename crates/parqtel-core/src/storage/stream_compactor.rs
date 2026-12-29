@@ -1010,9 +1010,9 @@ fn compact_metric_blocks(
     fs::rename(&temp_path, &final_path)?;
     sync_parent_dir(&final_path)?;
     crate::storage::block_store::store().publish(&final_path)?;
-    let filter = crate::storage::block_filter::of_series(&plan.table);
-    crate::storage::block_filter::write(&final_path, &filter);
     let size_bytes = fs::metadata(&final_path)?.len();
+    let filter = crate::storage::block_filter::of_series(&plan.table);
+    crate::storage::block_filter::write(&final_path, size_bytes, &filter);
     let row_count = usize::try_from(plan.total_rows)
         .map_err(|_| Error::Internal("compacted row count exceeds usize".into()))?;
     Ok(BlockMetadata {
@@ -2099,8 +2099,8 @@ fn compact_log_blocks(
     fs::rename(&temp_path, &final_path)?;
     sync_parent_dir(&final_path)?;
     crate::storage::block_store::store().publish(&final_path)?;
-    crate::storage::block_filter::write_log(&final_path, &index);
     let size_bytes = fs::metadata(&final_path)?.len();
+    crate::storage::block_filter::write_log(&final_path, size_bytes, &index);
     let owned: Vec<BlockMetadata> = blocks.to_vec();
     Ok(BlockMetadata {
         path: final_path,
@@ -2465,6 +2465,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(merged.row_count, 8);
+        assert!(
+            !Scanner::backfill_filter(&merged).unwrap(),
+            "filter is bound"
+        );
         assert_eq!(merged.wal_range, Some((0, 8)));
         assert!(merged
             .path

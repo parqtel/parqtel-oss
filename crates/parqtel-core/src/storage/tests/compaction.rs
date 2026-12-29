@@ -1038,6 +1038,10 @@ async fn log_compaction_merges_in_time_order_and_keeps_scans_equal() {
         .starts_with("logs_l1_"));
     assert_eq!(merged.row_count, expected.len());
     assert!(
+        !Scanner::backfill_filter(merged).unwrap(),
+        "filter is bound"
+    );
+    assert!(
         sources.iter().all(|p| p.exists()),
         "sources wait out the grace period"
     );

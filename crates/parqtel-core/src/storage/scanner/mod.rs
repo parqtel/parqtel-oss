@@ -601,9 +601,10 @@ impl Scanner {
         use crate::models::storage::{SignalType, StorageModel};
         let terms_missing = meta.signal_type == SignalType::Logs
             && crate::storage::term_index::enabled()
-            && !crate::storage::term_index::TermIndex::is_settled(&meta.path);
+            && !crate::storage::term_index::TermIndex::is_settled(&meta.path, meta.size_bytes);
         if meta.signal_type == SignalType::Traces
-            || (crate::storage::block_filter::is_intact(&meta.path) && !terms_missing)
+            || (crate::storage::block_filter::is_intact(&meta.path, meta.size_bytes)
+                && !terms_missing)
         {
             return Ok(false);
         }
@@ -615,7 +616,7 @@ impl Scanner {
                 return Ok(false);
             };
             let contents = crate::storage::block_filter::of_series(index.table());
-            crate::storage::block_filter::write(&meta.path, &contents);
+            crate::storage::block_filter::write(&meta.path, meta.size_bytes, &contents);
             Ok(!contents.is_empty())
         } else {
             let reader =
@@ -638,7 +639,7 @@ impl Scanner {
                     )?);
                 }
             }
-            crate::storage::block_filter::write_log(&meta.path, &builder.finish());
+            crate::storage::block_filter::write_log(&meta.path, meta.size_bytes, &builder.finish());
             Ok(true)
         }
     }

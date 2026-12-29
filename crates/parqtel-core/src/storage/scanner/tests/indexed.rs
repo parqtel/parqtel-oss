@@ -140,7 +140,7 @@ async fn a_filter_file_keeps_a_block_without_the_series_from_being_opened() {
         .collect();
     let (_, table) = StorageModel::metric_runs_to_block(&runs).unwrap();
     let filter = crate::storage::block_filter::of_series(&table);
-    crate::storage::block_filter::write(&path, &filter);
+    crate::storage::block_filter::write(&path, 7, &filter);
 
     let ruled_out = |metric: &str, pairs: &[(&str, &str)]| {
         let selector = SeriesSelector {
@@ -150,7 +150,7 @@ async fn a_filter_file_keeps_a_block_without_the_series_from_being_opened() {
                 .collect(),
             ..SeriesSelector::all()
         };
-        crate::storage::block_filter::rules_out_series(&path, metric, &[selector])
+        crate::storage::block_filter::rules_out_series(&path, 7, metric, &[selector])
     };
     assert!(ruled_out("scan.gone", &[]));
     assert!(ruled_out("scan.cpu", &[("host", "nowhere")]));
@@ -179,14 +179,22 @@ fn backfill_writes_a_missing_filter_once() {
     std::fs::write(&filter, &written[..written.len() - 1]).unwrap();
     assert!(Scanner::backfill_filter(&meta).unwrap());
     assert_eq!(std::fs::read(&filter).unwrap(), written);
+
+    // So is one left over from another block at the same path.
+    let mut other = meta.clone();
+    other.size_bytes += 1;
+    assert!(Scanner::backfill_filter(&other).unwrap());
+    assert!(Scanner::backfill_filter(&meta).unwrap());
     let gone = SeriesSelector::all();
     assert!(crate::storage::block_filter::rules_out_series(
         &path,
+        meta.size_bytes,
         "scan.gone",
         std::slice::from_ref(&gone)
     ));
     assert!(!crate::storage::block_filter::rules_out_series(
         &path,
+        meta.size_bytes,
         "scan.cpu",
         &[gone]
     ));

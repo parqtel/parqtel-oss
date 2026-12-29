@@ -318,11 +318,12 @@ impl BlockWriter {
         )?;
         fs::rename(&tmp_path, &final_path)?;
         publish_or_discard(&final_path)?;
+        let size_bytes = fs::metadata(&final_path)?.len();
         parqtel_core::storage::block_filter::write(
             &final_path,
+            size_bytes,
             &parqtel_core::storage::block_filter::of_series(&series),
         );
-        let size_bytes = fs::metadata(&final_path)?.len();
         self.batches.clear();
         self.rows = 0;
         self.epoch += 1;
@@ -463,8 +464,8 @@ impl LogWriter {
         )?;
         fs::rename(&tmp_path, &final_path)?;
         publish_or_discard(&final_path)?;
-        parqtel_core::storage::block_filter::write_log(&final_path, &skip_index);
         let size_bytes = fs::metadata(&final_path)?.len();
+        parqtel_core::storage::block_filter::write_log(&final_path, size_bytes, &skip_index);
         let log_counts = BlockMetadata::count_logs(&self.buffer);
         self.buffer.clear();
 
@@ -854,6 +855,8 @@ mod tests {
         let meta = writer.flush().unwrap();
         assert!(meta.path.exists());
         assert_eq!(meta.row_count, 1);
+        // The filter was written for this block: nothing to write again.
+        assert!(!parqtel_core::storage::Scanner::backfill_filter(&meta).unwrap());
     }
 
     /// A flushed metric block names the services it holds, taken from the resource

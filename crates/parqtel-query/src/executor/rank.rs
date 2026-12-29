@@ -121,7 +121,9 @@ fn frequencies(block: &BlockMetadata, index: &TermIndex, needle: &str) -> Result
 /// The index of a block wholly inside the range that agrees with its rows.
 fn usable(block: &BlockMetadata, start_ns: i64, end_ns: i64) -> Option<TermIndex> {
     let inside = block.start_timestamp_ns >= start_ns && block.end_timestamp_ns <= end_ns;
-    let index = inside.then(|| TermIndex::load(&block.path)).flatten()?;
+    let index = inside
+        .then(|| TermIndex::load(&block.path, block.size_bytes))
+        .flatten()?;
     (index.timestamps.len() == block.row_count).then_some(index)
 }
 
@@ -178,7 +180,7 @@ fn rank_indexed(
     let mut best: Vec<Ranked> = Vec::new();
     for (number, block) in blocks.iter().enumerate() {
         check_cancelled()?;
-        let Some(index) = TermIndex::load(&block.path) else {
+        let Some(index) = TermIndex::load(&block.path, block.size_bytes) else {
             return Err(Error::SourceChanged(format!(
                 "block {:?} changed while being searched",
                 block.path
@@ -237,7 +239,13 @@ fn split(
         check_cancelled()?;
         let inside = block.start_timestamp_ns >= start_ns && block.end_timestamp_ns <= end_ns;
         let counted = inside
-            .then(|| parqtel_core::storage::block_filter::without_words(&block.path, terms))
+            .then(|| {
+                parqtel_core::storage::block_filter::without_words(
+                    &block.path,
+                    block.size_bytes,
+                    terms,
+                )
+            })
             .flatten();
         match counted {
             Some(counts) => aside.push((read.len(), counts)),
@@ -552,7 +560,7 @@ mod tests {
             let path = dir.path().join(name);
             let mut builder = LogIndexBuilder::new();
             builder.push_row(at, 9, body, &Default::default(), &Default::default());
-            parqtel_core::storage::block_filter::write(&path, &builder.finish().block_filter);
+            parqtel_core::storage::block_filter::write(&path, 0, &builder.finish().block_filter);
             BlockMetadata {
                 path,
                 start_timestamp_ns: at,

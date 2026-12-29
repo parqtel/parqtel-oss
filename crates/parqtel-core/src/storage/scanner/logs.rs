@@ -51,7 +51,7 @@ async fn prune_blocks(
     let (blocks, pre) = tokio::task::spawn_blocking(move || {
         let _permit = permit.enter();
         let blocks = super::retain_blocks(blocks, |b| {
-            crate::storage::block_filter::rules_out(&b.path, &pre)
+            crate::storage::block_filter::rules_out(&b.path, b.size_bytes, &pre)
         });
         (blocks, pre)
     })
@@ -1351,10 +1351,12 @@ mod tests {
         };
         assert!(!crate::storage::block_filter::rules_out(
             &path,
+            meta.size_bytes,
             &body("declined")
         ));
         assert!(crate::storage::block_filter::rules_out(
             &path,
+            meta.size_bytes,
             &body("refunded")
         ));
     }
