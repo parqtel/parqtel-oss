@@ -101,6 +101,7 @@ build cannot reach a registry or the release page.
 - rebuild a block that never reached the bucket (#161)
 - finish an interrupted merge upload and delay replaced deletes
 - rebuild index files cut with another analyzer
+- read an unfinished merge from disk and drop the delete grace
 
 #### Performance
 
