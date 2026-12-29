@@ -236,7 +236,8 @@ Compaction and retention operate through the same `BlockStore`:
   does not decide query recency.
 
 Retention also keeps an expired object for five minutes after the catalog drops
-it. A merged source can therefore stay in the bucket for up to ten minutes. This
+it. A merged source therefore stays in the bucket for at least ten minutes, and
+longer while compaction passes or catalog ticks are delayed. This
 is intentional: a query already running against it must still find it.
 
 ## Restart and multi-node behaviour
