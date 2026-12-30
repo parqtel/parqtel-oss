@@ -167,6 +167,7 @@ build cannot reach a registry or the release page.
 - stop a cache fill before decoding histograms or summaries
 - answer long ranges from per-block 5-minute samples on request (#176)
 - share one range request between readers missing the same chunk
+- keep reused chunks in memory through a wide scan
 
 #### Refactoring
 
