@@ -121,6 +121,11 @@ build cannot reach a registry or the release page.
 - count rows once while a block is being flushed
 - keep rows buffered until the index lists their block
 - drop only the buffered runs a listed block holds
+- count rows once while a block is being flushed (#168)
+- do not take from a writer the rows a reader already scans
+- name no blocks to writers when a query is truncated
+- name the blocks every scan order keeps to writers
+- name every candidate block to writers
 
 #### Performance
 

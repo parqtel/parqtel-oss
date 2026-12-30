@@ -250,6 +250,7 @@ impl QueryExecutor {
                             start_ns,
                             window_ns,
                             idx,
+                            &blocks,
                         )
                         .await;
                     match Scanner::scan_series(
@@ -456,6 +457,7 @@ impl QueryExecutor {
                     plan.start_ns,
                     window_ns,
                     idx,
+                    &blocks,
                 )
                 .await;
             match Scanner::scan_series(

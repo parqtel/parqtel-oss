@@ -699,7 +699,7 @@ pub(crate) fn spawn_index_task(
                 // Under the same lock, so a query that lists the block does
                 // not also read its rows from the buffer.
                 if let Some(rows) = pending.buffered {
-                    rows.hide().await;
+                    rows.hide(&path).await;
                 }
             }
             store.mark_dirty();
@@ -1676,7 +1676,7 @@ mod receipt_tests {
         buffer.push_metrics_tagged("up", &[point(4)], 0, 2).await;
 
         parqtel_core::storage::BufferedRows::Metrics(buffer.clone(), vec![(0, 1)])
-            .hide()
+            .hide(std::path::Path::new("m.parquet"))
             .await;
 
         let visible = |buffer: parqtel_core::MemoryBuffer| async move {

@@ -390,6 +390,7 @@ async fn internal_buffer_endpoint_is_closed_without_a_configured_token() {
         since_ns: 0,
         start_ns: 0,
         end_ns: 1_000,
+        listed: Vec::new(),
         limit: 10,
     })
     .unwrap();
@@ -466,6 +467,7 @@ async fn internal_buffer_endpoint_requires_the_token_and_returns_late_rows() {
             since_ns: 0,
             start_ns: 0,
             end_ns: 5_000,
+            listed: Vec::new(),
             limit: 100,
         })
         .unwrap();
@@ -4187,4 +4189,73 @@ async fn a_principal_over_its_share_waits_while_others_are_served() {
     .await
     .unwrap();
     assert!(served.contains("upstream timeout"), "{served}");
+}
+
+/// A writer still buffers a block's rows for a moment after publishing it. A
+/// reader that scans the block must not get them a second time.
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread")]
+async fn internal_buffer_leaves_out_rows_the_reader_already_scans() {
+    use parqtel_query::remote::{RemoteBufferRequest, RemoteBufferRows, RemoteSignal};
+
+    let mut config = temp_config();
+    config.query.internal_auth_token = Some("s3cret".into());
+    let state = setup_test_state_from(config).await;
+    let buffer = state.inner.query_executor.memory_buffer();
+    let log = parqtel_core::LogRecord::new(
+        1_000,
+        1_000,
+        9,
+        "INFO".into(),
+        "x".into(),
+        Default::default(),
+        Default::default(),
+        [0; 16],
+        [0; 8],
+        0,
+        String::new(),
+        String::new(),
+    );
+    let range = buffer.push_logs(&[log]).await.unwrap();
+    buffer.hide_flushed_logs(&[range], "l.parquet".into()).await;
+    let point = parqtel_core::DataPoint {
+        timestamp_ns: 1_000,
+        value: parqtel_core::MetricValue::Double(1.0),
+        labels: Default::default(),
+    };
+    buffer.push_metrics_tagged("cpu", &[point], 0, 1).await;
+    buffer.hide_flushed_metrics(&[(0, 1)], "m.parquet".into());
+    let app = build_router(state);
+
+    // (listed, rows each signal returns)
+    for (listed, want) in [
+        (vec![], 1),
+        (vec!["other.parquet"], 1),
+        (vec!["l.parquet", "m.parquet"], 0),
+    ] {
+        for signal in [RemoteSignal::Logs, RemoteSignal::Metrics] {
+            let body = serde_json::to_vec(&RemoteBufferRequest {
+                signal,
+                metric: Some("cpu".into()),
+                since_ns: 0,
+                start_ns: 0,
+                end_ns: 5_000,
+                listed: listed.iter().map(|s| s.to_string()).collect(),
+                limit: 100,
+            })
+            .unwrap();
+            let request = Request::builder()
+                .method("POST")
+                .uri("/internal/v1/buffer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer s3cret")
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let rows: RemoteBufferRows = serde_json::from_slice(&body).unwrap();
+            let got = rows.logs.len() + rows.points.len();
+            assert_eq!(got, want, "{signal:?} {listed:?}");
+        }
+    }
 }

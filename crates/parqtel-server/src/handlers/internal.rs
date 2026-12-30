@@ -59,6 +59,7 @@ pub async fn buffer_query(
     let limit = request.limit.clamp(1, MAX_BUFFER_ROWS);
     let (start_ns, end_ns) = (request.start_ns, request.end_ns);
     let buffer = state.inner.query_executor.memory_buffer();
+    let listed: std::collections::HashSet<String> = request.listed.into_iter().collect();
 
     let rows = match request.signal {
         RemoteSignal::Metrics => {
@@ -72,8 +73,8 @@ pub async fn buffer_query(
                 )
                     .into_response();
             };
-            let (points, _) = buffer
-                .scan_metrics_filtered(metric, start_ns, end_ns, None)
+            let points = buffer
+                .scan_metrics_outside(metric, start_ns, end_ns, &listed)
                 .await;
             let mut out: Vec<(String, parqtel_core::DataPoint)> = points
                 .into_iter()
@@ -87,7 +88,7 @@ pub async fn buffer_query(
         }
         RemoteSignal::Logs => {
             let logs = buffer
-                .scan_logs(start_ns, end_ns)
+                .scan_logs_outside(start_ns, end_ns, &listed)
                 .await
                 .into_iter()
                 .take(limit)
