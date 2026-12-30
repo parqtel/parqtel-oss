@@ -175,6 +175,18 @@ build cannot reach a registry or the release page.
 
 #### Upgrade notes
 
+- In log and trace search, `severity<X` and `severity<=X` behaved as
+  `severity>=X`, and `severity>X` included `X`. They now mean what they say, and
+  a comparison with `FATAL` means 21 and above, so saved queries and alerts
+  that use them return different rows.
+- A `stats` table may hold at most 4,000,000 values (groups times time buckets
+  times aggregations); a larger one fails.
+- With object storage, a retired block is deleted from the bucket only after it
+  has been out of the catalog for five minutes.
+- A `writer` keeps flushed rows for three `catalog_interval_secs` so readers can
+  still get them, and they count toward the buffer limits.
+- A writer killed before uploading a block now rebuilds it from the write-ahead
+  log instead of refusing to start.
 - The server builds now use one jemalloc arena per CPU instead of four, which
   roughly halved peak memory under concurrent metric queries in our test.
   `_RJEM_MALLOC_CONF` still overrides it at run time.
