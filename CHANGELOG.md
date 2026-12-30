@@ -131,6 +131,7 @@ build cannot reach a registry or the release page.
 - name a reader's blocks under the query's guard, spans too
 - keep a writer's flushed rows until readers have the block (#170)
 - read rows for a block at the very start of the time range
+- keep datasets from sharing an object store prefix
 
 #### Performance
 
@@ -164,6 +165,7 @@ build cannot reach a registry or the release page.
 - answer long ranges from per-block 5-minute samples on request
 - bound what filling a block's cached samples can allocate
 - stop a cache fill before decoding histograms or summaries
+- answer long ranges from per-block 5-minute samples on request (#176)
 
 #### Refactoring
 
