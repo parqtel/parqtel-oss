@@ -762,6 +762,11 @@ mod tests {
                 }
             }
             assert_eq!(block.fetched_bytes(), 4 * 64);
+            // Four chunks from one response each own their bytes: none keeps
+            // the others allocated.
+            let chunks = block.chunks(4, 7).unwrap();
+            drop(block);
+            assert!(chunks.iter().all(Bytes::is_unique));
         })
         .await
         .unwrap();
