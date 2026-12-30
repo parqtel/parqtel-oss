@@ -581,7 +581,7 @@ Parquet name. Local disk remains the WAL staging area and read cache.
 | `secret_key` | String | unset | Static secret key. |
 | `prefix` | String | `"parqtel"` | Key prefix; must not be empty. |
 | `cache_dir` | Path | unset | Read-cache directory; defaults to `<storage.data_dir>/cache`. |
-| `cache_bytes` | Integer | `1073741824` | LRU cache quota; must be greater than 0. A quarter of it, at most 256 MiB, is also held in memory as chunks of blocks read by byte range (4 MiB and larger), on top of the footer and index cache budgets. In memory, chunks a second query reused are kept, up to half that budget, ahead of chunks read by one query only, so one wide scan does not empty it. |
+| `cache_bytes` | Integer | `1073741824` | LRU cache quota; must be greater than 0. A quarter of it, at most 256 MiB, is also held in memory as chunks of blocks read by byte range (4 MiB and larger), on top of the footer and index cache budgets. In memory, chunks a second query reused are kept, up to half that budget, ahead of chunks read by one query only, so one wide scan does not empty it. Each block being scanned also keeps the last 8 chunks it used (up to 8 MiB a scan), so a cache too small for the scan does not make it fetch them again. |
 | `catalog_interval_secs` | Integer | `5` | Catalog publish/poll interval; must be greater than 0. |
 
 Validation: enabled requires non-empty bucket, region and prefix, a non-zero

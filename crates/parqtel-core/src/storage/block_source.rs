@@ -16,7 +16,7 @@
 use bytes::Bytes;
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::reader::{ChunkReader, Length};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Read;
 #[cfg(not(unix))]
@@ -25,6 +25,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 /// Size of a cached chunk, and the alignment of every range request.
 pub const CHUNK_BYTES: u64 = 1024 * 1024;
+
+/// How many chunks one open of a block holds on to, beyond the shared cache.
+const RECENT_CHUNKS: usize = 8;
 
 /// Blocks smaller than this are cheaper to download whole than to read by range:
 /// the fixed cost of a request outweighs the bytes saved.
@@ -170,6 +173,9 @@ fn io_err(e: std::io::Error) -> ParquetError {
 
 /// A block in an object store, read by byte range.
 pub struct RemoteBlock {
+    /// The chunks this open used last, so that a shared cache too small for the
+    /// work in hand does not make a scan fetch them again for every page.
+    recent: Mutex<VecDeque<(u64, Bytes)>>,
     store: Arc<dyn object_store::ObjectStore>,
     path: object_store::path::Path,
     location: String,
@@ -191,6 +197,7 @@ impl RemoteBlock {
         cache: Arc<ChunkCache>,
     ) -> Self {
         Self {
+            recent: Mutex::new(VecDeque::with_capacity(RECENT_CHUNKS)),
             reader: crate::storage::scanner::reader_id(),
             location: path.to_string(),
             store,
@@ -249,7 +256,11 @@ impl RemoteBlock {
         loop {
             for (slot, i) in found.iter_mut().zip(first..) {
                 if slot.is_none() {
-                    *slot = self.cache.get(&self.location, i, self.reader);
+                    // The shared cache first: it counts the use.
+                    *slot = self
+                        .cache
+                        .get(&self.location, i, self.reader)
+                        .or_else(|| self.recent_chunk(i));
                 }
             }
             let wanted = found
@@ -281,7 +292,13 @@ impl RemoteBlock {
                 for (j, i) in run.iter().enumerate() {
                     let lo = (j as u64 * chunk_bytes) as usize;
                     let hi = (lo + chunk_bytes as usize).min(bytes.len());
-                    let chunk = bytes.slice(lo..hi);
+                    // A slice would keep the whole response alive for as long
+                    // as any one of its chunks is held, past every budget.
+                    let chunk = if run.len() == 1 {
+                        bytes.clone()
+                    } else {
+                        Bytes::copy_from_slice(&bytes[lo..hi])
+                    };
                     self.cache
                         .put(&self.location, *i, chunk.clone(), self.reader);
                     found[(*i - first) as usize] = Some(chunk);
@@ -290,7 +307,32 @@ impl RemoteBlock {
                 claim.release(run);
             }
         }
-        Ok(found.into_iter().flatten().collect())
+        let found: Vec<Bytes> = found.into_iter().flatten().collect();
+        self.remember(first, &found);
+        Ok(found)
+    }
+
+    fn recent(&self) -> MutexGuard<'_, VecDeque<(u64, Bytes)>> {
+        self.recent.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn recent_chunk(&self, chunk: u64) -> Option<Bytes> {
+        let recent = self.recent();
+        recent
+            .iter()
+            .find(|(i, _)| *i == chunk)
+            .map(|(_, bytes)| bytes.clone())
+    }
+
+    fn remember(&self, first: u64, chunks: &[Bytes]) {
+        let mut recent = self.recent();
+        for (i, bytes) in (first..).zip(chunks) {
+            recent.retain(|(held, _)| *held != i);
+            if recent.len() == RECENT_CHUNKS {
+                recent.pop_front();
+            }
+            recent.push_back((i, bytes.clone()));
+        }
     }
 
     fn get_range(&self, from: u64, to: u64) -> ParquetResult<Bytes> {
@@ -693,6 +735,36 @@ mod tests {
         }))
         .await;
         assert!(cache.cached_bytes() <= 1024);
+    }
+
+    /// One open of a block going back and forth over a few chunks fetches each
+    /// once, even when the shared cache can keep only one of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_open_does_not_refetch_the_chunks_it_is_working_on() {
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let path = object_store::path::Path::from("blocks/big.parquet");
+        let body: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        store.put(&path, body.clone().into()).await.unwrap();
+        let block = RemoteBlock::new(
+            store,
+            path,
+            body.len() as u64,
+            tokio::runtime::Handle::current(),
+            Arc::new(ChunkCache::with_chunk_bytes(64, 64)),
+        );
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..3 {
+                for chunk in 0..4u64 {
+                    let got = block.read(chunk * 64, 64).unwrap();
+                    let at = chunk as usize * 64;
+                    assert_eq!(got.as_ref(), &body[at..at + 64]);
+                }
+            }
+            assert_eq!(block.fetched_bytes(), 4 * 64);
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
