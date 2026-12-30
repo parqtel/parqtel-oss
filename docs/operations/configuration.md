@@ -586,8 +586,8 @@ Parquet name. Local disk remains the WAL staging area and read cache.
 | `cache_dir` | Path | unset | Read-cache directory; defaults to `<storage.data_dir>/cache`. |
 | `cache_bytes` | Integer | `1073741824` | LRU cache quota; must be greater than 0. A quarter of it, at most 256 MiB, is also held in memory as chunks of blocks read by byte range (4 MiB and larger), on top of the footer and index cache budgets. |
 | `catalog_interval_secs` | Integer | `5` | Catalog publish/poll interval; must be greater than 0. |
-| `request_timeout_secs` | Integer | `30` | Longest one request to the store may take, its response body included. Raise it on a slow link: a block upload or download must fit. |
-| `retry_timeout_secs` | Integer | `180` | Longest a request and its retries may take together. |
+| `request_timeout_secs` | Integer | `30` | Longest one request to the store may take, its response body included. Raise it on a slow link: a block upload or download must fit. Raise `retry_timeout_secs` with it. |
+| `retry_timeout_secs` | Integer | `180` | Longest a request and its retries may take together. At least `request_timeout_secs`. |
 | `max_retries` | Integer | `10` | Retries of a failed request (server errors, throttling, timeouts of safe requests). `0` for none. |
 
 Validation: enabled requires non-empty bucket, region and prefix, a non-zero

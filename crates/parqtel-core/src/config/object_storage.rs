@@ -102,6 +102,13 @@ impl ObjectStoreConfig {
         if self.request_timeout_secs == 0 || self.retry_timeout_secs == 0 {
             errors.push("object_store request and retry timeouts must be greater than 0".into());
         }
+        if self.retry_timeout_secs < self.request_timeout_secs {
+            errors.push(
+                "object_store.retry_timeout_secs must be at least request_timeout_secs, or a \
+                 slow failed request is never retried"
+                    .into(),
+            );
+        }
     }
 }
 
@@ -130,5 +137,18 @@ mod tests {
         let mut errors = Vec::new();
         cfg.validate_into(&mut errors);
         assert_eq!(errors.len(), 4);
+    }
+
+    #[test]
+    fn a_retry_budget_shorter_than_one_request_is_refused() {
+        let cfg = ObjectStoreConfig {
+            enabled: true,
+            bucket: "b".into(),
+            request_timeout_secs: 600,
+            ..Default::default()
+        };
+        let mut errors = Vec::new();
+        cfg.validate_into(&mut errors);
+        assert!(errors.iter().any(|e| e.contains("retry_timeout_secs")));
     }
 }

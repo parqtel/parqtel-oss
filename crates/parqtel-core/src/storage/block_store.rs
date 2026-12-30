@@ -269,6 +269,11 @@ mod tests {
 
 /// The `object_store` client for the configured provider.
 pub fn client(config: &ObjectStoreConfig) -> Result<Arc<dyn object_store::ObjectStore>> {
+    use object_store::aws::AmazonS3ConfigKey;
+    use object_store::azure::AzureConfigKey;
+    use object_store::gcp::GoogleConfigKey;
+    use object_store::ClientConfigKey;
+
     let failed = |e: object_store::Error| Error::Internal(format!("object store client: {e}"));
     let endpoint = config.endpoint.as_deref();
     let plain_http = endpoint.is_some_and(|e| e.starts_with("http://"));
@@ -277,11 +282,21 @@ pub fn client(config: &ObjectStoreConfig) -> Result<Arc<dyn object_store::Object
         .as_deref()
         .zip(config.secret_key.as_deref());
     // A request is abandoned after `request_timeout_secs`, and it and its
-    // retries together after `retry_timeout_secs`.
-    let options = object_store::ClientOptions::new()
-        .with_allow_http(plain_http)
-        .with_timeout(Duration::from_secs(config.request_timeout_secs))
-        .with_connect_timeout(CONNECT_TIMEOUT);
+    // retries together after `retry_timeout_secs`. Set key by key: replacing the
+    // client options would drop what `from_env` read, such as a proxy.
+    let options = [
+        Some((
+            ClientConfigKey::Timeout,
+            format!("{}s", config.request_timeout_secs),
+        )),
+        Some((
+            ClientConfigKey::ConnectTimeout,
+            format!("{}s", CONNECT_TIMEOUT.as_secs()),
+        )),
+        plain_http.then(|| (ClientConfigKey::AllowHttp, "true".to_string())),
+    ]
+    .into_iter()
+    .flatten();
     let retry = object_store::RetryConfig {
         max_retries: config.max_retries,
         retry_timeout: Duration::from_secs(config.retry_timeout_secs),
@@ -292,8 +307,10 @@ pub fn client(config: &ObjectStoreConfig) -> Result<Arc<dyn object_store::Object
             let mut builder = object_store::aws::AmazonS3Builder::from_env()
                 .with_bucket_name(&config.bucket)
                 .with_region(&config.region)
-                .with_client_options(options)
                 .with_retry(retry);
+            for (key, value) in options {
+                builder = builder.with_config(AmazonS3ConfigKey::Client(key), value);
+            }
             if let Some(endpoint) = endpoint {
                 builder = builder.with_endpoint(endpoint);
             }
@@ -307,8 +324,10 @@ pub fn client(config: &ObjectStoreConfig) -> Result<Arc<dyn object_store::Object
         ObjectStoreProvider::Azure => {
             let mut builder = object_store::azure::MicrosoftAzureBuilder::from_env()
                 .with_container_name(&config.bucket)
-                .with_client_options(options)
                 .with_retry(retry);
+            for (key, value) in options {
+                builder = builder.with_config(AzureConfigKey::Client(key), value);
+            }
             if let Some(endpoint) = endpoint {
                 builder = builder.with_endpoint(endpoint.to_string());
             }
@@ -320,8 +339,10 @@ pub fn client(config: &ObjectStoreConfig) -> Result<Arc<dyn object_store::Object
         ObjectStoreProvider::Gcs => {
             let mut builder = object_store::gcp::GoogleCloudStorageBuilder::from_env()
                 .with_bucket_name(&config.bucket)
-                .with_client_options(options)
                 .with_retry(retry);
+            for (key, value) in options {
+                builder = builder.with_config(GoogleConfigKey::Client(key), value);
+            }
             if let Some(endpoint) = endpoint {
                 builder = builder.with_base_url(endpoint);
             }
