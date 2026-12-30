@@ -129,6 +129,7 @@ build cannot reach a registry or the release page.
 - do not take from a writer the rows a reader already scans (#169)
 - keep a writer's flushed rows until readers have the block
 - name a reader's blocks under the query's guard, spans too
+- keep a writer's flushed rows until readers have the block (#170)
 
 #### Performance
 
