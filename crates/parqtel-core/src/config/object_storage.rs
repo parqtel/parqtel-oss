@@ -41,6 +41,12 @@ pub struct ObjectStoreConfig {
     pub cache_bytes: u64,
     /// How often the shared manifest is published and polled.
     pub catalog_interval_secs: u64,
+    /// Longest one request to the store may take, its response body included.
+    pub request_timeout_secs: u64,
+    /// Longest a request and its retries may take together.
+    pub retry_timeout_secs: u64,
+    /// Retries of one failed request; `0` for none.
+    pub max_retries: usize,
 }
 
 impl Default for ObjectStoreConfig {
@@ -57,6 +63,9 @@ impl Default for ObjectStoreConfig {
             cache_dir: None,
             cache_bytes: 1 << 30,
             catalog_interval_secs: 5,
+            request_timeout_secs: 30,
+            retry_timeout_secs: 180,
+            max_retries: 10,
         }
     }
 }
@@ -89,6 +98,9 @@ impl ObjectStoreConfig {
         }
         if self.catalog_interval_secs == 0 {
             errors.push("object_store.catalog_interval_secs must be greater than 0".into());
+        }
+        if self.request_timeout_secs == 0 || self.retry_timeout_secs == 0 {
+            errors.push("object_store request and retry timeouts must be greater than 0".into());
         }
     }
 }

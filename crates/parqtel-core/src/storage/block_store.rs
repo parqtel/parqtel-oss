@@ -276,13 +276,26 @@ pub fn client(config: &ObjectStoreConfig) -> Result<Arc<dyn object_store::Object
         .access_key
         .as_deref()
         .zip(config.secret_key.as_deref());
+    // A request is abandoned after `request_timeout_secs`, and it and its
+    // retries together after `retry_timeout_secs`.
+    let options = object_store::ClientOptions::new()
+        .with_allow_http(plain_http)
+        .with_timeout(Duration::from_secs(config.request_timeout_secs))
+        .with_connect_timeout(CONNECT_TIMEOUT);
+    let retry = object_store::RetryConfig {
+        max_retries: config.max_retries,
+        retry_timeout: Duration::from_secs(config.retry_timeout_secs),
+        ..Default::default()
+    };
     Ok(match config.provider {
         ObjectStoreProvider::S3 => {
             let mut builder = object_store::aws::AmazonS3Builder::from_env()
                 .with_bucket_name(&config.bucket)
-                .with_region(&config.region);
+                .with_region(&config.region)
+                .with_client_options(options)
+                .with_retry(retry);
             if let Some(endpoint) = endpoint {
-                builder = builder.with_endpoint(endpoint).with_allow_http(plain_http);
+                builder = builder.with_endpoint(endpoint);
             }
             if let Some((access, secret)) = credentials {
                 builder = builder
@@ -293,11 +306,11 @@ pub fn client(config: &ObjectStoreConfig) -> Result<Arc<dyn object_store::Object
         }
         ObjectStoreProvider::Azure => {
             let mut builder = object_store::azure::MicrosoftAzureBuilder::from_env()
-                .with_container_name(&config.bucket);
+                .with_container_name(&config.bucket)
+                .with_client_options(options)
+                .with_retry(retry);
             if let Some(endpoint) = endpoint {
-                builder = builder
-                    .with_endpoint(endpoint.to_string())
-                    .with_allow_http(plain_http);
+                builder = builder.with_endpoint(endpoint.to_string());
             }
             if let Some((account, key)) = credentials {
                 builder = builder.with_account(account).with_access_key(key);
@@ -306,16 +319,18 @@ pub fn client(config: &ObjectStoreConfig) -> Result<Arc<dyn object_store::Object
         }
         ObjectStoreProvider::Gcs => {
             let mut builder = object_store::gcp::GoogleCloudStorageBuilder::from_env()
-                .with_bucket_name(&config.bucket);
+                .with_bucket_name(&config.bucket)
+                .with_client_options(options)
+                .with_retry(retry);
             if let Some(endpoint) = endpoint {
-                builder = builder.with_base_url(endpoint).with_client_options(
-                    object_store::ClientOptions::new().with_allow_http(plain_http),
-                );
+                builder = builder.with_base_url(endpoint);
             }
             Arc::new(builder.build().map_err(failed)?)
         }
     })
 }
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Under the cache directory; eviction looks at files only, not directories.
 const DEFERRED_DIR: &str = "deferred";

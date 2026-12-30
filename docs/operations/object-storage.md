@@ -59,6 +59,9 @@ prefix = "prod"
 cache_dir = "/var/lib/parqtel/cache"
 cache_bytes = 4294967296
 catalog_interval_secs = 5
+# Deadlines on remote calls; these are the defaults.
+request_timeout_secs = 30
+retry_timeout_secs = 180
 ```
 
 Credentials come from the standard AWS chain. To pin static credentials:

@@ -202,3 +202,32 @@ async fn configured_service_meets_the_contract() {
         store.delete(&object.unwrap().location).await.unwrap();
     }
 }
+
+/// A store that accepts a connection and never answers fails the call within
+/// the configured deadlines instead of holding it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_store_is_given_up_on() {
+    use object_store::ObjectStoreExt as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    // Accepted connections are held open and never written to.
+    std::thread::spawn(move || {
+        let _held: Vec<_> = listener.incoming().collect();
+    });
+    let store = client(&ObjectStoreConfig {
+        enabled: true,
+        bucket: "b".into(),
+        endpoint: Some(endpoint),
+        access_key: Some("key".into()),
+        secret_key: Some("secret".into()),
+        request_timeout_secs: 1,
+        retry_timeout_secs: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let started = std::time::Instant::now();
+    let got = store.get(&object_store::path::Path::from("x")).await;
+    assert!(got.is_err());
+    let waited = started.elapsed();
+    assert!(waited < std::time::Duration::from_secs(8), "{waited:?}");
+}
