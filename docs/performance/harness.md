@@ -193,6 +193,29 @@ occurrence count and positions, so a bitmap cannot skip decoding them.
 This leaves one requirement of the log search design unmet as written: combining
 sparse postings and dense bitmaps by cardinality.
 
+### Exact postings for IDs and fields, not built
+
+Trace ID, service, severity and attribute filters skip 4096-row ranges with
+bloom filters instead of listing rows. On 1.6 M demo records (`explain=true`,
+one run each, warm):
+
+| Query | Rows decoded | Time |
+|---|---:|---:|
+| One trace ID (4 matches) | 16,384 | 5 ms |
+| An absent trace ID | 16,384 | 9 ms |
+| Service and severity, newest 100 | 40,358 | 3 ms |
+| An absent attribute value | 32,768 | 9 ms |
+| An attribute most records carry | 809,540 of 809,540 searched | 125 ms |
+
+Exact row lists would cut the first four to the matching rows, saving at most a
+few milliseconds here, and would not help the last. A list of 64-bit ID hashes
+does not compress, so IDs alone would add at least 8 bytes per distinct ID per
+block to indexes that now sit beside blocks of about 23 bytes a record. This is
+an estimate; it was not built. Cold reads from object storage were not measured.
+
+The log search design asks for postings for service, severity, trace and span
+IDs and selected attributes, so that requirement is also unmet as written.
+
 ## Ingest rate
 
 `cargo run --release -p parqtel-server --example otlp_load` sends OTLP/gRPC in
