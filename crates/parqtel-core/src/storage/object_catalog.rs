@@ -336,7 +336,8 @@ impl ObjectCatalog {
         if owner.as_ref() != dataset.as_bytes() {
             return Err(Error::Validation(format!(
                 "object store prefix belongs to dataset '{}', not '{dataset}'; give each dataset \
-                 its own object_store.prefix (after renaming a dataset, delete {})",
+                 its own object_store.prefix (to rename a dataset, stop every node on the prefix, \
+                 then delete {})",
                 String::from_utf8_lossy(&owner),
                 self.claim_key()
             )));
