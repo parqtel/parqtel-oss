@@ -391,6 +391,7 @@ impl QueryExecutor {
         // reach the closure that counts it.
         let mut prefilter = clauses.column_prefilter_without_extra();
         prefilter.exact = false;
+        prefilter.exact_with_lists = false;
 
         let corpus = Arc::new(Mutex::new(Corpus {
             containing: vec![0; terms.len()],
