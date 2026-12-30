@@ -3,7 +3,8 @@
 //! Each time slice is executed through the normal log query path, so filters,
 //! ordering, and limits stay identical; only the response is streamed instead
 //! of materialised as one JSON array. A 10M-row query is still bounded by the
-//! per-slice limit, not by the whole result set.
+//! per-slice limit, not by the whole result set. Streams are bulk exports and
+//! leave half of the scan slots to other queries.
 
 use super::logs::{query_logs, LogQuery};
 use crate::auth::Principal;
@@ -27,6 +28,7 @@ async fn bounded_slice(
     deadline: Duration,
     query: impl std::future::Future<Output = Response>,
 ) -> Response {
+    let query = parqtel_core::storage::scanner::as_bulk(query);
     let query = parqtel_core::storage::scanner::cancel_on_drop(query);
     match tokio::time::timeout(deadline, query).await {
         Ok(response) => response,

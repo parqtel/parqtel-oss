@@ -64,6 +64,17 @@ tokio::task_local! {
     static QUERY: Arc<QueryContext>;
     static SHARE: Arc<Semaphore>;
     static STEPS: ();
+    static BULK: ();
+}
+
+/// Marks `work` as a bulk export: all such work together holds at most half of
+/// the query scan slots, so the other half stays free for interactive queries.
+pub async fn as_bulk<F: std::future::Future>(work: F) -> F::Output {
+    BULK.scope((), work).await
+}
+
+pub(super) fn is_bulk() -> bool {
+    BULK.try_with(|()| ()).is_ok()
 }
 
 /// Lets `query`'s metric scans answer from each block's pre-aggregated steps
