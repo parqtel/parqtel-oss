@@ -420,8 +420,8 @@ Configuration priority, highest wins:
 - One process-wide scan budget gates block scans:
   `query.max_concurrent_scans` (default `min(cpus, 8)`); queries wait for a
   slot. Compaction reserves from its own `query.compaction_scan_slots` budget
-  (default 2), and alert evaluation keeps its own single slot, so background
-  work skips its cycle instead of queueing behind dashboards.
+  (default 2), so it skips its cycle instead of queueing behind dashboards.
+  Alert evaluation reads through a single slot of its own.
 - A scan with more than `query.max_scan_blocks` candidate blocks (default
   1024) stops early, returns `warnings: ["scan truncated to N of M blocks"]`
   and sets `X-Parqtel-Truncated: true`.

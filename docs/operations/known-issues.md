@@ -137,14 +137,12 @@ is a harder boundary: a wipe was required there.
 
 ## Alert evaluation has a dedicated scan slot
 
-**Symptom.** `parqtel_alert_eval_skipped_total` climbs and an alert evaluation
-cycle was skipped.
+**Symptom.** Alert evaluation falls behind its interval.
 
 **Why.** Query scans share a process-wide budget
 (`query.max_concurrent_scans`, default `min(cpus, 8)`). Alert evaluation has
 its own single slot, so saturating dashboard queries cannot starve the alert
-loop; the alert cycle is skipped only when its own slot is still busy from the
-previous evaluation.
+loop. Rules are evaluated one after another through that slot.
 
 **Mitigating now.**
 
@@ -152,8 +150,7 @@ previous evaluation.
 - Roll metric blocks up into five-minute L1 and two-hour L2 windows more
   aggressively by lowering `storage.compaction_interval_secs` (default 300).
 - Watch `parqtel_scan_background_slots_in_use` against
-  `parqtel_scan_background_slots_limit` and
-  `parqtel_alert_eval_skipped_total`.
+  `parqtel_scan_background_slots_limit`.
 
 ---
 

@@ -127,24 +127,27 @@ fn block_paths_are_classified_by_level_and_signal() {
     }
 }
 
-#[test]
-fn background_scan_slot_is_dedicated_and_reports_skips() {
-    let permit = Scanner::try_reserve_background_scan_slot()
-        .expect("the dedicated background slot starts free");
-    let before = Scanner::scan_metrics_snapshot().background_skips;
-    assert!(
-        Scanner::try_reserve_background_scan_slot().is_none(),
-        "only one alert-evaluation scan may run at a time"
-    );
-    assert_eq!(
-        Scanner::scan_metrics_snapshot().background_skips,
-        before + 1
-    );
-    drop(permit);
-    assert!(
-        Scanner::try_reserve_background_scan_slot().is_some(),
-        "releasing the slot makes it available again"
-    );
+/// An alert reads while queries hold every slot of theirs.
+#[tokio::test]
+async fn background_reads_do_not_wait_for_query_slots() {
+    let mut queries = Vec::new();
+    while let Some(permit) = reserve_scan_slots(1) {
+        queries.push(permit);
+    }
+    let soon = Duration::from_millis(100);
+    assert!(tokio::time::timeout(soon, acquire_scan_slot())
+        .await
+        .is_err());
+    let read = tokio::time::timeout(
+        Duration::from_secs(5),
+        in_background_slot(async {
+            // One after another, as a rule reading two blocks does.
+            drop(acquire_scan_slot().await.unwrap());
+            drop(acquire_scan_slot().await.unwrap());
+        }),
+    )
+    .await;
+    assert!(read.is_ok(), "a background read waited for the query pool");
 }
 
 #[tokio::test]

@@ -64,6 +64,17 @@ tokio::task_local! {
     static QUERY: Arc<QueryContext>;
     static SHARE: Arc<Semaphore>;
     static STEPS: ();
+    static BACKGROUND: ();
+}
+
+/// Runs `work` with its block reads taken from the background pool, so it does
+/// not wait behind queries holding every slot of theirs.
+pub async fn in_background_slot<F: std::future::Future>(work: F) -> F::Output {
+    BACKGROUND.scope((), work).await
+}
+
+pub(super) fn in_background() -> bool {
+    BACKGROUND.try_with(|()| ()).is_ok()
 }
 
 /// Lets `query`'s metric scans answer from each block's pre-aggregated steps
