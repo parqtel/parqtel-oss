@@ -48,6 +48,7 @@ components:
         blocks_scanned: {type: integer, description: "Block reads dispatched; a block read by two passes counts twice."}
         blocks_pruned: {type: integer, description: Blocks ruled out by filter files or footers before the scan.}
         blocks_unindexed: {type: integer, description: Scanned blocks read without a series table or log skip index.}
+        block_rows: {type: integer, description: "Rows the block index records for the scanned blocks, the estimate to compare with rows_decoded; a block read by two passes counts twice."}
         rows_decoded: {type: integer, description: "Rows decoded from blocks or rollup buckets, once per pass: a two-pass read counts the rows it keeps twice."}
         rows_returned: {type: integer, description: Rows the block scans handed back.}
         slot_wait_us: {type: integer, description: Time spent waiting for scan slots.}

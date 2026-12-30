@@ -15,6 +15,9 @@ pub struct QueryCost {
     pub blocks_scanned: u64,
     /// Blocks ruled out by their filter files or footers before the scan.
     pub blocks_pruned: u64,
+    /// Rows the block index records for the scanned blocks: what a scan was
+    /// expected to read at most, beside what it decoded.
+    pub block_rows: u64,
     /// Scanned blocks read without a series table or log skip index.
     pub blocks_unindexed: u64,
     /// Rows decoded from blocks, once per pass: a read that filters first and
@@ -33,6 +36,7 @@ pub(crate) enum Count {
     BlocksScanned,
     BlocksPruned,
     BlocksUnindexed,
+    BlockRows,
     RowsDecoded,
     RowsReturned,
     SlotWaitUs,
@@ -42,7 +46,7 @@ pub(crate) enum Count {
 #[derive(Default)]
 pub(crate) struct QueryContext {
     cancelled: AtomicBool,
-    counts: [AtomicU64; 7],
+    counts: [AtomicU64; 8],
 }
 
 impl QueryContext {
@@ -52,6 +56,7 @@ impl QueryContext {
             blocks_scanned: get(Count::BlocksScanned),
             blocks_pruned: get(Count::BlocksPruned),
             blocks_unindexed: get(Count::BlocksUnindexed),
+            block_rows: get(Count::BlockRows),
             rows_decoded: get(Count::RowsDecoded),
             rows_returned: get(Count::RowsReturned),
             slot_wait_us: get(Count::SlotWaitUs),

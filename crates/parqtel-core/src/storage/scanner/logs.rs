@@ -624,7 +624,7 @@ impl Scanner {
         // there are scan slots, and each is merged as soon as its turn comes.
         let block_rows: u64 = blocks.iter().map(|b| b.row_count as u64).sum();
         let parts = blocks.into_iter().flat_map(|block| {
-            record_scan_block(&block.path);
+            record_scan_block(&block.path, block.row_count);
             row_windows(block.row_count, scan_slot_limit()).map(move |w| (block.clone(), w))
         });
         let tasks = stream::iter(parts)
@@ -934,7 +934,7 @@ impl Scanner {
             prefetch_block_footers(&blocks).await;
             let mut tasks = Vec::new();
             for (position, block) in batch {
-                record_scan_block(&block.path);
+                record_scan_block(&block.path, block.row_count);
                 stats.cost.block_rows += block.row_count as u64;
                 for (part, window) in row_windows(block.row_count, scan_slot_limit()).enumerate() {
                     let permit = acquire_scan_slot().await?;
