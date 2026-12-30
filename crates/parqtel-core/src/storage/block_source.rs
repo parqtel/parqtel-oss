@@ -16,12 +16,12 @@
 use bytes::Bytes;
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::reader::{ChunkReader, Length};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 #[cfg(not(unix))]
 use std::io::{Seek, SeekFrom};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 /// Size of a cached chunk, and the alignment of every range request.
 pub const CHUNK_BYTES: u64 = 1024 * 1024;
@@ -236,35 +236,47 @@ impl RemoteBlock {
     }
 
     /// Chunks `first..=last`, from the cache where held and from the store, in as
-    /// few range requests as there are runs of missing chunks, where not.
+    /// few range requests as there are runs of missing chunks, where not. A
+    /// chunk another reader is already fetching is waited for, not asked again.
     fn chunks(&self, first: u64, last: u64) -> ParquetResult<Vec<Bytes>> {
-        let mut found: Vec<Option<Bytes>> = (first..=last)
-            .map(|i| self.cache.get(&self.location, i))
-            .collect();
-        let mut i = 0;
-        while i < found.len() {
-            if found[i].is_some() {
-                i += 1;
+        let mut found: Vec<Option<Bytes>> = (first..=last).map(|_| None).collect();
+        loop {
+            for (slot, i) in found.iter_mut().zip(first..) {
+                if slot.is_none() {
+                    *slot = self.cache.get(&self.location, i);
+                }
+            }
+            let wanted = found
+                .iter()
+                .zip(first..)
+                .filter(|(slot, _)| slot.is_none())
+                .map(|(_, i)| i);
+            // Claims are dropped, waking the waiters, however the fetch ends.
+            let claim = self.cache.claim(&self.location, wanted);
+            if claim.mine.is_empty() {
+                if found.iter().all(Option::is_some) {
+                    break;
+                }
+                // All still missing are being fetched by others. Should a fetch
+                // fail or its chunk be evicted, the next round claims it.
+                claim.wait();
                 continue;
             }
-            let run_start = i;
-            while i < found.len() && found[i].is_none() {
-                i += 1;
-            }
-            let chunk_bytes = self.chunk_bytes();
-            let from = (first + run_start as u64) * chunk_bytes;
-            let to = ((first + i as u64) * chunk_bytes).min(self.len);
-            let bytes = self.get_range(from, to)?;
-            for (j, slot) in found[run_start..i].iter_mut().enumerate() {
-                let lo = (j as u64 * chunk_bytes) as usize;
-                let hi = (lo + chunk_bytes as usize).min(bytes.len());
-                let chunk = bytes.slice(lo..hi);
-                self.cache.put(
-                    &self.location,
-                    first + (run_start + j) as u64,
-                    chunk.clone(),
-                );
-                *slot = Some(chunk);
+            for run in claim.mine.chunk_by(|a, b| a + 1 == *b) {
+                let Some(&start) = run.first() else {
+                    continue;
+                };
+                let chunk_bytes = self.chunk_bytes();
+                let from = start * chunk_bytes;
+                let to = ((start + run.len() as u64) * chunk_bytes).min(self.len);
+                let bytes = self.get_range(from, to)?;
+                for (j, i) in run.iter().enumerate() {
+                    let lo = (j as u64 * chunk_bytes) as usize;
+                    let hi = (lo + chunk_bytes as usize).min(bytes.len());
+                    let chunk = bytes.slice(lo..hi);
+                    self.cache.put(&self.location, *i, chunk.clone());
+                    found[(*i - first) as usize] = Some(chunk);
+                }
             }
         }
         Ok(found.into_iter().flatten().collect())
@@ -309,6 +321,56 @@ impl RemoteBlock {
 pub struct ChunkCache {
     inner: Mutex<CacheInner>,
     chunk_bytes: u64,
+    /// Chunks some reader is fetching now.
+    fetching: Mutex<HashSet<(String, u64)>>,
+    fetched: Condvar,
+}
+
+/// The chunks one reader has undertaken to fetch, and those it waits for.
+struct Claim<'a> {
+    cache: &'a ChunkCache,
+    location: &'a str,
+    mine: Vec<u64>,
+    theirs: Vec<u64>,
+}
+
+impl Claim<'_> {
+    /// Returns once one of the awaited fetches may have ended.
+    fn wait(&self) {
+        let wait = || {
+            let fetching = self.cache.fetching();
+            let busy = |f: &mut HashSet<(String, u64)>| {
+                self.theirs
+                    .iter()
+                    .all(|i| f.contains(&(self.location.to_string(), *i)))
+            };
+            drop(
+                self.cache
+                    .fetched
+                    .wait_while(fetching, busy)
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(wait);
+        } else {
+            wait();
+        }
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if self.mine.is_empty() {
+            return;
+        }
+        let mut fetching = self.cache.fetching();
+        for i in &self.mine {
+            fetching.remove(&(self.location.to_string(), *i));
+        }
+        drop(fetching);
+        self.cache.fetched.notify_all();
+    }
 }
 
 struct CacheInner {
@@ -327,6 +389,21 @@ impl std::fmt::Debug for ChunkCache {
 }
 
 impl ChunkCache {
+    fn fetching(&self) -> MutexGuard<'_, HashSet<(String, u64)>> {
+        self.fetching.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn claim<'a>(&'a self, location: &'a str, wanted: impl Iterator<Item = u64>) -> Claim<'a> {
+        let mut fetching = self.fetching();
+        let (mine, theirs) = wanted.partition(|i| fetching.insert((location.to_string(), *i)));
+        Claim {
+            cache: self,
+            location,
+            mine,
+            theirs,
+        }
+    }
+
     pub fn new(budget_bytes: usize) -> Self {
         Self::with_chunk_bytes(budget_bytes, CHUNK_BYTES)
     }
@@ -336,6 +413,8 @@ impl ChunkCache {
     pub fn with_chunk_bytes(budget_bytes: usize, chunk_bytes: u64) -> Self {
         Self {
             chunk_bytes: chunk_bytes.max(1),
+            fetching: Mutex::new(HashSet::new()),
+            fetched: Condvar::new(),
             inner: Mutex::new(CacheInner {
                 entries: HashMap::new(),
                 bytes: 0,
@@ -442,6 +521,57 @@ mod tests {
             assert_eq!(got.as_ref(), &data[start..start + len], "{start}+{len}");
         }
         assert_eq!(source.len(), data.len() as u64);
+    }
+
+    /// Readers of one cold range share its request, and a failed one does not
+    /// leave the others waiting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_misses_of_a_chunk_are_one_request() {
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        let inner = object_store::memory::InMemory::new();
+        let path = object_store::path::Path::from("blocks/big.parquet");
+        let data = body();
+        inner.put(&path, data.clone().into()).await.unwrap();
+        let slow = ThrottleConfig {
+            wait_get_per_call: std::time::Duration::from_millis(200),
+            ..Default::default()
+        };
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(ThrottledStore::new(inner, slow));
+        let cache = Arc::new(ChunkCache::new(64 << 20));
+        let read_all = |path: object_store::path::Path| {
+            let blocks: Vec<_> = (0..8)
+                .map(|_| {
+                    Arc::new(RemoteBlock::new(
+                        store.clone(),
+                        path.clone(),
+                        data.len() as u64,
+                        tokio::runtime::Handle::current(),
+                        cache.clone(),
+                    ))
+                })
+                .collect();
+            let reads: Vec<_> = blocks
+                .iter()
+                .map(|block| {
+                    let block = block.clone();
+                    tokio::task::spawn_blocking(move || block.read(10, 3 * CHUNK_BYTES as usize))
+                })
+                .collect();
+            (blocks, reads)
+        };
+        let (blocks, reads) = read_all(path.clone());
+        for read in reads {
+            let got = read.await.unwrap().unwrap();
+            assert_eq!(got.as_ref(), &data[10..10 + 3 * CHUNK_BYTES as usize]);
+        }
+        let fetched: u64 = blocks.iter().map(|b| b.fetched_bytes()).sum();
+        assert_eq!(fetched, 4 * CHUNK_BYTES);
+
+        let (_, reads) = read_all(object_store::path::Path::from("blocks/absent"));
+        for read in reads {
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), read).await;
+            assert!(outcome.expect("a reader hung").unwrap().is_err());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
