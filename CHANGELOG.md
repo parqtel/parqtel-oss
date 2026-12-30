@@ -160,6 +160,8 @@ build cannot reach a registry or the release page.
 - halve allocator memory on the full-day dashboard query (#157)
 - count log records in the scan for stats count()
 - count log records in the scan for stats count() (#166)
+- answer long ranges from per-block 5-minute samples on request
+- bound what filling a block's cached samples can allocate
 
 #### Refactoring
 
