@@ -9,6 +9,10 @@
     qualify.py --bin target/release/parqtel --logs 0 --points 10000000000 \\
         --data-dir /big/disk/q                          # 10 B metric points
 
+With --load-rate the warm gates run a second time while the `otlp_load` example
+sends mixed OTLP/gRPC traffic at that many items per second. Pick the rate from
+what `otlp_load ... mixed` reaches unthrottled on the same machine.
+
 Signals are sized independently. Expected answers come from the generator, not
 from the server. Parameters are randomised per request. A wrong, partial or
 timed-out answer fails its gate. The verdict is "qualified" only when every gate
@@ -23,8 +27,10 @@ import os
 import pathlib
 import platform
 import random
+import re
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -413,6 +419,47 @@ def searchable_delay(url, data, seconds=30):
     }
 
 
+class MixedLoad:
+    """Keeps `otlp_load` sending mixed traffic at `rate` items/s until closed."""
+
+    SEGMENT = 30  # seconds; each segment reports what it got accepted
+
+    def __init__(self, generator, grpc_port, rate, connections):
+        self.command = [generator, f"http://127.0.0.1:{grpc_port}", "mixed",
+                        str(self.SEGMENT), str(connections), str(rate)]
+        self.rate, self.segments, self.stop = rate, [], threading.Event()
+        self.thread = threading.Thread(target=self.run)
+
+    def run(self):
+        while not self.stop.is_set():
+            done = subprocess.run(self.command, capture_output=True, text=True)
+            found = re.search(r"(\d+) accepted in ([\d.]+)s.*refused by gRPC code \{(.*)\}",
+                              done.stdout)
+            if done.returncode or not found:
+                self.segments.append((0, self.SEGMENT, done.stderr.strip()[-200:]))
+                return
+            self.segments.append((int(found[1]), float(found[2]), found[3]))
+
+    def __enter__(self):
+        self.thread.start()
+        time.sleep(10)  # reach a steady state before timing anything
+        return self
+
+    def __exit__(self, *_):
+        self.stop.set()
+        self.thread.join()
+
+    def report(self):
+        accepted = sum(a for a, _, _ in self.segments)
+        seconds = sum(s for _, s, _ in self.segments)
+        return {
+            "target_items_per_sec": self.rate,
+            "accepted_items_per_sec": round(accepted / seconds) if seconds else 0,
+            "seconds": round(seconds),
+            "refused": [r for _, _, r in self.segments if r],
+        }
+
+
 def sha256(path):
     digest = hashlib.sha256()
     with open(path, "rb") as f:
@@ -435,6 +482,8 @@ def main():
     parser.add_argument("--requests", type=int, default=method["requests"])
     parser.add_argument("--runs", type=int, default=method["runs"])
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2))
+    parser.add_argument("--load-rate", type=int, help="mixed ingest items/s for a loaded pass")
+    parser.add_argument("--load-gen", help="otlp_load binary; default: examples/ beside --bin")
     parser.add_argument("--plan", action="store_true")
     parser.add_argument("--out", default="qualification-report.json")
     args = parser.parse_args()
@@ -451,9 +500,19 @@ def main():
         return 0
     if not (args.bin or args.url):
         parser.error("--bin or --url is required")
+    generator = None
+    if args.load_rate:
+        if not args.bin:
+            parser.error("--load-rate needs --bin, to start the server with gRPC on")
+        generator = args.load_gen or str(pathlib.Path(args.bin).parent / "examples" / "otlp_load")
+        if not os.path.exists(generator):
+            parser.error(f"{generator} not found; build it with `cargo build --release "
+                         "-p parqtel-server --example otlp_load`")
 
     server, data_dir, made = None, args.data_dir, False
     url = args.url
+    grpc_port = h.free_port() if generator else None
+    load = None
     if args.bin:
         if not data_dir:
             data_dir, made = tempfile.mkdtemp(prefix="parqtel-qualify-"), True
@@ -462,7 +521,7 @@ def main():
         if free < 2 * disk:
             raise SystemExit(f"{data_dir} has {free / 1e9:.0f} GB free; need {2 * disk / 1e9:.0f} GB")
         port = h.free_port()
-        server = h.start_server(args.bin, data_dir, port)
+        server = h.start_server(args.bin, data_dir, port, grpc_port)
         url = f"http://127.0.0.1:{port}"
     try:
         data = Dataset(manifest["seed"], args.logs, args.points, args.series, time.time_ns())
@@ -479,7 +538,7 @@ def main():
             # A cold pass first: nothing cached by this process.
             server.send_signal(signal.SIGKILL)
             server.wait()
-            server = h.start_server(args.bin, data_dir, port)
+            server = h.start_server(args.bin, data_dir, port, grpc_port)
             results["cold"] = {
                 name: run_gate(url, check, 0, method["concurrency"], 0, method["concurrency"])
                 for name, check in checks.items()
@@ -494,13 +553,25 @@ def main():
                 }
         work = pruning(h.Client(url, os.environ.get("PARQTEL_TOKEN"))) if pruning else None
         results["ingest"] = {"searchable_delay": searchable_delay(url, data)}
+        if generator:
+            with MixedLoad(generator, grpc_port, args.load_rate, method["concurrency"]) as load:
+                for run in range(1, args.runs + 1):
+                    results[f"run{run}_c{method['concurrency']}_loaded"] = {
+                        name: run_gate(url, check, run, args.requests, method["warmup"],
+                                       method["concurrency"])
+                        for name, check in checks.items()
+                    }
+                results["ingest_loaded"] = {"searchable_delay": searchable_delay(url, data)}
     finally:
         if server:
             server.terminate()
             server.wait()
 
     gates = {}
-    gated = [r for k, r in results.items() if k.endswith(f"_c{method['concurrency']}") or k == "ingest"]
+    warm = f"_c{method['concurrency']}"
+    isolated = [r for k, r in results.items() if k.endswith(warm) or k == "ingest"]
+    loaded = [r for k, r in results.items() if k.endswith(f"{warm}_loaded") or k == "ingest_loaded"]
+    gated = isolated + loaded
     for name, gate in manifest["gates"].items():
         seen = [r[name] for r in gated if name in r]
         if not seen:
@@ -508,12 +579,18 @@ def main():
         else:
             ok = all(r["failures"] == 0 and r["p95_ms"] < gate["p95_ms"] for r in seen)
             gates[name] = "pass" if ok else "fail"
+    held = load.report() if load else None
+    if held:
+        # A gate timed under less than the stated load proves nothing.
+        ok = not held["refused"] and held["accepted_items_per_sec"] >= 0.95 * args.load_rate
+        gates["ingest_load_held"] = "pass" if ok else "fail"
     full = (
         args.logs >= targets["logs"]
         and args.points >= targets["points"]
         and args.series >= targets["series"]
         and args.requests >= method["requests"]
         and args.runs >= method["runs"]
+        and held is not None
     )
     if "fail" in gates.values():
         verdict = "failed"
@@ -535,14 +612,19 @@ def main():
         "dataset": {"logs": args.logs, "points": data.ticks * data.series, "series": args.series,
                     "exemplars": exemplars.count if exemplars else 0},
         "ingest": rates,
+        "ingest_load": held,
         "results": results,
         "selective_search_work": work,
     }
     with open(args.out, "w") as out:
         json.dump(report, out, indent=2)
     for name, state in gates.items():
-        worst = max((r[name]["p95_ms"] for r in gated if name in r), default=None)
-        print(f"  {name:<22} {state:<13} worst p95 ms: {worst}")
+        worst = [max((r[name]["p95_ms"] for r in rows if name in r), default=None)
+                 for rows in (isolated, loaded)]
+        note = f"; under load: {worst[1]}" if worst[1] is not None else ""
+        print(f"  {name:<22} {state:<13} worst p95 ms: {worst[0]}{note}")
+    if held:
+        print(f"ingest load: {held}")
     print(f"verdict: {verdict}\nreport: {args.out}")
     if made and "fail" not in gates.values():
         shutil.rmtree(data_dir)
