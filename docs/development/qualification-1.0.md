@@ -80,8 +80,23 @@ Worst warm p95:
 
 **The 24-hour dashboard does not pass under this load.** The three loaded passes
 took 439, 547 and 2,047 ms at 10 M, and 1,113, 872 and 1,105 ms on the full day.
-The cause has not been profiled. The load generator and the server share eight
-cores and 8 GB of memory, and no loaded pass was run with one client.
+Profiling the full day (57.6 M points) found CPU saturation and no single
+defect:
+
+- One query costs 0.33 to 0.38 CPU seconds, and the machine has four performance
+  and four efficiency cores. Eight concurrent queries already use about 5.8
+  cores when idle.
+- Ingest at 200,000 items a second uses about 1.0 core of the server and 0.14 of
+  the load generator.
+- In a CPU sample, Parquet decoding was roughly a third of the active time, the
+  scan's own loop a fifth and PromQL evaluation a fifth.
+- Passes over 2 s coincided with swapping or with the server getting less CPU.
+  The machine has 8 GB and had 4 GB of swap in use.
+
+Tried, without gain: `PLAIN`, `DELTA_BINARY_PACKED` and `BYTE_STREAM_SPLIT` for
+timestamps and values (373 to 439 CPU ms a query against 379 for the current
+dictionary encoding), and lowering `query.max_concurrent_scans` to 4 or 2, which
+made latency worse. No engine code changed.
 
 ## Correlation
 
