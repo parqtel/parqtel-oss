@@ -1574,3 +1574,43 @@ async fn steps_leave_histogram_blocks_to_the_row_scan() {
         assert_eq!(crate::storage::scanner::with_step_cache(scan()).await, rows);
     }
 }
+
+/// A block at the very start of the time range has no step before it.
+#[tokio::test]
+async fn steps_at_the_start_of_the_time_range_read_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let labels = LabelSet::try_from_iter([("host", "a")]).unwrap();
+    let from = i64::MIN + 1;
+    // Built directly: `DataPoint::new` refuses these, the scanner must cope anyway.
+    let points = [from, from + 1].map(|timestamp_ns| DataPoint {
+        timestamp_ns,
+        value: MetricValue::Double(1.0),
+        labels: labels.clone(),
+    });
+    let mut meta = block_of(&dir.path().join("min.parquet"), points.to_vec());
+    meta.start_timestamp_ns = from;
+    let scan = || async {
+        Scanner::scan_series(
+            vec![meta.clone()],
+            "scan.cpu".into(),
+            i64::MIN,
+            0,
+            vec![SeriesSelector::all()],
+            0,
+            0,
+            BufferedSeries::new(None, 0, 0),
+            usize::MAX,
+            Some(StepGrid {
+                start_ns: 0,
+                step_ns: STEP_CACHE_NS,
+            }),
+        )
+        .await
+        .unwrap()
+        .series
+        .remove(0)
+        .samples
+    };
+    let rows = scan().await;
+    assert_eq!(crate::storage::scanner::with_step_cache(scan()).await, rows);
+}

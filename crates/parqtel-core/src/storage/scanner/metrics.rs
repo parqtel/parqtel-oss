@@ -477,7 +477,9 @@ fn count_cells(cells: &mut HashMap<i64, u32>, times: &[i64]) {
     let cell = |t: i64| t.div_euclid(VOLUME_CELL_NS);
     for run in times.chunk_by(|&a, &b| cell(a) == cell(b)) {
         if let Some(&first) = run.first() {
-            *cells.entry(cell(first) * VOLUME_CELL_NS).or_insert(0) += run.len() as u32;
+            *cells
+                .entry(cell(first).saturating_mul(VOLUME_CELL_NS))
+                .or_insert(0) += run.len() as u32;
         }
     }
 }
@@ -1403,9 +1405,15 @@ impl Scanner {
         if let Some(cached) = step_cache::get(&key) {
             return Ok(cached);
         }
-        // Starting a step early puts every sample in a whole step.
+        // Starting a step early puts every sample in a whole step. A block at
+        // the very start of the time range has no such step: read its rows.
+        let Some(start_ns) =
+            (meta.start_timestamp_ns.div_euclid(STEP_CACHE_NS) - 1).checked_mul(STEP_CACHE_NS)
+        else {
+            return Ok(None);
+        };
         let steps = StepGrid {
-            start_ns: (meta.start_timestamp_ns.div_euclid(STEP_CACHE_NS) - 1) * STEP_CACHE_NS,
+            start_ns,
             step_ns: STEP_CACHE_NS,
         };
         let mut cells = HashMap::new();
