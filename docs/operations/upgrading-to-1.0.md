@@ -10,6 +10,9 @@ back.
 - **0.6.3 with a relative `data_dir`** (the default, and the container image):
   queries lose flushed data after a restart. The files are still on disk and
   this version reads them again.
+- **Severity comparisons**: `<`, `<=` and `>` in log search now mean what they
+  say (`<` and `<=` behaved as `>=`), and comparisons with `FATAL` mean 21 and
+  above. Check saved queries and alerts that use them.
 - **Delta temporality**: sums and histograms sent as deltas are
   now added up. Points already stored stay as they were, so `rate()` across the
   upgrade is wrong for those series.
