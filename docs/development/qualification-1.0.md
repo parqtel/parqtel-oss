@@ -90,8 +90,9 @@ defect:
   the load generator.
 - In a CPU sample, Parquet decoding was roughly a third of the active time, the
   scan's own loop a fifth and PromQL evaluation a fifth.
-- Passes over 2 s coincided with swapping or with the server getting less CPU.
-  The machine has 8 GB and had 4 GB of swap in use.
+- The one profiled pass over 2 s (2,387 ms) coincided with swapping and with the
+  server getting less CPU (4.7 cores against about 6). The machine has 8 GB and
+  had 4 GB of swap in use.
 
 Tried, without gain: `PLAIN`, `DELTA_BINARY_PACKED` and `BYTE_STREAM_SPLIT` for
 timestamps and values (373 to 439 CPU ms a query against 379 for the current
