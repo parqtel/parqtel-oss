@@ -8,8 +8,8 @@
 
 mod context;
 pub use context::{
-    cancel_on_drop, carry_cancel, check_cancelled, in_background_slot, query_cost, with_scan_share,
-    with_step_cache, QueryCost,
+    as_bulk, cancel_on_drop, carry_cancel, check_cancelled, in_background_slot, query_cost,
+    with_scan_share, with_step_cache, QueryCost,
 };
 pub(crate) use context::{count, Count};
 mod block;
@@ -116,6 +116,8 @@ impl ScanLimits {
 struct ScanRuntime {
     limits: ScanLimits,
     query: Arc<tokio::sync::Semaphore>,
+    /// What bulk exports may hold of `query` between them.
+    bulk: Arc<tokio::sync::Semaphore>,
     compaction: Arc<tokio::sync::Semaphore>,
     background: Arc<tokio::sync::Semaphore>,
 }
@@ -126,6 +128,9 @@ fn build_runtime(limits: ScanLimits) -> ScanRuntime {
     ScanRuntime {
         limits,
         query: Arc::new(tokio::sync::Semaphore::new(limits.max_concurrent_scans)),
+        bulk: Arc::new(tokio::sync::Semaphore::new(bulk_slots(
+            limits.max_concurrent_scans,
+        ))),
         compaction: Arc::new(tokio::sync::Semaphore::new(limits.compaction_scan_slots)),
         background: Arc::new(tokio::sync::Semaphore::new(BACKGROUND_BLOCK_SCANS)),
     }
@@ -239,6 +244,11 @@ const BACKGROUND_BLOCK_SCANS: usize = 1;
 /// Rows read per Arrow batch. The default (1024) makes per-batch setup - and,
 /// for dictionary columns, per-batch resolution - a visible share of the work.
 const SCAN_BATCH_ROWS: usize = 8192;
+
+/// Half the query slots, and at least one.
+fn bulk_slots(query_slots: usize) -> usize {
+    (query_slots / 2).max(1)
+}
 
 fn scan_admission() -> Arc<tokio::sync::Semaphore> {
     Arc::clone(&scan_runtime().query)
@@ -373,6 +383,7 @@ impl ScanMetricsSnapshot {
 pub struct ScanPermit {
     _permit: tokio::sync::OwnedSemaphorePermit,
     _share: Option<tokio::sync::OwnedSemaphorePermit>,
+    _bulk: Option<tokio::sync::OwnedSemaphorePermit>,
     slots: u64,
     /// Taken from the background pool.
     background: bool,
@@ -438,6 +449,13 @@ async fn acquire_scan_slot() -> Result<ScanPermit> {
     let started = std::time::Instant::now();
     let share = context::share_permit().await?;
     let background = context::in_background();
+    // Before the query pool, so waiting exports do not queue in front of it.
+    let bulk = if !background && context::is_bulk() {
+        let admitted = Arc::clone(&scan_runtime().bulk).acquire_owned().await;
+        Some(admitted.map_err(|e| Error::Internal(e.to_string()))?)
+    } else {
+        None
+    };
     let admission = if background {
         background_admission()
     } else {
@@ -469,6 +487,7 @@ async fn acquire_scan_slot() -> Result<ScanPermit> {
     Ok(ScanPermit {
         _permit: permit,
         _share: share,
+        _bulk: bulk,
         background,
         slots,
         context: context::current(),
@@ -495,6 +514,7 @@ fn reserve_scan_slots(count: usize) -> Option<ScanPermit> {
     Some(ScanPermit {
         _permit: permit,
         _share: None,
+        _bulk: None,
         background: false,
         slots: u64::from(permits),
         context: None,

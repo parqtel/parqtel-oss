@@ -147,6 +147,24 @@ async fn background_reads_do_not_wait_for_query_slots() {
 }
 
 #[tokio::test]
+async fn bulk_reads_leave_slots_for_other_queries() {
+    let total = Scanner::scan_metrics_snapshot().slot_limit as usize;
+    let soon = Duration::from_millis(100);
+    let mut exports = Vec::new();
+    for _ in 0..bulk_slots(total) {
+        exports.push(as_bulk(acquire_scan_slot()).await.unwrap());
+    }
+    assert!(tokio::time::timeout(soon, as_bulk(acquire_scan_slot()))
+        .await
+        .is_err());
+    if total > 1 {
+        let other = tokio::time::timeout(Duration::from_secs(20), acquire_scan_slot()).await;
+        assert!(other.is_ok(), "an export took the whole pool");
+    }
+    assert_eq!((bulk_slots(1), bulk_slots(3), bulk_slots(8)), (1, 1, 4));
+}
+
+#[tokio::test]
 async fn a_dropped_query_cancels_its_running_reads() {
     let (entered, has_entered) = tokio::sync::oneshot::channel();
     let (stopped, has_stopped) = tokio::sync::oneshot::channel();
