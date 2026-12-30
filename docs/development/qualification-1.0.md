@@ -94,7 +94,14 @@ defect:
   server getting less CPU (4.7 cores against about 6). The machine has 8 GB and
   had 4 GB of swap in use.
 
-Tried, without gain: `PLAIN`, `DELTA_BINARY_PACKED` and `BYTE_STREAM_SPLIT` for
+Tried, without gain: sharing one decoded copy of each block between concurrent
+scans of the same series (in-flight only, released when the last user finishes).
+About 19% of block decodes were shared. Under 200,000 items/s the 24-hour
+dashboard's worst p95 across three runs moved from 1,387 to 2,156 ms without
+sharing and from 1,126 to 1,721 ms with it, within that spread, and resident
+memory rose by about 0.1 GB. The change was not kept.
+
+Also tried: `PLAIN`, `DELTA_BINARY_PACKED` and `BYTE_STREAM_SPLIT` for
 timestamps and values (373 to 439 CPU ms a query against 379 for the current
 dictionary encoding), and lowering `query.max_concurrent_scans` to 4 or 2, which
 made latency worse. No engine code changed.
