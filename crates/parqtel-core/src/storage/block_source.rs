@@ -178,6 +178,8 @@ pub struct RemoteBlock {
     cache: Arc<ChunkCache>,
     fetched: std::sync::atomic::AtomicU64,
     missing: std::sync::atomic::AtomicBool,
+    /// Whom this open of the block reads for, for the cache.
+    reader: u64,
 }
 
 impl RemoteBlock {
@@ -189,6 +191,7 @@ impl RemoteBlock {
         cache: Arc<ChunkCache>,
     ) -> Self {
         Self {
+            reader: crate::storage::scanner::reader_id(),
             location: path.to_string(),
             store,
             path,
@@ -246,7 +249,7 @@ impl RemoteBlock {
         loop {
             for (slot, i) in found.iter_mut().zip(first..) {
                 if slot.is_none() {
-                    *slot = self.cache.get(&self.location, i);
+                    *slot = self.cache.get(&self.location, i, self.reader);
                 }
             }
             let wanted = found
@@ -279,7 +282,8 @@ impl RemoteBlock {
                     let lo = (j as u64 * chunk_bytes) as usize;
                     let hi = (lo + chunk_bytes as usize).min(bytes.len());
                     let chunk = bytes.slice(lo..hi);
-                    self.cache.put(&self.location, *i, chunk.clone());
+                    self.cache
+                        .put(&self.location, *i, chunk.clone(), self.reader);
                     found[(*i - first) as usize] = Some(chunk);
                 }
                 // Each run's waiters go as soon as its chunks are cached.
@@ -323,8 +327,11 @@ impl RemoteBlock {
     }
 }
 
-/// An in-memory LRU of chunks, shared by every remote block of a store and
-/// bounded in bytes.
+/// An in-memory cache of chunks, shared by every remote block of a store and
+/// bounded in bytes. Chunks a second query came back for are kept in
+/// preference to those only one has read, so a scan over more than the cache
+/// holds does not empty it of what queries reuse. Within each group the least
+/// recently used go first.
 pub struct ChunkCache {
     inner: Mutex<CacheInner>,
     chunk_bytes: u64,
@@ -391,8 +398,17 @@ impl Drop for Claim<'_> {
     }
 }
 
+struct Entry {
+    bytes: Bytes,
+    used: u64,
+    /// The query that fetched it.
+    reader: u64,
+    /// Another one has read it since.
+    reused: bool,
+}
+
 struct CacheInner {
-    entries: HashMap<(String, u64), (Bytes, u64)>,
+    entries: HashMap<(String, u64), Entry>,
     bytes: usize,
     budget: usize,
     tick: u64,
@@ -454,20 +470,21 @@ impl ChunkCache {
         }
     }
 
-    fn get(&self, location: &str, chunk: u64) -> Option<Bytes> {
+    fn get(&self, location: &str, chunk: u64, reader: u64) -> Option<Bytes> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.tick += 1;
         let tick = inner.tick;
         inner
             .entries
             .get_mut(&(location.to_string(), chunk))
-            .map(|(bytes, used)| {
-                *used = tick;
-                bytes.clone()
+            .map(|entry| {
+                entry.used = tick;
+                entry.reused |= entry.reader != reader;
+                entry.bytes.clone()
             })
     }
 
-    fn put(&self, location: &str, chunk: u64, bytes: Bytes) {
+    fn put(&self, location: &str, chunk: u64, bytes: Bytes, reader: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if bytes.len() > inner.budget {
             return;
@@ -475,28 +492,45 @@ impl ChunkCache {
         inner.tick += 1;
         let tick = inner.tick;
         inner.bytes += bytes.len();
-        if let Some((old, _)) = inner
-            .entries
-            .insert((location.to_string(), chunk), (bytes, tick))
-        {
-            inner.bytes -= old.len();
+        let entry = Entry {
+            bytes,
+            used: tick,
+            reader,
+            reused: false,
+        };
+        if let Some(old) = inner.entries.insert((location.to_string(), chunk), entry) {
+            inner.bytes -= old.bytes.len();
         }
         if inner.bytes <= inner.budget {
             return;
         }
-        let mut by_age: Vec<((String, u64), u64)> = inner
+        // Reused chunks hold at most half the budget, so new ones always have
+        // room to show they are wanted. The oldest beyond that lose the mark.
+        let (mut held, half) = (0, inner.budget / 2);
+        let mut reused: Vec<(u64, usize, &mut bool)> = inner
+            .entries
+            .values_mut()
+            .filter(|e| e.reused)
+            .map(|e| (e.used, e.bytes.len(), &mut e.reused))
+            .collect();
+        reused.sort_unstable_by_key(|(used, ..)| std::cmp::Reverse(*used));
+        for (_, len, mark) in reused {
+            held += len;
+            *mark = held <= half;
+        }
+        let mut order: Vec<((bool, u64), (String, u64))> = inner
             .entries
             .iter()
-            .map(|(k, (_, used))| (k.clone(), *used))
+            .map(|(k, e)| ((e.reused, e.used), k.clone()))
             .collect();
-        by_age.sort_unstable_by_key(|(_, used)| *used);
+        order.sort_unstable_by_key(|(rank, _)| *rank);
         let target = inner.budget / 4 * 3;
-        for (key, _) in by_age {
+        for (_, key) in order {
             if inner.bytes <= target {
                 break;
             }
-            if let Some((evicted, _)) = inner.entries.remove(&key) {
-                inner.bytes -= evicted.len();
+            if let Some(evicted) = inner.entries.remove(&key) {
+                inner.bytes -= evicted.bytes.len();
             }
         }
     }
@@ -606,6 +640,59 @@ mod tests {
             assert!(outcome.expect("a reader hung").unwrap().is_err());
         }
         assert!(started.elapsed() < std::time::Duration::from_millis(1200));
+    }
+
+    /// A scan over far more than the cache holds does not push out what queries
+    /// keep coming back to, though it opens and reads each of its blocks twice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sweeping_scan_does_not_evict_reused_chunks() {
+        use crate::storage::scanner::{cancel_on_drop, carry_cancel};
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let path = object_store::path::Path::from("blocks/big.parquet");
+        let body: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        store.put(&path, body.clone().into()).await.unwrap();
+        // 64 chunks of 64 bytes; the cache holds 16 of them.
+        let cache = Arc::new(ChunkCache::with_chunk_bytes(1024, 64));
+        let (len, handle) = (body.len() as u64, tokio::runtime::Handle::current());
+        let shared = cache.clone();
+        let open = Arc::new(move || {
+            RemoteBlock::new(
+                store.clone(),
+                path.clone(),
+                len,
+                handle.clone(),
+                shared.clone(),
+            )
+        });
+        // One query: runs `work` on a scan thread that carries its identity.
+        let query = |work: Box<dyn FnOnce() + Send>| {
+            cancel_on_drop(async move {
+                tokio::task::spawn_blocking(carry_cancel(work))
+                    .await
+                    .unwrap();
+            })
+        };
+        for _ in 0..2 {
+            let open = open.clone();
+            query(Box::new(move || drop(open().read(0, 256).unwrap()))).await;
+        }
+        let sweep = open.clone();
+        query(Box::new(move || {
+            for chunk in 4..64u64 {
+                for _ in 0..2 {
+                    sweep().read(chunk * 64, 64).unwrap();
+                }
+            }
+        }))
+        .await;
+        query(Box::new(move || {
+            let after = open();
+            after.read(0, 256).unwrap();
+            assert_eq!(after.fetched_bytes(), 0, "the reused chunks were evicted");
+        }))
+        .await;
+        assert!(cache.cached_bytes() <= 1024);
     }
 
     #[tokio::test(flavor = "multi_thread")]
