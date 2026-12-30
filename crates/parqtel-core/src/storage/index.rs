@@ -249,15 +249,21 @@ impl BlockIndex {
         self.reindex();
     }
 
+    /// The names a reader tells writers it has: those of `blocks`, taken from
+    /// this index, and of blocks removed lately, whose rows a merged block in
+    /// `blocks` holds. Call it under the guard that listed `blocks`: a block
+    /// added and removed later was never read.
+    pub fn names_for(&self, blocks: &[BlockMetadata]) -> Vec<String> {
+        blocks
+            .iter()
+            .filter_map(|b| Some(b.path.file_name()?.to_string_lossy().into_owned()))
+            .chain(self.departed.iter().map(|(_, name)| name.clone()))
+            .collect()
+    }
+
     /// Replaces a set of blocks with `new`, dropping any whose path is in
     /// `removed_paths`. Used by compaction and retention to publish a change
     /// in a single swap instead of many `retain` scans.
-    /// The names of blocks removed lately. A reader tells writers it has these
-    /// too: a merged block it now reads holds their rows.
-    pub fn departed(&self) -> impl Iterator<Item = &str> {
-        self.departed.iter().map(|(_, name)| name.as_str())
-    }
-
     pub fn replace(&mut self, removed_paths: &[PathBuf], new: Option<BlockMetadata>) {
         if !removed_paths.is_empty() {
             self.blocks.0.retain(|b| !removed_paths.contains(&b.path));
@@ -756,6 +762,8 @@ pub enum BufferedRows {
     Logs(crate::MemoryBuffer, Vec<(u64, u64)>),
     /// The `(writer shard, epoch)` runs of metric points.
     Metrics(crate::MemoryBuffer, Vec<(u16, u64)>),
+    /// Buffer sequence ranges `[from, to)` of spans.
+    Spans(crate::MemoryBuffer, Vec<(u64, u64)>),
 }
 
 impl BufferedRows {
@@ -766,6 +774,7 @@ impl BufferedRows {
         match self {
             Self::Logs(buffer, ranges) => buffer.hide_flushed_logs(&ranges, name).await,
             Self::Metrics(buffer, runs) => buffer.hide_flushed_metrics(&runs, name),
+            Self::Spans(buffer, ranges) => buffer.hide_flushed_spans(&ranges, name).await,
         }
     }
 }
@@ -775,6 +784,7 @@ impl std::fmt::Debug for BufferedRows {
         match self {
             Self::Logs(_, ranges) => f.debug_tuple("Logs").field(ranges).finish(),
             Self::Metrics(_, runs) => f.debug_tuple("Metrics").field(runs).finish(),
+            Self::Spans(_, ranges) => f.debug_tuple("Spans").field(ranges).finish(),
         }
     }
 }

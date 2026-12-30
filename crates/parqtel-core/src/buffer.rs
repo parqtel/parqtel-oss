@@ -237,6 +237,16 @@ impl<T: Clone> Ordered<T> {
             .map(|(row, _)| row)
     }
 
+    /// Marks the rows of each range, if still here, as held by `block`.
+    fn hide(&mut self, ranges: &[(u64, u64)], block: Arc<str>) {
+        for &(from, to) in ranges {
+            // A range already dropped would never be cleared again.
+            if self.seqs.partition_point(|&s| s < from) < self.seqs.partition_point(|&s| s < to) {
+                self.hidden.push((from, to, block.clone()));
+            }
+        }
+    }
+
     fn take(&mut self) -> Vec<T> {
         self.hidden.clear();
         self.seqs.clear();
@@ -286,15 +296,16 @@ fn drop_front_slot(slot: &mut Slot, cut: usize) -> (usize, usize) {
     let bytes: usize = slot.points[..cut].iter().map(metric_point_bytes).sum();
     slot.points.drain(..cut);
 
-    let mut removed_marks = 0;
-    for mark in &mut slot.marks {
-        if mark.start < cut {
-            removed_marks += 1;
-        } else {
-            mark.start -= cut;
-        }
-    }
+    // The last mark at or before the cut covers the first point kept, unless
+    // nothing is kept.
+    let removed_marks = match slot.points.is_empty() {
+        true => slot.marks.len(),
+        false => slot.marks.iter().rposition(|m| m.start <= cut).unwrap_or(0),
+    };
     slot.marks.drain(..removed_marks);
+    for mark in &mut slot.marks {
+        mark.start = mark.start.saturating_sub(cut);
+    }
 
     if slot.series.len() > slot.points.len().max(16) {
         slot.series.clear();
@@ -1140,13 +1151,28 @@ impl MemoryBuffer {
     /// also read blocks. [`Self::scan_logs`] still returns them until
     /// [`Self::drop_flushed_logs`].
     pub async fn hide_flushed_logs(&self, ranges: &[(u64, u64)], block: Arc<str>) {
-        let logs = &mut *self.logs.write().await;
-        // A range already dropped would never be cleared again.
-        for &(from, to) in ranges {
-            if logs.seqs.partition_point(|&s| s < from) < logs.seqs.partition_point(|&s| s < to) {
-                logs.hidden.push((from, to, block.clone()));
-            }
-        }
+        self.logs.write().await.hide(ranges, block);
+    }
+
+    /// As [`Self::hide_flushed_logs`], for spans. Only
+    /// [`Self::scan_spans_outside`] leaves them out: span queries here
+    /// deduplicate by id.
+    pub async fn hide_flushed_spans(&self, ranges: &[(u64, u64)], block: Arc<str>) {
+        self.spans.write().await.hide(ranges, block);
+    }
+
+    /// As [`Self::scan_logs_outside`], for spans.
+    pub async fn scan_spans_outside(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        listed: &std::collections::HashSet<String>,
+    ) -> Vec<Span> {
+        let buf = self.spans.read().await;
+        buf.outside(|block| listed.contains(block))
+            .filter(|s| s.start_time_ns <= end_ns && s.end_time_ns >= start_ns)
+            .cloned()
+            .collect()
     }
 
     /// As [`Self::drop_flushed_logs`], for spans.

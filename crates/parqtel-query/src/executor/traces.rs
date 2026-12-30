@@ -169,9 +169,11 @@ impl QueryExecutor {
         const MAX_BLOCKS: usize = 256;
         // Physical work cap: spans decoded across all blocks for one search.
         const MAX_SPANS_EXAMINED: usize = 1_000_000;
-        let mut blocks = {
+        let (mut blocks, names) = {
             let idx = self.trace_index.read().await;
-            idx.query(start_ns, end_ns, None)
+            let blocks = idx.query(start_ns, end_ns, None);
+            let names = idx.names_for(&blocks);
+            (blocks, names)
         };
         // Exact volume from block metadata — the row_count of every block
         // overlapping the range. Never requires decoding a single span.
@@ -234,7 +236,7 @@ impl QueryExecutor {
             .scan_newest_spans(start_ns, end_ns, want, &mut seen, wanted)
             .await;
         spans.extend(buffered);
-        for span in self.remote_spans(start_ns, end_ns).await {
+        for span in self.remote_spans(start_ns, end_ns, names).await {
             if wanted(&span) && seen.insert((span.trace_id, span.span_id)) {
                 live_matched += 1;
                 spans.push(span);

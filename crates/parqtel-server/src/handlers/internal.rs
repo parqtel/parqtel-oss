@@ -100,7 +100,7 @@ pub async fn buffer_query(
         }
         RemoteSignal::Traces => {
             let spans = buffer
-                .scan_spans(start_ns, end_ns)
+                .scan_spans_outside(start_ns, end_ns, &listed)
                 .await
                 .into_iter()
                 .take(limit)
