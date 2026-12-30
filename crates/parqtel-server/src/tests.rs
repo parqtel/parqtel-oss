@@ -4096,6 +4096,21 @@ async fn every_query_route_explains_its_work() {
 
 #[tokio::test]
 async fn a_principal_over_its_share_waits_while_others_are_served() {
+    a_principal_over_its_limit_waits(|c| c.max_scans_per_principal = 1, |s| &s.scan_shares).await;
+}
+
+/// The stream takes a permit per slice, not one for the whole response, so a
+/// limit of one does not deadlock it.
+#[tokio::test]
+async fn a_principal_over_its_query_limit_waits_while_others_are_served() {
+    a_principal_over_its_limit_waits(|c| c.max_queries_per_principal = 1, |s| &s.query_shares)
+        .await;
+}
+
+async fn a_principal_over_its_limit_waits(
+    limit: fn(&mut parqtel_core::config::QueryConfig),
+    shares: fn(&crate::state::AppStateInner) -> &crate::limits::ScanShares,
+) {
     use parqtel_core::config::{AuthConfig, AuthScope, AuthTokenConfig};
     use std::time::Duration;
 
@@ -4107,7 +4122,7 @@ async fn a_principal_over_its_share_waits_while_others_are_served() {
         datasets: Vec::new(),
     };
     let mut config = temp_config();
-    config.query.max_scans_per_principal = 1;
+    limit(&mut config.query);
     config.auth = AuthConfig {
         enabled: true,
         tokens: vec![token("busy"), token("other")],
@@ -4145,7 +4160,7 @@ async fn a_principal_over_its_share_waits_while_others_are_served() {
         .add(block);
 
     // What one of "busy"'s queries holds while it reads a block.
-    let share = state.inner.scan_shares.of("busy").unwrap();
+    let share = shares(&state.inner).of("busy").unwrap();
     let held = share.clone().acquire_owned().await.unwrap();
     let app = build_router(state);
     let get = |who: &str, uri: &str| {

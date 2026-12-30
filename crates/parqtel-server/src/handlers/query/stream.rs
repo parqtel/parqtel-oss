@@ -84,10 +84,13 @@ pub async fn stream_logs(
             };
             let slice = query_logs(State(state.clone()), Ok(Query(chunk)));
             // The body runs after the middleware has returned, so each slice
-            // takes the principal's share itself.
+            // takes the principal's limits itself.
             let principal = principal.as_ref().map(|Extension(p)| p.0.as_str());
-            let slice = state.inner.scan_shares.run(principal, slice);
-            let response = bounded_slice(deadline, slice).await;
+            let limited = async {
+                let _query = state.inner.query_shares.permit(principal).await;
+                state.inner.scan_shares.run(principal, slice).await
+            };
+            let response = bounded_slice(deadline, limited).await;
             let status = response.status();
             if !status.is_success() {
                 let body = axum::body::to_bytes(response.into_body(), 1 << 20)

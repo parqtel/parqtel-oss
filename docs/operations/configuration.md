@@ -131,6 +131,7 @@ max_scan_blocks = 1024              # per-metric scan cap; must be greater than 
 # max_concurrent_scans = 8
 compaction_scan_slots = 2           # background compaction scan budget; must be greater than 0
 max_scans_per_principal = 0         # scan slots one token or OIDC subject may hold; 0 = no limit
+max_queries_per_principal = 0       # queries one token or OIDC subject may run at once; 0 = no limit
 # Reader-tier buffer fan-out (sharded mode). Both are required for it to work:
 # writer_endpoints = ["http://parqtel-writer-0.parqtel-writer:8080"]
 # internal_auth_token = "<shared secret>"   # literal value; or set PARQTEL__QUERY__INTERNAL_AUTH_TOKEN
@@ -504,6 +505,7 @@ and traces.
 | `query.max_scan_blocks` | Integer | `1024` | Maximum blocks scanned per query metric. A scan that hits the cap returns `"warnings": ["scan truncated to N of M blocks"]` and the response header `X-Parqtel-Truncated: true`; must be greater than 0. |
 | `query.max_concurrent_scans` | Integer | CPU count, capped at 8 | Query scan admission limit, shared by all query paths. Must be greater than 0. Fixed at startup; a second install is ignored. |
 | `query.max_scans_per_principal` | Integer | `0` | Scan slots one authenticated principal (token `name` or OIDC subject) may hold at once, so one client cannot take all of `query.max_concurrent_scans`. `0` sets no limit, and without `[auth]` there is nothing to limit. A query over its share waits. The wait counts toward `query.timeout_secs` on query routes (dashboard rendering has no deadline) and is included in the scan slot wait that `explain` and `parqtel_scan_admission_wait_seconds_total` report. A token `name` equal to an OIDC subject shares one limit with it. The limit is per process. |
+| `query.max_queries_per_principal` | Integer | `0` | Queries one authenticated principal may run at once; more wait, and the wait counts toward `query.timeout_secs`. A query's own memory is bounded by limits such as `query.max_raw_samples` and `query.max_pipeline_rows`, so this bounds what one client can hold to roughly that many times as much. It does not measure bytes. It covers the query API routes, and `/api/v1/logs/stream` per slice; rule evaluation and dashboard rendering are not counted. `0` sets no limit, and without `[auth]` there is nothing to limit. The limit is per process. |
 | `query.compaction_scan_slots` | Integer | `2` | Scan slots reserved for background compaction, so maintenance never starves queries. Must be greater than 0. |
 | `query.writer_endpoints` | Array of strings | `[]` | Writer base URLs a `reader` asks for its unflushed buffer, e.g. `["http://parqtel-writer-0.parqtel-writer:8080"]`. Empty on a reader means it answers from the bucket alone; ignored by every other role. |
 | `query.internal_auth_token` | String | unset | Bearer token for `/internal/v1/buffer`. The writers reject the endpoint with `404` while it is unset, so an unauthenticated buffer is impossible. Set it on every sharded pod. |
