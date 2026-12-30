@@ -5,7 +5,8 @@
 //! attributes hold. A filter on a bare name reads the record's attribute first
 //! and the resource only without one, so a list is *exact* for it unless some
 //! row holds the value in the resource and another one in its attributes.
-//! A name with too many values in a block is not listed at all.
+//! A name with too many values in a block is not listed at all, and a block
+//! whose lists would grow past a fixed size drops its biggest names.
 
 use super::block_filter::{read_for, Source};
 use crate::labels::LabelSet;
@@ -20,6 +21,10 @@ const HEADER: usize = 8;
 const MAX_VALUES: usize = 1_000;
 /// Longest `name` plus `value` listed.
 const MAX_PAIR_BYTES: usize = 256;
+/// Row numbers one block lists, over all names: 64 MB while it is built.
+// shortcut: names on most rows of a very large compacted block are not listed.
+// Lists spilled to disk, or one per row range, would lift this.
+const MAX_ENTRIES: usize = 16_000_000;
 
 /// The index file of the block at `block`.
 pub fn path_of(block: &Path) -> PathBuf {
@@ -36,12 +41,25 @@ struct Rows {
     shadowed: bool,
 }
 
-/// Collects a block's pairs, row by row.
 #[derive(Default)]
+struct Name {
+    values: HashMap<String, Rows>,
+    entries: usize,
+}
+
+/// Collects a block's pairs, row by row.
 pub(super) struct AttrIndexBuilder {
-    /// Per name, per value. `None` once the name has too many values.
-    names: HashMap<String, Option<HashMap<String, Rows>>>,
+    /// Per name. `None` once the name is no longer listed.
+    names: HashMap<String, Option<Name>>,
     rows: u32,
+    entries: usize,
+    max_entries: usize,
+}
+
+impl Default for AttrIndexBuilder {
+    fn default() -> Self {
+        Self::with_limit(MAX_ENTRIES)
+    }
 }
 
 impl AttrIndexBuilder {
@@ -57,28 +75,56 @@ impl AttrIndexBuilder {
         }
     }
 
+    fn with_limit(max_entries: usize) -> Self {
+        Self {
+            names: HashMap::new(),
+            rows: 0,
+            entries: 0,
+            max_entries,
+        }
+    }
+
     fn add(&mut self, name: &str, value: &str, row: u32, shadowed: bool) {
         if !self.names.contains_key(name) {
-            self.names.insert(name.to_string(), Some(HashMap::new()));
+            self.names.insert(name.to_string(), Some(Name::default()));
         }
         let Some(slot) = self.names.get_mut(name) else {
             return;
         };
-        let Some(values) = slot else {
+        let Some(listed) = slot else {
             return;
         };
-        if !values.contains_key(value) {
-            if values.len() >= MAX_VALUES || name.len() + value.len() > MAX_PAIR_BYTES {
+        if !listed.values.contains_key(value) {
+            if listed.values.len() >= MAX_VALUES || name.len() + value.len() > MAX_PAIR_BYTES {
+                self.entries -= listed.entries;
                 *slot = None;
                 return;
             }
-            values.insert(value.to_string(), Rows::default());
+            listed.values.insert(value.to_string(), Rows::default());
         }
-        if let Some(found) = values.get_mut(value) {
-            if found.rows.last() != Some(&row) {
-                found.rows.push(row);
-            }
-            found.shadowed |= shadowed;
+        let Some(found) = listed.values.get_mut(value) else {
+            return;
+        };
+        found.shadowed |= shadowed;
+        if found.rows.last() == Some(&row) {
+            return;
+        }
+        found.rows.push(row);
+        listed.entries += 1;
+        self.entries += 1;
+        if self.entries > self.max_entries {
+            self.drop_biggest();
+        }
+    }
+
+    fn drop_biggest(&mut self) {
+        let biggest = self
+            .names
+            .values_mut()
+            .filter(|slot| slot.is_some())
+            .max_by_key(|slot| slot.as_ref().map(|n| n.entries));
+        if let Some(listed) = biggest.and_then(Option::take) {
+            self.entries -= listed.entries;
         }
     }
 
@@ -88,9 +134,9 @@ impl AttrIndexBuilder {
         put(&mut body, u64::from(self.rows));
         let names: BTreeMap<_, _> = self.names.into_iter().collect();
         put(&mut body, names.len() as u64);
-        for (name, values) in names {
+        for (name, listed) in names {
             put_text(&mut body, &name);
-            let Some(values) = values else {
+            let Some(Name { values, .. }) = listed else {
                 body.push(0);
                 continue;
             };
@@ -359,6 +405,21 @@ mod tests {
             ask(&data, rows, &[("id", "3"), ("k", "v")]),
             Some((vec![(0, rows)], false))
         );
+    }
+
+    #[test]
+    fn past_the_size_limit_the_biggest_names_are_dropped() {
+        let mut builder = AttrIndexBuilder::with_limit(10);
+        for i in 0..8 {
+            let rare: &[(&str, &str)] = if i == 3 { &[("err", "x")] } else { &[] };
+            builder.push(&labels(&[("env", "p")]), &labels(rare));
+            builder.push(&labels(&[("pod", "a")]), &labels(&[("env", "p")]));
+        }
+        assert!(builder.entries <= 10);
+        let data = zstd::decode_all(&builder.finish()[HEADER..]).unwrap();
+        // "env", on every row, narrows nothing; it must not read as absent.
+        assert_eq!(ask(&data, 16, &[("env", "p")]), None);
+        assert_eq!(ask(&data, 16, &[("err", "x")]), Some((vec![(6, 7)], true)));
     }
 
     #[test]
