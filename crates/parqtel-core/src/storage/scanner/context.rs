@@ -99,6 +99,8 @@ pub enum Count {
 
 #[derive(Default)]
 pub(crate) struct QueryContext {
+    /// Set when first asked for.
+    id: std::sync::OnceLock<u64>,
     cancelled: AtomicBool,
     counts: [AtomicU64; 11],
     reading: Mutex<Reading>,
@@ -214,6 +216,18 @@ pub(crate) fn reading(active: bool) {
             }
         }
     });
+}
+
+/// Who is reading, for the chunk cache: the current query, so that its own
+/// second look at a block does not count as reuse; a new identity outside one.
+pub(crate) fn reader_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let next = || NEXT.fetch_add(1, Ordering::Relaxed);
+    let id = |context: &QueryContext| *context.id.get_or_init(next);
+    THREAD
+        .with_borrow(|context| context.as_deref().map(id))
+        .or_else(|| QUERY.try_with(|context| id(context)).ok())
+        .unwrap_or_else(next)
 }
 
 /// Puts `context` on this thread until [`leave`].
