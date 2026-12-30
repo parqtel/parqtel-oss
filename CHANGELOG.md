@@ -166,6 +166,7 @@ build cannot reach a registry or the release page.
 - stop a cache fill before decoding histograms or summaries
 - answer long ranges from per-block 5-minute samples on request (#176)
 - count logs by service and severity from the block index
+- prepare the summary filter once
 
 #### Refactoring
 
