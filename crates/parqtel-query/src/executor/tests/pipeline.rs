@@ -644,3 +644,68 @@ async fn a_sparse_stats_table_is_bounded_on_both_paths() {
         assert!(error.contains("groups"), "{query}: {error}");
     }
 }
+
+/// Counts over service and severity come from a block's recorded counts, and
+/// are what reading its rows gives.
+#[tokio::test]
+async fn counts_by_service_and_severity_need_no_block_reads() {
+    use parqtel_core::models::storage::BlockMetadata;
+    let logs: Vec<_> = (0..60)
+        .map(|i| {
+            let service = if i % 3 == 0 { "api" } else { "web" };
+            let mut log = log(1_000 + i * 1_000_000_000, "x", service);
+            log.severity_number = if i % 5 == 0 { 17 } else { 9 };
+            log
+        })
+        .collect();
+    let (scanned, _a) = with_logs(logs.clone()).await;
+    let (summarised, _b) = with_logs(logs.clone()).await;
+    let index = summarised.log_blocks();
+    {
+        let mut index = index.write().await;
+        let blocks = index.query(0, i64::MAX, None);
+        assert_eq!(blocks.len(), 1);
+        for mut block in blocks {
+            index.remove(&block.path);
+            block.log_counts = BlockMetadata::count_logs(&logs);
+            index.add(block);
+        }
+    }
+    for (query, reads) in [
+        ("fetch logs | stats count()", false),
+        (
+            "fetch logs | stats count() by service, severity_number",
+            false,
+        ),
+        (
+            "fetch logs | filter severity>=ERROR | stats count() by service.name",
+            false,
+        ),
+        ("fetch logs | filter service = API | stats count()", false),
+        (
+            "fetch logs | filter not service = api | stats count() by severity_number",
+            false,
+        ),
+        ("fetch logs | stats count() by service interval=600s", false),
+        // The block spans several buckets, or a field the counts lack is read.
+        ("fetch logs | stats count() by service interval=20s", true),
+        ("fetch logs | stats count() by severity", true),
+        ("fetch logs | filter x | stats count() by service", true),
+    ] {
+        let parsed = parse_pipeline(query).unwrap();
+        let expected = scanned
+            .execute_pipeline(&parsed, 0, i64::MAX)
+            .await
+            .unwrap();
+        let (got, cost) = parqtel_core::storage::scanner::cancel_on_drop(async {
+            let got = summarised
+                .execute_pipeline(&parsed, 0, i64::MAX)
+                .await
+                .unwrap();
+            (got, parqtel_core::storage::scanner::query_cost().unwrap())
+        })
+        .await;
+        assert_eq!(format!("{got:?}"), format!("{expected:?}"), "{query}");
+        assert_eq!(cost.blocks_scanned > 0, reads, "{query}: {cost:?}");
+    }
+}
