@@ -173,6 +173,32 @@ that can be scanned, so a future index should be that. Log blocks in the
 measurements above take about 14 bytes a record, against 42 to 74 for either
 index, so it should be optional.
 
+### Exact postings and bitmaps
+
+On 1,623,640 demo records in 18 blocks, warm, 8-core laptop:
+
+| Query, newest 100 and total | Scan today | Prototype postings |
+|---|---:|---:|
+| `http.route:/search`, 270,640 matches | 215 ms | 0.3 ms |
+
+The prototype held the row lists in memory and trusted them for the total, so it
+is an upper bound on the gain: loading the lists and checking rows cost more.
+Lists for every attribute pair and severity take 0.3 bytes a record compressed,
+beside blocks of 28; trace IDs (405,890 distinct) take 3.2.
+
+Intersecting two dense lists (255,648 rows) took 1.75 ms as sorted lists and
+0.006 ms as bitmaps. Storing dense words as bitmaps in the `.terms` file did not
+change its compressed size (347,986 B and 348,006 B), so bitmaps are a choice
+for memory, not for disk.
+
+Exact attribute postings are built (`.parquet.attrs` files). They list every
+attribute and resource attribute value, `service.name` included.
+
+Not listed, by these measurements: severity, which the block counts and its
+column already answer in under 10 ms here, and trace and span IDs, where the
+lists would add 3.2 bytes a record (about a tenth of block size) for trace IDs
+alone to speed up a lookup that takes 5 ms.
+
 ## Ingest rate
 
 `cargo run --release -p parqtel-server --example otlp_load` sends OTLP/gRPC in
