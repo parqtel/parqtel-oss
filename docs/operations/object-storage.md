@@ -87,6 +87,14 @@ region = "us-east-1"
 `http://` enables plaintext for that endpoint. Use `https://` outside a trusted
 network.
 
+S3 requests are path-style (`<endpoint>/<bucket>/<key>`). For virtual-hosted
+style, set `AWS_VIRTUAL_HOSTED_STYLE_REQUEST=true` and, when you set `endpoint`,
+include the bucket in it (`https://<bucket>.s3.example.com`). This is read from
+the environment only and has no TOML key.
+
+Profiles in `~/.aws/config` and `~/.aws/credentials` are not read. Use keys,
+web identity, or container or instance credentials.
+
 ## Azure Blob Storage and Google Cloud Storage
 
 ```toml
@@ -304,6 +312,10 @@ docker run \
   -v /path/to/ca-bundle.crt:/etc/ssl/certs/ca-certificates.crt:ro \
   ...
 ```
+
+On Linux, `SSL_CERT_FILE=/path/to/ca.crt` also works and names the certificates
+to trust **instead of** the system bundle. It has no effect on macOS, where the
+system keychain decides.
 
 ## Verification checklist
 
