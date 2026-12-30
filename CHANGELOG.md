@@ -162,6 +162,7 @@ build cannot reach a registry or the release page.
 - count log records in the scan for stats count() (#166)
 - answer long ranges from per-block 5-minute samples on request
 - bound what filling a block's cached samples can allocate
+- stop a cache fill before decoding histograms or summaries
 
 #### Refactoring
 
