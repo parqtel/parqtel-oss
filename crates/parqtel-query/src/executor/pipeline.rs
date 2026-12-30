@@ -486,8 +486,9 @@ impl QueryExecutor {
         };
         if let Some(by_service) = summary_reads(first_filter, by) {
             let mut groups = groups.lock().unwrap_or_else(|e| e.into_inner());
+            // Once, not per block: it compiles the filter's regexes.
+            let filter = first_filter.as_ref().map(PreparedRowPredicate::new);
             blocks.retain(|block| {
-                let filter = first_filter.as_ref().map(PreparedRowPredicate::new);
                 let inside =
                     block.start_timestamp_ns >= start_ns && block.end_timestamp_ns <= end_ns;
                 let one_bucket = interval_ns.is_none_or(|i| {
