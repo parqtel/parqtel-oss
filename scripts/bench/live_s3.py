@@ -90,13 +90,25 @@ def xml_items(body, item, field):
     if b"<!DOCTYPE" in body or b"<!ENTITY" in body:
         raise ValueError("DTD in S3 XML")
     local = lambda e: e.tag.rsplit("}", 1)[-1]
-    return [next((c.text or "" for c in e if local(c) == field), "")
-            for e in ET.fromstring(body) if local(e) == item]
+    found = []
+    for element in ET.fromstring(body):
+        if local(element) != item:
+            continue
+        values = [c for c in element if local(c) == field]
+        # A second value, or markup inside one, could be read differently by S3.
+        if len(values) > 1 or any(len(v) for v in values):
+            raise ValueError(f"ambiguous {field} in S3 XML")
+        found.append(values[0].text or "" if values else "")
+    return found
 
 
 def batch_keys(body):
     """The keys a DeleteObjects request names; none when it cannot be read."""
     try:
+        root = ET.fromstring(body)
+        names = [e.tag.rsplit("}", 1)[-1] for e in [root, *root]]
+        if names[0] != "Delete" or set(names[1:]) - {"Object", "Quiet"}:
+            return []
         return xml_items(body, "Object", "Key")
     except (ValueError, ET.ParseError):
         return []
@@ -105,11 +117,14 @@ def batch_keys(body):
 def allowed(bucket, run, method, target, headers, body):
     """Whether a request reaches nothing outside `run` in `bucket`."""
     path, _, query = target.partition("?")
-    params = dict(urllib.parse.parse_qsl(query, keep_blank_values=True))
-    if set(params) - QUERY_PARAMS:
+    pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+    params = dict(pairs)
+    # A repeated parameter could be read differently by S3.
+    if len(pairs) != len(params) or set(params) - QUERY_PARAMS:
         return False
     source = urllib.parse.unquote(headers.get("x-amz-copy-source") or "").lstrip("/")
-    if source and not source.startswith(f"{bucket}/{run}"):
+    dotted = lambda p: {".", ".."} & set(p.split("/"))
+    if source and (dotted(source) or not source.startswith(f"{bucket}/{run}")):
         return False
     if path.rstrip("/") == f"/{bucket}":
         if method == "POST" and set(params) == {"delete"}:
@@ -117,7 +132,7 @@ def allowed(bucket, run, method, target, headers, body):
             return bool(keys) and all(k.startswith(run) for k in keys)
         return method == "GET" and "delete" not in params and params.get("prefix", "").startswith(run)
     key = urllib.parse.unquote(path)
-    return "delete" not in params and "/../" not in key and key.startswith(f"/{bucket}/{run}")
+    return "delete" not in params and not dotted(key) and key.startswith(f"/{bucket}/{run}")
 
 
 def self_check():
@@ -129,6 +144,11 @@ def self_check():
     for other in (b"<Key >other</Key>", b"<Key><![CDATA[other]]></Key>", b"<Key>ot<!---->her</Key>",
                   b"<Key>&#111;ther</Key>", b""):
         assert not delete(b"<Delete>" + ok + b"<Object>" + other + b"</Object></Delete>"), other
+    for twice in (b"<Key>p/run-1/x</Key><Key>other</Key>", b"<Key>p/run-1/<x/>other</Key>"):
+        assert not delete(b"<Delete><Object>" + twice + b"</Object></Delete>"), twice
+    assert not allowed("b", "p/run-1/", "GET", "/b?list-type=2&prefix=p/&prefix=p/run-1/", {}, b"")
+    assert not allowed("b", "p/run-1/", "DELETE", "/b/p/run-1/..", {}, b"")
+    assert not allowed("b", "p/run-1/", "PUT", "/b/p/run-1/y", {"x-amz-copy-source": "b/p/run-1/../../z"}, b"")
     assert not allowed("b", "p/run-1/", "PUT", "/b/p/run-1/x?acl", {}, b"")
     assert not allowed("b", "p/run-1/", "PUT", "/b/p/run-1/../../prod", {}, b"")
     assert not allowed("b", "p/run-1/", "GET", "/b?list-type=2&prefix=p/", {}, b"")
@@ -166,7 +186,20 @@ class Budget:
         self.up = self.down = 0
         self.objects, self.uploads = {}, {}
         self.refused = None
-        self.cleaning = False
+        # Set on the thread doing cleanup only, so that no proxied request
+        # still in flight gets its exemption.
+        self.thread = threading.local()
+        self.pending = 0
+
+    @property
+    def cleaning(self):
+        return getattr(self.thread, "cleaning", False)
+
+    def reserve(self, extra=0):
+        """Requests cleanup needs: a delete for each object and upload, and
+        listings, a page per thousand of them, before and after."""
+        held = len(self.objects) + len(self.uploads) + self.pending + extra
+        return held + CLEANUP_LISTS * (1 + held // 1000)
 
     def usd(self, down=0, put_list=0, get=0):
         a = self.args
@@ -178,13 +211,13 @@ class Budget:
         self.refused = self.refused or why
         return why
 
-    def admit(self, kind, up=0, writes=None):
+    def admit(self, kind, up=0, writes=None, starts_upload=False):
         """Counts one request, or says which cap it would pass. Cleanup is held
         to the request cap alone, so that what was written can be removed."""
         with self.lock:
             if not self.cleaning:
-                new = writes is not None and writes not in self.objects
-                held = len(self.objects) + len(self.uploads) + new + CLEANUP_LISTS
+                new = starts_upload + (writes is not None and writes not in self.objects)
+                held = self.reserve(new)
                 if sum(self.requests.values()) + 1 + held > self.args.max_requests:
                     return self.refuse("requests")
                 if self.up + self.down + up > self.args.max_gb * 1e9:
@@ -197,9 +230,15 @@ class Budget:
                 return self.refuse("requests")
             self.requests[kind] += 1
             self.up += up
+            self.pending += starts_upload
             if writes is not None:
                 self.objects.setdefault(writes, up)
             return None
+
+    def room(self):
+        """Response bytes the byte cap still allows."""
+        with self.lock:
+            return max(0, int(self.args.max_gb * 1e9) - self.up - self.down)
 
     def receive(self, length):
         """Claims a response's bytes before they are read."""
@@ -239,7 +278,9 @@ class Bucket:
         kind = ("delete" if method == "DELETE" else
                 "get" if method == "HEAD" or (method == "GET" and key) else "put_list")
         stores = (method == "PUT" and "partNumber" not in params) or (method == "POST" and "uploadId" in params)
-        over = self.budget.admit(kind, up=len(body), writes=key if stores and key else None)
+        starts = method == "POST" and "uploads" in params
+        over = self.budget.admit(kind, up=len(body), writes=key if stores and key else None,
+                                 starts_upload=starts)
         if over:
             return denied(f"{over} budget")
         headers = {k.lower(): v for k, v in (headers or {}).items() if k.lower() in HEADERS
@@ -250,6 +291,19 @@ class Bucket:
         headers = sign(method, path, query, headers, body, self.creds, self.args.region,
                        datetime.datetime.now(datetime.timezone.utc))
         headers["content-length"] = str(len(body))
+        try:
+            status, got, data = self.send(method, target, headers, body)
+            if status is None:
+                return denied(f"{data} budget")
+            self.record(method, params, key, status, body, data)
+            return status, got, data
+        finally:
+            if starts:
+                with self.budget.lock:
+                    self.budget.pending -= 1
+
+    def send(self, method, target, headers, body):
+        """One signed request. Status `None` when the response passes a cap."""
         conn = (http.client.HTTPSConnection if self.tls else http.client.HTTPConnection)(self.host, timeout=60)
         try:
             conn.request(method, target, body=body, headers=headers)
@@ -261,17 +315,16 @@ class Bucket:
             elif declared is not None:
                 over = self.budget.receive(int(declared))
                 if over:
-                    return denied(f"{over} budget")
+                    return None, {}, over
                 data = response.read()
             else:
-                data = response.read(int(self.args.max_gb * 1e9) + 1)
+                data = response.read() if self.budget.cleaning else response.read(self.budget.room() + 1)
                 over = self.budget.receive(len(data))
                 if over:
-                    return denied(f"{over} budget")
+                    return None, {}, over
+            return response.status, got, data
         finally:
             conn.close()
-        self.record(method, params, key, response.status, body, data)
-        return response.status, got, data
 
     def record(self, method, params, key, status, body, data):
         """Keeps the ledger of uploads and removes what is gone."""
@@ -321,14 +374,14 @@ class Bucket:
     def cleanup(self):
         """Removes everything under the run prefix: the ledger, and whatever a
         listing shows that a lost response kept out of it. Returns what is left."""
-        self.budget.cleaning = True
+        self.budget.thread.cleaning = True
         uploads = {(key, upload) for upload, key in self.budget.uploads.items()}
         keys = set(self.budget.objects)
         try:
             uploads |= set(self.listed("Upload", uploads=""))
             keys |= {k for k, _ in self.listed("Contents", **{"list-type": 2})}
-        except SystemExit as error:
-            print(error, file=sys.stderr)
+        except (SystemExit, ValueError, KeyError, OSError, ET.ParseError) as error:
+            print(f"listing failed: {error}", file=sys.stderr)
         for key, upload in sorted(uploads):
             if key.startswith(self.run + "/"):
                 self.request("DELETE", self.path(key, uploadId=upload))
@@ -338,8 +391,8 @@ class Bucket:
         try:
             return ([k for k, _ in self.listed("Contents", **{"list-type": 2})],
                     len(self.listed("Upload", uploads="")))
-        except SystemExit as error:
-            print(error, file=sys.stderr)
+        except (SystemExit, ValueError, KeyError, OSError, ET.ParseError) as error:
+            print(f"listing failed: {error}", file=sys.stderr)
             return sorted(self.budget.objects), len(self.budget.uploads)
 
 
@@ -376,7 +429,9 @@ def proxy(bucket, token):
 
         do_GET = do_HEAD = do_PUT = do_POST = do_DELETE = forward
 
+    Handler.timeout = 30
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = False
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
@@ -439,7 +494,11 @@ def workload(args, bucket, report):
 
     def stop():
         process.terminate()
-        process.wait(timeout=60)
+        try:
+            process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
     def within_budget():
         if bucket.budget.refused:
@@ -484,6 +543,8 @@ def workload(args, bucket, report):
         if process and process.poll() is None:
             stop()
         server.shutdown()
+        # Waits for requests already being forwarded.
+        server.server_close()
         if done:
             shutil.rmtree(root, ignore_errors=True)
         else:
