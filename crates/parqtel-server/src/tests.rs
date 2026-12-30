@@ -4391,3 +4391,98 @@ async fn internal_buffer_leaves_out_rows_the_reader_already_scans() {
         }
     }
 }
+
+/// A block's attribute row lists answer `name:value` as reading its rows does:
+/// the same records, newest first, and the same total.
+#[tokio::test]
+async fn attribute_lists_answer_like_a_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = setup_test_state_from(temp_config()).await;
+    let mut writer = parqtel_ingest::writer::LogWriter::new(parqtel_core::config::LogBlockConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..state.inner.config.logs.clone()
+    });
+    let labels =
+        |pairs: &[(&str, &str)]| parqtel_core::LabelSet::try_from_iter(pairs.to_vec()).unwrap();
+    for i in 0..6_000u64 {
+        let route = ["/a", "/b", "/c"][(i % 3) as usize];
+        let id = i.to_string();
+        // Every seventh row holds "zone" in both places, with two values.
+        let attributes = match i % 7 {
+            0 => labels(&[("route", route), ("zone", "own"), ("id", &id)]),
+            _ => labels(&[("route", route), ("id", &id)]),
+        };
+        let mut log = parqtel_core::LogRecord::new(
+            (i as i64 + 1) * 1_000_000,
+            (i as i64 + 1) * 1_000_000,
+            if i % 5 == 0 { 17 } else { 9 },
+            "INFO".into(),
+            format!("record {i}"),
+            attributes,
+            labels(&[("zone", "shared"), ("service.name", "api")]),
+            [0; 16],
+            [0; 8],
+            0,
+            String::new(),
+            String::new(),
+        );
+        log.trace_id[0] = (i % 4) as u8 + 1;
+        assert!(writer.push(log).unwrap().is_none());
+    }
+    let block = writer.flush().unwrap();
+    let list = parqtel_core::storage::attr_index::path_of(&block.path);
+    assert!(list.exists());
+    state
+        .inner
+        .query_executor
+        .log_blocks()
+        .write()
+        .await
+        .add(block);
+    let app = build_router(state);
+    let ask = |query: &'static str| {
+        let app = app.clone();
+        async move {
+            let uri = format!(
+                "/api/v1/logs?query={}&start=0&end=100&limit=5",
+                query.replace(' ', "%20").replace('>', "%3E")
+            );
+            let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            (
+                body["data"]["logs"].clone(),
+                body["data"]["total_matched"].clone(),
+            )
+        }
+    };
+    let queries = [
+        "route:/b",
+        "route:/b zone:shared",
+        "zone:shared",
+        "zone:own",
+        "route:/a severity>=ERROR",
+        "route:/a service:api",
+        "route:/zzz",
+        "nothing:here",
+        "id:4321",
+        "id:4321 route:/b",
+        "attr.route:/c",
+        "res.zone:shared route:/c",
+        "route:/c record",
+        "trace_id:02000000000000000000000000000000 route:/b",
+    ];
+    let mut with = Vec::new();
+    for query in queries {
+        with.push(ask(query).await);
+    }
+    assert_eq!(with[0].1, 2_000, "{}", with[0].0);
+    assert!(with[3].1.as_u64() > Some(0));
+    std::fs::remove_file(list).unwrap();
+    for (query, expected) in queries.into_iter().zip(with) {
+        assert_eq!(ask(query).await, expected, "{query}");
+    }
+}

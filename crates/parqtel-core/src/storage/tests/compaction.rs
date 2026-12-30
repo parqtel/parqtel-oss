@@ -1079,6 +1079,7 @@ async fn log_compaction_merges_in_time_order_and_keeps_scans_equal() {
         service_equals: Vec::new(),
         attr_equals: vec![("pod".into(), "p1".into())],
         exact: false,
+        exact_with_lists: false,
         residual: Vec::new(),
     };
     let (from_sources, _) = Scanner::scan_logs_counted_prefiltered(
