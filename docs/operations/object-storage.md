@@ -339,7 +339,10 @@ QA results in the project workspace (outside this repository).
 - The cache is a read cache, not a second durable copy. Losing it is safe.
 - Retention deletes objects; bucket lifecycle rules must not delete live
   blocks behind Parqtel's back.
-- Object storage does not change dataset isolation. One process serves one
-  dataset and uses one prefix.
+- One process serves one dataset, and each dataset needs its own `prefix`.
+  The first writing node records its `server.dataset` in
+  `<prefix>/_catalog/dataset`, and a node with another dataset refuses to start.
+  After renaming a dataset, delete that object. Until it exists, a node that
+  does not publish, such as a reader, sees an empty catalog.
 - S3 request cost scales with block fan-out and cache misses. Keep the L1
   rollup healthy so queries touch fewer blocks.
