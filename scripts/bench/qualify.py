@@ -432,13 +432,17 @@ class MixedLoad:
 
     def run(self):
         while not self.stop.is_set():
-            done = subprocess.run(self.command, capture_output=True, text=True)
-            found = re.search(r"(\d+) accepted in ([\d.]+)s.*refused by gRPC code \{(.*)\}",
-                              done.stdout)
-            if done.returncode or not found:
-                self.segments.append((0, self.SEGMENT, done.stderr.strip()[-200:]))
+            try:
+                done = subprocess.run(self.command, capture_output=True, text=True,
+                                      timeout=self.SEGMENT * 4)
+                found = re.search(r"(\d+) accepted in ([\d.]+)s.*refused by gRPC code \{(.*)\}",
+                                  done.stdout)
+                if done.returncode or not found:
+                    raise RuntimeError(done.stderr.strip()[-200:])
+                self.segments.append((int(found[1]), float(found[2]), found[3]))
+            except Exception as error:  # a dead loader must fail the run, not end quietly
+                self.segments.append((0, self.SEGMENT, f"load generator: {error}"))
                 return
-            self.segments.append((int(found[1]), float(found[2]), found[3]))
 
     def __enter__(self):
         self.thread.start()
@@ -456,6 +460,8 @@ class MixedLoad:
             "target_items_per_sec": self.rate,
             "accepted_items_per_sec": round(accepted / seconds) if seconds else 0,
             "seconds": round(seconds),
+            "slowest_segment_items_per_sec": min(
+                (round(a / s) for a, s, _ in self.segments), default=0),
             "refused": [r for _, _, r in self.segments if r],
         }
 
@@ -582,7 +588,7 @@ def main():
     held = load.report() if load else None
     if held:
         # A gate timed under less than the stated load proves nothing.
-        ok = not held["refused"] and held["accepted_items_per_sec"] >= 0.95 * args.load_rate
+        ok = not held["refused"] and held["slowest_segment_items_per_sec"] >= 0.95 * args.load_rate
         gates["ingest_load_held"] = "pass" if ok else "fail"
     full = (
         args.logs >= targets["logs"]
