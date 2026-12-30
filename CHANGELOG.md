@@ -167,6 +167,7 @@ build cannot reach a registry or the release page.
 - answer long ranges from per-block 5-minute samples on request (#176)
 - keep row lists of log attribute values beside each block
 - bound the memory an attribute list build takes
+- bound the attribute list builder's dictionary
 
 #### Refactoring
 
