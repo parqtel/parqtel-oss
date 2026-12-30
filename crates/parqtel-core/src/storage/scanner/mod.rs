@@ -8,12 +8,15 @@
 
 mod context;
 pub use context::{
-    cancel_on_drop, carry_cancel, check_cancelled, query_cost, with_scan_share, QueryCost,
+    cancel_on_drop, carry_cancel, check_cancelled, query_cost, with_scan_share, with_step_cache,
+    QueryCost,
 };
 pub(crate) use context::{count, Count};
 mod block;
 mod logs;
 mod metrics;
+mod step_cache;
+pub use step_cache::STEP_CACHE_NS;
 mod pruning;
 mod traces;
 

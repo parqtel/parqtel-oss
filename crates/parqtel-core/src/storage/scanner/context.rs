@@ -63,6 +63,17 @@ impl QueryContext {
 tokio::task_local! {
     static QUERY: Arc<QueryContext>;
     static SHARE: Arc<Semaphore>;
+    static STEPS: ();
+}
+
+/// Lets `query`'s metric scans answer from each block's pre-aggregated steps
+/// (see [`super::STEP_CACHE_NS`]) where those give the same samples as its rows.
+pub async fn with_step_cache<F: std::future::Future>(query: F) -> F::Output {
+    STEPS.scope((), query).await
+}
+
+pub(super) fn step_cache_wanted() -> bool {
+    STEPS.try_with(|()| ()).is_ok()
 }
 
 /// Runs `query` so that every scan slot it takes also takes a permit of

@@ -329,11 +329,15 @@ def metric_gates(data):
     def dashboard(client, r):
         start, end = seconds(0) + 1, seconds(last)
         step = max(1, (end - start) // r.randrange(100, 200))
+        # A long-range dashboard asks for pre-aggregated samples: its points move
+        # onto 5-minute boundaries, and each is exact at its own time.
         got, ms, warn = query(
             client,
             "/api/v1/query_range",
-            {"query": "sum by (env) (harness_value)", "start": start, "end": end, "step": step},
+            {"query": "sum by (env) (harness_value)", "start": start, "end": end, "step": step,
+             "preaggregated": "true"},
         )
+        warn = [w for w in warn or [] if not w.startswith("preaggregated: ")]
         ok = len(got) == 2 and all(x["values"] for x in got)
         for series in got:
             n, extra = offsets[series["metric"]["env"]]

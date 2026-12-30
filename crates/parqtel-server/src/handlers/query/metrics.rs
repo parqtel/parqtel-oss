@@ -43,6 +43,31 @@ pub struct RangeQuery {
     /// Adds `data.explain`: the work the query did.
     #[serde(default)]
     pub explain: bool,
+    /// Moves `start`, `end` and `step` onto 5-minute boundaries, where the
+    /// answer can come from each block's pre-aggregated samples.
+    #[serde(default)]
+    pub preaggregated: bool,
+}
+
+/// `start` and `end` move down and `step` up to multiples of 5 minutes. Says so
+/// when that changed anything.
+fn on_boundaries(start_ns: i64, end_ns: i64, step_ns: i64) -> (i64, i64, i64, Option<String>) {
+    const W: i64 = parqtel_core::storage::scanner::STEP_CACHE_NS;
+    let down = |t: i64| t.div_euclid(W).saturating_mul(W);
+    let aligned = (
+        down(start_ns),
+        down(end_ns),
+        step_ns.max(1).saturating_add(W - 1) / W * W,
+    );
+    let note = (aligned != (start_ns, end_ns, step_ns)).then(|| {
+        format!(
+            "preaggregated: evaluated from {} to {} every {}s, on 5-minute boundaries",
+            aligned.0 / 1_000_000_000,
+            aligned.1 / 1_000_000_000,
+            aligned.2 / 1_000_000_000
+        )
+    });
+    (aligned.0, aligned.1, aligned.2, note)
 }
 
 /// `scalar()` and `time()` return a scalar, not an instant vector.
@@ -520,6 +545,13 @@ async fn range_query(state: AppState, lang: QueryLanguage, params: RangeQuery) -
                 .into_response()
         }
     };
+    // An invalid range or step stays as it is, to be rejected below.
+    let align = params.preaggregated && start_ns <= end_ns && requested_step_ns > 0;
+    let (start_ns, end_ns, requested_step_ns, aligned_warning) = if align {
+        on_boundaries(start_ns, end_ns, requested_step_ns)
+    } else {
+        (start_ns, end_ns, requested_step_ns, None)
+    };
     // One bound for both engines, applied before either starts work.
     let (step_ns, step_warning) = match effective_step(
         start_ns,
@@ -530,6 +562,11 @@ async fn range_query(state: AppState, lang: QueryLanguage, params: RangeQuery) -
         Ok(v) => v,
         Err(e) => return map_error(e),
     };
+    // A widened step (query.max_samples_per_series) can leave the boundaries.
+    let step_warning = [aligned_warning, step_warning]
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| format!("{a}; {b}"));
 
     // Composed queries via the AST evaluator — attempted FIRST,
     // before the legacy parse_query() (which rejects nested braced range
@@ -580,17 +617,18 @@ async fn range_query(state: AppState, lang: QueryLanguage, params: RangeQuery) -
     };
     if let Some(expr) = ast {
         let query_start = std::time::Instant::now();
-        let result = state
-            .inner
-            .query_executor
-            .execute_ast_requested(
-                &expr,
-                start_ns,
-                end_ns,
-                Some(step_ns),
-                Some(requested_step_ns),
-            )
-            .await;
+        let execution = state.inner.query_executor.execute_ast_requested(
+            &expr,
+            start_ns,
+            end_ns,
+            Some(step_ns),
+            Some(requested_step_ns),
+        );
+        let result = if params.preaggregated {
+            parqtel_core::storage::scanner::with_step_cache(execution).await
+        } else {
+            execution.await
+        };
         state
             .inner
             .metrics
@@ -775,5 +813,16 @@ mod tests {
         }
         assert!(!is("vector(1)"));
         assert!(!is("up"));
+    }
+
+    #[test]
+    fn preaggregated_range_moves_onto_five_minute_boundaries() {
+        const S: i64 = 1_000_000_000;
+        let (start, end, step, note) = super::on_boundaries(301 * S, 1_199 * S, 301 * S);
+        assert_eq!((start, end, step), (300 * S, 900 * S, 600 * S));
+        assert!(note.is_some());
+        let (start, end, step, _) = super::on_boundaries(-S, 600 * S, 300 * S);
+        assert_eq!((start, end, step), (-300 * S, 600 * S, 300 * S));
+        assert_eq!(super::on_boundaries(0, 600 * S, 300 * S).3, None);
     }
 }
