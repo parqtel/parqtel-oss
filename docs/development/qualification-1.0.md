@@ -17,7 +17,7 @@ The release metadata job failed there on a stale changelog block, fixed by
 | Gate | State | Evidence |
 |---|---|---|
 | Interactive logs, 10 B | **not measured** | passes at 10 M only |
-| Interactive metrics, 10 B points | **not measured** | passes at 10 M and on a 57.6 M point day only |
+| Interactive metrics, 10 B points | **not measured** | at reduced scale the 24-hour dashboard **fails under [mixed ingest](#under-mixed-ingest-load)** |
 | Correlation drill-down under 1 s | passes with 10 M logs and spans | `exemplar_to_logs`: worst p95 374 ms, see [correlation](#correlation) |
 | Correctness | no unexplained differences in the checks below | one known rollback difference |
 | Ingestion | short runs only | see [ingest rates](#ingest-rates) |
@@ -54,6 +54,34 @@ about 4 h, so only the second column tests a day. That column is one run on a
 quiet machine: earlier runs of the same gate under added load reached 1,042 ms,
 so it is not guaranteed
 ([details](../performance/harness.md#the-qualification-gates-at-10-m)).
+
+## Under mixed ingest load
+
+`qualify.py --load-rate 200000` repeats the three warm passes with eight clients
+while `otlp_load ... mixed` sends logs, metric points and spans over OTLP/gRPC.
+Run unthrottled for 60 s, three times, the same machine accepted 645,000 to
+741,000 items a second and refused some batches, so 200,000 is about 30% of
+that. Both runs held 200,000 a second with no refused batch (180 s and 120 s of
+load) and every answer was correct. Server code is unchanged from `27392fb`.
+Worst warm p95:
+
+| Gate | 10 M, idle | 10 M, loaded | One day, idle | One day, loaded | Limit |
+|---|---:|---:|---:|---:|---:|
+| trace lookup | 20 ms | 98 ms | — | — | 1 s |
+| newest 100 filtered logs | 78 ms | 121 ms | — | — | 1 s |
+| selective text | 36 ms | 72 ms | — | — | 1 s |
+| indexed count | 110 ms | 192 ms | — | — | 1 s |
+| exact metric selector | 3 ms | 5 ms | 3 ms | 4 ms | 1 s |
+| one-hour rate over 100 series | 24 ms | 22 ms | 18 ms | 25 ms | 1 s |
+| 24-hour dashboard | 386 ms | **2,047 ms** | 764 ms | **1,113 ms** | 1 s |
+| trace to logs | 439 ms | 407 ms | — | — | 1 s |
+| exemplar to logs | 401 ms | 562 ms | — | — | 1 s |
+| delay until searchable | 10 ms | 13 ms | 8 ms | 14 ms | 2 s |
+
+**The 24-hour dashboard does not pass under this load.** The three loaded passes
+took 439, 547 and 2,047 ms at 10 M, and 1,113, 872 and 1,105 ms on the full day.
+The cause has not been profiled. The load generator and the server share eight
+cores and 8 GB of memory, and no loaded pass was run with one client.
 
 ## Correlation
 
@@ -127,8 +155,6 @@ Refused batches get `UNAVAILABLE`, which OTLP clients retry.
 
 ## Not tested
 
-- Any latency gate under a fixed mixed ingest load; only the searchable delay is
-  measured while data arrives.
 - 100 M, 1 B and 10 B records. `qualify.py --plan` estimates 360 GB of data,
   720 GB with compaction headroom and 83 hours of ingest for 10 B of each
   signal; this machine had 17 GB free.

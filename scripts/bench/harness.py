@@ -359,12 +359,12 @@ def free_port():
         return s.getsockname()[1]
 
 
-def start_server(binary, data_dir, port):
+def start_server(binary, data_dir, port, grpc_port=None):
     env = {
         **os.environ,
         "PARQTEL_BIND": f"127.0.0.1:{port}",
         "PARQTEL_DATA_DIR": data_dir,
-        "PARQTEL__SERVER__GRPC_BIND_ADDRESS": "",
+        "PARQTEL__SERVER__GRPC_BIND_ADDRESS": f"127.0.0.1:{grpc_port}" if grpc_port else "",
         "RUST_LOG": os.environ.get("RUST_LOG", "warn"),
     }
     log = open(os.path.join(data_dir, "server.log"), "ab")
