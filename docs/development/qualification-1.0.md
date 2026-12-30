@@ -18,7 +18,7 @@ The release metadata job failed there on a stale changelog block, fixed by
 |---|---|---|
 | Interactive logs, 10 B | **not measured** | passes at 10 M only |
 | Interactive metrics, 10 B points | **not measured** | passes at 10 M and on a 57.6 M point day only |
-| Correlation drill-down under 1 s | **not measured** | only the trace to logs half is timed; the exemplar step is checked for correctness only |
+| Correlation drill-down under 1 s | passes with 10 M logs and spans | `exemplar_to_logs`: worst p95 374 ms, see [correlation](#correlation) |
 | Correctness | no unexplained differences in the checks below | one known rollback difference |
 | Ingestion | short runs only | see [ingest rates](#ingest-rates) |
 | Elasticity | partly | scale and reader checks pass; see [not tested](#not-tested) |
@@ -54,6 +54,24 @@ about 4 h, so only the second column tests a day. That column is one run on a
 quiet machine: earlier runs of the same gate under added load reached 1,042 ms,
 so it is not guaranteed
 ([details](../performance/harness.md#the-qualification-gates-at-10-m)).
+
+## Correlation
+
+`exemplar_to_logs` asks `/api/v1/query_exemplars` for one series around a random
+point, checks every returned link against the generator, then follows one returned
+trace id to its trace and logs.
+It ran in the same kind of 10 M run as above (manifest version 2, server code
+unchanged from `27392fb`): 10 M logs, 10 M spans, 100,000 exemplars (the
+default `ingest.max_exemplars`) on four series, about 100 exemplars an answer.
+
+| Concurrency | p95, three runs |
+|---|---|
+| 1 | 81, 86, 85 ms |
+| 8 | 291, 374, 309 ms |
+
+The cold pass, eight requests after a restart, had a p95 of 211 ms. No request
+failed. Exemplars are kept on the node that ingested them, so this covers a
+single node only.
 
 ## Correctness and recovery
 
@@ -109,7 +127,8 @@ Refused batches get `UNAVAILABLE`, which OTLP clients retry.
 
 ## Not tested
 
-- Latency of the exemplar step: no run times exemplar to trace to logs end to end.
+- Any latency gate under a fixed mixed ingest load; only the searchable delay is
+  measured while data arrives.
 - 100 M, 1 B and 10 B records. `qualify.py --plan` estimates 360 GB of data,
   720 GB with compaction headroom and 83 hours of ingest for 10 B of each
   signal; this machine had 17 GB free.
