@@ -6,7 +6,9 @@
 //! and the resource only without one, so a list is *exact* for it unless some
 //! row holds the value in the resource and another one in its attributes.
 //! A name with too many values in a block is not listed at all, and a block
-//! whose lists would grow past a fixed size drops its biggest names.
+//! whose lists would grow past a fixed size drops its biggest names. One whose
+//! names and values alone are too many is marked as having no lists. Names
+//! longer than a listed pair are never stored, and never looked up.
 
 use super::block_filter::{read_for, Source};
 use crate::labels::LabelSet;
@@ -21,10 +23,16 @@ const HEADER: usize = 8;
 const MAX_VALUES: usize = 1_000;
 /// Longest `name` plus `value` listed.
 const MAX_PAIR_BYTES: usize = 256;
-/// Row numbers one block lists, over all names: 64 MB while it is built.
+/// Row numbers one block lists, over all names: 64 MB of them while it is built.
 // shortcut: names on most rows of a very large compacted block are not listed.
 // Lists spilled to disk, or one per row range, would lift this.
 const MAX_ENTRIES: usize = 16_000_000;
+/// Text of the names and values held while a block is built, each charged
+/// [`ENTRY_BYTES`] more for its place in a map.
+const MAX_DICTIONARY_BYTES: usize = 32 << 20;
+const ENTRY_BYTES: usize = 64;
+/// What the file of a block with no lists holds, so it is not tried again.
+const TOO_LARGE: &[u8] = b"PQA0";
 
 /// The index file of the block at `block`.
 pub fn path_of(block: &Path) -> PathBuf {
@@ -45,6 +53,8 @@ struct Rows {
 struct Name {
     values: HashMap<String, Rows>,
     entries: usize,
+    /// Dictionary bytes its values are charged.
+    value_bytes: usize,
 }
 
 /// Collects a block's pairs, row by row.
@@ -53,12 +63,16 @@ pub(super) struct AttrIndexBuilder {
     names: HashMap<String, Option<Name>>,
     rows: u32,
     entries: usize,
+    dictionary_bytes: usize,
     max_entries: usize,
+    max_dictionary_bytes: usize,
+    /// The dictionary outgrew its limit: nothing is collected any more.
+    gave_up: bool,
 }
 
 impl Default for AttrIndexBuilder {
     fn default() -> Self {
-        Self::with_limit(MAX_ENTRIES)
+        Self::with_limits(MAX_ENTRIES, MAX_DICTIONARY_BYTES)
     }
 }
 
@@ -75,17 +89,36 @@ impl AttrIndexBuilder {
         }
     }
 
-    fn with_limit(max_entries: usize) -> Self {
+    fn with_limits(max_entries: usize, max_dictionary_bytes: usize) -> Self {
         Self {
             names: HashMap::new(),
             rows: 0,
             entries: 0,
+            dictionary_bytes: 0,
             max_entries,
+            max_dictionary_bytes,
+            gave_up: false,
         }
     }
 
+    /// Room in the dictionary for `text` bytes more, giving up without it.
+    fn charge(&mut self, text: usize) -> bool {
+        self.dictionary_bytes += text + ENTRY_BYTES;
+        if self.dictionary_bytes > self.max_dictionary_bytes {
+            self.gave_up = true;
+            self.names = HashMap::new();
+        }
+        !self.gave_up
+    }
+
     fn add(&mut self, name: &str, value: &str, row: u32, shadowed: bool) {
+        if self.gave_up || name.len() > MAX_PAIR_BYTES {
+            return;
+        }
         if !self.names.contains_key(name) {
+            if !self.charge(name.len()) {
+                return;
+            }
             self.names.insert(name.to_string(), Some(Name::default()));
         }
         let Some(slot) = self.names.get_mut(name) else {
@@ -97,11 +130,20 @@ impl AttrIndexBuilder {
         if !listed.values.contains_key(value) {
             if listed.values.len() >= MAX_VALUES || name.len() + value.len() > MAX_PAIR_BYTES {
                 self.entries -= listed.entries;
+                self.dictionary_bytes -= listed.value_bytes;
                 *slot = None;
                 return;
             }
+            listed.value_bytes += value.len() + ENTRY_BYTES;
             listed.values.insert(value.to_string(), Rows::default());
+            if !self.charge(value.len()) {
+                return;
+            }
         }
+        // `charge` borrowed the whole builder.
+        let Some(Some(listed)) = self.names.get_mut(name) else {
+            return;
+        };
         let Some(found) = listed.values.get_mut(value) else {
             return;
         };
@@ -125,11 +167,15 @@ impl AttrIndexBuilder {
             .max_by_key(|slot| slot.as_ref().map(|n| n.entries));
         if let Some(listed) = biggest.and_then(Option::take) {
             self.entries -= listed.entries;
+            self.dictionary_bytes -= listed.value_bytes;
         }
     }
 
     /// The file contents; empty when they could not be compressed.
     pub(super) fn finish(self) -> Vec<u8> {
+        if self.gave_up {
+            return TOO_LARGE.to_vec();
+        }
         let mut body = Vec::new();
         put(&mut body, u64::from(self.rows));
         let names: BTreeMap<_, _> = self.names.into_iter().collect();
@@ -248,9 +294,13 @@ pub fn matching(
     parse(&zstd::decode_all(packed).ok()?, rows as u64, pairs)
 }
 
-/// Whether the file of the block reads back.
+/// Whether nothing is left to write: the file reads back, or says the block
+/// has no lists.
 pub fn is_intact(block: &Path, source: Source) -> bool {
     read_for(&path_of(block), source).is_some_and(|bytes| {
+        if bytes == TOO_LARGE {
+            return true;
+        }
         bytes
             .split_at_checked(HEADER)
             .is_some_and(|(header, body)| {
@@ -298,8 +348,9 @@ fn parse(data: &[u8], expected: u64, pairs: &[(String, String)]) -> Option<Match
     let mut rows: Option<Vec<u64>> = None;
     let mut exact = true;
     for ((found, seen), (name, _)) in found.into_iter().zip(seen).zip(pairs) {
-        // Ids are columns of their own, not attributes: the lists say nothing.
-        if matches!(name.as_str(), "trace_id" | "span_id") {
+        // Ids are columns of their own, not attributes, and long names are
+        // never stored: the lists say nothing of either.
+        if matches!(name.as_str(), "trace_id" | "span_id") || name.len() > MAX_PAIR_BYTES {
             exact = false;
             continue;
         }
@@ -409,7 +460,7 @@ mod tests {
 
     #[test]
     fn past_the_size_limit_the_biggest_names_are_dropped() {
-        let mut builder = AttrIndexBuilder::with_limit(10);
+        let mut builder = AttrIndexBuilder::with_limits(10, MAX_DICTIONARY_BYTES);
         for i in 0..8 {
             let rare: &[(&str, &str)] = if i == 3 { &[("err", "x")] } else { &[] };
             builder.push(&labels(&[("env", "p")]), &labels(rare));
@@ -420,6 +471,38 @@ mod tests {
         // "env", on every row, narrows nothing; it must not read as absent.
         assert_eq!(ask(&data, 16, &[("env", "p")]), None);
         assert_eq!(ask(&data, 16, &[("err", "x")]), Some((vec![(6, 7)], true)));
+    }
+
+    #[test]
+    fn long_names_are_neither_stored_nor_looked_up() {
+        let mut builder = AttrIndexBuilder::default();
+        for i in 0..500 {
+            let long = format!("{i:0300}");
+            builder.push(&labels(&[(&long, "v"), ("k", "v")]), &labels(&[]));
+        }
+        assert_eq!(builder.names.len(), 1);
+        let data = zstd::decode_all(&builder.finish()[HEADER..]).unwrap();
+        // Not stored, so it must not read as in no row.
+        assert_eq!(ask(&data, 500, &[(&format!("{:0300}", 7), "v")]), None);
+        assert_eq!(ask(&data, 500, &[("k", "v")]), Some((vec![(0, 500)], true)));
+    }
+
+    #[test]
+    fn a_dictionary_too_large_leaves_the_block_without_lists() {
+        let mut builder = AttrIndexBuilder::with_limits(MAX_ENTRIES, 1_000);
+        for i in 0..50 {
+            builder.push(&labels(&[(&format!("name{i}"), "v")]), &labels(&[]));
+        }
+        assert!(builder.names.is_empty());
+        let file = builder.finish();
+        assert_eq!(file, TOO_LARGE);
+        let dir = tempfile::tempdir().unwrap();
+        let block = dir.path().join("b.parquet");
+        let source = Source { size: 1, crc: None };
+        super::super::block_filter::store(&path_of(&block), source, &file);
+        // Settled, so backfill leaves it, and it answers nothing.
+        assert!(is_intact(&block, source));
+        assert!(matching(&block, source, 50, &[("name1".into(), "v".into())]).is_none());
     }
 
     #[test]
