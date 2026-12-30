@@ -62,41 +62,6 @@ pub struct SignalStats {
     pub bytes: u64,
 }
 
-/// The file names a writer may leave out: those of blocks the query reads, or
-/// rules out as holding no match. Naming a block the scan limit drops would
-/// lose its rows.
-///
-/// Scans keep the last `limit` blocks of the index's order, and latest-row
-/// scans the first `limit` by the order they return rows in. Pruning only
-/// moves a block further inside both, so a block inside both among all the
-/// candidates is never dropped.
-// shortcut: past the limit an ascending query names few or none of the newest
-// blocks, so it can repeat a just-published row.
-fn listed_names(
-    blocks: &[parqtel_core::models::storage::BlockMetadata],
-    limit: usize,
-    newest_first: bool,
-) -> Vec<String> {
-    let mut kept: Vec<_> = blocks
-        .iter()
-        .skip(blocks.len().saturating_sub(limit))
-        .collect();
-    if blocks.len() > limit {
-        let mut by_rows: Vec<_> = blocks.iter().collect();
-        if newest_first {
-            by_rows.sort_by_key(|b| std::cmp::Reverse(b.end_timestamp_ns));
-        } else {
-            by_rows.sort_by_key(|b| b.start_timestamp_ns);
-        }
-        let within: std::collections::HashSet<_> =
-            by_rows.iter().take(limit).map(|b| &b.path).collect();
-        kept.retain(|b| within.contains(&b.path));
-    }
-    kept.iter()
-        .filter_map(|b| Some(b.path.file_name()?.to_string_lossy().into_owned()))
-        .collect()
-}
-
 impl QueryExecutor {
     /// Default instant-selector lookback: the Prometheus lookback-delta.
     const DEFAULT_LOOKBACK_NS: i64 = 5 * 60 * 1_000_000_000;
@@ -270,7 +235,6 @@ impl QueryExecutor {
         start_ns: i64,
         end_ns: i64,
         blocks: &[parqtel_core::models::storage::BlockMetadata],
-        newest_first: bool,
     ) -> crate::remote::RemoteBufferRows {
         let Some(remote) = self.remote.clone() else {
             return Default::default();
@@ -281,11 +245,13 @@ impl QueryExecutor {
             since_ns: 0,
             start_ns,
             end_ns,
-            listed: listed_names(
-                blocks,
-                parqtel_core::Scanner::max_scan_blocks(),
-                newest_first,
-            ),
+            // Every candidate: a scan that completes read it or ruled it out, and
+            // one past the scan limit reports its answer as incomplete.
+            // shortcut: at ~90 bytes a name, some 100k blocks fill a request.
+            listed: blocks
+                .iter()
+                .filter_map(|b| Some(b.path.file_name()?.to_string_lossy().into_owned()))
+                .collect(),
             limit: crate::remote::MAX_BUFFER_ROWS,
         };
         match remote.fetch(request).await {
@@ -389,7 +355,6 @@ impl QueryExecutor {
                 start_ns,
                 end_ns,
                 blocks,
-                true,
             )
             .await;
         rows.points
@@ -409,7 +374,6 @@ impl QueryExecutor {
         start_ns: i64,
         end_ns: i64,
         blocks: &[parqtel_core::models::storage::BlockMetadata],
-        newest_first: bool,
     ) -> Vec<parqtel_core::LogRecord> {
         let rows = self
             .remote_rows(
@@ -418,7 +382,6 @@ impl QueryExecutor {
                 start_ns,
                 end_ns,
                 blocks,
-                newest_first,
             )
             .await;
         rows.logs
@@ -437,7 +400,6 @@ impl QueryExecutor {
                 start_ns,
                 end_ns,
                 &[],
-                true,
             )
             .await;
         let mut seen = std::collections::HashSet::new();

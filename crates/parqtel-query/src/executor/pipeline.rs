@@ -426,7 +426,7 @@ impl QueryExecutor {
         };
         logs.extend(live);
         logs.extend(
-            self.remote_logs(start_ns, end_ns, &listed, true)
+            self.remote_logs(start_ns, end_ns, &listed)
                 .await
                 .into_iter()
                 .filter(|l| keep(l)),
@@ -504,7 +504,7 @@ impl QueryExecutor {
                 return Err(blocks_truncated_error());
             }
         }
-        for log in self.remote_logs(start_ns, end_ns, &listed, true).await {
+        for log in self.remote_logs(start_ns, end_ns, &listed).await {
             count(&log);
         }
         let groups = std::mem::take(&mut *groups.lock().unwrap_or_else(|e| e.into_inner()));
