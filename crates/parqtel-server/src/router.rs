@@ -1,5 +1,6 @@
 use crate::handlers;
 use crate::state::AppState;
+use axum::body::HttpBody as _;
 use axum::{
     extract::State,
     http::{header, HeaderValue, Request, StatusCode},
@@ -10,7 +11,7 @@ use axum::{
 };
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_http::{
     cors::{Any, CorsLayer},
     limit::RequestBodyLimitLayer,
@@ -91,8 +92,42 @@ async fn scan_share(
     let principal = req.extensions().get::<crate::auth::Principal>().cloned();
     let principal = principal.as_ref().map(|p| p.0.as_str());
     let queries = principal.filter(|_| is_query_path(req.uri().path()));
-    let _query = state.inner.query_shares.permit(queries).await;
-    state.inner.scan_shares.run(principal, next.run(req)).await
+    let query = state.inner.query_shares.permit(queries).await;
+    let response = state.inner.scan_shares.run(principal, next.run(req)).await;
+    match query {
+        Some(permit) => hold_until_sent(response, permit).await,
+        None => response,
+    }
+}
+
+/// Keeps `permit` until a buffered body has been written out or dropped: a
+/// slow client holds the response's memory long after the handler returned.
+/// Streamed bodies are left as they are; they take their own permits.
+async fn hold_until_sent(response: Response, permit: OwnedSemaphorePermit) -> Response {
+    struct Held {
+        data: bytes::Bytes,
+        _permit: OwnedSemaphorePermit,
+    }
+    impl AsRef<[u8]> for Held {
+        fn as_ref(&self) -> &[u8] {
+            &self.data
+        }
+    }
+    if response.body().size_hint().exact().is_none() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(data) => {
+            let held = Held {
+                data,
+                _permit: permit,
+            };
+            let data = bytes::Bytes::from_owner(held);
+            Response::from_parts(parts, axum::body::Body::from(data))
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 #[derive(Clone)]

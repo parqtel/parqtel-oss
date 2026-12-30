@@ -86,8 +86,10 @@ pub async fn stream_logs(
             // The body runs after the middleware has returned, so each slice
             // takes the principal's limits itself.
             let principal = principal.as_ref().map(|Extension(p)| p.0.as_str());
+            // Held until the slice's rows have been taken by the client.
+            let mut _query = None;
             let limited = async {
-                let _query = state.inner.query_shares.permit(principal).await;
+                _query = state.inner.query_shares.permit(principal).await;
                 state.inner.scan_shares.run(principal, slice).await
             };
             let response = bounded_slice(deadline, limited).await;
