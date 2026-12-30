@@ -99,7 +99,12 @@ async fn contract(store: Arc<dyn ObjectStore>, prefix: &str, conditional: bool) 
     }
 
     // The catalog on top: the probe startup runs, publish, retire, fold.
-    catalog.check_publish("contract").await.unwrap();
+    if store.to_string().starts_with("LocalFileSystem") {
+        // Without compare-and-swap it could not serve shared nodes.
+        assert!(catalog.check_publish("contract").await.is_err());
+    } else {
+        catalog.check_publish("contract").await.unwrap();
+    }
     catalog
         .publish(
             vec![block("a.parquet"), block("b.parquet")],
@@ -230,4 +235,105 @@ async fn a_silent_store_is_given_up_on() {
     assert!(got.is_err());
     let waited = started.elapsed();
     assert!(waited < std::time::Duration::from_secs(8), "{waited:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn filesystem_backend_meets_the_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> =
+        Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+    contract(store.clone(), "fs", true).await;
+    block_round_trip(store, "fs/blocks").await;
+}
+
+/// An S3 endpoint that answers the n-th request with `answer(n)`, and counts
+/// the requests it got.
+fn fake_s3(
+    answer: impl Fn(usize) -> String + Send + 'static,
+) -> (Arc<dyn ObjectStore>, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(AtomicUsize::new(0));
+    let count = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            // The requests here are all bodiless reads.
+            while lines.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+            let response = answer(count.fetch_add(1, Ordering::SeqCst));
+            stream.write_all(response.as_bytes()).unwrap();
+        }
+    });
+    let store = client(&ObjectStoreConfig {
+        enabled: true,
+        bucket: "b".into(),
+        endpoint: Some(endpoint),
+        access_key: Some("key".into()),
+        secret_key: Some("secret".into()),
+        request_timeout_secs: 2,
+        retry_timeout_secs: 20,
+        max_retries: 3,
+        ..Default::default()
+    })
+    .unwrap();
+    (store, seen)
+}
+
+fn reply(status: &str, declared: usize, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {declared}\r\nETag: \"e\"\r\n\
+         Last-Modified: Thu, 01 Jan 2026 00:00:00 GMT\r\nConnection: close\r\n\r\n{body}"
+    )
+}
+
+fn error_reply(status: &str, code: &str) -> String {
+    let body = format!("<Error><Code>{code}</Code></Error>");
+    reply(status, body.len(), &body)
+}
+
+async fn read(store: &Arc<dyn ObjectStore>) -> object_store::Result<Vec<u8>> {
+    let got = store.get(&object_store::path::Path::from("x")).await?;
+    Ok(got.bytes().await?.to_vec())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn throttling_is_retried_and_gives_up_after_the_budget() {
+    use std::sync::atomic::Ordering;
+    let slow = || error_reply("503 Service Unavailable", "SlowDown");
+    let (store, seen) = fake_s3(move |n| {
+        if n < 2 {
+            slow()
+        } else {
+            reply("200 OK", 5, "block")
+        }
+    });
+    assert_eq!(read(&store).await.unwrap(), b"block");
+    assert_eq!(seen.load(Ordering::SeqCst), 3);
+
+    let (store, seen) = fake_s3(move |_| slow());
+    assert!(read(&store).await.is_err());
+    // The first try and `max_retries` more.
+    assert_eq!(seen.load(Ordering::SeqCst), 4);
+}
+
+/// Expired credentials must not look like a missing block, which a scan skips.
+#[tokio::test(flavor = "multi_thread")]
+async fn expired_credentials_are_an_error_not_a_missing_object() {
+    let (store, _) = fake_s3(|_| error_reply("400 Bad Request", "ExpiredToken"));
+    let error = read(&store).await.unwrap_err();
+    assert!(
+        !matches!(error, object_store::Error::NotFound { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("ExpiredToken"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_truncated_response_is_an_error() {
+    // Every answer promises more than it sends.
+    let (store, _) = fake_s3(|_| reply("200 OK", 100, "short"));
+    assert!(read(&store).await.is_err());
 }
