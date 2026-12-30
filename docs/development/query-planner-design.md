@@ -142,6 +142,31 @@ So phase 6 stays unbuilt. Not covered: request latency (the store is in memory),
 metric and trace queries, and attribute predicates. Rerun with
 `cargo test --release -p parqtel-core --test plan_cost -- --ignored --nocapture`.
 
+The second comparison runs two plans on the same blocks. Two-pass counts and
+picks rows from the filtered columns, then reads the rows it returns; single-pass
+filters while decoding. The store adds 20 ms to each request and the chunk cache
+holds 4 MiB, so it cannot keep what one scan reads. `tenth` is in one record in
+ten; every search is for the newest `keep` matches. One run each.
+
+| Word, keep | Cold GETs, two-pass | Cold GETs, single-pass | Cold ms, two-pass | Cold ms, single-pass |
+|---|---:|---:|---:|---:|
+| every record, 10 | 24 | 42 | 245 | 450 |
+| every record, 10,000 | 28 | 42 | 294 | 480 |
+| every record, all | 42 | 42 | 491 | 470 |
+| tenth, 10 | 24 | 324 | 232 | 2,588 |
+| tenth, 10,000 | 324 | 324 | 2,592 | 2,558 |
+
+Two-pass never made more requests, so choosing between these two has nothing to
+gain here. When every match is returned the two were within 5% of each other,
+in either direction across two runs.
+
+With a 4 MiB cache some searches fetched 337 MB from 19 MB of blocks: chunks were
+evicted before the same scan came back to them. With the 256 MiB the default
+`cache_bytes` gives, every case fetched about 19 MB, once. A small `object_store.cache_bytes`
+(the chunk cache is a quarter of it) therefore costs far more than the space it
+saves. Rerun with
+`cargo test --release -p parqtel-core --test plan_passes -- --ignored --nocapture`.
+
 ## Decisions needed
 
 - Make tail matching case-insensitive? It changes results for existing clients.
