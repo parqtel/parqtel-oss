@@ -5,7 +5,7 @@ use super::pruning::{
     page_ranges_in_time, plan_row_selection, project_present, restrict_to_ranges,
     row_groups_in_range, row_groups_matching_value,
 };
-use super::step_cache::{self, STEP_CACHE_NS, VOLUME_CELL_NS};
+use super::step_cache::{self, MAX_ENTRY_SAMPLES, STEP_CACHE_NS, VOLUME_CELL_NS};
 use super::Scanner;
 use super::{
     acquire_scan_slot, check_cancelled, max_scan_blocks, prefetch_block_footers, record_scan_block,
@@ -1391,7 +1391,8 @@ impl Scanner {
     }
 
     /// A block's samples thinned to [`STEP_CACHE_NS`], cached. `None` when the
-    /// block is not one to cache: it holds histograms or summaries.
+    /// block is not one to cache: it holds histograms or summaries, or its steps
+    /// would not fit.
     fn read_steps(
         meta: &BlockMetadata,
         opened: &OpenedBlock,
@@ -1408,17 +1409,25 @@ impl Scanner {
             step_ns: STEP_CACHE_NS,
         };
         let mut cells = HashMap::new();
-        let series = Self::read_indexed(
+        let limit = RowBudget::new(MAX_ENTRY_SAMPLES);
+        let series = match Self::read_indexed(
             opened,
             index,
             ids,
             i64::MIN,
             i64::MAX,
             (0, 0),
-            None,
+            Some(&limit),
             Some(steps),
             Some(&mut cells),
-        )?;
+        ) {
+            Ok(series) => series,
+            Err(Error::Validation(_)) => {
+                step_cache::put(key, None);
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         let numbers = series.samples.iter().all(|(_, v)| {
             matches!(
                 v,

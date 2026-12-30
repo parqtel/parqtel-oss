@@ -18,6 +18,10 @@ pub const STEP_CACHE_NS: i64 = 300 * 1_000_000_000;
 /// query over more blocks than fit misses on all of them and costs about what
 /// reading rows does; make the budget configurable when that happens.
 const BUDGET_BYTES: usize = 192 << 20;
+/// The most samples one block's entry may hold: filling it is not charged to
+/// the query's `max_raw_samples`, so this bounds what it can allocate.
+pub(super) const MAX_ENTRY_SAMPLES: u64 =
+    (BUDGET_BYTES / size_of::<(i64, crate::MetricValue)>()) as u64;
 /// Samples are counted per cell of this width for the volume histogram. A range
 /// on 5-minute boundaries splits into 60 volume buckets whose edges are all
 /// multiples of it, so the counts stay exact.

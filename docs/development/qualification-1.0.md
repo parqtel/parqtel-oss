@@ -17,7 +17,7 @@ The release metadata job failed there on a stale changelog block, fixed by
 | Gate | State | Evidence |
 |---|---|---|
 | Interactive logs, 10 B | **not measured** | passes at 10 M only |
-| Interactive metrics, 10 B points | **not measured** | at reduced scale the 24-hour dashboard **fails under [mixed ingest](#under-mixed-ingest-load)** |
+| Interactive metrics, 10 B points | **not measured** | at reduced scale the 24-hour dashboard passes under [mixed ingest](#with-pre-aggregated-samples) only with `preaggregated=true` |
 | Correlation drill-down under 1 s | passes with 10 M logs and spans | `exemplar_to_logs`: worst p95 374 ms, see [correlation](#correlation) |
 | Correctness | no unexplained differences in the checks below | one known rollback difference |
 | Ingestion | short runs only | see [ingest rates](#ingest-rates) |
@@ -78,7 +78,7 @@ Worst warm p95:
 | exemplar to logs | 401 ms | 562 ms | — | — | 1 s |
 | delay until searchable | 10 ms | 13 ms | 8 ms | 14 ms | 2 s |
 
-**The 24-hour dashboard does not pass under this load.** The three loaded passes
+**Without pre-aggregation the 24-hour dashboard does not pass under this load.** The three loaded passes
 took 439, 547 and 2,047 ms at 10 M, and 1,113, 872 and 1,105 ms on the full day.
 Profiling the full day (57.6 M points) found CPU saturation and no single
 defect:
@@ -106,6 +106,24 @@ Also tried: `PLAIN`, `DELTA_BINARY_PACKED` and `BYTE_STREAM_SPLIT` for
 timestamps and values (373 to 439 CPU ms a query against 379 for the current
 dictionary encoding), and lowering `query.max_concurrent_scans` to 4 or 2, which
 made latency worse. No engine code changed.
+
+### With pre-aggregated samples
+
+`query_range?preaggregated=true` moves the range onto 5-minute boundaries and
+answers from the newest sample of each series in each 5-minute step, cached in
+memory per block. Values equal the raw answer at the times they are labelled
+with. The 24-hour dashboard gate now sends it, and passes in both runs under the
+same 200,000 items/s load:
+
+| 24-hour dashboard, worst warm p95 | Idle | Loaded | Cold |
+|---|---:|---:|---:|
+| 10 M logs, spans and points | 131 ms | 162 ms | 199 ms |
+| 57.6 M points, one day | 348 ms | 424 ms | 705 ms |
+
+The table above this one is the dashboard without the parameter, which still
+exceeds 1 s under load. The cold column is the first pass after a restart, when
+the cache is empty. On one client the full day costs 90 CPU ms a query against
+300 without it.
 
 ## Correlation
 
