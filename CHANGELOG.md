@@ -168,6 +168,7 @@ build cannot reach a registry or the release page.
 - answer long ranges from per-block 5-minute samples on request (#176)
 - share one range request between readers missing the same chunk
 - keep reused chunks in memory through a wide scan
+- do not refetch the chunks a scan is working on
 
 #### Refactoring
 
