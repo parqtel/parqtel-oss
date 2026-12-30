@@ -1535,3 +1535,42 @@ async fn steps_answer_as_rows_do() {
         scan(start, end, step).await
     );
 }
+
+/// A block with a histogram is not cached: asking for steps reads its rows.
+#[tokio::test]
+async fn steps_leave_histogram_blocks_to_the_row_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let labels = LabelSet::try_from_iter([("host", "a")]).unwrap();
+    let histogram = MetricValue::histogram(1, 1.0, None, None, vec![1.0], vec![1, 0]);
+    let points = [(1, MetricValue::Double(1.0)), (2, histogram)]
+        .map(|(t, v)| DataPoint::new(t * STEP_CACHE_NS, v, labels.clone()).unwrap());
+    let mut meta = block_of(&dir.path().join("h.parquet"), points.to_vec());
+    meta.start_timestamp_ns = STEP_CACHE_NS;
+    let scan = || async {
+        Scanner::scan_series(
+            vec![meta.clone()],
+            "scan.cpu".into(),
+            0,
+            3 * STEP_CACHE_NS,
+            vec![SeriesSelector::all()],
+            0,
+            0,
+            BufferedSeries::new(None, 0, 0),
+            usize::MAX,
+            Some(StepGrid {
+                start_ns: 0,
+                step_ns: STEP_CACHE_NS,
+            }),
+        )
+        .await
+        .unwrap()
+        .series
+        .remove(0)
+        .samples
+    };
+    let rows = scan().await;
+    assert_eq!(rows.len(), 2);
+    for _ in 0..2 {
+        assert_eq!(crate::storage::scanner::with_step_cache(scan()).await, rows);
+    }
+}

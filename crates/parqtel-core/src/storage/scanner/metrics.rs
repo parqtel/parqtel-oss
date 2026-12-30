@@ -1428,23 +1428,15 @@ impl Scanner {
             }
             Err(error) => return Err(error),
         };
-        let numbers = series.samples.iter().all(|(_, v)| {
-            matches!(
-                v,
-                crate::MetricValue::Double(_) | crate::MetricValue::Int(_)
-            )
+        let mut series = series;
+        // Held for a long time, and counted by length.
+        series.samples.shrink_to_fit();
+        let entry = Arc::new(step_cache::Entry {
+            series,
+            cells: cells.into_iter().collect(),
         });
-        let entry = numbers.then(|| {
-            let mut series = series;
-            // Held for a long time, and counted by length.
-            series.samples.shrink_to_fit();
-            Arc::new(step_cache::Entry {
-                series,
-                cells: cells.into_iter().collect(),
-            })
-        });
-        step_cache::put(key, entry.clone());
-        Ok(entry)
+        step_cache::put(key, Some(Arc::clone(&entry)));
+        Ok(Some(entry))
     }
 
     /// Reads one block through its series table.
@@ -1555,6 +1547,11 @@ impl Scanner {
                 ),
                 Err(_) => None,
             };
+            // A cache fill takes numbers only. Stop before a histogram or
+            // summary is decoded: the fill's budget does not count its contents.
+            if cells.is_some() && vc_arr.is_some_and(|vc| vc.null_count() != vc.len()) {
+                return Err(Error::Validation("block holds non-numeric values".into()));
+            }
             let value = |row| decode_value(Some(vf_arr), vi_arr, vc_arr, row);
 
             crate::storage::scanner::count(
