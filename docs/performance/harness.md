@@ -207,7 +207,7 @@ the eight-core development machine (commit `effab13`):
 | exact indexed count | 123 ms |
 | exact metric selector | 4 ms |
 | one-hour rate over 100 series | 33 ms |
-| metric exemplar to trace to logs | 362 ms |
+| trace to logs, from a known trace id | 362 ms |
 | delay until searchable | 8 ms |
 | sum over all series, 4 h of data, 1 client | 165 ms |
 | sum over all series, 4 h of data, 8 clients | 803 ms |

@@ -18,7 +18,7 @@ The release metadata job failed there on a stale changelog block, fixed by
 |---|---|---|
 | Interactive logs, 10 B | **not measured** | passes at 10 M only |
 | Interactive metrics, 10 B points | **not measured** | passes at 10 M and on a 57.6 M point day only |
-| Correlation drill-down under 1 s | passes at 10 M | `trace_to_logs` below |
+| Correlation drill-down under 1 s | **not measured** | only the trace to logs half is timed; the exemplar step is checked for correctness only |
 | Correctness | no unexplained differences in the checks below | one known rollback difference |
 | Ingestion | short runs only | see [ingest rates](#ingest-rates) |
 | Elasticity | partly | scale and reader checks pass; see [not tested](#not-tested) |
@@ -46,7 +46,7 @@ are reduced scale, so the runner reports `not a qualification`. Worst warm p95:
 | exact metric selector | 3 ms | 3 ms | 1 s |
 | one-hour rate over 100 series | 14 ms | 19 ms | 1 s |
 | 24-hour dashboard | 339 ms | 690 ms | 1 s |
-| exemplar to trace to logs | 259 ms | — | 1 s |
+| trace to logs, from a known trace id | 259 ms | — | 1 s |
 | delay until searchable | 10 ms | 13 ms | 2 s |
 
 Both used 10,000 series; the frozen target is 100,000. The 10 M point data spans
@@ -109,6 +109,7 @@ Refused batches get `UNAVAILABLE`, which OTLP clients retry.
 
 ## Not tested
 
+- Latency of the exemplar step: no run times exemplar to trace to logs end to end.
 - 100 M, 1 B and 10 B records. `qualify.py --plan` estimates 360 GB of data,
   720 GB with compaction headroom and 83 hours of ingest for 10 B of each
   signal; this machine had 17 GB free.
