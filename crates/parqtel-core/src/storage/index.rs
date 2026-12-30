@@ -82,7 +82,13 @@ pub struct BlockIndex {
     label_values: LabelValueMap,
     sidecar_path: PathBuf,
     label_values_path: PathBuf,
+    /// File names of recently removed blocks, with when each left.
+    departed: Vec<(std::time::Instant, String)>,
 }
+
+/// How long [`BlockIndex::departed`] remembers a removed block: far longer than
+/// a writer keeps flushed rows.
+const DEPARTED_FOR: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl BlockIndex {
     /// Creates a new [BlockIndex] for the given data directory.
@@ -93,6 +99,7 @@ impl BlockIndex {
             label_values: LabelValueMap::new(),
             sidecar_path: data_dir.join("index.json"),
             label_values_path: data_dir.join("label_values.json"),
+            departed: Vec::new(),
         }
     }
 
@@ -233,6 +240,11 @@ impl BlockIndex {
 
     /// Removes a block from the index. **Does not persist.**
     pub fn remove(&mut self, path: &Path) {
+        self.departed.retain(|(at, _)| at.elapsed() < DEPARTED_FOR);
+        if let Some(name) = path.file_name() {
+            let name = name.to_string_lossy().into_owned();
+            self.departed.push((std::time::Instant::now(), name));
+        }
         self.blocks.0.retain(|b| b.path != path);
         self.reindex();
     }
@@ -240,6 +252,12 @@ impl BlockIndex {
     /// Replaces a set of blocks with `new`, dropping any whose path is in
     /// `removed_paths`. Used by compaction and retention to publish a change
     /// in a single swap instead of many `retain` scans.
+    /// The names of blocks removed lately. A reader tells writers it has these
+    /// too: a merged block it now reads holds their rows.
+    pub fn departed(&self) -> impl Iterator<Item = &str> {
+        self.departed.iter().map(|(_, name)| name.as_str())
+    }
+
     pub fn replace(&mut self, removed_paths: &[PathBuf], new: Option<BlockMetadata>) {
         if !removed_paths.is_empty() {
             self.blocks.0.retain(|b| !removed_paths.contains(&b.path));

@@ -11,6 +11,7 @@ use crate::models::traces::Span;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
 
 /// Number of independent maps the metric buffer is split into.
@@ -263,6 +264,8 @@ pub struct MemoryBuffer {
     usage: Arc<BufferUsage>,
     /// Metric `(shard, epoch)` runs that a listed block already holds.
     hidden: Arc<std::sync::RwLock<HiddenRuns>>,
+    /// How long flushed rows stay before they are dropped.
+    linger: Duration,
 }
 
 /// Per hidden `(shard, epoch)` run, the name of the block that holds it.
@@ -328,7 +331,36 @@ impl MemoryBuffer {
             }),
             usage: Arc::new(BufferUsage::default()),
             hidden: Default::default(),
+            linger: Duration::ZERO,
         }
+    }
+
+    /// Keeps flushed rows for `linger` after their drop is asked for. A writer
+    /// needs this for readers that have not yet seen the new block: the rows
+    /// stay hidden from every query that names it, and reach the others.
+    #[must_use]
+    pub fn with_linger(mut self, linger: Duration) -> Self {
+        self.linger = linger;
+        self
+    }
+
+    /// Runs `remove` on this buffer now, or after the linger time.
+    async fn after_linger<F>(&self, remove: impl FnOnce(Self) -> F + Send + 'static)
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
+        let now = Self {
+            linger: Duration::ZERO,
+            ..self.clone()
+        };
+        if self.linger.is_zero() {
+            return remove(now).await;
+        }
+        let linger = self.linger;
+        tokio::spawn(async move {
+            tokio::time::sleep(linger).await;
+            remove(now).await;
+        });
     }
 
     pub fn limits(&self) -> BufferLimits {
@@ -535,6 +567,12 @@ impl MemoryBuffer {
         if runs.is_empty() {
             return;
         }
+        let runs = runs.to_vec();
+        self.after_linger(|buffer| async move { buffer.drop_runs(&runs).await })
+            .await;
+    }
+
+    async fn drop_runs(&self, runs: &[(u16, u64)]) {
         let mut freed: Vec<Vec<DataPoint>> = Vec::new();
         for map in self.metrics.iter() {
             let mut map = map.write().await;
@@ -1086,6 +1124,11 @@ impl MemoryBuffer {
     /// rows a flushed block was written from. Rows that eviction already
     /// removed are skipped, and rows of later blocks are never touched.
     pub async fn drop_flushed_logs(&self, from: u64, to: u64) {
+        self.after_linger(move |buffer| async move { buffer.drop_logs(from, to).await })
+            .await;
+    }
+
+    async fn drop_logs(&self, from: u64, to: u64) {
         let dropped = self.logs.write().await.drain_seqs(from, to);
         let bytes: usize = dropped.iter().map(log_row_bytes).sum();
         self.usage.remove(1, dropped.len(), bytes);
@@ -1108,6 +1151,11 @@ impl MemoryBuffer {
 
     /// As [`Self::drop_flushed_logs`], for spans.
     pub async fn drop_flushed_spans(&self, from: u64, to: u64) {
+        self.after_linger(move |buffer| async move { buffer.drop_spans(from, to).await })
+            .await;
+    }
+
+    async fn drop_spans(&self, from: u64, to: u64) {
         let dropped = self.spans.write().await.drain_seqs(from, to);
         let bytes: usize = dropped.iter().map(span_row_bytes).sum();
         self.usage.remove(2, dropped.len(), bytes);

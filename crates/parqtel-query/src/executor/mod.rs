@@ -239,6 +239,19 @@ impl QueryExecutor {
         let Some(remote) = self.remote.clone() else {
             return Default::default();
         };
+        let mut listed: Vec<String> = blocks
+            .iter()
+            .filter_map(|b| Some(b.path.file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        // No caller holds an index guard here.
+        let index = match signal {
+            crate::remote::RemoteSignal::Metrics => Some(&self.index),
+            crate::remote::RemoteSignal::Logs => Some(&self.log_index),
+            crate::remote::RemoteSignal::Traces => None,
+        };
+        if let Some(index) = index {
+            listed.extend(index.read().await.departed().map(String::from));
+        }
         let request = crate::remote::RemoteBufferRequest {
             signal,
             metric,
@@ -248,10 +261,7 @@ impl QueryExecutor {
             // Every candidate: a scan that completes read it or ruled it out, and
             // one past the scan limit reports its answer as incomplete.
             // shortcut: at ~90 bytes a name, some 100k blocks fill a request.
-            listed: blocks
-                .iter()
-                .filter_map(|b| Some(b.path.file_name()?.to_string_lossy().into_owned()))
-                .collect(),
+            listed,
             limit: crate::remote::MAX_BUFFER_ROWS,
         };
         match remote.fetch(request).await {

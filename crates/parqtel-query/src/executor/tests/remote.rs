@@ -297,3 +297,19 @@ async fn a_reader_past_the_scan_limit_names_every_candidate() {
 
     assert_eq!(remote.requests.lock().unwrap()[0].listed.len(), total);
 }
+
+/// A writer may still hold the rows of a block the reader has since replaced
+/// with a merged one, so the reader names the replaced block too.
+#[tokio::test]
+async fn a_reader_names_the_blocks_it_lately_removed() {
+    let remote = Arc::new(FakeRemote::new(vec![]));
+    let (exec, _dir) = reader(remote.clone());
+    exec.log_blocks()
+        .write()
+        .await
+        .remove(std::path::Path::new("/d/l0.parquet"));
+
+    exec.latest_logs(0, 4000, "", None, 10, true).await.ok();
+
+    assert_eq!(remote.requests.lock().unwrap()[0].listed, ["l0.parquet"]);
+}

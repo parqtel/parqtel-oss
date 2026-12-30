@@ -160,11 +160,21 @@ pub(crate) async fn run_server(
     // A role without ingest never writes it; it still exists because the query
     // executor reads through it, but it takes no configured ingest capacity.
     let memory_buffer = if role.runs_ingest() {
+        // Readers see a new block only at their next catalog sync; until then
+        // they get its rows from this buffer. Three intervals allow for a slow one.
+        let linger = match role == parqtel_core::config::NodeRole::Writer
+            && config.object_store.enabled
+            && config.query.internal_auth_token.is_some()
+        {
+            true => config.object_store.catalog_interval_secs.saturating_mul(3),
+            false => 0,
+        };
         parqtel_core::MemoryBuffer::with_limits(
             config.ingest.buffer_max_points,
             config.ingest.buffer_max_bytes,
             config.ingest.buffer_overflow_policy,
         )
+        .with_linger(std::time::Duration::from_secs(linger))
     } else {
         parqtel_core::MemoryBuffer::new()
     };
