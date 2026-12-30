@@ -4098,6 +4098,110 @@ async fn every_query_route_explains_its_work() {
 
 #[tokio::test]
 async fn a_principal_over_its_share_waits_while_others_are_served() {
+    a_principal_over_its_limit_waits(|c| c.max_scans_per_principal = 1, |s| &s.scan_shares).await;
+}
+
+/// The stream takes a permit per slice, not one for the whole response, so a
+/// limit of one does not deadlock it.
+#[tokio::test]
+async fn a_principal_over_its_query_limit_waits_while_others_are_served() {
+    a_principal_over_its_limit_waits(|c| c.max_queries_per_principal = 1, |s| &s.query_shares)
+        .await;
+}
+
+/// A slow client's responses still occupy memory, so they still count.
+#[tokio::test]
+async fn an_unread_response_keeps_its_query_permit() {
+    use http_body_util::BodyExt as _;
+    use parqtel_core::config::{AuthConfig, AuthScope, AuthTokenConfig};
+    use std::time::Duration;
+
+    let mut config = temp_config();
+    config.query.max_queries_per_principal = 1;
+    config.auth = AuthConfig {
+        enabled: true,
+        tokens: vec![AuthTokenConfig {
+            name: "slow".into(),
+            token: Some("slow-token".into()),
+            token_sha256: None,
+            actions: vec![AuthScope::Read],
+            datasets: Vec::new(),
+        }],
+        header: "authorization".into(),
+        oidc: None,
+    };
+    let state = setup_test_state_from(config).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = parqtel_ingest::writer::LogWriter::new(parqtel_core::config::LogBlockConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..state.inner.config.logs.clone()
+    });
+    for i in 1..=3 {
+        let log = parqtel_core::LogRecord::new(
+            i * 1_000_000_000,
+            i * 1_000_000_000,
+            9,
+            "INFO".into(),
+            "timeout".into(),
+            Default::default(),
+            Default::default(),
+            [0; 16],
+            [0; 8],
+            0,
+            String::new(),
+            String::new(),
+        );
+        assert!(writer.push(log).unwrap().is_none());
+    }
+    let block = writer.flush().unwrap();
+    state
+        .inner
+        .query_executor
+        .log_blocks()
+        .write()
+        .await
+        .add(block);
+    let app = build_router(state);
+    let send = |uri: &'static str| {
+        let request = Request::builder()
+            .uri(uri)
+            .header("authorization", "Bearer slow-token")
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(request)
+    };
+    let whole = "/api/v1/logs?query=timeout&start=0&end=10";
+    let soon = Duration::from_millis(200);
+    let later = Duration::from_secs(20);
+
+    // A buffered response the client has not read.
+    let unread = send(whole).await.unwrap();
+    let mut next = std::pin::pin!(send(whole));
+    assert!(tokio::time::timeout(soon, &mut next).await.is_err());
+    drop(unread);
+    let served = tokio::time::timeout(later, next).await.unwrap().unwrap();
+    assert_eq!(served.status(), StatusCode::OK);
+    drop(served);
+
+    // A stream stalled after its first line, then a second one.
+    let stream = "/api/v1/logs/stream?query=timeout&start=0&end=10";
+    let mut stalled = send(stream).await.unwrap().into_body();
+    stalled.frame().await.unwrap().unwrap();
+    let mut second = send(stream).await.unwrap().into_body();
+    let mut frame = std::pin::pin!(second.frame());
+    assert!(tokio::time::timeout(soon, &mut frame).await.is_err());
+    drop(stalled);
+    tokio::time::timeout(later, frame)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+async fn a_principal_over_its_limit_waits(
+    limit: fn(&mut parqtel_core::config::QueryConfig),
+    shares: fn(&crate::state::AppStateInner) -> &crate::limits::ScanShares,
+) {
     use parqtel_core::config::{AuthConfig, AuthScope, AuthTokenConfig};
     use std::time::Duration;
 
@@ -4109,7 +4213,7 @@ async fn a_principal_over_its_share_waits_while_others_are_served() {
         datasets: Vec::new(),
     };
     let mut config = temp_config();
-    config.query.max_scans_per_principal = 1;
+    limit(&mut config.query);
     config.auth = AuthConfig {
         enabled: true,
         tokens: vec![token("busy"), token("other")],
@@ -4147,7 +4251,7 @@ async fn a_principal_over_its_share_waits_while_others_are_served() {
         .add(block);
 
     // What one of "busy"'s queries holds while it reads a block.
-    let share = state.inner.scan_shares.of("busy").unwrap();
+    let share = shares(&state.inner).of("busy").unwrap();
     let held = share.clone().acquire_owned().await.unwrap();
     let app = build_router(state);
     let get = |who: &str, uri: &str| {
