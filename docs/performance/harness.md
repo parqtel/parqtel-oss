@@ -191,7 +191,13 @@ Intersecting two dense lists (255,648 rows) took 1.75 ms as sorted lists and
 change its compressed size (347,986 B and 348,006 B), so bitmaps are a choice
 for memory, not for disk.
 
-Exact attribute postings are worth building. They are not built yet.
+Exact attribute postings are built (`.parquet.attrs` files). They list every
+attribute and resource attribute value, `service.name` included.
+
+Not listed, by these measurements: severity, which the block counts and its
+column already answer in under 10 ms here, and trace and span IDs, where the
+lists would add 3.2 bytes a record (about a tenth of block size) for trace IDs
+alone to speed up a lookup that takes 5 ms.
 
 ## Ingest rate
 
