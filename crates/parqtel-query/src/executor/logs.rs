@@ -111,16 +111,17 @@ impl QueryExecutor {
         order_desc: bool,
         keep: impl Fn(&parqtel_core::LogRecord) -> bool,
     ) -> (Vec<parqtel_core::models::storage::BlockMetadata>, LiveLogs) {
-        let (blocks, mut live) = {
+        let (blocks, names, mut live) = {
             let idx = self.log_index.read().await;
             let blocks = idx.query(start_ns, end_ns, None);
             let live = self
                 .local_logs(start_ns, end_ns, limit, order_desc, &keep)
                 .await;
-            (blocks, live)
+            let names = idx.names_for(&blocks);
+            (blocks, names, live)
         };
         // Not under the guard: this is a network call.
-        for log in self.remote_logs(start_ns, end_ns, &blocks).await {
+        for log in self.remote_logs(start_ns, end_ns, names).await {
             if keep(&log) {
                 live.count(log.timestamp_ns, start_ns, end_ns);
                 live.logs.push(log);

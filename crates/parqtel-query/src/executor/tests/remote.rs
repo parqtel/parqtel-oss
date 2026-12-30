@@ -100,7 +100,7 @@ async fn no_writer_configured_means_no_fan_out() {
     let log_index = Arc::new(RwLock::new(BlockIndex::new(&dir.path().join("logs"))));
     let exec = QueryExecutor::new(index, log_index, dir.path().join("traces"));
     let rows = exec
-        .remote_rows(RemoteSignal::Logs, None, 0, 1000, &[])
+        .remote_rows(RemoteSignal::Logs, None, 0, 1000, Vec::new())
         .await;
     assert!(rows.logs.is_empty());
     assert!(rows.points.is_empty() && rows.spans.is_empty());
@@ -296,4 +296,90 @@ async fn a_reader_past_the_scan_limit_names_every_candidate() {
         .ok();
 
     assert_eq!(remote.requests.lock().unwrap()[0].listed.len(), total);
+}
+
+/// A writer may still hold the rows of a block the reader has since replaced
+/// with a merged one, so the reader names the replaced block too.
+#[tokio::test]
+async fn a_reader_names_the_blocks_it_lately_removed() {
+    let remote = Arc::new(FakeRemote::new(vec![]));
+    let (exec, _dir) = reader(remote.clone());
+    exec.log_blocks()
+        .write()
+        .await
+        .remove(std::path::Path::new("/d/l0.parquet"));
+
+    exec.latest_logs(0, 4000, "", None, 10, true).await.ok();
+
+    assert_eq!(remote.requests.lock().unwrap()[0].listed, ["l0.parquet"]);
+}
+
+/// A block added and merged away while the query scans was never read, so it
+/// must not be named: the writer's rows are the only copy the reader can get.
+#[tokio::test]
+async fn blocks_that_come_and_go_during_a_scan_are_not_named() {
+    let dir = tempdir().unwrap();
+    let engine = Arc::new(parqtel_core::engine::parquet::ParquetStorageEngine::new(
+        parqtel_core::config::BlockConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        },
+    ));
+    let storage: Arc<dyn parqtel_core::StorageEngine> = engine.clone();
+    let record = parqtel_core::LogRecord::new(
+        1000,
+        1000,
+        9,
+        "INFO".into(),
+        "x".into(),
+        Default::default(),
+        Default::default(),
+        [0; 16],
+        [0; 8],
+        0,
+        String::new(),
+        String::new(),
+    );
+    storage.write_logs_batch(vec![record]).await.unwrap();
+    let stored = engine
+        .logs_index()
+        .read()
+        .await
+        .query(0, 4000, None)
+        .remove(0);
+    let stored_name = stored.path.file_name().unwrap().to_owned();
+    let index = Arc::new(RwLock::new(BlockIndex::new(dir.path())));
+    let log_index = Arc::new(RwLock::new(BlockIndex::new(&dir.path().join("logs"))));
+    log_index.write().await.add(stored.clone());
+    let remote = Arc::new(FakeRemote::new(vec![]));
+    let exec = QueryExecutor::new(index, log_index.clone(), dir.path().join("traces"))
+        .with_remote_buffer(remote.clone());
+
+    // Every scan slot, so the query stops between listing blocks and the fan-out.
+    let mut slots = Vec::new();
+    while let Ok(Ok(slot)) = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        parqtel_core::Scanner::scan_slot(),
+    )
+    .await
+    {
+        slots.push(slot);
+    }
+    let query = tokio::spawn(async move {
+        let pipeline = crate::pipeline::parse_pipeline("fetch logs").unwrap();
+        exec.execute_pipeline(&pipeline, 0, 4000).await.map(|_| ())
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let late = parqtel_core::BlockMetadata {
+        path: dir.path().join("logs/late.parquet"),
+        ..stored
+    };
+    log_index.write().await.add(late.clone());
+    log_index.write().await.remove(&late.path);
+    drop(slots);
+    query.await.unwrap().unwrap();
+
+    let listed = remote.requests.lock().unwrap()[0].listed.clone();
+    let stored = stored_name.to_string_lossy();
+    assert_eq!(listed, [stored.as_ref()]);
 }

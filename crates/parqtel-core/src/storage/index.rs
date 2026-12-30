@@ -82,7 +82,13 @@ pub struct BlockIndex {
     label_values: LabelValueMap,
     sidecar_path: PathBuf,
     label_values_path: PathBuf,
+    /// File names of recently removed blocks, with when each left.
+    departed: Vec<(std::time::Instant, String)>,
 }
+
+/// How long [`BlockIndex::departed`] remembers a removed block: far longer than
+/// a writer keeps flushed rows.
+const DEPARTED_FOR: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl BlockIndex {
     /// Creates a new [BlockIndex] for the given data directory.
@@ -93,6 +99,7 @@ impl BlockIndex {
             label_values: LabelValueMap::new(),
             sidecar_path: data_dir.join("index.json"),
             label_values_path: data_dir.join("label_values.json"),
+            departed: Vec::new(),
         }
     }
 
@@ -233,8 +240,25 @@ impl BlockIndex {
 
     /// Removes a block from the index. **Does not persist.**
     pub fn remove(&mut self, path: &Path) {
+        self.departed.retain(|(at, _)| at.elapsed() < DEPARTED_FOR);
+        if let Some(name) = path.file_name() {
+            let name = name.to_string_lossy().into_owned();
+            self.departed.push((std::time::Instant::now(), name));
+        }
         self.blocks.0.retain(|b| b.path != path);
         self.reindex();
+    }
+
+    /// The names a reader tells writers it has: those of `blocks`, taken from
+    /// this index, and of blocks removed lately, whose rows a merged block in
+    /// `blocks` holds. Call it under the guard that listed `blocks`: a block
+    /// added and removed later was never read.
+    pub fn names_for(&self, blocks: &[BlockMetadata]) -> Vec<String> {
+        blocks
+            .iter()
+            .filter_map(|b| Some(b.path.file_name()?.to_string_lossy().into_owned()))
+            .chain(self.departed.iter().map(|(_, name)| name.clone()))
+            .collect()
     }
 
     /// Replaces a set of blocks with `new`, dropping any whose path is in
@@ -738,6 +762,8 @@ pub enum BufferedRows {
     Logs(crate::MemoryBuffer, Vec<(u64, u64)>),
     /// The `(writer shard, epoch)` runs of metric points.
     Metrics(crate::MemoryBuffer, Vec<(u16, u64)>),
+    /// Buffer sequence ranges `[from, to)` of spans.
+    Spans(crate::MemoryBuffer, Vec<(u64, u64)>),
 }
 
 impl BufferedRows {
@@ -748,6 +774,7 @@ impl BufferedRows {
         match self {
             Self::Logs(buffer, ranges) => buffer.hide_flushed_logs(&ranges, name).await,
             Self::Metrics(buffer, runs) => buffer.hide_flushed_metrics(&runs, name),
+            Self::Spans(buffer, ranges) => buffer.hide_flushed_spans(&ranges, name).await,
         }
     }
 }
@@ -757,6 +784,7 @@ impl std::fmt::Debug for BufferedRows {
         match self {
             Self::Logs(_, ranges) => f.debug_tuple("Logs").field(ranges).finish(),
             Self::Metrics(_, runs) => f.debug_tuple("Metrics").field(runs).finish(),
+            Self::Spans(_, ranges) => f.debug_tuple("Spans").field(ranges).finish(),
         }
     }
 }

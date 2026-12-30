@@ -234,7 +234,8 @@ impl QueryExecutor {
         metric: Option<String>,
         start_ns: i64,
         end_ns: i64,
-        blocks: &[parqtel_core::models::storage::BlockMetadata],
+        // `BlockIndex::names_for` the blocks the query reads.
+        listed: Vec<String>,
     ) -> crate::remote::RemoteBufferRows {
         let Some(remote) = self.remote.clone() else {
             return Default::default();
@@ -248,10 +249,7 @@ impl QueryExecutor {
             // Every candidate: a scan that completes read it or ruled it out, and
             // one past the scan limit reports its answer as incomplete.
             // shortcut: at ~90 bytes a name, some 100k blocks fill a request.
-            listed: blocks
-                .iter()
-                .filter_map(|b| Some(b.path.file_name()?.to_string_lossy().into_owned()))
-                .collect(),
+            listed,
             limit: crate::remote::MAX_BUFFER_ROWS,
         };
         match remote.fetch(request).await {
@@ -302,9 +300,10 @@ impl QueryExecutor {
             .buffer
             .visit_metrics_filtered(name, start_ns, end_ns, filter, |p| points.push(p.clone()))
             .await;
+        let names = listed.names_for(blocks);
         drop(listed);
         let remote = self
-            .remote_points_for(name, start_ns, end_ns, filter, blocks)
+            .remote_points_for(name, start_ns, end_ns, filter, names)
             .await;
         out.rows_considered = considered + Self::merge_remote_points(&mut points, remote) as u64;
         for point in &points {
@@ -346,7 +345,7 @@ impl QueryExecutor {
         start_ns: i64,
         end_ns: i64,
         filter: Option<&parqtel_core::storage::scanner::SeriesFilter>,
-        blocks: &[parqtel_core::models::storage::BlockMetadata],
+        listed: Vec<String>,
     ) -> Vec<parqtel_core::DataPoint> {
         let rows = self
             .remote_rows(
@@ -354,7 +353,7 @@ impl QueryExecutor {
                 Some(name.to_string()),
                 start_ns,
                 end_ns,
-                blocks,
+                listed,
             )
             .await;
         rows.points
@@ -373,7 +372,7 @@ impl QueryExecutor {
         &self,
         start_ns: i64,
         end_ns: i64,
-        blocks: &[parqtel_core::models::storage::BlockMetadata],
+        listed: Vec<String>,
     ) -> Vec<parqtel_core::LogRecord> {
         let rows = self
             .remote_rows(
@@ -381,7 +380,7 @@ impl QueryExecutor {
                 None,
                 start_ns,
                 end_ns,
-                blocks,
+                listed,
             )
             .await;
         rows.logs
@@ -392,14 +391,19 @@ impl QueryExecutor {
 
     /// Remote spans in range, deduplicated by span id so a span that reaches
     /// two writers' buffers (a retried export) still counts once.
-    pub(crate) async fn remote_spans(&self, start_ns: i64, end_ns: i64) -> Vec<parqtel_core::Span> {
+    pub(crate) async fn remote_spans(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        listed: Vec<String>,
+    ) -> Vec<parqtel_core::Span> {
         let rows = self
             .remote_rows(
                 crate::remote::RemoteSignal::Traces,
                 None,
                 start_ns,
                 end_ns,
-                &[],
+                listed,
             )
             .await;
         let mut seen = std::collections::HashSet::new();

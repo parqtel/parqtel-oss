@@ -233,7 +233,11 @@ Compaction and retention operate through the same `BlockStore`:
   sources it merges;
 - a reader fetches the writers' unflushed rows over
   `POST /internal/v1/buffer` (`query.writer_endpoints`), so object storage alone
-  does not decide query recency.
+  does not decide query recency. A reader lists a new block only at its next
+  catalog sync, so a writer with an object store and
+  `query.internal_auth_token` keeps flushed rows for three
+  `catalog_interval_secs` (15 s by default) and returns them to readers that do
+  not name the block. Those rows count toward the buffer limits for that time.
 
 Retention also keeps an expired object for five minutes after the catalog drops
 it. A merged source therefore stays in the bucket for at least ten minutes, and

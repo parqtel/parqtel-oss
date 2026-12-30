@@ -4225,15 +4225,41 @@ async fn internal_buffer_leaves_out_rows_the_reader_already_scans() {
     };
     buffer.push_metrics_tagged("cpu", &[point], 0, 1).await;
     buffer.hide_flushed_metrics(&[(0, 1)], "m.parquet".into());
+    let span = parqtel_core::Span {
+        trace_id: [1; 16],
+        span_id: [1; 8],
+        parent_span_id: [0; 8],
+        name: "s".into(),
+        kind: 0,
+        start_time_ns: 1_000,
+        end_time_ns: 2_000,
+        attributes: Default::default(),
+        status: parqtel_core::SpanStatus {
+            code: 0,
+            message: String::new(),
+        },
+        events: Vec::new(),
+        links: Vec::new(),
+        flags: 0,
+        trace_state: String::new(),
+    };
+    let range = buffer.push_spans(&[span]).await.unwrap();
+    buffer
+        .hide_flushed_spans(&[range], "t.parquet".into())
+        .await;
     let app = build_router(state);
 
     // (listed, rows each signal returns)
     for (listed, want) in [
         (vec![], 1),
         (vec!["other.parquet"], 1),
-        (vec!["l.parquet", "m.parquet"], 0),
+        (vec!["l.parquet", "m.parquet", "t.parquet"], 0),
     ] {
-        for signal in [RemoteSignal::Logs, RemoteSignal::Metrics] {
+        for signal in [
+            RemoteSignal::Logs,
+            RemoteSignal::Metrics,
+            RemoteSignal::Traces,
+        ] {
             let body = serde_json::to_vec(&RemoteBufferRequest {
                 signal,
                 metric: Some("cpu".into()),
@@ -4254,7 +4280,7 @@ async fn internal_buffer_leaves_out_rows_the_reader_already_scans() {
             let response = app.clone().oneshot(request).await.unwrap();
             let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
             let rows: RemoteBufferRows = serde_json::from_slice(&body).unwrap();
-            let got = rows.logs.len() + rows.points.len();
+            let got = rows.logs.len() + rows.points.len() + rows.spans.len();
             assert_eq!(got, want, "{signal:?} {listed:?}");
         }
     }

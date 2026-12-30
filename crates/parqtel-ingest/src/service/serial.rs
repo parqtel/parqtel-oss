@@ -39,8 +39,7 @@ pub trait RowWriter: Send + 'static {
         from: u64,
         to: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
-    /// What the index must hide as it lists a block holding `ranges`. `None`
-    /// for signals whose queries deduplicate.
+    /// What the index must hide as it lists a block holding `ranges`.
     fn buffered_rows(_buffer: &MemoryBuffer, _ranges: &[(u64, u64)]) -> Option<BufferedRows> {
         None
     }
@@ -124,6 +123,9 @@ impl RowWriter for TraceWriter {
         to: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(buffer.drop_flushed_spans(from, to))
+    }
+    fn buffered_rows(buffer: &MemoryBuffer, ranges: &[(u64, u64)]) -> Option<BufferedRows> {
+        Some(BufferedRows::Spans(buffer.clone(), ranges.to_vec()))
     }
 }
 

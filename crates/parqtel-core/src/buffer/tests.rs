@@ -590,3 +590,39 @@ async fn bounded_scans_refuse_more_than_max() {
     );
     assert!(buf.scan_metrics_bounded("m", 0, 100, 2).await.is_none());
 }
+
+/// A writer's flushed rows stay for readers that have not seen the block, and
+/// are left out for those that have.
+#[tokio::test(start_paused = true)]
+async fn flushed_rows_linger_for_readers_without_the_block() {
+    let linger = std::time::Duration::from_secs(15);
+    let buf = MemoryBuffer::new().with_linger(linger);
+    buf.push_metrics_tagged("m", &[pt(1)], 0, 1).await;
+    buf.hide_flushed_metrics(&[(0, 1)], "b.parquet".into());
+    buf.drop_epoch_metrics(&[(0, 1)]).await;
+
+    let none = Default::default();
+    let listed = ["b.parquet".to_string()].into();
+    assert_eq!(buf.scan_metrics_outside("m", 0, 10, &none).await.len(), 1);
+    assert!(buf
+        .scan_metrics_outside("m", 0, 10, &listed)
+        .await
+        .is_empty());
+    tokio::time::sleep(linger * 2).await;
+    assert!(buf.scan_metrics_outside("m", 0, 10, &none).await.is_empty());
+    assert_eq!(buf.stats().await.0, 0);
+}
+
+/// Evicting part of a run keeps its mark, so the rest still leaves with its
+/// block.
+#[tokio::test]
+async fn a_partly_evicted_run_is_still_dropped_with_its_block() {
+    let buf = MemoryBuffer::with_limits(3, 0, BufferOverflowPolicy::DropOldest);
+    buf.push_metrics_tagged("m", &[pt(1), pt(2), pt(3)], 0, 1)
+        .await;
+    buf.push_metrics_tagged("m", &[pt(4)], 0, 2).await;
+    assert_eq!(stamps(&buf, "m").await, vec![2, 3, 4]);
+
+    buf.drop_epoch_metrics(&[(0, 1)]).await;
+    assert_eq!(stamps(&buf, "m").await, vec![4]);
+}
