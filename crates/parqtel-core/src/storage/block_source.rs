@@ -238,8 +238,11 @@ impl RemoteBlock {
     /// Chunks `first..=last`, from the cache where held and from the store, in as
     /// few range requests as there are runs of missing chunks, where not. A
     /// chunk another reader is already fetching is waited for, not asked again.
+    /// A reader that waited and still finds a chunk missing (its fetch failed or
+    /// the cache could not hold it) fetches it itself, so failures do not queue.
     fn chunks(&self, first: u64, last: u64) -> ParquetResult<Vec<Bytes>> {
         let mut found: Vec<Option<Bytes>> = (first..=last).map(|_| None).collect();
+        let mut waited = false;
         loop {
             for (slot, i) in found.iter_mut().zip(first..) {
                 if slot.is_none() {
@@ -251,22 +254,24 @@ impl RemoteBlock {
                 .zip(first..)
                 .filter(|(slot, _)| slot.is_none())
                 .map(|(_, i)| i);
-            // Claims are dropped, waking the waiters, however the fetch ends.
-            let claim = self.cache.claim(&self.location, wanted);
+            let mut claim = if waited {
+                self.cache.unshared(&self.location, wanted)
+            } else {
+                self.cache.claim(&self.location, wanted)
+            };
             if claim.mine.is_empty() {
                 if found.iter().all(Option::is_some) {
                     break;
                 }
-                // All still missing are being fetched by others. Should a fetch
-                // fail or its chunk be evicted, the next round claims it.
+                // All still missing are being fetched by others.
                 claim.wait();
+                waited = true;
                 continue;
             }
-            for run in claim.mine.chunk_by(|a, b| a + 1 == *b) {
-                let Some(&start) = run.first() else {
-                    continue;
-                };
-                let chunk_bytes = self.chunk_bytes();
+            let chunk_bytes = self.chunk_bytes();
+            let mine = claim.mine.clone();
+            for run in mine.chunk_by(|a, b| a + 1 == *b) {
+                let start = run[0];
                 let from = start * chunk_bytes;
                 let to = ((start + run.len() as u64) * chunk_bytes).min(self.len);
                 let bytes = self.get_range(from, to)?;
@@ -277,6 +282,8 @@ impl RemoteBlock {
                     self.cache.put(&self.location, *i, chunk.clone());
                     found[(*i - first) as usize] = Some(chunk);
                 }
+                // Each run's waiters go as soon as its chunks are cached.
+                claim.release(run);
             }
         }
         Ok(found.into_iter().flatten().collect())
@@ -327,22 +334,24 @@ pub struct ChunkCache {
 }
 
 /// The chunks one reader has undertaken to fetch, and those it waits for.
+/// `registered` is false for a fetch that did not claim its chunks.
 struct Claim<'a> {
     cache: &'a ChunkCache,
     location: &'a str,
     mine: Vec<u64>,
     theirs: Vec<u64>,
+    registered: bool,
 }
 
 impl Claim<'_> {
-    /// Returns once one of the awaited fetches may have ended.
+    /// Returns once the awaited fetches have ended.
     fn wait(&self) {
         let wait = || {
             let fetching = self.cache.fetching();
             let busy = |f: &mut HashSet<(String, u64)>| {
                 self.theirs
                     .iter()
-                    .all(|i| f.contains(&(self.location.to_string(), *i)))
+                    .any(|i| f.contains(&(self.location.to_string(), *i)))
             };
             drop(
                 self.cache
@@ -359,17 +368,26 @@ impl Claim<'_> {
     }
 }
 
-impl Drop for Claim<'_> {
-    fn drop(&mut self) {
-        if self.mine.is_empty() {
+impl Claim<'_> {
+    /// Stops claiming `chunks`, which are cached or will never be, and wakes waiters.
+    fn release(&mut self, chunks: &[u64]) {
+        self.mine.retain(|i| !chunks.contains(i));
+        if !self.registered || chunks.is_empty() {
             return;
         }
         let mut fetching = self.cache.fetching();
-        for i in &self.mine {
+        for i in chunks {
             fetching.remove(&(self.location.to_string(), *i));
         }
         drop(fetching);
         self.cache.fetched.notify_all();
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let mine = std::mem::take(&mut self.mine);
+        self.release(&mine);
     }
 }
 
@@ -401,6 +419,18 @@ impl ChunkCache {
             location,
             mine,
             theirs,
+            registered: true,
+        }
+    }
+
+    /// The chunks to fetch without claiming them: nobody waits on this fetch.
+    fn unshared<'a>(&'a self, location: &'a str, wanted: impl Iterator<Item = u64>) -> Claim<'a> {
+        Claim {
+            cache: self,
+            location,
+            mine: wanted.collect(),
+            theirs: Vec::new(),
+            registered: false,
         }
     }
 
@@ -567,11 +597,15 @@ mod tests {
         let fetched: u64 = blocks.iter().map(|b| b.fetched_bytes()).sum();
         assert_eq!(fetched, 4 * CHUNK_BYTES);
 
+        // Eight failures one after another would take 1.6 s; the owner's and
+        // then the waiters' together take two request delays.
+        let started = std::time::Instant::now();
         let (_, reads) = read_all(object_store::path::Path::from("blocks/absent"));
         for read in reads {
             let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), read).await;
             assert!(outcome.expect("a reader hung").unwrap().is_err());
         }
+        assert!(started.elapsed() < std::time::Duration::from_millis(1200));
     }
 
     #[tokio::test(flavor = "multi_thread")]
