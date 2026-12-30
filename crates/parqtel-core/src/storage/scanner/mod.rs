@@ -11,7 +11,7 @@ pub use context::{
     cancel_on_drop, carry_cancel, check_cancelled, query_cost, with_scan_share, with_step_cache,
     QueryCost,
 };
-pub(crate) use context::{count, Count};
+pub(crate) use context::{count, reader_id, Count};
 mod block;
 mod logs;
 mod metrics;
