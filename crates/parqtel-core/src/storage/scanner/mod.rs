@@ -447,10 +447,14 @@ async fn acquire_scan_slot() -> Result<ScanPermit> {
         .map_err(|e| Error::Internal(e.to_string()))?;
     let metrics = scan_metrics();
     let waited = started.elapsed();
-    context::count(context::Count::SlotWaitUs, micros(waited));
-    metrics
-        .admission_wait_ns
-        .fetch_add(duration_ns(waited), Ordering::Relaxed);
+    // Alert reads queue behind each other, not behind queries; their wait is
+    // not what the admission metrics report as queued queries.
+    if !background {
+        context::count(context::Count::SlotWaitUs, micros(waited));
+        metrics
+            .admission_wait_ns
+            .fetch_add(duration_ns(waited), Ordering::Relaxed);
+    }
     let slots = if background {
         metrics
             .background_active_slots

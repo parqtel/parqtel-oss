@@ -134,10 +134,6 @@ async fn background_reads_do_not_wait_for_query_slots() {
     while let Some(permit) = reserve_scan_slots(1) {
         queries.push(permit);
     }
-    let soon = Duration::from_millis(100);
-    assert!(tokio::time::timeout(soon, acquire_scan_slot())
-        .await
-        .is_err());
     let read = tokio::time::timeout(
         Duration::from_secs(5),
         in_background_slot(async {

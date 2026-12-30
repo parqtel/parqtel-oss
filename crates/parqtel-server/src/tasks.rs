@@ -865,6 +865,9 @@ pub(crate) fn spawn_alert_eval_task(state: AppState, interval_secs: u64) -> Join
     tokio::spawn(async move {
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(interval_secs.max(1)));
+        // A cycle that overruns its period is not followed by a burst of
+        // back-to-back cycles.
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
             let rules = state.inner.alert_registry.list_enabled().await;
