@@ -237,11 +237,17 @@ def log_gates(data, counts, newest, exemplars):
             "start": f"{(exemplars.ts(lo) - half) / h.NS:.6f}",
             "end": f"{(exemplars.ts(hi) + half) / h.NS:.6f}",
         })
-        linked = [e["labels"]["trace_id"] for s in body["data"] for e in s["exemplars"]]
-        want = [h.trace_id(data.seed, exemplars.group(m)) for m in range(lo, hi + 1) if m % 4 == n % 4]
-        trace, records = records_of(exemplars.group(n))
-        ok, ms = drill(client, trace, records)
-        return ok and sorted(linked) == sorted(want) and not body.get("warnings"), first_ms + ms
+        # Every exemplar must link its own span and trace.
+        links = {e["labels"]["span_id"]: e["labels"]["trace_id"]
+                 for s in body["data"] for e in s["exemplars"]}
+        span = lambda m: f"{exemplars.group(m) * h.SPANS_PER_TRACE + 1:016x}"
+        want = {span(m): h.trace_id(data.seed, exemplars.group(m))
+                for m in range(lo, hi + 1) if m % 4 == n % 4}
+        if links != want or body.get("warnings"):
+            return False, first_ms
+        # Follow the link the server returned; the fixture only says what to expect.
+        ok, ms = drill(client, links[span(n)], records_of(exemplars.group(n))[1])
+        return ok, first_ms + ms
 
     checks = {
         "exemplar_to_logs": exemplar_to_logs,

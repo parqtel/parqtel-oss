@@ -18,7 +18,7 @@ The release metadata job failed there on a stale changelog block, fixed by
 |---|---|---|
 | Interactive logs, 10 B | **not measured** | passes at 10 M only |
 | Interactive metrics, 10 B points | **not measured** | passes at 10 M and on a 57.6 M point day only |
-| Correlation drill-down under 1 s | passes with 10 M logs and spans | `exemplar_to_logs`: worst p95 435 ms, see [correlation](#correlation) |
+| Correlation drill-down under 1 s | passes with 10 M logs and spans | `exemplar_to_logs`: worst p95 374 ms, see [correlation](#correlation) |
 | Correctness | no unexplained differences in the checks below | one known rollback difference |
 | Ingestion | short runs only | see [ingest rates](#ingest-rates) |
 | Elasticity | partly | scale and reader checks pass; see [not tested](#not-tested) |
@@ -58,17 +58,18 @@ so it is not guaranteed
 ## Correlation
 
 `exemplar_to_logs` asks `/api/v1/query_exemplars` for one series around a random
-point, then fetches one linked trace and its logs, and checks all three answers.
+point, checks every returned link against the generator, then follows one returned
+trace id to its trace and logs.
 It ran in the same kind of 10 M run as above (manifest version 2, server code
 unchanged from `27392fb`): 10 M logs, 10 M spans, 100,000 exemplars (the
 default `ingest.max_exemplars`) on four series, about 100 exemplars an answer.
 
 | Concurrency | p95, three runs |
 |---|---|
-| 1 | 85, 90, 90 ms |
-| 8 | 301, 435, 340 ms |
+| 1 | 81, 86, 85 ms |
+| 8 | 291, 374, 309 ms |
 
-The cold pass, eight requests after a restart, had a p95 of 217 ms. No request
+The cold pass, eight requests after a restart, had a p95 of 211 ms. No request
 failed. Exemplars are kept on the node that ingested them, so this covers a
 single node only.
 
