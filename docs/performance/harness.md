@@ -205,10 +205,13 @@ one run each, warm):
 | An absent trace ID | 16,384 | 9 ms |
 | Service and severity, newest 100 | 40,358 | 3 ms |
 | An absent attribute value | 32,768 | 9 ms |
-| An attribute most records carry | 809,540 of 809,540 searched | 125 ms |
+| An attribute value 15% of records carry (240,528 matches), newest 100 | 809,540 | 125 ms |
 
 Exact row lists would cut the first four to the matching rows, saving at most a
-few milliseconds here, and would not help the last. A list of 64-bit ID hashes
+few milliseconds here. They would likely help the last more: the bloom filters
+rule out almost nothing for a value this widespread, so every row of the searched
+blocks is decoded, while row lists could count matches without decoding and read
+only the newest 100. That was not measured. A list of 64-bit ID hashes
 does not compress, so IDs alone would add at least 8 bytes per distinct ID per
 block to indexes that now sit beside blocks of about 23 bytes a record. This is
 an estimate; it was not built. Cold reads from object storage were not measured.
