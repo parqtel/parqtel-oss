@@ -42,6 +42,7 @@ build cannot reach a registry or the release page.
 - report the work of a query on every route (#150)
 - limit the scan slots one principal may hold
 - limit the scan slots one principal may hold (#156)
+- say in explain why blocks were read the slower way
 
 #### Bug Fixes
 
@@ -165,7 +166,6 @@ build cannot reach a registry or the release page.
 - bound what filling a block's cached samples can allocate
 - stop a cache fill before decoding histograms or summaries
 - answer long ranges from per-block 5-minute samples on request (#176)
-- leave half the scan slots free of streamed exports
 
 #### Refactoring
 

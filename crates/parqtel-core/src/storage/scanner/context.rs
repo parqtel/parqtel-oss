@@ -28,6 +28,8 @@ pub struct QueryCost {
     pub rows_returned: u64,
     /// Time spent waiting for scan slots.
     pub slot_wait_us: u64,
+    /// Why blocks were read the slower way.
+    pub fallbacks: Fallbacks,
     /// Time scan threads held a slot, summed over threads.
     pub scan_us: u64,
     /// Wall time during which at least one scan thread held a slot.
@@ -67,8 +69,21 @@ impl Reading {
     }
 }
 
+/// Blocks read the slower way, by reason.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Fallbacks {
+    /// The block has no series table or log skip index.
+    pub no_block_index: u64,
+    /// A metric block's series table did not match its rows.
+    pub series_table_rejected: u64,
+    /// Ranked search: no usable word index, so the block was scanned.
+    pub no_word_index: u64,
+    /// Ranked search: field clauses or wildcards, which the word index cannot answer.
+    pub word_index_unsupported_query: u64,
+}
+
 #[derive(Clone, Copy)]
-pub(crate) enum Count {
+pub enum Count {
     BlocksScanned,
     BlocksPruned,
     BlocksUnindexed,
@@ -77,12 +92,15 @@ pub(crate) enum Count {
     RowsReturned,
     SlotWaitUs,
     ScanUs,
+    SeriesTableRejected,
+    NoWordIndex,
+    WordIndexUnsupportedQuery,
 }
 
 #[derive(Default)]
 pub(crate) struct QueryContext {
     cancelled: AtomicBool,
-    counts: [AtomicU64; 8],
+    counts: [AtomicU64; 11],
     reading: Mutex<Reading>,
     started: Option<Instant>,
 }
@@ -109,6 +127,12 @@ impl QueryContext {
             scan_us: get(Count::ScanUs),
             read_us,
             evaluate_us: elapsed.saturating_sub(read_us),
+            fallbacks: Fallbacks {
+                no_block_index: get(Count::BlocksUnindexed),
+                series_table_rejected: get(Count::SeriesTableRejected),
+                no_word_index: get(Count::NoWordIndex),
+                word_index_unsupported_query: get(Count::WordIndexUnsupportedQuery),
+            },
         }
     }
 }
@@ -203,7 +227,7 @@ pub(crate) fn leave() {
 }
 
 /// Adds to a count of the query this thread or task is working for.
-pub(crate) fn count(what: Count, n: u64) {
+pub fn count(what: Count, n: u64) {
     let add = |context: &QueryContext| {
         context.counts[what as usize].fetch_add(n, Ordering::Relaxed);
     };
