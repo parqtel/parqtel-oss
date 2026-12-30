@@ -173,6 +173,26 @@ that can be scanned, so a future index should be that. Log blocks in the
 measurements above take about 14 bytes a record, against 42 to 74 for either
 index, so it should be optional.
 
+### Dense bitmaps in the word index, not adopted
+
+The index lists each word's rows as gaps. Storing a word found in more than one
+row in eight as a bitmap instead was tried on 100,000 records:
+
+| | Gaps | Bitmaps for dense words |
+|---|---:|---:|
+| Unpacked size | 3.88 MB | 3.36 MB |
+| File size (zstd) | 347,986 B | 348,006 B |
+| Load and validate | 9.7 ms | 9.1 ms |
+| Lookup, word in every row | 4.7 ms | 5.1 ms |
+| Lookup, word in one row in ten | 6.5 ms | 6.9 ms |
+
+Compression already removes what a bitmap would save, and lookups were no
+faster. One run each on an 8-core laptop. Ranked search needs every match's
+occurrence count and positions, so a bitmap cannot skip decoding them.
+
+This leaves one requirement of the log search design unmet as written: combining
+sparse postings and dense bitmaps by cardinality.
+
 ## Ingest rate
 
 `cargo run --release -p parqtel-server --example otlp_load` sends OTLP/gRPC in
