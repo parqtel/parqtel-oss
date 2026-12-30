@@ -269,10 +269,12 @@ scripts/bench/live_s3.py --bucket my-test-bucket --region eu-west-1 \
 
 Parqtel runs against a local proxy with dummy keys. The proxy holds the real
 credentials, signs and counts every request, retries included, refuses any that
-would pass a cap or reach outside the run's prefix, and afterwards deletes only
-the objects and uploads this run wrote. The spend figure is an estimate from the
+would pass a cap or reach outside the run's prefix, and afterwards deletes what
+is under that prefix, which it first checked was empty. It holds requests back
+for that cleanup, which the byte, duration and spend caps do not stop. The spend figure is an estimate from the
 `--usd-per-*` prices, which default to S3 Standard list prices. A versioned
-bucket keeps deleted objects as versions, and the report says so. The profile
+bucket keeps deleted objects as versions, which the caps do not count, so the
+run needs `--allow-versioned`. `--expected-owner` pins the bucket to an account. The profile
 needs list, read, write, delete and multipart access to the prefix, and the
 script also asks for the bucket's versioning state.
 
