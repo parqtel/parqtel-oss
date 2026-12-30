@@ -121,8 +121,26 @@ One pull request each, in this order.
 | 5 | Per-principal query limits, off by default | One saturating client does not push another's p95 past a stated bound during ingest |
 | 6 | Choosing between indexes and a plain scan by measured cost | Only if phase 2 counters show a route missing its latency target |
 
-A cost-based choice comes last because there is no measurement yet showing that
-the fixed order (footer statistics, filters, indexes, scan) is wrong.
+A cost-based choice comes last because no measurement shows that the fixed
+order (footer statistics, filters, indexes, scan) is wrong by enough to matter.
+
+One has been taken for log body searches: three blocks of 60,000 records (18.9 MB
+with the skip index, 18.4 MB without), read by range from an in-memory object
+store. Rare matches one record, universal matches all, absent matches none. Both
+columns of each pair push the predicate into the scan.
+
+| Predicate | Cold GETs, index | Cold GETs, no index | Cold bytes, index | Cold bytes, no index |
+|---|---:|---:|---:|---:|
+| Rare | 7 | 18 | 4,231,157 | 18,418,353 |
+| Universal | 21 | 18 | 18,911,221 | 18,418,353 |
+| Absent | 6 | 18 | 3,182,581 | 18,418,353 |
+
+A second run of the same query made no request in any case. Reading the index
+loses only on the universal predicate, by one request per block and the index's
+own 0.5 MB, and the scan cannot know a predicate is universal without reading it.
+So phase 6 stays unbuilt. Not covered: request latency (the store is in memory),
+metric and trace queries, and attribute predicates. Rerun with
+`cargo test --release -p parqtel-core --test plan_cost -- --ignored --nocapture`.
 
 ## Decisions needed
 
