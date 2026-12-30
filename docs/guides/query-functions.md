@@ -456,6 +456,22 @@ Offsets (`x offset 5m`, `rate(x[5m] offset 1h)`), the `@` modifier, `limitk`, `l
 binary `atan2`, and non-literal scalar arguments (`x * (2+3)`, `x * scalar(sum(x))`, `predict_linear(x[1h], 4*3600)`)
 are supported. `timestamp(x)` returns the time of the series' newest sample.
 
+## Pre-aggregated range queries
+
+`GET /api/v1/query_range?preaggregated=true` answers long ranges with less work.
+It moves `start` and `end` down, and `step` up, to multiples of 5 minutes, and a
+warning gives the range that was evaluated. Every value is exact at the time it
+is labelled with: it is what the same query returns without the parameter for
+those times.
+
+The speed-up applies to functions, aggregations and binary operators over instant
+selectors, such as `sum by (env) (metric)`. A bare selector gets the aligned
+times but reads samples as usual. The server keeps the newest sample of each
+series in each 5-minute step of a block in memory, computed the first time a
+query needs it and held in a 192 MB cache. Blocks that hold histograms or
+summaries, blocks only partly inside the range, and other queries read samples as
+usual. A range covering more blocks than the cache holds gains little.
+
 ## Querying past raw retention
 
 With `[rollup]` enabled, range queries that start before the oldest raw block read

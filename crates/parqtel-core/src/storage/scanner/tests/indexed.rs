@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::super::block::{evict_indexes_for_test, footer_cached};
+use super::super::STEP_CACHE_NS;
 use super::*;
 use crate::models::storage::{MetricRun, SignalType};
 use crate::storage::block_file::write_block_file;
@@ -1447,4 +1448,169 @@ fn evicted_index_is_rebuilt_without_losing_the_footer() {
     let again = open_block(&indexed.path, 0).unwrap().unwrap();
     assert_eq!(again.series.as_ref().unwrap().total_rows(), rows);
     assert!(footer_cached(&indexed.path));
+}
+
+/// A query that asks for steps gets the samples, the volume and the row count
+/// that reading rows gives, whether or not the range covers a whole block.
+#[tokio::test]
+async fn steps_answer_as_rows_do() {
+    const S: i64 = 1_000_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    // Two blocks of eight series over about 100 minutes each, with uneven gaps.
+    let block = |file: &str, from: i64| {
+        let points: Vec<DataPoint> = (0..8)
+            .flat_map(|host| {
+                let labels = LabelSet::try_from_iter(vec![("host", format!("h{host}"))]).unwrap();
+                (0..400).map(move |i| {
+                    let t = from + i * 15 * S + (i * i % 7) * S + host;
+                    let value = MetricValue::Double((i * 10 + host) as f64);
+                    DataPoint::new(t, value, labels.clone()).unwrap()
+                })
+            })
+            .collect();
+        let mut meta = block_of(&dir.path().join(file), points);
+        meta.start_timestamp_ns = from;
+        meta
+    };
+    let base = 1_000 * STEP_CACHE_NS;
+    let blocks = vec![
+        block("a.parquet", base + 7 * S),
+        block("b.parquet", base + 6_100 * S),
+    ];
+    let scan = |start: i64, end: i64, step: i64| {
+        let blocks = blocks.clone();
+        async move {
+            let scan = Scanner::scan_series(
+                blocks,
+                "scan.cpu".into(),
+                start - STEP_CACHE_NS,
+                end,
+                vec![SeriesSelector::all()],
+                start,
+                crate::storage::scanner::volume_width(start, end),
+                BufferedSeries::new(None, 0, 0),
+                usize::MAX,
+                Some(StepGrid {
+                    start_ns: start,
+                    step_ns: step,
+                }),
+            )
+            .await
+            .unwrap();
+            let series: Vec<_> = scan
+                .series
+                .into_iter()
+                .map(|s| (s.labels.fingerprint(), s.samples))
+                .collect();
+            (series, scan.volume, scan.rows_considered)
+        }
+    };
+    let mut compared = 0;
+    for (from, to, every) in [
+        (0, 40, 1),
+        (-3, 25, 2),
+        (5, 6, 1),
+        (21, 60, 3),
+        (1, 20, 12),
+        (0, 0, 1),
+    ] {
+        let (start, end) = (base + from * STEP_CACHE_NS, base + to * STEP_CACHE_NS);
+        let step = every * STEP_CACHE_NS;
+        let rows = scan(start, end, step).await;
+        // Twice: the first fills the cache, the second reads from it.
+        for _ in 0..2 {
+            let cached = crate::storage::scanner::with_step_cache(scan(start, end, step)).await;
+            // The cache keeps one sample a 5-minute step before thinning to the
+            // query's step, so both paths hold exactly the same samples.
+            assert_eq!(cached, rows, "start {from}, end {to}, step {every}");
+        }
+        compared += rows.0.iter().map(|(_, s)| s.len()).sum::<usize>();
+    }
+    assert!(compared > 500, "{compared}");
+    // Off the boundaries the rows are read.
+    let (start, step) = (base + 11 * S, 90 * S);
+    let end = start + 4_000 * S;
+    assert_eq!(
+        crate::storage::scanner::with_step_cache(scan(start, end, step)).await,
+        scan(start, end, step).await
+    );
+}
+
+/// A block with a histogram is not cached: asking for steps reads its rows.
+#[tokio::test]
+async fn steps_leave_histogram_blocks_to_the_row_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let labels = LabelSet::try_from_iter([("host", "a")]).unwrap();
+    let histogram = MetricValue::histogram(1, 1.0, None, None, vec![1.0], vec![1, 0]);
+    let points = [(1, MetricValue::Double(1.0)), (2, histogram)]
+        .map(|(t, v)| DataPoint::new(t * STEP_CACHE_NS, v, labels.clone()).unwrap());
+    let mut meta = block_of(&dir.path().join("h.parquet"), points.to_vec());
+    meta.start_timestamp_ns = STEP_CACHE_NS;
+    let scan = || async {
+        Scanner::scan_series(
+            vec![meta.clone()],
+            "scan.cpu".into(),
+            0,
+            3 * STEP_CACHE_NS,
+            vec![SeriesSelector::all()],
+            0,
+            0,
+            BufferedSeries::new(None, 0, 0),
+            usize::MAX,
+            Some(StepGrid {
+                start_ns: 0,
+                step_ns: STEP_CACHE_NS,
+            }),
+        )
+        .await
+        .unwrap()
+        .series
+        .remove(0)
+        .samples
+    };
+    let rows = scan().await;
+    assert_eq!(rows.len(), 2);
+    for _ in 0..2 {
+        assert_eq!(crate::storage::scanner::with_step_cache(scan()).await, rows);
+    }
+}
+
+/// A block at the very start of the time range has no step before it.
+#[tokio::test]
+async fn steps_at_the_start_of_the_time_range_read_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let labels = LabelSet::try_from_iter([("host", "a")]).unwrap();
+    let from = i64::MIN + 1;
+    // Built directly: `DataPoint::new` refuses these, the scanner must cope anyway.
+    let points = [from, from + 1].map(|timestamp_ns| DataPoint {
+        timestamp_ns,
+        value: MetricValue::Double(1.0),
+        labels: labels.clone(),
+    });
+    let mut meta = block_of(&dir.path().join("min.parquet"), points.to_vec());
+    meta.start_timestamp_ns = from;
+    let scan = || async {
+        Scanner::scan_series(
+            vec![meta.clone()],
+            "scan.cpu".into(),
+            i64::MIN,
+            0,
+            vec![SeriesSelector::all()],
+            0,
+            0,
+            BufferedSeries::new(None, 0, 0),
+            usize::MAX,
+            Some(StepGrid {
+                start_ns: 0,
+                step_ns: STEP_CACHE_NS,
+            }),
+        )
+        .await
+        .unwrap()
+        .series
+        .remove(0)
+        .samples
+    };
+    let rows = scan().await;
+    assert_eq!(crate::storage::scanner::with_step_cache(scan()).await, rows);
 }

@@ -5,6 +5,7 @@ use super::pruning::{
     page_ranges_in_time, plan_row_selection, project_present, restrict_to_ranges,
     row_groups_in_range, row_groups_matching_value,
 };
+use super::step_cache::{self, MAX_ENTRY_SAMPLES, STEP_CACHE_NS, VOLUME_CELL_NS};
 use super::Scanner;
 use super::{
     acquire_scan_slot, check_cancelled, max_scan_blocks, prefetch_block_footers, record_scan_block,
@@ -288,12 +289,12 @@ pub struct SeriesScan {
 
 /// What one block contributes to a [`SeriesScan`]. The runs' samples share one
 /// buffer: a block holds a short run of each of many series.
-struct BlockSeries {
+pub(super) struct BlockSeries {
     /// Each series' labels and how many of `samples`, in order, are its own.
-    runs: Vec<(crate::LabelSet, usize)>,
-    samples: Vec<(i64, crate::MetricValue)>,
-    rows_considered: u64,
-    volume: [u64; 60],
+    pub(super) runs: Vec<(crate::LabelSet, usize)>,
+    pub(super) samples: Vec<(i64, crate::MetricValue)>,
+    pub(super) rows_considered: u64,
+    pub(super) volume: [u64; 60],
 }
 
 /// Joins runs of samples by label set.
@@ -469,6 +470,53 @@ fn keep_newest_in_slot(
         }
     }
     Ok(())
+}
+
+/// Adds the sample count of each volume cell `times` falls in.
+fn count_cells(cells: &mut HashMap<i64, u32>, times: &[i64]) {
+    let cell = |t: i64| t.div_euclid(VOLUME_CELL_NS);
+    for run in times.chunk_by(|&a, &b| cell(a) == cell(b)) {
+        if let Some(&first) = run.first() {
+            *cells
+                .entry(cell(first).saturating_mul(VOLUME_CELL_NS))
+                .or_insert(0) += run.len() as u32;
+        }
+    }
+}
+
+/// Thins a block's cached steps to the query's grid and counts its volume.
+fn from_steps(
+    entry: &step_cache::Entry,
+    grid: StepGrid,
+    (volume_start_ns, volume_window_ns): (i64, i64),
+    budget: &RowBudget,
+) -> Result<BlockSeries> {
+    let mut out = BlockSeries {
+        runs: Vec::with_capacity(entry.series.runs.len()),
+        samples: Vec::new(),
+        rows_considered: 0,
+        volume: [0; 60],
+    };
+    for &(t, count) in &entry.cells {
+        out.rows_considered += u64::from(count);
+        if let Some(bucket) = super::volume_bucket(t, volume_start_ns, volume_window_ns) {
+            out.volume[bucket] += u64::from(count);
+        }
+    }
+    let mut cached = entry.series.samples.iter();
+    for (labels, len) in &entry.series.runs {
+        let start = out.samples.len();
+        let mut kept = usize::MAX;
+        for (t, value) in cached.by_ref().take(*len) {
+            let slot = grid.slot_of(*t);
+            keep_newest_in_slot(&mut out.samples, &mut kept, start, slot, *t, || {
+                Ok(value.clone())
+            })?;
+        }
+        out.runs.push((labels.clone(), out.samples.len() - start));
+    }
+    budget.take(out.samples.len())?;
+    Ok(out)
 }
 
 fn add_volume(volume: &mut [u64; 60], timestamp_ns: i64, start_ns: i64, window_ns: i64) {
@@ -781,6 +829,15 @@ impl Scanner {
         #[cfg(any(test, feature = "test-hooks"))]
         super::before_read(&blocks.iter().map(|b| b.path.clone()).collect::<Vec<_>>());
 
+        // The query asked for steps, and every one of its evaluation times and
+        // volume bucket edges is on a boundary they can answer.
+        let on_steps = grid.filter(|g| {
+            super::context::step_cache_wanted()
+                && g.start_ns % STEP_CACHE_NS == 0
+                && g.step_ns % STEP_CACHE_NS == 0
+                && volume_start_ns % VOLUME_CELL_NS == 0
+                && volume_window_ns % VOLUME_CELL_NS == 0
+        });
         let mut tasks = Vec::with_capacity(blocks.len());
         let mut admission_wait = std::time::Duration::ZERO;
         for block in blocks {
@@ -802,6 +859,7 @@ impl Scanner {
                     (volume_start_ns, volume_window_ns),
                     &budget,
                     grid,
+                    on_steps,
                 )
             }));
         }
@@ -989,7 +1047,17 @@ impl Scanner {
         let has_labels_column = opened.meta.schema().index_of("labels").is_ok();
         if let Some(index) = &opened.series {
             let ids = index.select(metric_name, selector, start_ns, end_ns);
-            match Self::read_indexed(&opened, index, &ids, start_ns, end_ns, (0, 0), budget, None) {
+            match Self::read_indexed(
+                &opened,
+                index,
+                &ids,
+                start_ns,
+                end_ns,
+                (0, 0),
+                budget,
+                None,
+                None,
+            ) {
                 Ok(block) => {
                     let mut out = MetricScan {
                         rows_considered: block.rows_considered,
@@ -1238,6 +1306,7 @@ impl Scanner {
         volume: (i64, i64),
         budget: &RowBudget,
         grid: Option<StepGrid>,
+        on_steps: Option<StepGrid>,
     ) -> Result<Option<BlockSeries>> {
         match open_block(&meta.path, meta.size_bytes) {
             Ok(None) => return Ok(None),
@@ -1251,6 +1320,23 @@ impl Scanner {
                         .collect();
                     ids.sort_unstable();
                     ids.dedup();
+                    // Every row of the block is in range, so its steps answer
+                    // for them.
+                    let whole = meta.start_timestamp_ns >= start_ns
+                        && meta.end_timestamp_ns <= end_ns
+                        && !ids.is_empty();
+                    if let Some(grid) = on_steps.filter(|_| whole) {
+                        match Self::read_steps(&meta, &opened, index, &ids) {
+                            Ok(Some(entry)) => {
+                                return from_steps(&entry, grid, volume, budget).map(Some)
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                check_cancelled()?;
+                                tracing::warn!(path = ?meta.path, "reading a block's steps failed; reading its rows: {error}");
+                            }
+                        }
+                    }
                     match Self::read_indexed(
                         &opened,
                         index,
@@ -1260,6 +1346,7 @@ impl Scanner {
                         volume,
                         Some(budget),
                         grid,
+                        None,
                     ) {
                         Ok(block) => return Ok(Some(block)),
                         Err(e @ Error::Validation(_)) => return Err(e),
@@ -1305,6 +1392,61 @@ impl Scanner {
         }))
     }
 
+    /// A block's samples thinned to [`STEP_CACHE_NS`], cached. `None` when the
+    /// block is not one to cache: it holds histograms or summaries, or its steps
+    /// would not fit.
+    fn read_steps(
+        meta: &BlockMetadata,
+        opened: &OpenedBlock,
+        index: &SeriesIndex,
+        ids: &[u32],
+    ) -> Result<Option<Arc<step_cache::Entry>>> {
+        let key = step_cache::Key::new(meta, ids);
+        if let Some(cached) = step_cache::get(&key) {
+            return Ok(cached);
+        }
+        // Starting a step early puts every sample in a whole step. A block at
+        // the very start of the time range has no such step: read its rows.
+        let Some(start_ns) =
+            (meta.start_timestamp_ns.div_euclid(STEP_CACHE_NS) - 1).checked_mul(STEP_CACHE_NS)
+        else {
+            return Ok(None);
+        };
+        let steps = StepGrid {
+            start_ns,
+            step_ns: STEP_CACHE_NS,
+        };
+        let mut cells = HashMap::new();
+        let limit = RowBudget::new(MAX_ENTRY_SAMPLES);
+        let series = match Self::read_indexed(
+            opened,
+            index,
+            ids,
+            i64::MIN,
+            i64::MAX,
+            (0, 0),
+            Some(&limit),
+            Some(steps),
+            Some(&mut cells),
+        ) {
+            Ok(series) => series,
+            Err(Error::Validation(_)) => {
+                step_cache::put(key, None);
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let mut series = series;
+        // Held for a long time, and counted by length.
+        series.samples.shrink_to_fit();
+        let entry = Arc::new(step_cache::Entry {
+            series,
+            cells: cells.into_iter().collect(),
+        });
+        step_cache::put(key, Some(Arc::clone(&entry)));
+        Ok(Some(entry))
+    }
+
     /// Reads one block through its series table.
     ///
     /// The table names the series that qualify and the rows each occupies, so
@@ -1321,6 +1463,7 @@ impl Scanner {
         (volume_start_ns, volume_window_ns): (i64, i64),
         budget: Option<&RowBudget>,
         grid: Option<StepGrid>,
+        mut cells: Option<&mut HashMap<i64, u32>>,
     ) -> Result<BlockSeries> {
         let mut out = BlockSeries {
             runs: Vec::with_capacity(ids.len()),
@@ -1412,6 +1555,11 @@ impl Scanner {
                 ),
                 Err(_) => None,
             };
+            // A cache fill takes numbers only. Stop before a histogram or
+            // summary is decoded: the fill's budget does not count its contents.
+            if cells.is_some() && vc_arr.is_some_and(|vc| vc.null_count() != vc.len()) {
+                return Err(Error::Validation("block holds non-numeric values".into()));
+            }
             let value = |row| decode_value(Some(vf_arr), vi_arr, vc_arr, row);
 
             crate::storage::scanner::count(
@@ -1438,6 +1586,9 @@ impl Scanner {
                     let low = times.partition_point(|&t| t < start_ns);
                     let high = low + times[low..].partition_point(|&t| t <= end_ns);
                     out.rows_considered += (high - low) as u64;
+                    if let Some(cells) = cells.as_deref_mut() {
+                        count_cells(cells, &times[low..high]);
+                    }
                     add_run_volume(
                         &mut out.volume,
                         &times[low..high],
@@ -1485,6 +1636,9 @@ impl Scanner {
                             continue;
                         }
                         out.rows_considered += 1;
+                        if let Some(cells) = cells.as_deref_mut() {
+                            count_cells(cells, &[t]);
+                        }
                         add_volume(&mut out.volume, t, volume_start_ns, volume_window_ns);
                         let number = !vf_arr.is_null(row + at)
                             || vi_arr.is_some_and(|vi| !vi.is_null(row + at));

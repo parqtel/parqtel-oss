@@ -1791,6 +1791,16 @@ paths:
             Query resolution step (e.g. 60s, 5m). Widened when it would yield more
             than `query.max_samples_per_series` points per series; the response
             then carries a `step widened` warning.
+        - name: preaggregated
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: >-
+            Moves `start` and `end` down and `step` up to multiples of 5 minutes, with a
+            `preaggregated:` warning when that changes them, and answers instant-selector
+            expressions from each block's cached 5-minute samples. Values are exact at
+            the times they are labelled with.
       responses:
         "200":
           description: Range query result
@@ -1902,6 +1912,16 @@ paths:
           required: true
           schema:
             type: string
+        - name: preaggregated
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: >-
+            Moves `start` and `end` down and `step` up to multiples of 5 minutes, with a
+            `preaggregated:` warning when that changes them, and answers instant-selector
+            expressions from each block's cached 5-minute samples. Values are exact at
+            the times they are labelled with.
       responses:
         "200":
           description: Range query result
@@ -1943,6 +1963,16 @@ paths:
           required: true
           schema:
             type: string
+        - name: preaggregated
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: >-
+            Moves `start` and `end` down and `step` up to multiples of 5 minutes, with a
+            `preaggregated:` warning when that changes them, and answers instant-selector
+            expressions from each block's cached 5-minute samples. Values are exact at
+            the times they are labelled with.
       responses:
         "200":
           description: Range query result

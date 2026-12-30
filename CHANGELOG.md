@@ -130,6 +130,7 @@ build cannot reach a registry or the release page.
 - keep a writer's flushed rows until readers have the block
 - name a reader's blocks under the query's guard, spans too
 - keep a writer's flushed rows until readers have the block (#170)
+- read rows for a block at the very start of the time range
 
 #### Performance
 
@@ -160,6 +161,9 @@ build cannot reach a registry or the release page.
 - halve allocator memory on the full-day dashboard query (#157)
 - count log records in the scan for stats count()
 - count log records in the scan for stats count() (#166)
+- answer long ranges from per-block 5-minute samples on request
+- bound what filling a block's cached samples can allocate
+- stop a cache fill before decoding histograms or summaries
 
 #### Refactoring
 
