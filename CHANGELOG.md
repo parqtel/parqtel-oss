@@ -130,6 +130,7 @@ build cannot reach a registry or the release page.
 - keep a writer's flushed rows until readers have the block
 - name a reader's blocks under the query's guard, spans too
 - keep a writer's flushed rows until readers have the block (#170)
+- read rows for a block at the very start of the time range
 
 #### Performance
 
