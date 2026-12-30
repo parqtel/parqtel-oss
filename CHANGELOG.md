@@ -132,6 +132,7 @@ build cannot reach a registry or the release page.
 - keep a writer's flushed rows until readers have the block (#170)
 - read rows for a block at the very start of the time range
 - bound remote calls and probe compare-and-swap before publishing
+- keep environment client settings; require a retry budget of one request
 
 #### Performance
 
