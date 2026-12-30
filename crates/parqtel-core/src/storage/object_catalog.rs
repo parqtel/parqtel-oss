@@ -737,8 +737,6 @@ mod tests {
         );
     }
 
-    /// The probe must never create or change the manifest: an absent one means
-    /// "unknown", and an empty one written here would mean "known and empty".
     #[tokio::test]
     async fn a_prefix_serves_one_dataset() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
@@ -767,6 +765,8 @@ mod tests {
         of("q").claim_dataset("b", true).await.unwrap();
     }
 
+    /// The probe must never create or change the manifest: an absent one means
+    /// "unknown", and an empty one written here would mean "known and empty".
     #[tokio::test]
     async fn publish_check_leaves_the_manifest_alone() {
         let store = Arc::new(object_store::memory::InMemory::new());
