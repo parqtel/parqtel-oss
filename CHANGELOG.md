@@ -164,6 +164,8 @@ build cannot reach a registry or the release page.
 - answer long ranges from per-block 5-minute samples on request
 - bound what filling a block's cached samples can allocate
 - stop a cache fill before decoding histograms or summaries
+- answer long ranges from per-block 5-minute samples on request (#176)
+- skip blocks whose best BM25 score cannot reach the top results
 
 #### Refactoring
 
