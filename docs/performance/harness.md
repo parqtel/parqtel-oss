@@ -173,51 +173,25 @@ that can be scanned, so a future index should be that. Log blocks in the
 measurements above take about 14 bytes a record, against 42 to 74 for either
 index, so it should be optional.
 
-### Dense bitmaps in the word index, not adopted
+### Exact postings and bitmaps
 
-The index lists each word's rows as gaps. Storing a word found in more than one
-row in eight as a bitmap instead was tried on 100,000 records:
+On 1,623,640 demo records in 18 blocks, warm, 8-core laptop:
 
-| | Gaps | Bitmaps for dense words |
+| Query, newest 100 and total | Scan today | Prototype postings |
 |---|---:|---:|
-| Unpacked size | 3.88 MB | 3.36 MB |
-| File size (zstd) | 347,986 B | 348,006 B |
-| Load and validate | 9.7 ms | 9.1 ms |
-| Lookup, word in every row | 4.7 ms | 5.1 ms |
-| Lookup, word in one row in ten | 6.5 ms | 6.9 ms |
+| `http.route:/search`, 270,640 matches | 215 ms | 0.3 ms |
 
-Compression already removes what a bitmap would save, and lookups were no
-faster. One run each on an 8-core laptop. Ranked search needs every match's
-occurrence count and positions, so a bitmap cannot skip decoding them.
+The prototype held the row lists in memory and trusted them for the total, so it
+is an upper bound on the gain: loading the lists and checking rows cost more.
+Lists for every attribute pair and severity take 0.3 bytes a record compressed,
+beside blocks of 28; trace IDs (405,890 distinct) take 3.2.
 
-This leaves one requirement of the log search design unmet as written: combining
-sparse postings and dense bitmaps by cardinality.
+Intersecting two dense lists (255,648 rows) took 1.75 ms as sorted lists and
+0.006 ms as bitmaps. Storing dense words as bitmaps in the `.terms` file did not
+change its compressed size (347,986 B and 348,006 B), so bitmaps are a choice
+for memory, not for disk.
 
-### Exact postings for IDs and fields, not built
-
-Trace ID, service, severity and attribute filters skip 4096-row ranges with
-bloom filters instead of listing rows. On 1.6 M demo records (`explain=true`,
-one run each, warm):
-
-| Query | Rows decoded | Time |
-|---|---:|---:|
-| One trace ID (4 matches) | 16,384 | 5 ms |
-| An absent trace ID | 16,384 | 9 ms |
-| Service and severity, newest 100 | 40,358 | 3 ms |
-| An absent attribute value | 32,768 | 9 ms |
-| An attribute value 15% of records carry (240,528 matches), newest 100 | 809,540 | 125 ms |
-
-Exact row lists would cut the first four to the matching rows, saving at most a
-few milliseconds here. They would likely help the last more: the bloom filters
-rule out almost nothing for a value this widespread, so every row of the searched
-blocks is decoded, while row lists could count matches without decoding and read
-only the newest 100. That was not measured. A list of 64-bit ID hashes
-does not compress, so IDs alone would add at least 8 bytes per distinct ID per
-block to indexes that now sit beside blocks of about 23 bytes a record. This is
-an estimate; it was not built. Cold reads from object storage were not measured.
-
-The log search design asks for postings for service, severity, trace and span
-IDs and selected attributes, so that requirement is also unmet as written.
+Exact attribute postings are worth building. They are not built yet.
 
 ## Ingest rate
 
