@@ -118,6 +118,7 @@ tokio::task_local! {
     static SHARE: Arc<Semaphore>;
     static STEPS: ();
     static BACKGROUND: ();
+    static BULK: ();
 }
 
 /// Runs `work` with its block reads taken from the background pool, so it does
@@ -128,6 +129,16 @@ pub async fn in_background_slot<F: std::future::Future>(work: F) -> F::Output {
 
 pub(super) fn in_background() -> bool {
     BACKGROUND.try_with(|()| ()).is_ok()
+}
+
+/// Marks `work` as a bulk export: all such work together holds at most half of
+/// the query scan slots, so the other half stays free for interactive queries.
+pub async fn as_bulk<F: std::future::Future>(work: F) -> F::Output {
+    BULK.scope((), work).await
+}
+
+pub(super) fn is_bulk() -> bool {
+    BULK.try_with(|()| ()).is_ok()
 }
 
 /// Lets `query`'s metric scans answer from each block's pre-aggregated steps
