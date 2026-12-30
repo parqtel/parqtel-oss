@@ -55,6 +55,14 @@ components:
         scan_us: {type: integer, description: Time scan threads held a slot, summed over threads.}
         read_us: {type: integer, description: Wall time during which at least one scan thread held a slot.}
         evaluate_us: {type: integer, description: "Rest of the query's time: evaluation, merging, and waits while nothing was being read."}
+        fallbacks:
+          type: object
+          description: Blocks read the slower way, by reason.
+          properties:
+            no_block_index: {type: integer, description: The block has no series table or log skip index.}
+            series_table_rejected: {type: integer, description: A metric block's series table did not match its rows.}
+            no_word_index: {type: integer, description: "Ranked search: no usable word index, so the block was scanned."}
+            word_index_unsupported_query: {type: integer, description: "Ranked search: field clauses or wildcards, which the word index cannot answer."}
     # @generated:promql-functions begin
     PromQLFunction:
       type: string
