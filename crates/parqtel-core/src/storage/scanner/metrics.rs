@@ -730,7 +730,7 @@ impl Scanner {
             admission_wait += waiting.elapsed();
             tasks.push(tokio::task::spawn_blocking(move || {
                 let _permit = permit.enter();
-                record_scan_block(&block.path);
+                record_scan_block(&block.path, block.row_count);
                 Self::scan_block_budgeted(
                     block,
                     &m_name,
@@ -849,7 +849,7 @@ impl Scanner {
             admission_wait += waiting.elapsed();
             tasks.push(tokio::task::spawn_blocking(move || {
                 let _permit = permit.enter();
-                record_scan_block(&block.path);
+                record_scan_block(&block.path, block.row_count);
                 Self::read_series_block(
                     block,
                     &metric,
