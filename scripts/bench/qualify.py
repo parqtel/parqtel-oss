@@ -36,6 +36,9 @@ import harness as h  # noqa: E402
 
 DAY_NS = 86_400 * h.NS
 CHUNK = 50_000
+# The server keeps this many exemplars by default (`ingest.max_exemplars`).
+MAX_EXEMPLARS = 100_000
+HISTOGRAM = "harness_latency_seconds"
 # Measured on the harness data at 1 M records; only for --plan.
 BYTES_PER_LOG, BYTES_PER_POINT, ITEMS_PER_SEC = 16, 4, 100_000
 
@@ -120,12 +123,61 @@ def ingest(url, data, workers):
     return counts, newest, rates
 
 
-def log_gates(data, counts, newest):
+class Exemplars:
+    """Exemplar n is on series n % 4, at its own time, linking to one trace."""
+
+    def __init__(self, data):
+        self.groups = max(1, data.logs // h.SPANS_PER_TRACE)
+        self.count = min(MAX_EXEMPLARS, self.groups)
+        self.step = (data.logs // 10) * data.log_step // self.count
+        self.base = data.base
+
+    def ts(self, n):
+        return self.base + n * self.step
+
+    def group(self, n):
+        return n * self.groups // self.count
+
+
+def ingest_exemplars(url, data):
+    client = h.Client(url, os.environ.get("PARQTEL_TOKEN"))
+    exemplars = Exemplars(data)
+    for first in range(0, exemplars.count, 4_000):
+        batch = range(first, min(first + 4_000, exemplars.count))
+        points = []
+        for route in range(4):
+            mine = [n for n in batch if n % 4 == route]
+            if not mine:
+                continue
+            points.append({
+                "timeUnixNano": str(exemplars.ts(mine[-1])),
+                "count": str(len(mine)),
+                "sum": 0.9 * len(mine),
+                "bucketCounts": ["0", str(len(mine))],
+                "explicitBounds": [0.5],
+                "attributes": [h.attr("route", f"r{route}")],
+                "exemplars": [{
+                    "timeUnixNano": str(exemplars.ts(n)),
+                    "asDouble": 0.9,
+                    "traceId": h.trace_id(data.seed, exemplars.group(n)),
+                    "spanId": f"{exemplars.group(n) * h.SPANS_PER_TRACE + 1:016x}",
+                } for n in mine],
+            })
+        metric = {"name": HISTOGRAM,
+                  "histogram": {"aggregationTemporality": 2, "dataPoints": points}}
+        client.post("/v1/metrics",
+                    {"resourceMetrics": [{"scopeMetrics": [{"metrics": [metric]}]}]})
+    return exemplars
+
+
+def log_gates(data, counts, newest, exemplars):
     window = data.window()
     groups = max(1, data.logs // h.SPANS_PER_TRACE)
 
     def trace_records(r):
-        g = r.randrange(groups)
+        return records_of(r.randrange(groups))
+
+    def records_of(g):
         first = g * h.SPANS_PER_TRACE
         rows = [data.log(i) for i in range(first, min(first + h.SPANS_PER_TRACE, data.logs))]
         return h.trace_id(data.seed, g), {x["span_id"] for x in rows}
@@ -166,14 +218,33 @@ def log_gates(data, counts, newest):
         return got["total_matched"] == counts[s] and not warn, ms
 
     def trace_to_logs(client, r):
-        trace, want = trace_records(r)
+        return drill(client, *trace_records(r))
+
+    def drill(client, trace, want):
         spans, first_ms, _ = client.get("/v1/traces/search", {"trace_id": trace, **window})
         got, ms, warn = logs(client, f"trace_id:{trace}", 100)
         ids = {bytes(x["span_id"]).hex() for x in got["logs"]}
         ok = ids == want == {s["span_id"] for s in spans["data"]["spans"]}
         return ok and not warn, first_ms + ms
 
+    def exemplar_to_logs(client, r):
+        # A spike: the exemplars of one series around exemplar n, then its trace.
+        n = r.randrange(exemplars.count)
+        lo, hi = max(0, n - 200), min(exemplars.count - 1, n + 200)
+        half = exemplars.step / 2
+        body, first_ms, _ = client.get("/api/v1/query_exemplars", {
+            "query": f'{HISTOGRAM}_bucket{{route="r{n % 4}",le="+Inf"}}',
+            "start": f"{(exemplars.ts(lo) - half) / h.NS:.6f}",
+            "end": f"{(exemplars.ts(hi) + half) / h.NS:.6f}",
+        })
+        linked = [e["labels"]["trace_id"] for s in body["data"] for e in s["exemplars"]]
+        want = [h.trace_id(data.seed, exemplars.group(m)) for m in range(lo, hi + 1) if m % 4 == n % 4]
+        trace, records = records_of(exemplars.group(n))
+        ok, ms = drill(client, trace, records)
+        return ok and sorted(linked) == sorted(want) and not body.get("warnings"), first_ms + ms
+
     checks = {
+        "exemplar_to_logs": exemplar_to_logs,
         "trace_lookup": trace_lookup,
         "newest_100_filtered": newest_filtered,
         "selective_text": selective_text,
@@ -390,9 +461,10 @@ def main():
     try:
         data = Dataset(manifest["seed"], args.logs, args.points, args.series, time.time_ns())
         counts, newest, rates = ingest(url, data, args.workers)
-        checks, pruning = {}, None
+        checks, pruning, exemplars = {}, None, None
         if args.logs:
-            gates_for_logs, pruning = log_gates(data, counts, newest)
+            exemplars = ingest_exemplars(url, data)
+            gates_for_logs, pruning = log_gates(data, counts, newest, exemplars)
             checks.update(gates_for_logs)
         if args.points:
             checks.update(metric_gates(data))
@@ -454,7 +526,8 @@ def main():
         "manifest_sha256": sha256(manifest_path),
         "generator_sha256": sha256(HERE / "harness.py") + ":" + sha256(__file__),
         "host": f"{platform.system()} {platform.machine()} cpus={os.cpu_count()}",
-        "dataset": {"logs": args.logs, "points": data.ticks * data.series, "series": args.series},
+        "dataset": {"logs": args.logs, "points": data.ticks * data.series, "series": args.series,
+                    "exemplars": exemplars.count if exemplars else 0},
         "ingest": rates,
         "results": results,
         "selective_search_work": work,
