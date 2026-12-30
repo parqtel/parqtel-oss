@@ -1079,10 +1079,13 @@ impl Scanner {
                 // A table that disagrees with its file costs speed, not
                 // correctness: the rows are still there to be scanned.
                 Err(e @ Error::Validation(_)) => return Err(e),
-                Err(e) if has_labels_column => tracing::warn!(
-                    path = ?meta.path,
-                    "indexed block scan failed, scanning without the series table: {e}"
-                ),
+                Err(e) if has_labels_column => {
+                    super::count(super::Count::SeriesTableRejected, 1);
+                    tracing::warn!(
+                        path = ?meta.path,
+                        "indexed block scan failed, scanning without the series table: {e}"
+                    );
+                }
                 Err(e) => return Err(e),
             }
         }
