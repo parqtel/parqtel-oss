@@ -27,6 +27,11 @@ pub async fn tail_logs(
     State(state): State<AppState>,
     Query(params): Query<TailParams>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    // The tail polls this node's buffer, which stays empty on a reader.
+    state
+        .inner
+        .query_executor
+        .mark_without_writers("the live tail");
     let limit = params.limit.unwrap_or(100).clamp(1, 1000);
     // Ignores case, as `/api/v1/logs` does.
     let needle = params

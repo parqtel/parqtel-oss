@@ -349,6 +349,7 @@ impl QueryExecutor {
     /// fail the request rather than truncate it, and at most
     /// [`SQL_CONCURRENCY`] requests run at once.
     pub async fn execute_sql(&self, query: &str, start_ns: i64, end_ns: i64) -> Result<SqlResult> {
+        self.mark_without_writers("SQL");
         let row_limit = self
             .max_pipeline_rows
             .min(self.max_raw_samples)

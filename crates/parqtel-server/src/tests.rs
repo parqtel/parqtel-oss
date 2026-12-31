@@ -717,6 +717,140 @@ async fn skewed_writers_lose_no_buffered_rows_and_do_not_duplicate_them() {
     writer1_task.abort();
 }
 
+/// A reader must say so when a writer's rows are missing from its answer.
+#[tokio::test]
+async fn a_reader_reports_a_writer_it_cannot_reach() {
+    use crate::remote_buffer::HttpWriterFanout;
+    use parqtel_core::config::NodeRole;
+    use parqtel_query::QueryExecutor;
+    let mut config = temp_config();
+    config.server.role = NodeRole::Reader;
+    let reader = setup_test_state_from(config).await;
+    let fanout = HttpWriterFanout::new(
+        vec!["http://127.0.0.1:1".into()],
+        None,
+        std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    let Ok(mut inner) = Arc::try_unwrap(reader.inner) else {
+        panic!("the reader state is not shared yet");
+    };
+    inner.query_executor = QueryExecutor::new(
+        inner.index.clone(),
+        Arc::new(tokio::sync::RwLock::new(BlockIndex::new(
+            &inner.config.storage.data_dir.join("logs"),
+        ))),
+        inner.config.storage.data_dir.join("traces"),
+    )
+    .with_remote_buffer(Arc::new(fanout));
+    let router = build_router(AppState {
+        inner: Arc::new(inner),
+    });
+    let dashboard = serde_json::json!({
+        "name": "d",
+        "panels": [{"title": "p", "signal": "metrics", "query": "cpu"}]
+    });
+    let request = Request::post("/api/v1/dashboards")
+        .header("content-type", "application/json")
+        .body(Body::from(dashboard.to_string()))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let render = format!(
+        "/api/v1/dashboards/{}/render?start=0&end=30",
+        created["data"]["id"].as_str().unwrap()
+    );
+    for uri in [
+        "/api/v1/query?query=cpu",
+        "/api/v1/query?query=cpu%2B1",
+        "/api/v1/query_range?query=cpu&start=0&end=30&step=1",
+        "/api/v1/series?match[]=cpu",
+        "/api/v1/logs?query=x&start=0&end=30",
+        "/v1/logs/count?query=x&start=0&end=30",
+        "/v1/traces/search?start=0&end=30",
+        "/v1/correlate?anchor_signal=logs&anchor_timestamp_ns=15&anchor_labels=%7B%22trace_id%22%3A%220102030405060708090a0b0c0d0e0f10%22%7D&target_signal=logs",
+        "/api/v1/labels",
+        "/api/v1/label/__name__/values",
+        "/api/v1/label/host/values",
+        "/v1/logs/fields",
+        render.as_str(),
+    ] {
+        let request = Request::get(uri).body(Body::empty()).unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        assert_eq!(response.headers()["x-parqtel-incomplete"], "true", "{uri}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(!json["warnings"].as_array().unwrap().is_empty(), "{uri}");
+    }
+    // The export runs after the middleware, so it says so in the stream.
+    let request = Request::get("/api/v1/logs/stream?query=x&start=0&end=30")
+        .body(Body::empty())
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("\"warning\""));
+    // An endless stream must come back with the header, not be read to its end.
+    let request = Request::get("/api/v1/logs/tail")
+        .body(Body::empty())
+        .unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), router.oneshot(request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.headers()["x-parqtel-incomplete"], "true");
+}
+
+/// A writer says when its reply was cut at the row limit.
+#[tokio::test]
+async fn a_writer_reports_a_cut_reply() {
+    use parqtel_core::config::NodeRole;
+    let point = |timestamp_ns| parqtel_core::DataPoint {
+        timestamp_ns,
+        value: parqtel_core::MetricValue::Double(1.0),
+        labels: Default::default(),
+    };
+    let mut config = temp_config();
+    config.server.role = NodeRole::Writer;
+    config.query.internal_auth_token = Some("tok".into());
+    let writer = setup_test_state_from(config).await;
+    writer
+        .inner
+        .query_executor
+        .memory_buffer()
+        .push_metrics("cpu", &[point(300), point(600), point(900)])
+        .await;
+    let router = build_router(writer);
+    for (limit, truncated) in [(2, true), (3, false)] {
+        let body = serde_json::json!({
+            "signal": "metrics", "metric": "cpu", "start_ns": 0, "end_ns": 1000, "limit": limit
+        });
+        let request = Request::post("/internal/v1/buffer")
+            .header("authorization", "Bearer tok")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            json["truncated"].as_bool().unwrap_or(false),
+            truncated,
+            "{json}"
+        );
+    }
+}
+
 /// Liveness and readiness answer different questions and must not be the same
 /// handler: a static 200 on the readiness probe routes traffic to an instance
 /// whose storage is broken.

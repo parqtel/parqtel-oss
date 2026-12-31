@@ -421,6 +421,13 @@ pub(crate) async fn run_server(
                 std::time::Duration::from_millis(config.query.writer_fanout_timeout_ms.max(1)),
             )
             .map_err(anyhow::Error::msg)?;
+            // Without an object store readers have no catalog to fall behind.
+            let fanout = match config.object_store.enabled {
+                true => fanout.with_max_view_age(std::time::Duration::from_secs(
+                    config.object_store.catalog_interval_secs.saturating_mul(3),
+                )),
+                false => fanout,
+            };
             tracing::info!(
                 writers = fanout.writer_count(),
                 "writer buffer fan-out enabled"

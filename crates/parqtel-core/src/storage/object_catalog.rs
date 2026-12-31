@@ -171,6 +171,17 @@ pub struct CatalogManifest {
     /// `add` that arrives after that fold's listing; the next fold replaces them.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub tombstones: BTreeSet<String>,
+    /// Keys merged away lately, so a reader that never saw a block knows a
+    /// merged block replaced it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_retired: Vec<RetiredAt>,
+}
+
+/// Keys one fold dropped in favour of their merge, and when.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RetiredAt {
+    pub at_secs: u64,
+    pub keys: BTreeSet<String>,
 }
 
 /// What a conditional manifest read found.

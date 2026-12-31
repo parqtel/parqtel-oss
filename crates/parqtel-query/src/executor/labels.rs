@@ -7,6 +7,7 @@ use std::collections::HashSet;
 impl QueryExecutor {
     /// Returns a list of all known metric names.
     pub async fn list_metrics(&self) -> HashSet<String> {
+        self.mark_without_writers("the metric list");
         let mut names = self.index.read().await.all_metrics();
         // Include metrics from in-memory buffer
         for n in self.buffer.metric_names().await {
@@ -19,6 +20,7 @@ impl QueryExecutor {
     pub async fn list_metric_kinds(
         &self,
     ) -> parqtel_core::Result<std::collections::HashMap<String, String>> {
+        self.mark_without_writers("the metric list");
         let blocks = self.index.read().await.blocks.to_vec();
         let (kept, dropped) = split_by_new_names(blocks);
         let mut kinds = Scanner::metric_kinds_all(kept).await?;
@@ -50,6 +52,7 @@ impl QueryExecutor {
 
     /// Returns all label names across both metrics and logs.
     pub async fn list_labels(&self, _metric: Option<&str>) -> HashSet<String> {
+        self.mark_without_writers("the label list");
         let mut names = self.index.read().await.all_labels();
         names.extend(self.log_index.read().await.all_labels());
         // Include labels from in-memory buffer
@@ -61,6 +64,7 @@ impl QueryExecutor {
 
     /// Returns all values for a given label name across both metrics and logs.
     pub async fn list_label_values(&self, label: &str) -> HashSet<String> {
+        self.mark_without_writers("the label value list");
         // Values come from the indexes' shared label-value dictionaries
         // (filled at flush time) instead of decoding blocks. A label the
         // dictionary has never seen but a recent block lists (a block adopted
@@ -142,6 +146,7 @@ impl QueryExecutor {
         limit: usize,
         _max_blocks: usize,
     ) -> Vec<String> {
+        self.mark_without_writers("the label value list");
         let limit = limit.clamp(1, 100);
         let mut out: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();

@@ -561,6 +561,7 @@ impl QueryExecutor {
             idx.all_metrics().into_iter().collect()
         };
         names.extend(self.buffer.metric_names().await);
+        self.mark_without_writers("the search for metric names");
         names.sort();
         names.dedup();
         // Row equality ignores ASCII case, so the narrowing does too.

@@ -91,9 +91,15 @@ pub async fn stream_logs(
             // Held until the slice's rows have been taken by the client.
             let mut _query = None;
             let memory = state.inner.memory_shares.memory(principal);
+            let mut incomplete = Vec::new();
             let limited = async {
                 _query = state.inner.query_shares.permit(principal).await;
                 let run = Box::pin(state.inner.scan_shares.run(principal, slice));
+                let run = async {
+                    let response = run.await;
+                    incomplete = parqtel_core::storage::scanner::incomplete_reasons();
+                    response
+                };
                 match &memory {
                     Some(memory) => {
                         parqtel_core::storage::scanner::with_query_memory(memory.clone(), run).await
@@ -104,6 +110,9 @@ pub async fn stream_logs(
             let mut response = bounded_slice(deadline, limited).await;
             if memory.as_ref().is_some_and(|m| m.exceeded()) {
                 response = crate::router::over_memory();
+            }
+            for why in std::mem::take(&mut incomplete) {
+                yield Ok(format!("{}\n", json!({ "warning": why })).into_bytes().into());
             }
             let status = response.status();
             if !status.is_success() {

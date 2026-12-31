@@ -106,6 +106,8 @@ pub(crate) struct QueryContext {
     reading: Mutex<Reading>,
     started: Option<Instant>,
     memory: std::sync::OnceLock<Arc<QueryMemory>>,
+    /// Why the answer may be missing rows.
+    incomplete: Mutex<std::collections::BTreeSet<String>>,
 }
 
 /// What one query has taken of its principal's memory budget, held in KiB as
@@ -313,6 +315,25 @@ pub fn count(what: Count, n: u64) {
     if !on_thread {
         let _ = QUERY.try_with(|context| add(context));
     }
+}
+
+/// Records why the current query's answer may be missing rows.
+pub fn mark_incomplete(why: impl Into<String>) {
+    let _ = QUERY.try_with(|context| {
+        let mut reasons = context.incomplete.lock().unwrap_or_else(|e| e.into_inner());
+        reasons.insert(why.into());
+    });
+}
+
+/// The reasons [`mark_incomplete`] recorded for the current query.
+#[must_use]
+pub fn incomplete_reasons() -> Vec<String> {
+    QUERY
+        .try_with(|context| {
+            let reasons = context.incomplete.lock().unwrap_or_else(|e| e.into_inner());
+            reasons.iter().cloned().collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The work of the current query so far, `None` outside [`cancel_on_drop`].

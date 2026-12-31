@@ -100,7 +100,7 @@ async fn no_writer_configured_means_no_fan_out() {
     let log_index = Arc::new(RwLock::new(BlockIndex::new(&dir.path().join("logs"))));
     let exec = QueryExecutor::new(index, log_index, dir.path().join("traces"));
     let rows = exec
-        .remote_rows(RemoteSignal::Logs, None, 0, 1000, Vec::new())
+        .remote_rows(RemoteSignal::Logs, None, 0, 1000, Default::default())
         .await;
     assert!(rows.logs.is_empty());
     assert!(rows.points.is_empty() && rows.spans.is_empty());
@@ -382,4 +382,87 @@ async fn blocks_that_come_and_go_during_a_scan_are_not_named() {
     let listed = remote.requests.lock().unwrap()[0].listed.clone();
     let stored = stored_name.to_string_lossy();
     assert_eq!(listed, [stored.as_ref()]);
+}
+
+struct Partial {
+    reply: fn() -> parqtel_core::Result<RemoteBufferRows>,
+    max_view_age: Option<std::time::Duration>,
+}
+
+impl RemoteBuffer for Partial {
+    fn fetch(&self, _: RemoteBufferRequest) -> RemoteFuture<'_> {
+        Box::pin(async move { (self.reply)() })
+    }
+
+    fn max_view_age(&self) -> Option<std::time::Duration> {
+        self.max_view_age
+    }
+}
+
+/// The reasons a reader gives for one log query against `remote`.
+async fn reasons(remote: Partial) -> Vec<String> {
+    let (exec, _dir) = reader(Arc::new(FakeRemote::new(Vec::new())));
+    let exec = exec.with_remote_buffer(Arc::new(remote));
+    parqtel_core::storage::scanner::cancel_on_drop(async {
+        exec.remote_logs(0, 10, Default::default()).await;
+        parqtel_core::storage::scanner::incomplete_reasons()
+    })
+    .await
+}
+
+#[tokio::test]
+async fn every_way_to_miss_writer_rows_is_reported() {
+    let complete = Partial {
+        reply: || Ok(Default::default()),
+        max_view_age: None,
+    };
+    assert!(reasons(complete).await.is_empty());
+    let cases: [(Partial, &str); 4] = [
+        (
+            Partial {
+                reply: || Err(parqtel_core::Error::Internal("down".into())),
+                max_view_age: None,
+            },
+            "did not answer",
+        ),
+        (
+            Partial {
+                reply: || {
+                    Ok(RemoteBufferRows {
+                        missing_writers: 1,
+                        ..Default::default()
+                    })
+                },
+                max_view_age: None,
+            },
+            "1 writer(s) did not answer",
+        ),
+        (
+            Partial {
+                reply: || {
+                    Ok(RemoteBufferRows {
+                        truncated: true,
+                        ..Default::default()
+                    })
+                },
+                max_view_age: None,
+            },
+            "more unflushed rows",
+        ),
+        (
+            // Never synced, so older than any limit.
+            Partial {
+                reply: || Ok(Default::default()),
+                max_view_age: Some(std::time::Duration::from_secs(30)),
+            },
+            "catalog view is stale",
+        ),
+    ];
+    for (remote, expected) in cases {
+        let got = reasons(remote).await;
+        assert!(
+            got.iter().any(|r| r.contains(expected)),
+            "{expected}: {got:?}"
+        );
+    }
 }

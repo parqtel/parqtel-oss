@@ -2,9 +2,8 @@
 //!
 //! A reader node has no ingest path, so the newest seconds of every signal sit
 //! in the writers' buffers until their next flush. The reader asks each writer
-//! for its buffered rows and merges the replies; a writer
-//! that is down or slow degrades the freshness of the answer, never its
-//! correctness, so a failed request only logs a warning.
+//! for its buffered rows and merges the replies. A writer that is down or slow
+//! does not fail the query; its absence is reported as an incomplete answer.
 
 use futures::future::join_all;
 use parqtel_core::{Error, Result};
@@ -19,6 +18,7 @@ pub(crate) struct HttpWriterFanout {
     client: reqwest::Client,
     endpoints: Vec<String>,
     token: Option<String>,
+    max_view_age: Option<Duration>,
 }
 
 impl HttpWriterFanout {
@@ -47,7 +47,14 @@ impl HttpWriterFanout {
             client,
             endpoints,
             token,
+            max_view_age: None,
         })
+    }
+
+    /// How long the writers keep a flushed row; see [`RemoteBuffer::max_view_age`].
+    pub(crate) fn with_max_view_age(mut self, age: Duration) -> Self {
+        self.max_view_age = Some(age);
+        self
     }
 
     /// Number of writers this reader asks. Zero means no fan-out is installed.
@@ -83,6 +90,10 @@ impl HttpWriterFanout {
 }
 
 impl RemoteBuffer for HttpWriterFanout {
+    fn max_view_age(&self) -> Option<Duration> {
+        self.max_view_age
+    }
+
     fn fetch(&self, request: RemoteBufferRequest) -> RemoteFuture<'_> {
         Box::pin(async move {
             let replies = join_all(
@@ -105,6 +116,7 @@ impl RemoteBuffer for HttpWriterFanout {
                     Ok(reply) => reply,
                     Err(error) => {
                         tracing::warn!(%error, "writer buffer query failed");
+                        rows.missing_writers += 1;
                         continue;
                     }
                 };
@@ -113,8 +125,10 @@ impl RemoteBuffer for HttpWriterFanout {
                     .len()
                     .max(reply.logs.len())
                     .max(reply.spans.len());
-                if most >= MAX_BUFFER_ROWS {
+                // Writers before the `truncated` field only show it by a full reply.
+                if reply.truncated || most >= MAX_BUFFER_ROWS {
                     tracing::warn!(rows = most, "writer buffer reply is full; rows are missing");
+                    rows.truncated = true;
                 }
                 for (metric, point) in reply.points {
                     let identity = (

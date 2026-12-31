@@ -57,6 +57,12 @@ pub struct RemoteBufferRows {
     pub logs: Vec<LogRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spans: Vec<Span>,
+    /// The writer had more rows than the request's limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// Writers that did not answer.
+    #[serde(skip)]
+    pub missing_writers: usize,
 }
 
 /// One writer's buffer query, boxed so the trait stays object-safe without an
@@ -67,6 +73,12 @@ pub type RemoteFuture<'a> =
 /// Fetch hook the reader installs into the executor.
 pub trait RemoteBuffer: Send + Sync {
     fn fetch(&self, request: RemoteBufferRequest) -> RemoteFuture<'_>;
+
+    /// How long writers keep a flushed row. A reader whose catalog view is older
+    /// may see such a row on neither side.
+    fn max_view_age(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 /// Cap on rows one writer may return per request, the default row cap of the
