@@ -174,7 +174,7 @@ severity condition every record meets, it saved nothing with the 1 MiB chunks
 production uses (21 requests either way, because the index arrives with the
 footer), and 3 of 111 requests with 64 KiB chunks. It was not kept.
 
-A fourth trial is in the code. Before a log scan reads a remote block it picks
+A fourth trial is in the code. Before a scan reads a remote block it picks
 one of two plans: read chunks as they are needed, or fetch the missing ones
 first, one request for each contiguous run. It takes the second when the bytes
 the candidate rows would leave unused are less than 256 KiB for each request
@@ -194,12 +194,26 @@ Bytes were the same in each pair. The newest-10 searches took 131 ms against
 227 ms, one run each. The exchange rate is a constant, not measured from the
 store, and the store in these tests had no bandwidth limit.
 
+Metric and trace scans make the same choice over their own columns and candidate
+rows (series ranges, row groups and pages). A trace scan that stops at a limit
+plans only that far. `plan_signals`, one block each:
+
+| Cold read, 20 ms a request | Demand reads | With the choice |
+|---|---:|---:|
+| metrics, every series | 16 | 9 |
+| metrics, one series of 200 | 3 | 3 |
+| traces, whole block | 7 | 3 |
+| traces, 100 of 100,000 spans | 3 | 3 |
+| traces, first 10 spans | 3 | 3 |
+
+Bytes were the same in each pair.
+
 The scans also choose between access paths elsewhere: counts from the block index
 instead of rows, a cached whole block instead of range reads, range reads only
 for large blocks, rollup tiers, and word indexes for ranked search. Those
-are fixed rules. Only the log scan weighs cardinality, cache residency and remote
-cost against each other; metric and trace scans do not, which the project brief
-asks for.
+are fixed rules. Only the choice of how to read a remote block weighs
+cardinality, cache residency and remote cost against each other. Which index or
+aggregate to use is not chosen that way, which the project brief asks for.
 
 ## Decisions needed
 
