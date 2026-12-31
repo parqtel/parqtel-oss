@@ -178,6 +178,7 @@ build cannot reach a registry or the release page.
 - answer long ranges from per-block 5-minute samples on request (#176)
 - share one range request between readers missing the same chunk
 - keep reused chunks in memory through a wide scan
+- do not refetch the chunks a scan is working on
 - leave half the scan slots free of streamed exports
 - read alert blocks through up to four background slots
 - keep row lists of log attribute values beside each block
