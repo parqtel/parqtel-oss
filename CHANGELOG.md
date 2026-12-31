@@ -169,6 +169,9 @@ build cannot reach a registry or the release page.
 - bound what filling a block's cached samples can allocate
 - stop a cache fill before decoding histograms or summaries
 - answer long ranges from per-block 5-minute samples on request (#176)
+- keep row lists of log attribute values beside each block
+- bound the memory an attribute list build takes
+- bound the attribute list builder's dictionary
 - count logs by service and severity from the block index
 - prepare the summary filter once
 - skip blocks whose best BM25 score cannot reach the top results
