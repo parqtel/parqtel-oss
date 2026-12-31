@@ -110,7 +110,7 @@ enabled: true
 id: coredns-traffic-drop
 name: CoreDNS query traffic dropped
 signal: metrics
-query: 'rate(coredns_dns_requests_total[5m])'
+query: 'sum(rate(coredns_dns_requests_total[5m]))'
 condition:
   type: threshold
   operator: "<"

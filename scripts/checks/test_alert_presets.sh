@@ -177,11 +177,20 @@ counter coredns_panics_total 1 >"${TMP}"; ingest "${TMP}"
 counter externalsecret_sync_calls_total 0 name:db-secret >"${TMP}"; ingest "${TMP}"; sleep 1
 counter externalsecret_sync_calls_total 0 name:db-secret >"${TMP}"; ingest "${TMP}"
 
+# A healthy secret that failed a sync once: its Error series stays flat.
+healthy() { # success_total
+  counter externalsecret_sync_calls_total "$1" name:ok-secret status:Success >"${TMP}"; ingest "${TMP}"
+  counter externalsecret_sync_calls_total 1 name:ok-secret status:Error >"${TMP}"; ingest "${TMP}"
+}
+healthy 10; sleep 1; healthy 11
+
 # the for_duration:0 rules need two evaluation cycles (Pending → Firing)
 log "waiting for evaluation cycles (15s cadence)…"
 FAILED=0
-for _ in $(seq 1 12); do   # up to ~2.5 min
+for i in $(seq 1 12); do   # up to ~2.5 min
+  healthy $((i + 11))
   sleep 15
+  healthy $((i + 12))
   FAILED=0
   expect_firing k8s-node-cpu-saturation-critical   || FAILED=1
   expect_firing k8s-pvc-usage-critical             || FAILED=1
@@ -191,6 +200,11 @@ for _ in $(seq 1 12); do   # up to ~2.5 min
   [[ ${FAILED} -eq 0 ]] && break
 done
 [[ ${FAILED} -eq 0 ]] || { tail -30 "${DATA_DIR}/parqtel.log"; fail "not all rules fired"; }
+
+FALSE_ALARMS="$(curl -sf "${URL}/api/v1/alerts" | jq '[.data[]?
+  | select(.rule_id=="external-secret-never-synced" and .labels.name=="ok-secret")] | length')"
+[[ "${FALSE_ALARMS}" -eq 0 ]] || fail "a healthy secret alerted as never synced"
+log "  ✓ healthy secret stayed quiet"
 
 # ── phase 2: recover ────────────────────────────────────────────────────
 log "phase 2 — clearing thresholds to recover"

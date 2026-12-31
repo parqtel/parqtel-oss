@@ -62,7 +62,9 @@ from such a rule may carry different labels; resolve it once by hand.
 
 The shipped `service-red` rules changed to `sum_over_time`, because span metrics
 are one point per span. Change your own `rate` or `increase` rules over
-`traces_service_*` the same way.
+`traces_service_*` the same way. `service-traffic-drop` now counts per service
+and cannot see a service that stops completely. `coredns-traffic-drop` now sums
+all series, and `external-secret-never-synced` sums across `status`.
 
 ## Alert rules that aggregate
 

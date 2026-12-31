@@ -29,6 +29,9 @@ through an Alertmanager-compatible route tree.
   samples in it. A series that has fewer is not evaluated, so its alert keeps
   its state. These functions need cumulative counters. The `traces_service_*`
   span metrics are one point per span: count them with `sum_over_time`.
+- A rule with a range function reads its range plus the 5-minute lookback on
+  every cycle. Past `query.max_raw_samples` the rule is logged as not evaluated;
+  narrow it with a selector.
 - Comparisons, arithmetic between expressions and `absent()` are not supported:
   their series disappear when the condition stops holding, so an alert could
   never resolve. Such a rule is logged and skipped; put the threshold in
