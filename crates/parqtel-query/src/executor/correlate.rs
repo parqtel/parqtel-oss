@@ -78,6 +78,10 @@ fn parse_trace_id(anchor: &LabelSet) -> Option<[u8; 16]> {
     (id != [0u8; 16]).then_some(id)
 }
 
+/// The most events one correlation returns, the cap log and trace search use.
+/// A larger `limit` is lowered to it and `truncated` says whether more matched.
+const MAX_CORRELATED: usize = 10_000;
+
 impl QueryExecutor {
     /// Finds records of `target_signal` (`logs`, `traces` or `metrics`) related
     /// to an anchor, within `window_ns` of its timestamp.
@@ -101,6 +105,7 @@ impl QueryExecutor {
             )));
         }
         let window_ns = window_ns.max(1);
+        let limit = limit.min(MAX_CORRELATED);
         let start_ns = anchor_timestamp_ns.saturating_sub(window_ns);
         let end_ns = anchor_timestamp_ns.saturating_add(window_ns);
 
