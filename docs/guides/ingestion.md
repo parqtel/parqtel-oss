@@ -144,7 +144,10 @@ For traces, Parqtel derives RED metrics **before** sampling:
 
 - `traces_service_requests_total`
 - `traces_service_errors_total`
-- `traces_service_duration_ms_total`
+- `traces_service_duration_ms`
+
+Each server span writes one point to each metric, so these are not cumulative
+counters: use `sum_over_time`, not `rate` or `increase`.
 
 Tail sampling then keeps error traces, slow traces (`slow_trace_ms`) and a
 deterministic fraction of the rest (`sampling_ratio`). Decisions hash the trace

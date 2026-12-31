@@ -6,10 +6,9 @@
 # threshold, and asserts that the rules actually transition to Firing —
 # then ingests clearing data and asserts they recover.
 #
-# The evaluation loop runs every 15s and scans a trailing 5-minute window,
-# so the fire phase takes ~2.5 min (the gauge rules hold for 120s) and the
-# recovery phase up to ~6.5 min (counter deltas must age out of the window).
-# Total runtime is roughly 10 minutes.
+# The evaluation loop runs every 15s. Range windows are shortened to 1 minute so
+# counter deltas age out quickly; the fire phase takes ~2.5 min (the gauge rules
+# hold for 120s). Total runtime is roughly 4 minutes.
 #
 # Usage: scripts/checks/test_alert_presets.sh [parqtel-binary]
 # Requires: curl, jq, python3 (the parqtel binary is built via `make build`).
@@ -23,7 +22,8 @@ DATA_DIR="$(mktemp -d)"
 PID=""
 
 cleanup() {
-  [[ -n "${PID}" ]] && kill "${PID}" 2>/dev/null || true
+  # Wait for the server, or it writes into the directory being removed.
+  [[ -n "${PID}" ]] && { kill "${PID}" 2>/dev/null; wait "${PID}" 2>/dev/null; } || true
   rm -rf "${DATA_DIR}"
 }
 trap cleanup EXIT
@@ -50,13 +50,15 @@ ingest() { # payload_file
 load_presets() {
   local n
   n="$(python3 - "${URL}" rules/presets/*.yaml <<'PY'
-import sys, urllib.request, yaml
+import re, sys, urllib.request, yaml
 url = sys.argv[1] + "/api/v1/rules"
 n = 0
 for f in sys.argv[2:]:
     for d in yaml.safe_load_all(open(f)):
         if not d:
             continue
+        # Same rule, shorter window, so recovery does not take 15 minutes.
+        d["query"] = re.sub(r"\[\d+[mh]\]", "[1m]", d["query"])
         body = yaml.safe_dump(d, sort_keys=False).encode()
         req = urllib.request.Request(url, data=body,
                                      headers={"Content-Type": "application/yaml"})
@@ -175,11 +177,20 @@ counter coredns_panics_total 1 >"${TMP}"; ingest "${TMP}"
 counter externalsecret_sync_calls_total 0 name:db-secret >"${TMP}"; ingest "${TMP}"; sleep 1
 counter externalsecret_sync_calls_total 0 name:db-secret >"${TMP}"; ingest "${TMP}"
 
+# A healthy secret that failed a sync once: its Error series stays flat.
+healthy() { # success_total
+  counter externalsecret_sync_calls_total "$1" name:ok-secret status:Success >"${TMP}"; ingest "${TMP}"
+  counter externalsecret_sync_calls_total 1 name:ok-secret status:Error >"${TMP}"; ingest "${TMP}"
+}
+healthy 10; sleep 1; healthy 11
+
 # the for_duration:0 rules need two evaluation cycles (Pending → Firing)
 log "waiting for evaluation cycles (15s cadence)…"
 FAILED=0
-for _ in $(seq 1 12); do   # up to ~2.5 min
+for i in $(seq 1 12); do   # up to ~2.5 min
+  healthy $((i + 11))
   sleep 15
+  healthy $((i + 12))
   FAILED=0
   expect_firing k8s-node-cpu-saturation-critical   || FAILED=1
   expect_firing k8s-pvc-usage-critical             || FAILED=1
@@ -190,20 +201,28 @@ for _ in $(seq 1 12); do   # up to ~2.5 min
 done
 [[ ${FAILED} -eq 0 ]] || { tail -30 "${DATA_DIR}/parqtel.log"; fail "not all rules fired"; }
 
+FALSE_ALARMS="$(curl -sf "${URL}/api/v1/alerts" | jq '[.data[]?
+  | select(.rule_id=="external-secret-never-synced" and .labels.name=="ok-secret")] | length')"
+[[ "${FALSE_ALARMS}" -eq 0 ]] || fail "a healthy secret alerted as never synced"
+log "  ✓ healthy secret stayed quiet"
+
 # ── phase 2: recover ────────────────────────────────────────────────────
 log "phase 2 — clearing thresholds to recover"
 gauge k8s.node.cpu.utilization 0.30 >"${TMP}"; ingest "${TMP}"
 gauge kubelet_volume_stats_utilization 0.40 persistentvolumeclaim:pv-1 >"${TMP}"; ingest "${TMP}"
-# Zero deltas: "no new restarts / no new panics". The phase-1 non-zero deltas
-# remain in the 5-minute scan window, so these rules only clear once the old
-# points age out — the loop below allows for that.
-counter kube_pod_container_status_restarts_total 0 pod:web-0 >"${TMP}"; ingest "${TMP}"
-counter coredns_panics_total 0 >"${TMP}"; ingest "${TMP}"
-counter externalsecret_sync_calls_total 9 name:db-secret >"${TMP}"; ingest "${TMP}"
+# Counters are fed like a scraper would: restarts and panics stop moving, the
+# secret starts syncing again.
+feed_counters() { # synced_total
+  counter kube_pod_container_status_restarts_total 7 pod:web-0 >"${TMP}"; ingest "${TMP}"
+  counter coredns_panics_total 1 >"${TMP}"; ingest "${TMP}"
+  counter externalsecret_sync_calls_total "$1" name:db-secret >"${TMP}"; ingest "${TMP}"
+}
 
 CLEARED=0
-for _ in $(seq 1 26); do   # up to ~6.5 min; counters need the 5-min scan window to roll
+for i in $(seq 1 20); do   # up to ~5 min; the 1-min windows must roll
+  feed_counters $((i * 9))
   sleep 15
+  feed_counters $((i * 9 + 4))
   CLEARED=0
   expect_cleared k8s-node-cpu-saturation-critical   || CLEARED=1
   expect_cleared k8s-pvc-usage-critical             || CLEARED=1

@@ -1,6 +1,6 @@
 flowchart TD
     IN["Spans decoded<br/>(resource attrs merged into span attrs)"]
-    RED["RED bridge<br/>traces_service_requests_total<br/>traces_service_errors_total<br/>traces_service_duration_ms_total"]
+    RED["RED bridge<br/>traces_service_requests_total<br/>traces_service_errors_total<br/>traces_service_duration_ms"]
     METRICS["Metrics ingest path<br/>(unsampled, full rate)"]
     TS["Tail sampling policy<br/>keep_errors → slow_trace_ms → sampling_ratio"]
     KEEP["Trace survives"]

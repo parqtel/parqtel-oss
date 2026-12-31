@@ -161,6 +161,8 @@ Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 - bound what the buffer remembers about dropped metrics
 - aggregate across series in alert rules
 - refuse rules that could never resolve and stay on the rollup grid
+- compute lone rate and increase in alert rules
+- keep shipped presets from false alarms once functions are computed
 
 #### Performance
 

@@ -995,6 +995,66 @@ async fn an_alert_rule_aggregates_across_series() {
     );
 }
 
+/// A lone `rate()` or `increase()` is computed, not read as the counter's raw
+/// value.
+#[tokio::test]
+async fn an_alert_rule_computes_a_lone_counter_function() {
+    let state = setup_test_state_from(temp_config()).await;
+    let buffer = state.inner.query_executor.memory_buffer();
+    let now = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+    for (name, values) in [("flat_total", [100.0, 100.0]), ("up_total", [100.0, 130.0])] {
+        let points: Vec<parqtel_core::DataPoint> = values
+            .into_iter()
+            .zip([now - 60_000_000_000, now])
+            .map(|(value, timestamp_ns)| parqtel_core::DataPoint {
+                timestamp_ns,
+                value: parqtel_core::MetricValue::Double(value),
+                labels: Default::default(),
+            })
+            .collect();
+        buffer.push_metrics(name, &points).await;
+    }
+    // Every rule's threshold is under the raw value, so a flat counter would
+    // alert if it were read raw.
+    for (id, query, threshold) in [
+        ("flat-increase", "increase(flat_total[5m])", 5.0),
+        ("flat-rate", "rate(flat_total[5m])", 0.01),
+        ("up-increase", "increase(up_total[5m])", 5.0),
+        ("up-rate", "rate(up_total[5m])", 0.01),
+    ] {
+        let rule: parqtel_alert::AlertRule = serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "query": query, "severity": "critical",
+            "condition": {"type": "threshold", "operator": ">", "value": threshold}
+        }))
+        .unwrap();
+        state.inner.alert_registry.insert(rule).await;
+    }
+    let task = crate::tasks::spawn_alert_eval_task(state.clone(), 1);
+    // A first alert, then another interval: every rule has been evaluated.
+    for _ in 0..200 {
+        if state.inner.alert_store.list_active().await.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let alerts = state.inner.alert_store.list_active().await;
+    task.abort();
+    let mut ids: Vec<&str> = alerts.iter().map(|a| a.rule_id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["up-increase", "up-rate"], "{alerts:?}");
+    let value = |id: &str| {
+        let alert = alerts.iter().find(|a| a.rule_id == id).unwrap();
+        alert.value.unwrap()
+    };
+    // The rise of 30, extrapolated a little; never the counter's 130.
+    let increase = value("up-increase");
+    assert!((30.0..60.0).contains(&increase), "{increase}");
+    // Per second over the 5-minute range.
+    let rate = value("up-rate");
+    assert!((rate - increase / 300.0).abs() < 0.01, "{rate}");
+}
+
 /// Grafana SimpleJSON has only its series list to carry the warning.
 #[tokio::test]
 async fn a_simplejson_answer_names_what_is_missing() {
