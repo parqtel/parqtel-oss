@@ -163,6 +163,7 @@ Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 - refuse rules that could never resolve and stay on the rollup grid
 - compute lone rate and increase in alert rules
 - keep shipped presets from false alarms once functions are computed
+- make SQL mode return rows on busy servers
 
 #### Performance
 
