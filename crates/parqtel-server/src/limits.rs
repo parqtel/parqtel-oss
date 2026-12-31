@@ -1,8 +1,8 @@
-//! Per-principal shares of the scan slots.
+//! Per-principal shares of the scan slots and of concurrent queries.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Hands each principal the semaphore its queries share.
 pub struct ScanShares {
@@ -34,6 +34,11 @@ impl ScanShares {
         let share = Arc::new(Semaphore::new(self.per_principal));
         held.insert(principal.to_owned(), Arc::downgrade(&share));
         Some(share)
+    }
+
+    /// Waits for one of `principal`'s permits, when there is a limit.
+    pub async fn permit(&self, principal: Option<&str>) -> Option<OwnedSemaphorePermit> {
+        self.of(principal?)?.acquire_owned().await.ok()
     }
 
     /// Runs `query` within `principal`'s share, when there is a limit and a

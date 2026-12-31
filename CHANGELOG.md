@@ -42,6 +42,7 @@ build cannot reach a registry or the release page.
 - report the work of a query on every route (#150)
 - limit the scan slots one principal may hold
 - limit the scan slots one principal may hold (#156)
+- limit the queries one principal runs at once
 - report read and evaluate time in explain
 
 #### Bug Fixes
@@ -132,6 +133,7 @@ build cannot reach a registry or the release page.
 - name a reader's blocks under the query's guard, spans too
 - keep a writer's flushed rows until readers have the block (#170)
 - read rows for a block at the very start of the time range
+- keep the query permit until the response is sent
 - keep datasets from sharing an object store prefix
 
 #### Performance
