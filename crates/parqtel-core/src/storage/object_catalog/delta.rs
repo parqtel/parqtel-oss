@@ -270,6 +270,9 @@ impl ObjectCatalog {
     /// unchanged snapshot and delta set return it as is, and delta bodies it
     /// already holds are not fetched again. `None` means no catalog exists.
     pub async fn read_view(&self, last: Option<CatalogView>) -> Result<Option<CatalogView>> {
+        if !self.verify_claim().await? {
+            return Ok(None);
+        }
         let (mut snapshot, mut version, known, mut previous) = match last {
             Some(view) => (
                 Some(view.snapshot.clone()),

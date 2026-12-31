@@ -78,8 +78,8 @@ Don't let your monitoring tool go unmonitored!
     - `parqtel_process_rss_bytes` (memory creep)
     - `parqtel_scan_slots_in_use` against `parqtel_scan_slots_limit` (`query.max_concurrent_scans`, default `min(cpus, 8)`) — the
       block-scan budget; sustained saturation means queries are queued
-    - `parqtel_scan_low_priority_skips_total` — alert evaluations deferred
-      because no scan slot was free
+    - `parqtel_scan_low_priority_skips_total` — background work deferred by
+      query load
     - Disk usage > 85%
 
 ## 5. High Availability (HA)
