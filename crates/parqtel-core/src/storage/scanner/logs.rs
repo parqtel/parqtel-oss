@@ -1112,7 +1112,7 @@ impl Scanner {
             opened.meta.metadata(),
             &ranges,
             first.as_deref(),
-        )?;
+        );
         let reader_builder = restrict_to_ranges(reader_builder, &ranges);
 
         // Late materialisation: decide from the prefilter columns alone, then
@@ -1267,7 +1267,7 @@ impl Scanner {
             return Ok(None);
         }
         cost.candidate_rows += candidates;
-        prefetch_columns(&opened.source, opened.meta.metadata(), &ranges, Some(&cols))?;
+        prefetch_columns(&opened.source, opened.meta.metadata(), &ranges, Some(&cols));
         let mask = ProjectionMask::leaves(builder.parquet_schema(), cols);
 
         // Where each range starts in the stream the reader will produce, to turn

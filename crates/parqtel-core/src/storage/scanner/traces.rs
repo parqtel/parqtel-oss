@@ -250,7 +250,7 @@ impl Scanner {
                 "trace block is missing start_time_ns or trace_id".into(),
             ));
         }
-        // A pass that stops at `stop_at` rows reads no further than them.
+        // A pass that stops at `stop_at` rows is planned only that far.
         let mut left = stop_at.map_or(u64::MAX, |n| n as u64);
         let planned: Vec<(u64, u64)> = source_ranges
             .iter()
@@ -261,7 +261,7 @@ impl Scanner {
             })
             .filter(|(a, b)| a < b)
             .collect();
-        prefetch_columns(&file, &metadata, &planned, Some(&columns))?;
+        prefetch_columns(&file, &metadata, &planned, Some(&columns));
         let mask = parquet::arrow::ProjectionMask::leaves(&parquet_schema, columns);
         let phase_one = if let Some(ranges) = &page_ranges {
             restrict_to_ranges(base, ranges)
@@ -441,7 +441,7 @@ impl Scanner {
                 builder.metadata(),
                 selected_ranges,
                 first.as_deref(),
-            )?;
+            );
         }
         let builder = if !selected_ranges.is_empty() {
             restrict_to_ranges(builder, selected_ranges)

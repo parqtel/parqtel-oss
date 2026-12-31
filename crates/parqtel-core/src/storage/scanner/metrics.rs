@@ -1508,7 +1508,7 @@ impl Scanner {
             opened.meta.metadata(),
             &ranges,
             Some(&leaves),
-        )?;
+        );
         let mask = ProjectionMask::leaves(builder.parquet_schema(), leaves);
         let reader = builder
             .with_row_groups(groups)
