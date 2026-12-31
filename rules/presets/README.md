@@ -101,15 +101,11 @@ event; the first cycle below the threshold transitions it to Resolved.
 
 Two consequences shape every rule here:
 
-1. **No cross-metric arithmetic.** A rule query is a single selector with
-   optional aggregation, so ratios like `errors / requests` are not
-   expressible. Error rules threshold absolute rates (`rate(...) > N/s`)
-   or window counts (`increase(...[5m]) > N`) instead — tune the numbers
-   to your traffic.
-2. **`histogram_quantile` is unavailable in alert rules** (the alert loop
-   uses the plan path, not the AST engine). Latency-style rules therefore
-   use `_sum` rate proxies (see `parqtel-flush-oversubscribed`) rather
-   than p95/p99.
+1. **The shipped rules use a single selector.** Error rules threshold absolute
+   rates (`rate(...) > N/s`) or window counts (`increase(...[5m]) > N`) rather
+   than ratios — tune the numbers to your traffic.
+2. **A lone `rate` or `increase` reads the 5-minute lookback,** not its range,
+   so an alert clears once the counter stops moving.
 
 Each rule carries a `summary`, a `description` with tuning guidance and
 the metric-name fallbacks, and a `runbook` link.

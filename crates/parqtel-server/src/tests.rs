@@ -905,6 +905,96 @@ async fn an_alert_does_not_resolve_on_incomplete_data() {
     );
 }
 
+/// A rule that aggregates sees the value `/api/v1/query` shows: one alert per
+/// group, not one per series, and never the groups' values added up.
+#[tokio::test]
+async fn an_alert_rule_aggregates_across_series() {
+    let state = setup_test_state_from(temp_config()).await;
+    let buffer = state.inner.query_executor.memory_buffer();
+    let at = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+    let points: Vec<parqtel_core::DataPoint> =
+        [("a", "1", 10.0), ("a", "2", 30.0), ("b", "1", 7.0)]
+            .into_iter()
+            .map(|(service, pod, value)| parqtel_core::DataPoint {
+                timestamp_ns: at,
+                value: parqtel_core::MetricValue::Double(value),
+                labels: parqtel_core::LabelSet::try_from_iter([("service", service), ("pod", pod)])
+                    .unwrap(),
+            })
+            .collect();
+    // An earlier sample of each, for the evidence graph, and a series that
+    // stopped a minute ago: the `[10s]` rule must not alert on it.
+    let earlier: Vec<_> = points
+        .iter()
+        .cloned()
+        .chain([parqtel_core::DataPoint {
+            labels: parqtel_core::LabelSet::try_from_iter([("service", "gone")]).unwrap(),
+            ..points[0].clone()
+        }])
+        .map(|mut p| {
+            p.timestamp_ns = at - 60_000_000_000;
+            p
+        })
+        .collect();
+    buffer.push_metrics("cpu", &earlier).await;
+    buffer.push_metrics("cpu", &points).await;
+    let rules = [
+        ("max", "max by (service) (cpu)"),
+        ("avg", "avg(cpu)"),
+        ("sum", "sum(cpu) by (service)"),
+        (
+            "recent",
+            "max by (service) (max_over_time(cpu{service=\"gone\"}[10s]))",
+        ),
+    ];
+    for (id, query) in rules {
+        let rule: parqtel_alert::AlertRule = serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "query": query, "severity": "critical",
+            "condition": {"type": "threshold", "operator": ">", "value": 1.0}
+        }))
+        .unwrap();
+        state.inner.alert_registry.insert(rule).await;
+    }
+    let task = crate::tasks::spawn_alert_eval_task(state.clone(), 1);
+    let mut alerts = Vec::new();
+    for _ in 0..200 {
+        alerts = state.inner.alert_store.list_active().await;
+        if alerts.len() >= 7 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    task.abort();
+    for alert in &alerts {
+        let points = &alert.evidence.as_ref().unwrap().points;
+        assert!(points.len() > 1, "{}: {points:?}", alert.rule_id);
+    }
+    let mut seen: Vec<(String, Option<String>, f64)> = alerts
+        .iter()
+        .map(|a| {
+            let service = a.labels.get("service").cloned();
+            (a.rule_id.clone(), service, a.value.unwrap())
+        })
+        .collect();
+    seen.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let group = |rule: &str, service: Option<&str>, value| {
+        (rule.to_string(), service.map(str::to_string), value)
+    };
+    assert_eq!(
+        seen,
+        [
+            group("avg", None, 57.0 / 4.0),
+            group("max", Some("a"), 30.0),
+            group("max", Some("b"), 7.0),
+            // Silent for a minute, still inside the lookback.
+            group("max", Some("gone"), 10.0),
+            group("sum", Some("a"), 40.0),
+            group("sum", Some("b"), 7.0),
+            group("sum", Some("gone"), 10.0),
+        ]
+    );
+}
+
 /// Grafana SimpleJSON has only its series list to carry the warning.
 #[tokio::test]
 async fn a_simplejson_answer_names_what_is_missing() {

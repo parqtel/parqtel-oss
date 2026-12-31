@@ -891,6 +891,127 @@ async fn holds_fired(
     existing.is_some_and(|a| a.state != parqtel_alert::AlertState::Pending)
 }
 
+/// A rule's query, ready for the engine that reads it correctly.
+enum RuleQuery {
+    /// Aggregations and composed expressions: the plan path treats
+    /// `avg`/`max`/`sum ... by` as a per-series downsampler and adds groups up.
+    Ast {
+        expr: Box<parqtel_query::ast::Expr>,
+        start_ns: i64,
+        end_ns: i64,
+        step_ns: i64,
+    },
+    Plan(Box<parqtel_query::QueryPlan>),
+}
+
+/// `rate(x[5m])` and its kin over one selector. Alert rules keep the plan path
+/// for these: it reads the rule's lookback, so an alert clears once the counter
+/// stops moving instead of after the whole range has passed.
+fn is_single_range_function(query: &str) -> bool {
+    use parqtel_query::ast::{Dur, Expr};
+    let Ok(Expr::Call(call)) = parqtel_query::parser::parse_expr(query) else {
+        return false;
+    };
+    matches!(call.name.as_str(), "rate" | "increase" | "delta" | "irate")
+        && matches!(call.args.as_slice(), [Expr::Range(r)]
+            if matches!(*r.expr, Expr::Selector(_))
+                && matches!(r.offset_ns, Dur::Resolved { ns: 0, .. })
+                && r.at_ns.is_none())
+}
+
+/// Steps a threshold rule is evaluated over, for the alert's evidence graph.
+const EVIDENCE_STEPS: i64 = 30;
+
+/// Parses `query` for the window `start_ns..now_ns`, choosing the engine as the
+/// query API does. A threshold rule passes no step. `max_points` is the
+/// executor's per-series limit.
+fn rule_query(
+    query: &str,
+    start_ns: i64,
+    now_ns: i64,
+    step_ns: Option<i64>,
+    max_points: usize,
+) -> parqtel_core::Result<RuleQuery> {
+    if parqtel_query::needs_ast(query) && !is_single_range_function(query) {
+        // The steps end exactly on `now_ns`, where the condition is decided.
+        // Widen a too-fine step here: the executor would otherwise widen it
+        // after the alignment, and no point would fall on `now_ns`.
+        let step_ns =
+            step_ns.unwrap_or_else(|| (now_ns.saturating_sub(start_ns) / EVIDENCE_STEPS).max(1));
+        let step_ns = parqtel_query::bounded_step(
+            start_ns,
+            now_ns,
+            step_ns,
+            max_points.saturating_sub(1).max(1),
+        )?;
+        let steps = now_ns.saturating_sub(start_ns) / step_ns;
+        return Ok(RuleQuery::Ast {
+            expr: Box::new(parqtel_query::parser::parse_expr(query)?),
+            start_ns: now_ns - steps * step_ns,
+            end_ns: now_ns,
+            step_ns,
+        });
+    }
+    let (
+        metric_name,
+        matchers,
+        aggregation,
+        quantile,
+        topk_n,
+        group_by,
+        group_without,
+        label_replace,
+        scalar_param,
+        clamp,
+        range_ns,
+    ) = parqtel_query::parse_query(query)?;
+    Ok(RuleQuery::Plan(Box::new(
+        parqtel_query::QueryPlan::new_full(
+            metric_name,
+            matchers,
+            start_ns,
+            now_ns,
+            step_ns,
+            100,
+            1000,
+            aggregation,
+            quantile,
+            topk_n,
+            group_by,
+            group_without,
+            label_replace,
+            scalar_param,
+            clamp,
+            range_ns,
+        )?,
+    )))
+}
+
+async fn run_rule_query(
+    executor: &parqtel_query::QueryExecutor,
+    query: RuleQuery,
+) -> parqtel_core::Result<parqtel_query::QueryResult> {
+    match query {
+        RuleQuery::Ast {
+            expr,
+            start_ns,
+            end_ns,
+            step_ns,
+        } => {
+            let mut result = executor
+                .execute_ast(&expr, start_ns, end_ns, Some(step_ns))
+                .await?;
+            // A series with no value at `end_ns` has no current value: it must
+            // neither fire nor resolve an alert.
+            result
+                .series
+                .retain(|s| s.samples.last().is_some_and(|p| p.timestamp_ns == end_ns));
+            Ok(result)
+        }
+        RuleQuery::Plan(plan) => executor.execute(*plan).await,
+    }
+}
+
 /// lookback window instant queries use, so an alert sees what an operator would
 /// see in the console.
 pub(crate) fn spawn_alert_eval_task(state: AppState, interval_secs: u64) -> JoinHandle<()> {
@@ -904,23 +1025,6 @@ pub(crate) fn spawn_alert_eval_task(state: AppState, interval_secs: u64) -> Join
             interval.tick().await;
             let rules = state.inner.alert_registry.list_enabled().await;
             for rule in rules {
-                let parsed = parqtel_query::parse_query(&rule.query);
-                let (
-                    metric_name,
-                    matchers,
-                    aggregation,
-                    quantile,
-                    topk_n,
-                    group_by,
-                    group_without,
-                    label_replace,
-                    scalar_param,
-                    clamp,
-                    range_ns,
-                ) = match parsed {
-                    Ok(p) => p,
-                    Err(_) => continue,
-                };
                 let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
                 let anomaly = match &rule.source {
                     Some(parqtel_alert::RuleSource::LearnedAnomaly(source)) => Some(source.clone()),
@@ -940,26 +1044,16 @@ pub(crate) fn spawn_alert_eval_task(state: AppState, interval_secs: u64) -> Join
                         None,
                     ),
                 };
-                let plan = parqtel_query::QueryPlan::new_full(
-                    metric_name,
-                    matchers,
+                // A threshold rule is evaluated at `now`; an anomaly rule over its
+                // baseline range.
+                let query = match rule_query(
+                    &rule.query,
                     start_ns,
                     now_ns,
                     step_ns,
-                    100,
-                    1000,
-                    aggregation,
-                    quantile,
-                    topk_n,
-                    group_by,
-                    group_without,
-                    label_replace,
-                    scalar_param,
-                    clamp,
-                    range_ns,
-                );
-                let plan = match plan {
-                    Ok(p) => p,
+                    state.inner.config.query.max_samples_per_series,
+                ) {
+                    Ok(q) => q,
                     Err(e) => {
                         tracing::warn!(rule = %rule.name, error = %e, "alert rule cannot be evaluated");
                         continue;
@@ -970,7 +1064,7 @@ pub(crate) fn spawn_alert_eval_task(state: AppState, interval_secs: u64) -> Join
                 let (evaluated, incomplete) =
                     parqtel_core::storage::scanner::cancel_on_drop(async {
                         let evaluated = parqtel_core::storage::scanner::in_background_slot(
-                            state.inner.query_executor.execute(plan),
+                            run_rule_query(&state.inner.query_executor, query),
                         )
                         .await;
                         (
@@ -2457,5 +2551,46 @@ mod receipt_tests {
         for name in sources {
             assert!(keys.iter().any(|k| k == name), "{name} withdrawn: {keys:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod rule_query_tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use super::{rule_query, RuleQuery};
+
+    #[test]
+    fn only_a_lone_range_function_keeps_the_plan_path() {
+        let plan = |query| {
+            matches!(
+                rule_query(query, 0, 300_000_000_000, None, 1000),
+                Ok(RuleQuery::Plan(_))
+            )
+        };
+        assert!(plan(r#"increase(restarts_total{pod="a"}[15m])"#));
+        assert!(plan("rate(errors_total[5m])"));
+        assert!(!plan("sum(rate(errors_total[5m]))"));
+        assert!(!plan("sum by (service) (errors_total)"));
+        assert!(!plan("rate(errors_total[5m]) / rate(requests_total[5m])"));
+    }
+
+    #[test]
+    fn a_long_aggregated_window_still_ends_on_now() {
+        let now = 1_800_000_000_123_456_789;
+        let minute = 60_000_000_000;
+        let start = now - 7 * 24 * 60 * minute;
+        let RuleQuery::Ast {
+            start_ns,
+            end_ns,
+            step_ns,
+            ..
+        } = rule_query("sum(cpu)", start, now, Some(minute), 1000).unwrap()
+        else {
+            panic!("an aggregation takes the AST path");
+        };
+        assert_eq!(end_ns, now);
+        assert_eq!((end_ns - start_ns) % step_ns, 0);
+        assert!((end_ns - start_ns) / step_ns < 1000);
+        assert!(start_ns >= start);
     }
 }

@@ -1030,9 +1030,14 @@ enabled: true
 # noise_suppression_threshold: 0.7
 ```
 
-Threshold rules evaluate the last sample of every result series. Rule queries
-are a single selector with optional aggregation; cross-metric arithmetic and
-`histogram_quantile` are not available in the alert plan path.
+A rule query is read as `/api/v1/query` reads it, so an aggregation such as
+`avg(x)` or `max by (service) (x)` raises one alert per group. A threshold rule
+checks the value of each result series at the evaluation time.
+
+One shape differs: a lone `rate`, `increase`, `delta` or `irate` over a selector
+reads the rule's lookback (`query.lookback_delta_ns`, 5 minutes) whatever its
+range says, so the alert clears once the counter stops moving. Inside an
+aggregation or arithmetic the range applies as written.
 
 Learned anomaly rules use a `source` block with `type: learned_anomaly`,
 `model`, `baseline_window_days`, `sensitivity` and `updated_at` (all required).
