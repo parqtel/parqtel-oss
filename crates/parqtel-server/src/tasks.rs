@@ -875,6 +875,22 @@ fn anomaly_condition(baseline: &[f64], current: f64, sensitivity: f64) -> Option
     Some((current - median).abs() > sensitivity.max(0.1) * scale)
 }
 
+/// Whether this series has an alert that already fired. A pending one still
+/// clears on incomplete data: kept, it would fire on one later spike.
+async fn holds_fired(
+    state: &AppState,
+    rule_id: &str,
+    labels: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    let fingerprint = parqtel_alert::AlertInstance::compute_fingerprint(rule_id, labels);
+    let existing = state
+        .inner
+        .alert_store
+        .get_by_fingerprint(fingerprint)
+        .await;
+    existing.is_some_and(|a| a.state != parqtel_alert::AlertState::Pending)
+}
+
 /// lookback window instant queries use, so an alert sees what an operator would
 /// see in the console.
 pub(crate) fn spawn_alert_eval_task(state: AppState, interval_secs: u64) -> JoinHandle<()> {
@@ -948,10 +964,29 @@ pub(crate) fn spawn_alert_eval_task(state: AppState, interval_secs: u64) -> Join
                 };
                 // Its block reads wait for the slots reserved for alerts, not
                 // behind queries.
-                let evaluated = parqtel_core::storage::scanner::in_background_slot(
-                    state.inner.query_executor.execute(plan),
-                )
-                .await;
+                let (evaluated, incomplete) =
+                    parqtel_core::storage::scanner::cancel_on_drop(async {
+                        let evaluated = parqtel_core::storage::scanner::in_background_slot(
+                            state.inner.query_executor.execute(plan),
+                        )
+                        .await;
+                        (
+                            evaluated,
+                            parqtel_core::storage::scanner::incomplete_reasons(),
+                        )
+                    })
+                    .await;
+                // Rows may be missing: the rule may still fire, but it must not
+                // resolve, which a silenced series would look like.
+                let complete = incomplete.is_empty();
+                if !complete {
+                    state
+                        .inner
+                        .metrics
+                        .alert_evals_incomplete
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(rule_id = %rule.id, ?incomplete, "alert rule evaluated on incomplete data");
+                }
                 // A rule that cannot be evaluated cannot fire; say so.
                 if let Err(e) = &evaluated {
                     tracing::warn!(rule_id = %rule.id, "alert rule not evaluated: {e}");
@@ -985,6 +1020,12 @@ pub(crate) fn spawn_alert_eval_task(state: AppState, interval_secs: u64) -> Join
                             else {
                                 continue;
                             };
+                            if !condition_met
+                                && !complete
+                                && holds_fired(&state, &rule.id, &labels).await
+                            {
+                                continue;
+                            }
                             let (median, mad) = mad_stats(&baseline).unwrap_or((0.0, 0.0));
                             let evidence = AlertEvidence {
                                 query: rule.query.clone(),
@@ -1019,6 +1060,12 @@ pub(crate) fn spawn_alert_eval_task(state: AppState, interval_secs: u64) -> Join
                                 .await;
                         } else {
                             let condition_met = rule.condition.evaluate(sample.value);
+                            if !condition_met
+                                && !complete
+                                && holds_fired(&state, &rule.id, &labels).await
+                            {
+                                continue;
+                            }
                             let evidence = AlertEvidence {
                                 query: rule.query.clone(),
                                 signal: rule.signal.clone(),

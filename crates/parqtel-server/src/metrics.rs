@@ -14,6 +14,8 @@ pub struct ServerMetrics {
     pub batches_received: AtomicU64,
     pub queries_executed: AtomicU64,
     pub query_errors: AtomicU64,
+    /// Alert evaluations that ran without some rows.
+    pub alert_evals_incomplete: AtomicU64,
     pub query_duration_ms: Mutex<Histogram>,
     /// Live per-signal ingestion rates (metrics samples / log records /
     /// spans) — 1-second buckets over a 15-minute window.
@@ -42,6 +44,7 @@ impl Default for ServerMetrics {
             batches_received: AtomicU64::new(0),
             queries_executed: AtomicU64::new(0),
             query_errors: AtomicU64::new(0),
+            alert_evals_incomplete: AtomicU64::new(0),
             query_duration_ms: Mutex::new(Histogram::new(vec![
                 1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0,
             ])),
@@ -439,6 +442,14 @@ impl ServerMetrics {
             self.queries_executed.load(Ordering::Relaxed)
         ));
 
+        out.push_str(
+            "# HELP parqtel_alert_evals_incomplete_total Alert evaluations missing some rows\n",
+        );
+        out.push_str("# TYPE parqtel_alert_evals_incomplete_total counter\n");
+        out.push_str(&format!(
+            "parqtel_alert_evals_incomplete_total {}\n",
+            self.alert_evals_incomplete.load(Ordering::Relaxed)
+        ));
         out.push_str("# HELP parqtel_query_errors_total Total query errors\n");
         out.push_str("# TYPE parqtel_query_errors_total counter\n");
         out.push_str(&format!(

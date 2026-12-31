@@ -276,6 +276,16 @@ pub struct MemoryBuffer {
     hidden: Arc<std::sync::RwLock<HiddenRuns>>,
     /// How long flushed rows stay before they are dropped.
     linger: Duration,
+    /// Per signal, the rows the bounds last kept out of the buffer.
+    lost: Arc<std::sync::Mutex<[Option<Lost>; 3]>>,
+}
+
+/// When rows were last evicted or refused, and the time range they covered.
+#[derive(Clone, Copy)]
+struct Lost {
+    at: std::time::Instant,
+    from_ns: i64,
+    to_ns: i64,
 }
 
 /// Per hidden `(shard, epoch)` run, the name of the block that holds it.
@@ -343,7 +353,52 @@ impl MemoryBuffer {
             usage: Arc::new(BufferUsage::default()),
             hidden: Default::default(),
             linger: Duration::ZERO,
+            lost: Default::default(),
         }
+    }
+
+    /// How long flushed rows stay.
+    #[must_use]
+    pub fn linger(&self) -> Duration {
+        self.linger
+    }
+
+    /// Whether rows overlapping `[start_ns, end_ns]` were kept out of the buffer
+    /// less than `within` ago, so they may be in no published block yet.
+    #[must_use]
+    pub fn lost_rows(
+        &self,
+        signal: SignalType,
+        start_ns: i64,
+        end_ns: i64,
+        within: Duration,
+    ) -> bool {
+        let slot = match signal {
+            SignalType::Metrics => 0,
+            SignalType::Logs => 1,
+            SignalType::Traces => 2,
+        };
+        let lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
+        lost[slot]
+            .is_some_and(|l| l.at.elapsed() < within && l.from_ns <= end_ns && l.to_ns >= start_ns)
+    }
+
+    fn note_lost(&self, slot: usize, times_ns: impl Iterator<Item = i64>) {
+        let (from_ns, to_ns) =
+            times_ns.fold((i64::MAX, i64::MIN), |(a, b), t| (a.min(t), b.max(t)));
+        if from_ns > to_ns {
+            return;
+        }
+        let mut lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
+        // shortcut: ranges only widen, until the process restarts.
+        let (from_ns, to_ns) = lost[slot].map_or((from_ns, to_ns), |l| {
+            (l.from_ns.min(from_ns), l.to_ns.max(to_ns))
+        });
+        lost[slot] = Some(Lost {
+            at: std::time::Instant::now(),
+            from_ns,
+            to_ns,
+        });
     }
 
     /// Keeps flushed rows for `linger` after their drop is asked for. A writer
@@ -411,6 +466,7 @@ impl MemoryBuffer {
             )
         {
             self.usage.reject_new(0, data_points.len());
+            self.note_lost(0, data_points.iter().map(|p| p.timestamp_ns));
             tracing::warn!(
                 metric = %name,
                 points = data_points.len(),
@@ -497,6 +553,7 @@ impl MemoryBuffer {
                     0
                 };
                 let cut = share_p.max(points_for_bytes).clamp(1, slot.points.len());
+                self.note_lost(0, slot.points[..cut].iter().map(|p| p.timestamp_ns));
                 let (dropped, bytes) = drop_front_slot(slot, cut);
                 self.usage.remove(0, dropped, bytes);
                 self.usage.drop_oldest(0, dropped);
@@ -654,6 +711,7 @@ impl MemoryBuffer {
             )
         {
             self.usage.reject_new(1, logs.len());
+            self.note_lost(1, logs.iter().map(|l| l.timestamp_ns));
             tracing::warn!(rows = logs.len(), "buffer full; rejected log batch");
             return None;
         }
@@ -702,6 +760,7 @@ impl MemoryBuffer {
             let bytes: usize = dropped.iter().map(log_row_bytes).sum();
             self.usage.remove(1, dropped.len(), bytes);
             self.usage.drop_oldest(1, dropped.len());
+            self.note_lost(1, dropped.iter().map(|l| l.timestamp_ns));
             Self::offload_drop(dropped).await;
         }
     }
@@ -722,6 +781,10 @@ impl MemoryBuffer {
             )
         {
             self.usage.reject_new(2, spans.len());
+            self.note_lost(
+                2,
+                spans.iter().flat_map(|s| [s.start_time_ns, s.end_time_ns]),
+            );
             tracing::warn!(rows = spans.len(), "buffer full; rejected span batch");
             return None;
         }
@@ -770,6 +833,10 @@ impl MemoryBuffer {
             let bytes: usize = dropped.iter().map(span_row_bytes).sum();
             self.usage.remove(2, dropped.len(), bytes);
             self.usage.drop_oldest(2, dropped.len());
+            let times = dropped
+                .iter()
+                .flat_map(|s| [s.start_time_ns, s.end_time_ns]);
+            self.note_lost(2, times);
             Self::offload_drop(dropped).await;
         }
     }

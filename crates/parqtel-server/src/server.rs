@@ -166,7 +166,9 @@ pub(crate) async fn run_server(
             && config.object_store.enabled
             && config.query.internal_auth_token.is_some()
         {
-            true => config.object_store.catalog_interval_secs.saturating_mul(3),
+            true => {
+                parqtel_core::storage::writer_linger_secs(config.object_store.catalog_interval_secs)
+            }
             false => 0,
         };
         parqtel_core::MemoryBuffer::with_limits(
@@ -424,7 +426,9 @@ pub(crate) async fn run_server(
             // Without an object store readers have no catalog to fall behind.
             let fanout = match config.object_store.enabled {
                 true => fanout.with_max_view_age(std::time::Duration::from_secs(
-                    config.object_store.catalog_interval_secs.saturating_mul(3),
+                    parqtel_core::storage::writer_linger_secs(
+                        config.object_store.catalog_interval_secs,
+                    ),
                 )),
                 false => fanout,
             };

@@ -417,7 +417,7 @@ async fn every_way_to_miss_writer_rows_is_reported() {
         max_view_age: None,
     };
     assert!(reasons(complete).await.is_empty());
-    let cases: [(Partial, &str); 4] = [
+    let cases: [(Partial, &str); 5] = [
         (
             Partial {
                 reply: || Err(parqtel_core::Error::Internal("down".into())),
@@ -450,6 +450,18 @@ async fn every_way_to_miss_writer_rows_is_reported() {
             "more unflushed rows",
         ),
         (
+            Partial {
+                reply: || {
+                    Ok(RemoteBufferRows {
+                        overflowed: true,
+                        ..Default::default()
+                    })
+                },
+                max_view_age: None,
+            },
+            "query buffer overflowed",
+        ),
+        (
             // Never synced, so older than any limit.
             Partial {
                 reply: || Ok(Default::default()),
@@ -464,5 +476,44 @@ async fn every_way_to_miss_writer_rows_is_reported() {
             got.iter().any(|r| r.contains(expected)),
             "{expected}: {got:?}"
         );
+    }
+}
+
+/// The writers' retention of flushed rows, not the reader's own setting,
+/// decides when its view is too old.
+#[tokio::test]
+async fn the_writers_retention_decides_what_is_stale() {
+    let stale = |keeps_flushed_secs: Option<u64>| async move {
+        let (exec, _dir) = reader(Arc::new(FakeRemote::new(Vec::new())));
+        let exec = exec.with_remote_buffer(Arc::new(Keeps(keeps_flushed_secs)));
+        let listed = parqtel_core::storage::Listed {
+            names: Vec::new(),
+            synced_at: std::time::Instant::now().checked_sub(std::time::Duration::from_secs(20)),
+        };
+        parqtel_core::storage::scanner::cancel_on_drop(async {
+            exec.remote_logs(0, 10, listed).await;
+            !parqtel_core::storage::scanner::incomplete_reasons().is_empty()
+        })
+        .await
+    };
+    assert!(!stale(None).await, "the reader's own 30 s applies");
+    assert!(stale(Some(10)).await, "a writer keeps rows for less");
+    assert!(!stale(Some(300)).await, "a writer keeps rows for longer");
+}
+
+struct Keeps(Option<u64>);
+
+impl RemoteBuffer for Keeps {
+    fn fetch(&self, _: RemoteBufferRequest) -> RemoteFuture<'_> {
+        Box::pin(async move {
+            Ok(RemoteBufferRows {
+                keeps_flushed_secs: self.0,
+                ..Default::default()
+            })
+        })
+    }
+
+    fn max_view_age(&self) -> Option<std::time::Duration> {
+        Some(std::time::Duration::from_secs(30))
     }
 }

@@ -60,15 +60,23 @@ block retired just before the query read it can raise it once.
 
 - a writer did not answer, so its unflushed rows are missing;
 - a writer held more unflushed rows than one reply carries (1,000,000);
-- the reader has not synced the catalog for three `catalog_interval_secs`;
+- the reader has not synced the catalog for as long as writers keep flushed rows
+  (three of the writer's `catalog_interval_secs`, at most 10 minutes);
+- a writer's query buffer overflowed for that time range, less than one block
+  duration ago (`parqtel_buffer_dropped_total` rises);
 - the endpoint does not read writers at all. On a reader that is SQL, the live
   tail, the metric, label and field lists, and a search that does not name its
   metric.
 
 The log export (`/api/v1/logs/stream`) adds a `{"warning": "..."}` line instead,
-and MCP tools copy `warnings` into their results. Grafana SimpleJSON answers are
-arrays, so they carry only the header, which Grafana does not show; the reader
-logs the reasons.
+and MCP tools copy `warnings` into their results. A Grafana SimpleJSON `/query`
+answer gets one extra empty series named `WARNING, results may be incomplete: ...`;
+its `/search` and `/tag-keys` lists carry only the header, and the reader logs the
+reasons.
+
+An alert rule evaluated on incomplete data can still become pending or fire, but
+does not resolve. `parqtel_alert_evals_incomplete_total` counts those
+evaluations; alert on it, because a writer that stays down holds alerts open.
 
 | Metric | What it tells you |
 |--------|-------------------|

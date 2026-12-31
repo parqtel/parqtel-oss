@@ -97,9 +97,17 @@ pub struct Listed {
     pub synced_at: Option<std::time::Instant>,
 }
 
-/// How long [`BlockIndex::departed`] remembers a removed block: far longer than
-/// a writer keeps flushed rows.
-const DEPARTED_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long every node remembers removed and merged-away block names. It is one
+/// constant so that nodes with different catalog intervals agree on it.
+pub(crate) const REMEMBER_SECS: u64 = 600;
+
+/// How long a writer keeps flushed rows: three catalog intervals, so readers can
+/// sync, but never longer than the block names are remembered. Beyond that, a
+/// writer could serve rows a reader already counts in a merged block.
+#[must_use]
+pub fn writer_linger_secs(catalog_interval_secs: u64) -> u64 {
+    catalog_interval_secs.saturating_mul(3).min(REMEMBER_SECS)
+}
 
 impl BlockIndex {
     /// Creates a new [BlockIndex] for the given data directory.
@@ -253,7 +261,8 @@ impl BlockIndex {
 
     /// Removes a block from the index. **Does not persist.**
     pub fn remove(&mut self, path: &Path) {
-        self.departed.retain(|(at, _)| at.elapsed() < DEPARTED_FOR);
+        let kept = std::time::Duration::from_secs(REMEMBER_SECS);
+        self.departed.retain(|(at, _)| at.elapsed() < kept);
         if let Some(name) = path.file_name() {
             let name = name.to_string_lossy().into_owned();
             self.departed.push((std::time::Instant::now(), name));
