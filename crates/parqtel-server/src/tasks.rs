@@ -930,7 +930,7 @@ pub(crate) fn spawn_alert_eval_task(state: AppState, interval_secs: u64) -> Join
                     Ok(p) => p,
                     Err(_) => continue,
                 };
-                // Its block reads wait for the slot reserved for alerts, not
+                // Its block reads wait for the slots reserved for alerts, not
                 // behind queries.
                 let evaluated = parqtel_core::storage::scanner::in_background_slot(
                     state.inner.query_executor.execute(plan),
