@@ -440,8 +440,8 @@ sudo journalctl -u parqtel -f
   - `parqtel_process_rss_bytes` — memory footprint vs. your request limit
   - `parqtel_scan_slots_in_use` / `parqtel_scan_slots_limit` — block scans
     against the process-wide budget (`query.max_concurrent_scans`, default `min(cpus, 8)`)
-  - `parqtel_scan_low_priority_skips_total` — alert evaluations and compaction
-    passes deferred because no scan slot was free
+  - `parqtel_scan_low_priority_skips_total` — background work deferred because
+    queries are using the scan budget
   - `parqtel_index_sidecar_bytes{signal}` — size of the block-index sidecar
 - **Self-telemetry**: set `telemetry.otlp_enabled = true` (with `otlp_endpoint`, `export_interval_secs`, `otlp_trace_level`) and Parqtel exports its own traces and SLI metrics over OTLP/gRPC to your collector, exactly like the services it ingests from — useful when the `/metrics` scrape path isn't wired into your pipeline.
 - **Profiling**: `telemetry.profiling_enabled = true` enables the `/debug/pprof/{profile,summary,memory}` endpoints (404 while disabled) for CPU/memory analysis during tuning. Restrict them with a NetworkPolicy in Kubernetes — they expose runtime internals.
