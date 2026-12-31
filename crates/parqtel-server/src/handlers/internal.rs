@@ -60,23 +60,12 @@ pub async fn buffer_query(
     let buffer = state.inner.query_executor.memory_buffer();
     let listed: std::collections::HashSet<String> = request.listed.into_iter().collect();
 
-    // A dropped row shows again once its block is flushed and readers have it.
-    let config = &state.inner.config;
-    let trace_secs = config
-        .storage
-        .for_traces(Default::default())
-        .block_duration_secs;
-    let (signal, flush_secs) = match request.signal {
-        RemoteSignal::Metrics => (SignalType::Metrics, config.storage.block_duration_secs),
-        RemoteSignal::Logs => (SignalType::Logs, config.logs.block_duration_secs),
-        RemoteSignal::Traces => (SignalType::Traces, trace_secs),
+    let signal = match request.signal {
+        RemoteSignal::Metrics => SignalType::Metrics,
+        RemoteSignal::Logs => SignalType::Logs,
+        RemoteSignal::Traces => SignalType::Traces,
     };
-    let overflowed = buffer.lost_rows(
-        signal,
-        start_ns,
-        end_ns,
-        std::time::Duration::from_secs(flush_secs) + buffer.linger(),
-    );
+    let overflowed = buffer.lost_rows(signal, request.metric.as_deref(), start_ns, end_ns);
     let keeps_flushed_secs = Some(buffer.linger().as_secs()).filter(|&secs| secs > 0);
 
     let mut rows = match request.signal {

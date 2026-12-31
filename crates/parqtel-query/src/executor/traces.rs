@@ -69,6 +69,7 @@ impl QueryExecutor {
         limit: usize,
         filter: Option<&crate::logql::SearchQuery>,
     ) -> Result<crate::models::TraceQueryResult> {
+        filter.map_or(Ok(()), crate::logql::SearchQuery::check_patterns)?;
         let prepared = std::sync::Arc::new(filter.map(crate::logql::PreparedSpanQuery::new));
         let columns = prepared.as_ref().as_ref().map(|p| p.columns());
         let keep = move |span: &parqtel_core::Span| match prepared.as_ref() {

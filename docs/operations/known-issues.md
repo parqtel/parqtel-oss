@@ -18,7 +18,11 @@ flushed to a Parquet block on a timer or at the row cap. `ingest.buffer_max_poin
 estimated) bound that buffer. Under `drop_oldest` the oldest buffered rows are
 evicted; under `reject_new` the incoming batch is refused. The writer and WAL
 hold the same rows, so eviction does not lose acknowledged data — it only
-shortens the window that is queryable before the flush.
+shortens the window that is queryable before the flush. Queries over the lost
+time range answer with `x-parqtel-incomplete: true` until the block is
+published. A range query with a long window can report this even when the rows
+it lost have since been flushed. Losses are told apart for 1,024 metric names;
+past that, the warning covers every metric.
 
 **Tuning.**
 

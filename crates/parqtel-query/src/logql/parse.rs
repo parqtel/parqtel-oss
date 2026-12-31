@@ -46,6 +46,41 @@ pub fn parse_search(query: &str) -> SearchQuery {
     }
 }
 
+impl SearchQuery {
+    /// Refuses a pattern that does not compile, which would otherwise match
+    /// nothing without saying why.
+    pub fn check_patterns(&self) -> Result<()> {
+        self.clauses.iter().try_for_each(check_clause)?;
+        self.trees.iter().try_for_each(Predicate::check_patterns)
+    }
+}
+
+impl Predicate {
+    /// [`SearchQuery::check_patterns`] for a predicate tree.
+    pub fn check_patterns(&self) -> Result<()> {
+        match self {
+            Predicate::And(all) | Predicate::Or(all) => {
+                all.iter().try_for_each(Predicate::check_patterns)
+            }
+            Predicate::Not(inner) => inner.check_patterns(),
+            Predicate::Atom(Atom::Clause(clause)) => check_clause(clause),
+            Predicate::Atom(Atom::Term(_)) => Ok(()),
+        }
+    }
+}
+
+fn check_clause(clause: &Clause) -> Result<()> {
+    match clause {
+        Clause::Not(inner) => check_clause(inner)?,
+        Clause::Re { regex, .. } => {
+            regex::Regex::new(regex)
+                .map_err(|e| Error::Validation(format!("invalid regex '{regex}': {e}")))?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Parses a full boolean predicate tree with precedence
 /// OR < implicit-AND < NOT. Returns Err only on tokenization failure.
 pub fn parse_predicate(input: &str) -> Result<Predicate> {
@@ -386,4 +421,45 @@ fn wildcard_to_regex(pattern: &str) -> Result<String> {
     // Compile check for sanity.
     regex::Regex::new(&re).map_err(|e| Error::Validation(format!("bad pattern: {e}")))?;
     Ok(re)
+}
+
+#[cfg(test)]
+mod pattern_tests {
+    use super::*;
+
+    /// A pattern that does not compile is an error wherever it sits in the query.
+    #[test]
+    fn selector_operators_are_read_as_operators() {
+        let clauses = |q: &str| format!("{:?}", parse_search(q).clauses);
+        let eq = |q: &str, want: &str| assert_eq!(clauses(q), want, "{q}");
+        let re = r#"Re { field: "a", regex: "^(?:x|y)$" }"#;
+        eq(r#"{a=~"x|y"}"#, &format!("[{re}]"));
+        eq(r#"{a~="x|y"}"#, &format!("[{re}]"));
+        eq(r#"{a~ ="x|y"}"#, &format!("[{re}]"));
+        eq(r#"{a!~"x|y"}"#, &format!("[Not({re})]"));
+        let ne = r#"[Ne { field: "a", value: "x" }]"#;
+        eq(r#"{a!="x"}"#, ne);
+        eq(r#"{!a="x"}"#, ne);
+        eq(r#"{a="x=~y"}"#, r#"[Eq { field: "a", value: "x=~y" }]"#);
+        eq(
+            r#"{a=~"x{1,3}", b="y"}"#,
+            r#"[Re { field: "a", regex: "^(?:x{1,3})$" }, Eq { field: "b", value: "y" }]"#,
+        );
+    }
+
+    #[test]
+    fn a_broken_pattern_is_refused_not_matched_against_nothing() {
+        for query in [
+            "a=~\"(\"",
+            "x a=~\"(\"",
+            "b:1 OR a=~\"(\"",
+            "NOT a=~\"[\"",
+            "{a=~\"(\"}",
+        ] {
+            assert!(parse_search(query).check_patterns().is_err(), "{query}");
+        }
+        for query in ["a=~\"(x|y)\"", "a:pay* error", "OR ("] {
+            assert!(parse_search(query).check_patterns().is_ok(), "{query}");
+        }
+    }
 }

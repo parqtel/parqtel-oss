@@ -62,8 +62,9 @@ block retired just before the query read it can raise it once.
 - a writer held more unflushed rows than one reply carries (1,000,000);
 - the reader has not synced the catalog for as long as writers keep flushed rows
   (three of the writer's `catalog_interval_secs`, at most 10 minutes);
-- a writer's query buffer overflowed for that time range, less than one block
-  duration ago (`parqtel_buffer_dropped_total` rises);
+- the query buffer of this node, or of a writer, overflowed for that time range
+  less than one block duration plus one `server.flush_interval_secs` ago
+  (`parqtel_buffer_dropped_total` rises);
 - the endpoint does not read writers at all. On a reader that includes the live
   tail, the metric, label and field lists, and a search that does not name its
   metric. SQL is not mounted on readers.

@@ -197,9 +197,11 @@ fn parse_stage(part: &str, is_first: bool) -> Result<Stage> {
                 signal: signal.to_string(),
             })
         }
-        "filter" => Ok(Stage::Filter {
-            pred: parse_predicate(rest)?,
-        }),
+        "filter" => {
+            let pred = parse_predicate(rest)?;
+            pred.check_patterns()?;
+            Ok(Stage::Filter { pred })
+        }
         "parse" => parse_parse_stage(rest),
         "stats" => parse_stats_stage(rest),
         "limit" => {

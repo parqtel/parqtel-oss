@@ -191,7 +191,7 @@ profiling_frequency = 99            # clamped 10..999
 # write_role = "parqtel-write"
 
 # Optional forwarding of flushed metric blocks to Parqtel Enterprise. Parsed and
-# validated, but no server code starts the forwarder in this build.
+# validated, but the server refuses to start with it enabled.
 # [forward]
 # enabled = false
 # endpoint = "https://parqtel.example.com"
@@ -536,8 +536,8 @@ and traces.
 
 ## `[forward]` — not implemented in the server
 
-These settings are parsed and validated, but the server does not start a
-forwarding ledger or upload blocks to Parqtel Enterprise.
+These settings are parsed and validated, but this build has no forwarder. The
+server refuses to start with `forward.enabled = true`.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|

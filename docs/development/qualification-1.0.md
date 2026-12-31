@@ -172,12 +172,10 @@ Refused batches get `UNAVAILABLE`, which OTLP clients retry.
 - A reader reports, rather than prevents, an answer that may be missing a
   writer's unflushed rows (`x-parqtel-incomplete`,
   [troubleshooting](../operations/troubleshooting.md)).
-- The buffer overflow report covers readers asking writers. A single node whose
-  query buffer overflows still answers without those rows until their block is
-  published, and only counts them in `parqtel_buffer_dropped_total`.
+- Rows that overflow the query buffer are missing until their block is
+  published. Answers say so (`x-parqtel-incomplete`) but cannot return them.
 - Records with equal timestamps can be chosen differently before and after a
   flush.
-- An invalid regular expression matches nothing without an error.
 - Severity, trace ID and span ID have no postings, by choice: block counts and
   columns cover severity, and trace ID lists cost about 3.2 bytes a record. Dense
   bitmaps are built in memory, not stored.
@@ -191,7 +189,7 @@ Refused batches get `UNAVAILABLE`, which OTLP clients retry.
   bucket lifecycle rule.
 - Storage has no tenant, dataset or partition keys.
 
-The items on equal timestamps, single-node buffer overflow and regular expressions come from reading the code and have no reproducing test.
+The item on equal timestamps comes from reading the code and has no reproducing test.
 
 ## To finish qualification
 

@@ -276,8 +276,12 @@ pub struct MemoryBuffer {
     hidden: Arc<std::sync::RwLock<HiddenRuns>>,
     /// How long flushed rows stay before they are dropped.
     linger: Duration,
-    /// Per signal, the rows the bounds last kept out of the buffer.
-    lost: Arc<std::sync::Mutex<[Option<Lost>; 3]>>,
+    /// The rows the bounds last kept out of the buffer, by signal and, for
+    /// metrics, by name: losing one metric says nothing about another.
+    lost: Arc<std::sync::Mutex<[LostRows; 3]>>,
+    /// Per signal, how long a block takes to publish: until then a lost row is
+    /// readable nowhere. Zero never reports a loss to queries.
+    flush: [Duration; 3],
 }
 
 /// When rows were last evicted or refused, and the time range they covered.
@@ -286,6 +290,58 @@ struct Lost {
     at: std::time::Instant,
     from_ns: i64,
     to_ns: i64,
+}
+
+struct LostReport<'a> {
+    buffer: &'a MemoryBuffer,
+    signal: SignalType,
+    metric: Option<&'a str>,
+    start_ns: i64,
+    end_ns: i64,
+}
+
+impl Drop for LostReport<'_> {
+    fn drop(&mut self) {
+        if self
+            .buffer
+            .lost_rows(self.signal, self.metric, self.start_ns, self.end_ns)
+        {
+            crate::storage::scanner::mark_incomplete(
+                "the query buffer overflowed: recently received rows are missing until their \
+                 block is published",
+            );
+        }
+    }
+}
+
+fn signal_slot(signal: SignalType) -> usize {
+    match signal {
+        SignalType::Metrics => 0,
+        SignalType::Logs => 1,
+        SignalType::Traces => 2,
+    }
+}
+
+/// The losses of one signal.
+#[derive(Default)]
+struct LostRows {
+    /// By metric name, at most [`MAX_LOST_NAMES`].
+    named: HashMap<String, Lost>,
+    /// Logs, spans, and metrics past the cap: it counts against every read.
+    rest: Option<Lost>,
+    pruned: Option<std::time::Instant>,
+}
+
+/// How many metrics' losses are told apart, so that a churn of refused names
+/// cannot grow memory or slow queries without bound.
+const MAX_LOST_NAMES: usize = 1024;
+
+impl Lost {
+    fn widen(&mut self, other: Lost) {
+        self.at = other.at;
+        self.from_ns = self.from_ns.min(other.from_ns);
+        self.to_ns = self.to_ns.max(other.to_ns);
+    }
 }
 
 /// Per hidden `(shard, epoch)` run, the name of the block that holds it.
@@ -354,7 +410,16 @@ impl MemoryBuffer {
             hidden: Default::default(),
             linger: Duration::ZERO,
             lost: Default::default(),
+            flush: [Duration::ZERO; 3],
         }
+    }
+
+    /// Makes reads say when rows the bounds kept out are in no published block
+    /// yet, given how long metric, log and trace blocks take to publish.
+    #[must_use]
+    pub fn with_flush_periods(mut self, flush: [Duration; 3]) -> Self {
+        self.flush = flush;
+        self
     }
 
     /// How long flushed rows stay.
@@ -364,41 +429,85 @@ impl MemoryBuffer {
     }
 
     /// Whether rows overlapping `[start_ns, end_ns]` were kept out of the buffer
-    /// less than `within` ago, so they may be in no published block yet.
+    /// so recently that they may be in no published block yet. `metric` narrows
+    /// metric losses to one name; `None` means any.
     #[must_use]
     pub fn lost_rows(
         &self,
         signal: SignalType,
+        metric: Option<&str>,
         start_ns: i64,
         end_ns: i64,
-        within: Duration,
     ) -> bool {
-        let slot = match signal {
-            SignalType::Metrics => 0,
-            SignalType::Logs => 1,
-            SignalType::Traces => 2,
-        };
+        let slot = signal_slot(signal);
+        // A dropped row shows again once its block is flushed and readers have it.
+        let within = self.flush[slot] + self.linger;
         let lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
-        lost[slot]
-            .is_some_and(|l| l.at.elapsed() < within && l.from_ns <= end_ns && l.to_ns >= start_ns)
+        let hit = |l: &Lost| l.at.elapsed() < within && l.from_ns <= end_ns && l.to_ns >= start_ns;
+        let rows = &lost[slot];
+        rows.rest.as_ref().is_some_and(hit)
+            || match metric {
+                Some(name) => rows.named.get(name).is_some_and(hit),
+                None => rows.named.values().any(hit),
+            }
     }
 
-    fn note_lost(&self, slot: usize, times_ns: impl Iterator<Item = i64>) {
+    /// Marks the running query incomplete, when the returned guard drops, if
+    /// [`Self::lost_rows`] holds then. Taken before a read and dropped after it,
+    /// it also sees rows evicted while the read waited for its lock.
+    fn report_lost<'a>(
+        &'a self,
+        signal: SignalType,
+        metric: Option<&'a str>,
+        start_ns: i64,
+        end_ns: i64,
+    ) -> LostReport<'a> {
+        LostReport {
+            buffer: self,
+            signal,
+            metric,
+            start_ns,
+            end_ns,
+        }
+    }
+
+    /// Records dropped rows. Call before releasing the lock they were taken from.
+    fn note_lost(&self, signal: SignalType, metric: &str, times_ns: impl Iterator<Item = i64>) {
         let (from_ns, to_ns) =
             times_ns.fold((i64::MAX, i64::MIN), |(a, b), t| (a.min(t), b.max(t)));
         if from_ns > to_ns {
             return;
         }
-        let mut lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
-        // shortcut: ranges only widen, until the process restarts.
-        let (from_ns, to_ns) = lost[slot].map_or((from_ns, to_ns), |l| {
-            (l.from_ns.min(from_ns), l.to_ns.max(to_ns))
-        });
-        lost[slot] = Some(Lost {
+        let slot = signal_slot(signal);
+        let new = Lost {
             at: std::time::Instant::now(),
             from_ns,
             to_ns,
-        });
+        };
+        let mut lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = &mut lost[slot];
+        // shortcut: a range only widens while its entry lives.
+        if let Some(entry) = rows.named.get_mut(metric) {
+            return entry.widen(new);
+        }
+        if !metric.is_empty() {
+            if rows.named.len() >= MAX_LOST_NAMES {
+                let within = self.flush[slot] + self.linger;
+                let pause = within.min(Duration::from_secs(1));
+                if rows.pruned.is_none_or(|at| at.elapsed() >= pause) {
+                    rows.named.retain(|_, l| l.at.elapsed() < within);
+                    rows.pruned = Some(new.at);
+                }
+            }
+            if rows.named.len() < MAX_LOST_NAMES {
+                rows.named.insert(metric.to_string(), new);
+                return;
+            }
+        }
+        match &mut rows.rest {
+            Some(rest) => rest.widen(new),
+            None => rows.rest = Some(new),
+        }
     }
 
     /// Keeps flushed rows for `linger` after their drop is asked for. A writer
@@ -466,7 +575,11 @@ impl MemoryBuffer {
             )
         {
             self.usage.reject_new(0, data_points.len());
-            self.note_lost(0, data_points.iter().map(|p| p.timestamp_ns));
+            self.note_lost(
+                SignalType::Metrics,
+                name,
+                data_points.iter().map(|p| p.timestamp_ns),
+            );
             tracing::warn!(
                 metric = %name,
                 points = data_points.len(),
@@ -531,7 +644,7 @@ impl MemoryBuffer {
             }
             let mut excess_p = excess_points;
             let mut excess_b = excess_bytes;
-            for slot in map.values_mut() {
+            for (name, slot) in map.iter_mut() {
                 if slot.points.is_empty() {
                     continue;
                 }
@@ -553,7 +666,11 @@ impl MemoryBuffer {
                     0
                 };
                 let cut = share_p.max(points_for_bytes).clamp(1, slot.points.len());
-                self.note_lost(0, slot.points[..cut].iter().map(|p| p.timestamp_ns));
+                self.note_lost(
+                    SignalType::Metrics,
+                    name,
+                    slot.points[..cut].iter().map(|p| p.timestamp_ns),
+                );
                 let (dropped, bytes) = drop_front_slot(slot, cut);
                 self.usage.remove(0, dropped, bytes);
                 self.usage.drop_oldest(0, dropped);
@@ -582,6 +699,7 @@ impl MemoryBuffer {
         end_ns: i64,
         listed: &std::collections::HashSet<String>,
     ) -> Vec<LogRecord> {
+        let _lost = self.report_lost(SignalType::Logs, None, start_ns, end_ns);
         let buf = self.logs.read().await;
         buf.outside(|block| listed.contains(block))
             .filter(|l| l.timestamp_ns >= start_ns && l.timestamp_ns <= end_ns)
@@ -711,7 +829,7 @@ impl MemoryBuffer {
             )
         {
             self.usage.reject_new(1, logs.len());
-            self.note_lost(1, logs.iter().map(|l| l.timestamp_ns));
+            self.note_lost(SignalType::Logs, "", logs.iter().map(|l| l.timestamp_ns));
             tracing::warn!(rows = logs.len(), "buffer full; rejected log batch");
             return None;
         }
@@ -755,12 +873,13 @@ impl MemoryBuffer {
                 if n == 0 {
                     return;
                 }
-                buf.drain_front(n)
+                let dropped = buf.drain_front(n);
+                self.note_lost(SignalType::Logs, "", dropped.iter().map(|l| l.timestamp_ns));
+                dropped
             };
             let bytes: usize = dropped.iter().map(log_row_bytes).sum();
             self.usage.remove(1, dropped.len(), bytes);
             self.usage.drop_oldest(1, dropped.len());
-            self.note_lost(1, dropped.iter().map(|l| l.timestamp_ns));
             Self::offload_drop(dropped).await;
         }
     }
@@ -782,7 +901,8 @@ impl MemoryBuffer {
         {
             self.usage.reject_new(2, spans.len());
             self.note_lost(
-                2,
+                SignalType::Traces,
+                "",
                 spans.iter().flat_map(|s| [s.start_time_ns, s.end_time_ns]),
             );
             tracing::warn!(rows = spans.len(), "buffer full; rejected span batch");
@@ -828,15 +948,16 @@ impl MemoryBuffer {
                 if n == 0 {
                     return;
                 }
-                buf.drain_front(n)
+                let dropped = buf.drain_front(n);
+                let times = dropped
+                    .iter()
+                    .flat_map(|s| [s.start_time_ns, s.end_time_ns]);
+                self.note_lost(SignalType::Traces, "", times);
+                dropped
             };
             let bytes: usize = dropped.iter().map(span_row_bytes).sum();
             self.usage.remove(2, dropped.len(), bytes);
             self.usage.drop_oldest(2, dropped.len());
-            let times = dropped
-                .iter()
-                .flat_map(|s| [s.start_time_ns, s.end_time_ns]);
-            self.note_lost(2, times);
             Self::offload_drop(dropped).await;
         }
     }
@@ -844,6 +965,7 @@ impl MemoryBuffer {
     /// Query spans from the buffer matching the given time range.
     /// A span matches if its interval [start, end] overlaps the query window.
     pub async fn scan_spans(&self, start_ns: i64, end_ns: i64) -> Vec<Span> {
+        let _lost = self.report_lost(SignalType::Traces, None, start_ns, end_ns);
         let buf = self.spans.read().await;
         buf.rows
             .iter()
@@ -859,6 +981,7 @@ impl MemoryBuffer {
         start_ns: i64,
         end_ns: i64,
     ) -> Vec<DataPoint> {
+        let _lost = self.report_lost(SignalType::Metrics, Some(metric_name), start_ns, end_ns);
         let map = self.metrics[map_shard(metric_name)].read().await;
         match map.get(metric_name) {
             Some(slot) => slot
@@ -915,6 +1038,7 @@ impl MemoryBuffer {
         has: &(dyn Fn(&str) -> bool + Send + Sync),
         mut visit: impl FnMut(&DataPoint),
     ) -> u64 {
+        let _lost = self.report_lost(SignalType::Metrics, Some(metric_name), start_ns, end_ns);
         let map = self.metrics[map_shard(metric_name)].read().await;
         let Some(slot) = map.get(metric_name) else {
             return 0;
@@ -967,6 +1091,7 @@ impl MemoryBuffer {
 
     /// Query logs from the buffer matching the given time range.
     pub async fn scan_logs(&self, start_ns: i64, end_ns: i64) -> Vec<LogRecord> {
+        let _lost = self.report_lost(SignalType::Logs, None, start_ns, end_ns);
         let buf = self.logs.read().await;
         buf.rows
             .iter()
@@ -985,6 +1110,7 @@ impl MemoryBuffer {
         max: usize,
         keep: impl Fn(&LogRecord) -> bool,
     ) -> Option<Vec<LogRecord>> {
+        let _lost = self.report_lost(SignalType::Logs, None, start_ns, end_ns);
         let buf = self.logs.read().await;
         let mut out = Vec::new();
         for l in buf
@@ -1006,6 +1132,7 @@ impl MemoryBuffer {
         end_ns: i64,
         max: usize,
     ) -> Option<Vec<Span>> {
+        let _lost = self.report_lost(SignalType::Traces, None, start_ns, end_ns);
         let buf = self.spans.read().await;
         let mut out = Vec::new();
         for s in buf
@@ -1029,6 +1156,7 @@ impl MemoryBuffer {
         end_ns: i64,
         max: usize,
     ) -> Option<Vec<DataPoint>> {
+        let _lost = self.report_lost(SignalType::Metrics, Some(metric_name), start_ns, end_ns);
         let map = self.metrics[map_shard(metric_name)].read().await;
         let Some(slot) = map.get(metric_name) else {
             return Some(Vec::new());
@@ -1065,6 +1193,7 @@ impl MemoryBuffer {
         F: Fn(&LogRecord) -> bool,
         M: FnMut(i64),
     {
+        let _lost = self.report_lost(SignalType::Logs, None, start_ns, end_ns);
         let buf = self.logs.read().await;
         let matches = buf
             .unflushed()
@@ -1099,6 +1228,7 @@ impl MemoryBuffer {
     where
         F: Fn(&Span) -> bool,
     {
+        let _lost = self.report_lost(SignalType::Traces, None, start_ns, end_ns);
         let buf = self.spans.read().await;
         let mut hits: Vec<&Span> = buf
             .rows
@@ -1118,6 +1248,7 @@ impl MemoryBuffer {
 
     /// O(1) — get metric names directly from HashMap keys.
     pub async fn metric_names(&self) -> Vec<String> {
+        let _lost = self.report_lost(SignalType::Metrics, None, i64::MIN, i64::MAX);
         let mut names = Vec::new();
         for map in self.metrics.iter() {
             names.extend(map.read().await.keys().cloned());
@@ -1127,6 +1258,7 @@ impl MemoryBuffer {
 
     /// Get all unique label names from buffered metrics.
     pub async fn label_names(&self) -> Vec<String> {
+        let _lost = self.report_lost(SignalType::Metrics, None, i64::MIN, i64::MAX);
         let mut labels: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for map in self.metrics.iter() {
             let map = map.read().await;
@@ -1235,6 +1367,7 @@ impl MemoryBuffer {
         end_ns: i64,
         listed: &std::collections::HashSet<String>,
     ) -> Vec<Span> {
+        let _lost = self.report_lost(SignalType::Traces, None, start_ns, end_ns);
         let buf = self.spans.read().await;
         buf.outside(|block| listed.contains(block))
             .filter(|s| s.start_time_ns <= end_ns && s.end_time_ns >= start_ns)
@@ -1374,6 +1507,7 @@ impl MemoryBuffer {
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         // A label set repeats on every point of its series; look at each once.
         let mut visited: std::collections::HashSet<usize, ahash::RandomState> = Default::default();
+        let _lost = self.report_lost(SignalType::Metrics, None, i64::MIN, i64::MAX);
         for map in self.metrics.iter() {
             let map = map.read().await;
             for slot in map.values() {
@@ -1400,6 +1534,7 @@ impl MemoryBuffer {
     /// so full-enumeration paths (`list_label_values`) see the freshest
     /// data the block index may not cover yet.
     pub async fn label_values(&self, label: &str) -> std::collections::HashSet<String> {
+        let _lost = self.report_lost(SignalType::Metrics, None, i64::MIN, i64::MAX);
         let mut out = std::collections::HashSet::new();
         for map in self.metrics.iter() {
             let map = map.read().await;

@@ -279,32 +279,59 @@ pub(super) fn parse_legacy_selector(selector: &str) -> Result<SearchQuery> {
     if inner.trim().is_empty() {
         return Ok(q);
     }
-    for pair in inner.split(',') {
+    let mut quoted = false;
+    // A comma inside a quoted value, such as `x{1,3}`, does not end the pair.
+    let pairs = inner.split(|c| {
+        quoted ^= c == '"';
+        c == ',' && !quoted
+    });
+    for pair in pairs {
         let pair = pair.trim();
-        let Some((k, v)) = pair.split_once('=') else {
+        let Some(at) = pair.find(['=', '!', '~']).map(|at| match at {
+            // `!key="v"` is the older way to write `!=`.
+            0 => pair[1..].find(['=', '!', '~']).map_or(0, |next| next + 1),
+            at => at,
+        }) else {
             continue;
         };
-        let k = k.trim();
+        let (k, rest) = pair.split_at(at);
+        // `~ =`, spaced, has always been read as `~=`.
+        let spaced = rest
+            .strip_prefix('~')
+            .and_then(|r| r.trim_start().strip_prefix('='))
+            .map(|v| ("~=", v));
+        let Some((op, v)) = spaced.or_else(|| {
+            ["=~", "!~", "!=", "="]
+                .iter()
+                .find_map(|op| rest.strip_prefix(op).map(|v| (*op, v)))
+        }) else {
+            continue;
+        };
+        let (k, negated) = match k.trim().strip_prefix('!') {
+            Some(k) => (k.trim(), true),
+            None => (k.trim(), false),
+        };
         let v = v.trim().trim_matches('"');
-        if k == "__name__" {
+        if k.is_empty() || k == "__name__" {
             continue;
         }
-        if let Some(re) = k.strip_suffix('~') {
-            q.clauses.push(Clause::Re {
-                field: re.trim().to_string(),
-                regex: format!("^{}$", v),
-            });
-        } else if k.starts_with('!') {
-            q.clauses.push(Clause::Ne {
-                field: k.trim_start_matches('!').trim().to_string(),
+        let field = k.to_string();
+        let regex = |v: &str| Clause::Re {
+            field: field.clone(),
+            regex: format!("^(?:{v})$"),
+        };
+        q.clauses.push(match op {
+            "=~" | "~=" => regex(v),
+            "!~" => Clause::Not(Box::new(regex(v))),
+            "=" if !negated => Clause::Eq {
+                field,
                 value: v.to_string(),
-            });
-        } else {
-            q.clauses.push(Clause::Eq {
-                field: k.to_string(),
+            },
+            _ => Clause::Ne {
+                field,
                 value: v.to_string(),
-            });
-        }
+            },
+        });
     }
     Ok(q)
 }
