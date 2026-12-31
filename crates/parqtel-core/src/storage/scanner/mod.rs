@@ -383,6 +383,7 @@ impl ScanPermit {
     /// Takes the slot onto the blocking thread that will do the reading.
     pub fn enter(mut self) -> EnteredScan {
         context::enter(self.context.take());
+        context::reading(true);
         EnteredScan {
             _permit: self,
             entered: std::time::Instant::now(),
@@ -399,6 +400,7 @@ pub struct EnteredScan {
 impl Drop for EnteredScan {
     fn drop(&mut self) {
         context::count(context::Count::ScanUs, micros(self.entered.elapsed()));
+        context::reading(false);
         context::leave();
     }
 }

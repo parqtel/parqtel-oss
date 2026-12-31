@@ -281,6 +281,31 @@ load the two builds are close, and this one missed the target in one of its thre
 warm passes (the others were 949 and 965 ms). On the same data, peak memory
 under eight clients fell from about 3.5 GB to 1.7 GB.
 
+## Optional live S3 run
+
+`scripts/bench/live_s3.py` measures ingest with compaction, then warm reads and
+reads from an empty node, against a real bucket. It is opt-in: without `--live`
+it prints the plan and sends nothing.
+
+```sh
+scripts/bench/live_s3.py --bucket my-test-bucket --region eu-west-1 \
+  --prefix parqtel-perf --profile perf --max-requests 5000 --max-gb 2 \
+  --max-minutes 20 --max-usd 1 --bin target/release/parqtel --live
+```
+
+Parqtel runs against a local proxy with dummy keys. The proxy holds the real
+credentials, signs and counts every request, retries included, refuses any that
+would pass a cap or reach outside the run's prefix, and afterwards deletes what
+is under that prefix, which it first checked was empty. It holds requests back
+for that cleanup, which the byte, duration and spend caps do not stop. The spend figure is an estimate from the
+`--usd-per-*` prices, which default to S3 Standard list prices. A versioned
+bucket keeps deleted objects as versions, which the caps do not count, so the
+run needs `--allow-versioned`. `--expected-owner` pins the bucket to an account. The profile
+needs list, read, write, delete and multipart access to the prefix, and the
+script also asks for the bucket's versioning state.
+
+It has been run against a local MinIO only. No live provider has been measured.
+
 ## What has not been measured
 
 No run at 100 M, 1 B or 10 B records exists. The development machine has about
