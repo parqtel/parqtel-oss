@@ -167,6 +167,7 @@ build cannot reach a registry or the release page.
 - bound what filling a block's cached samples can allocate
 - stop a cache fill before decoding histograms or summaries
 - answer long ranges from per-block 5-minute samples on request (#176)
+- read alert blocks through up to four background slots
 
 #### Refactoring
 
