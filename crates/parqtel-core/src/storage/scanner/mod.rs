@@ -546,8 +546,9 @@ fn record_missing_block(path: &std::path::Path) {
     tracing::warn!("Block file not found, skipping: {:?}", path);
 }
 
-fn record_scan_block(path: &std::path::Path) {
+fn record_scan_block(path: &std::path::Path, rows: usize) {
     context::count(context::Count::BlocksScanned, 1);
+    context::count(context::Count::BlockRows, rows as u64);
     let metrics = scan_metrics();
     metrics.blocks.fetch_add(1, Ordering::Relaxed);
     metrics.blocks_by_level[block_level_index(path)].fetch_add(1, Ordering::Relaxed);
