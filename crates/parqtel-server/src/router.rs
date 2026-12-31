@@ -93,22 +93,46 @@ async fn scan_share(
     let principal = principal.as_ref().map(|p| p.0.as_str());
     let queries = principal.filter(|_| is_query_path(req.uri().path()));
     let query = state.inner.query_shares.permit(queries).await;
-    let response = state.inner.scan_shares.run(principal, next.run(req)).await;
-    match query {
-        Some(permit) => hold_until_sent(response, permit).await,
-        None => response,
+    let memory = state.inner.memory_shares.memory(queries);
+    let run = state.inner.scan_shares.run(principal, next.run(req));
+    let response = match &memory {
+        Some(memory) => {
+            let response =
+                parqtel_core::storage::scanner::with_query_memory(memory.clone(), run).await;
+            // Whatever a handler made of the failed reads, it is not complete.
+            if memory.exceeded() {
+                over_memory()
+            } else {
+                response
+            }
+        }
+        None => run.await,
+    };
+    if query.is_none() && memory.is_none() {
+        return response;
     }
+    hold_until_sent(response, (query, memory)).await
 }
 
-/// Keeps `permit` until a buffered body has been written out or dropped: a
+pub(crate) fn over_memory() -> Response {
+    let body = serde_json::json!({
+        "status": "error",
+        "errorType": "bad_data",
+        "error": "query exceeds query.max_bytes_per_principal; narrow it, or retry when your \
+                  other queries have finished",
+    });
+    (StatusCode::BAD_REQUEST, axum::Json(body)).into_response()
+}
+
+/// Keeps `held` until a buffered body has been written out or dropped: a
 /// slow client holds the response's memory long after the handler returned.
 /// Streamed bodies are left as they are; they take their own permits.
-async fn hold_until_sent(response: Response, permit: OwnedSemaphorePermit) -> Response {
-    struct Held {
+async fn hold_until_sent<G: Send + 'static>(response: Response, held: G) -> Response {
+    struct Held<G> {
         data: bytes::Bytes,
-        _permit: OwnedSemaphorePermit,
+        _held: G,
     }
-    impl AsRef<[u8]> for Held {
+    impl<G> AsRef<[u8]> for Held<G> {
         fn as_ref(&self) -> &[u8] {
             &self.data
         }
@@ -119,10 +143,7 @@ async fn hold_until_sent(response: Response, permit: OwnedSemaphorePermit) -> Re
     let (parts, body) = response.into_parts();
     match axum::body::to_bytes(body, usize::MAX).await {
         Ok(data) => {
-            let held = Held {
-                data,
-                _permit: permit,
-            };
+            let held = Held { data, _held: held };
             let data = bytes::Bytes::from_owner(held);
             Response::from_parts(parts, axum::body::Body::from(data))
         }

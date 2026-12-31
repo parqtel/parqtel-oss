@@ -73,6 +73,10 @@ pub struct QueryConfig {
     /// this many times what a single query may.
     #[serde(default)]
     pub max_queries_per_principal: usize,
+    /// Bytes of records one principal's running queries may have decoded from
+    /// blocks between them; a query that would pass it fails. `0` (the default)
+    /// sets no limit.
+    pub max_bytes_per_principal: usize,
     /// Maximum number of blocks scanned concurrently by queries.
     #[serde(
         default = "default_max_concurrent_scans",
@@ -267,6 +271,7 @@ impl Default for QueryConfig {
             max_scan_blocks: default_max_scan_blocks(),
             max_scans_per_principal: 0,
             max_queries_per_principal: 0,
+            max_bytes_per_principal: 0,
             max_concurrent_scans: default_max_concurrent_scans(),
             compaction_scan_slots: default_compaction_scan_slots(),
         }

@@ -90,11 +90,21 @@ pub async fn stream_logs(
             let principal = principal.as_ref().map(|Extension(p)| p.0.as_str());
             // Held until the slice's rows have been taken by the client.
             let mut _query = None;
+            let memory = state.inner.memory_shares.memory(principal);
             let limited = async {
                 _query = state.inner.query_shares.permit(principal).await;
-                state.inner.scan_shares.run(principal, slice).await
+                let run = state.inner.scan_shares.run(principal, slice);
+                match &memory {
+                    Some(memory) => {
+                        parqtel_core::storage::scanner::with_query_memory(memory.clone(), run).await
+                    }
+                    None => run.await,
+                }
             };
-            let response = bounded_slice(deadline, limited).await;
+            let mut response = bounded_slice(deadline, limited).await;
+            if memory.as_ref().is_some_and(|m| m.exceeded()) {
+                response = crate::router::over_memory();
+            }
             let status = response.status();
             if !status.is_success() {
                 let body = axum::body::to_bytes(response.into_body(), 1 << 20)
