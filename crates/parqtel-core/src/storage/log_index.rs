@@ -68,6 +68,8 @@ pub struct LogIndexTable {
     /// Contents of the block's [`super::term_index`] file, empty when off.
     #[serde(skip)]
     pub terms: Vec<u8>,
+    #[serde(skip)]
+    pub attrs: Vec<u8>,
 }
 
 impl LogIndexTable {
@@ -208,6 +210,7 @@ pub struct LogIndexBuilder {
     /// Whitespace-separated words of every body, for ranking.
     words: u64,
     term_index: Option<super::term_index::TermIndexBuilder>,
+    attr_index: super::attr_index::AttrIndexBuilder,
 }
 
 impl Default for LogIndexBuilder {
@@ -239,6 +242,7 @@ impl LogIndexBuilder {
             block_terms: ahash::AHashSet::new(),
             words: 0,
             term_index: super::term_index::enabled().then(Default::default),
+            attr_index: Default::default(),
         }
     }
 
@@ -283,6 +287,7 @@ impl LogIndexBuilder {
         if let Some(index) = &mut self.term_index {
             index.push(timestamp_ns, body);
         }
+        self.attr_index.push(attributes, resource);
 
         let b = body.as_bytes();
         if b.len() >= 3 {
@@ -406,6 +411,7 @@ impl LogIndexBuilder {
         if let Some(index) = self.term_index.take() {
             self.table.terms = index.finish();
         }
+        self.table.attrs = std::mem::take(&mut self.attr_index).finish();
         self.table.bloom = base64::engine::general_purpose::STANDARD.encode(&self.bloom);
         self.table
     }

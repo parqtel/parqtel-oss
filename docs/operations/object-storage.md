@@ -59,6 +59,9 @@ prefix = "prod"
 cache_dir = "/var/lib/parqtel/cache"
 cache_bytes = 4294967296
 catalog_interval_secs = 5
+# Deadlines on remote calls; these are the defaults.
+request_timeout_secs = 30
+retry_timeout_secs = 180
 ```
 
 Credentials come from the standard AWS chain. To pin static credentials:
@@ -339,7 +342,15 @@ QA results in the project workspace (outside this repository).
 - The cache is a read cache, not a second durable copy. Losing it is safe.
 - Retention deletes objects; bucket lifecycle rules must not delete live
   blocks behind Parqtel's back.
-- Object storage does not change dataset isolation. One process serves one
-  dataset and uses one prefix.
+- One process serves one dataset, and each dataset needs its own `prefix`.
+  The first writing node records its `server.dataset` in
+  `<prefix>/_catalog/dataset`, and a node with another dataset refuses to start.
+  Until that object exists, a node that does not publish, such as a reader,
+  sees an empty catalog.
+- To rename a dataset, stop **every** reader, writer and compactor on the
+  prefix, delete `<prefix>/_catalog/dataset`, then start them all with the new
+  name. A running node does not check the object again, so a rolling rename
+  would leave both names using the prefix. Reuse a prefix only for the same
+  owner of the data: its existing blocks become the new dataset's.
 - S3 request cost scales with block fan-out and cache misses. Keep the L1
   rollup healthy so queries touch fewer blocks.
