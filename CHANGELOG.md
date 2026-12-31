@@ -194,6 +194,7 @@ Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 - do not refetch the chunks a scan is working on
 - read alert blocks through up to four background slots
 - skip blocks whose best BM25 score cannot reach the top results (#178)
+- fetch a remote block's chunks ahead when a log scan will use them
 
 #### Refactoring
 
