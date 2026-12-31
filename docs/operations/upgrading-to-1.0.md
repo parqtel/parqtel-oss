@@ -23,6 +23,13 @@ back.
   them. Values change to the true ones, so check alert thresholds tuned on the
   old numbers. A query that reads more than `query.max_raw_samples` samples now
   fails with HTTP 400.
+- **Object store prefixes.** A prefix now serves one dataset. If nodes with
+  different `server.dataset` values share a prefix, they could read each other's
+  blocks; all but the first to start now refuse to run. Give each its own prefix.
+  Upgrade a writer or the compactor before the readers: an upgraded reader sees
+  nothing until one of them has claimed the prefix.
+  A prefix that two datasets already shared holds both datasets' blocks, and the
+  one that claims it sees them all: move to new prefixes if that matters.
 
 ## Single node
 

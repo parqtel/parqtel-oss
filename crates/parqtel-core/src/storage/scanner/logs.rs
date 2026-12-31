@@ -268,6 +268,9 @@ pub struct LogScanCost {
     pub pruned_blocks: u64,
     /// Blocks answered from their word index, not opened for searching.
     pub indexed_blocks: u64,
+    /// Indexed blocks a ranked search did not load again: none of their rows
+    /// could reach the best.
+    pub bound_skipped_blocks: u64,
     /// Blocks counted from the block index without being opened.
     pub summarised_blocks: u64,
     /// Time spent waiting for a scan slot.
@@ -285,6 +288,7 @@ impl LogScanCost {
         self.summarised_blocks += other.summarised_blocks;
         self.pruned_blocks += other.pruned_blocks;
         self.indexed_blocks += other.indexed_blocks;
+        self.bound_skipped_blocks += other.bound_skipped_blocks;
     }
 }
 

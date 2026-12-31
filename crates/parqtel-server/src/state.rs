@@ -19,6 +19,7 @@ pub struct AppState {
 
 pub struct AppStateInner {
     pub scan_shares: crate::limits::ScanShares,
+    pub query_shares: crate::limits::ScanShares,
     pub ingestion_service: IngestionService,
     pub log_ingestion_service: LogIngestionService,
     pub trace_ingestion_service: TraceIngestionService,
@@ -173,6 +174,9 @@ impl AppState {
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 scan_shares: crate::limits::ScanShares::new(config.query.max_scans_per_principal),
+                query_shares: crate::limits::ScanShares::new(
+                    config.query.max_queries_per_principal,
+                ),
                 ingestion_service,
                 log_ingestion_service,
                 trace_ingestion_service,
