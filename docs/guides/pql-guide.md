@@ -220,7 +220,8 @@ level covers its four severity numbers: `severity>WARN` means ERROR and above,
 In a comparison `FATAL`
 is 21 and above; `severity:FATAL` means `>= ERROR`. Field equality on logs is case-sensitive; on
 spans it ignores case. A numeric range works on any numeric log field but only
-on `duration` and `duration_ms` for spans.
+on `duration` and `duration_ms` for spans. A regular expression that does not
+compile is an error (HTTP 400), not an empty result.
 
 Fields resolve in order: dedicated columns (`body`, `severity`,
 `service`, `trace_id`, `span_id`) → `attr.KEY` (attributes) → `res.KEY`

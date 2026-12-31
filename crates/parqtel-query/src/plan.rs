@@ -146,6 +146,10 @@ impl QueryPlan {
         clamp: Option<(Option<f64>, Option<f64>)>,
         range_ns: Option<i64>,
     ) -> Result<Self> {
+        if let Some((_, _, _, regex)) = &label_replace {
+            regex::Regex::new(regex)
+                .map_err(|e| Error::Validation(format!("label_replace regex: {e}")))?;
+        }
         if metric_name.is_empty() {
             return Err(Error::Validation("Metric name cannot be empty".into()));
         }

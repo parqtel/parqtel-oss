@@ -76,6 +76,32 @@ where
         })
 }
 
+/// Per signal (metrics, logs, traces), how long a row can wait to be published:
+/// its block's duration, then the background tick that notices a quiet block is due.
+// shortcut: the upload itself is not counted; track publication if it matters.
+fn publish_periods(config: &Config) -> [std::time::Duration; 3] {
+    let tick = config.server.flush_interval_secs.max(1);
+    [
+        config.storage.block_duration_secs,
+        config.logs.block_duration_secs,
+        config
+            .storage
+            .for_traces(Default::default())
+            .block_duration_secs,
+    ]
+    .map(|block| std::time::Duration::from_secs(block.saturating_add(tick)))
+}
+
+/// Settings that are accepted by validation but nothing acts on: starting anyway
+/// would let an operator believe their blocks are being forwarded.
+fn refuse_unbuilt(config: &Config) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !config.forward.enabled,
+        "forward.enabled = true, but this build does not forward blocks; remove [forward]"
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_server(
     config: Config,
@@ -88,6 +114,7 @@ pub(crate) async fn run_server(
 ) -> anyhow::Result<()> {
     let object_catalog_at_exit = object_catalog.clone();
     let role = config.server.role;
+    refuse_unbuilt(&config)?;
     let node_id = config.server.resolved_node_id();
     // In a sharded deployment this node shares the catalog with other writers:
     // compaction and retention must not retire the blocks they own. A
@@ -177,6 +204,7 @@ pub(crate) async fn run_server(
             config.ingest.buffer_overflow_policy,
         )
         .with_linger(std::time::Duration::from_secs(linger))
+        .with_flush_periods(publish_periods(&config))
     } else {
         parqtel_core::MemoryBuffer::new()
     };
@@ -887,4 +915,28 @@ pub(crate) async fn run_server(
     tracing::info!("Shutdown complete");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_row_is_reported_until_the_tick_after_its_block_is_due() {
+        let mut config = Config::default();
+        config.storage.block_duration_secs = 1;
+        config.logs.block_duration_secs = 1;
+        config.server.flush_interval_secs = 30;
+        let [metrics, logs, _] = publish_periods(&config);
+        assert_eq!(metrics.as_secs(), 31);
+        assert_eq!(logs.as_secs(), 31);
+    }
+
+    #[test]
+    fn forwarding_is_refused_rather_than_silently_ignored() {
+        let mut config = Config::default();
+        assert!(refuse_unbuilt(&config).is_ok());
+        config.forward.enabled = true;
+        assert!(refuse_unbuilt(&config).is_err());
+    }
 }

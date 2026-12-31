@@ -960,7 +960,10 @@ pub(crate) fn spawn_alert_eval_task(state: AppState, interval_secs: u64) -> Join
                 );
                 let plan = match plan {
                     Ok(p) => p,
-                    Err(_) => continue,
+                    Err(e) => {
+                        tracing::warn!(rule = %rule.name, error = %e, "alert rule cannot be evaluated");
+                        continue;
+                    }
                 };
                 // Its block reads wait for the slots reserved for alerts, not
                 // behind queries.

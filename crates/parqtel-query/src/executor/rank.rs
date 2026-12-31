@@ -340,6 +340,7 @@ impl QueryExecutor {
     ) -> Result<(LogQueryResult, Vec<f64>)> {
         let started = Instant::now();
         let parsed = crate::logql::parse_search(query);
+        parsed.check_patterns()?;
         let fold = parqtel_core::text::fold_case;
         // A proximity term is ranked by its words.
         let near_words = |text: &str| -> Vec<String> {

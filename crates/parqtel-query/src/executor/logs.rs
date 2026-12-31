@@ -259,7 +259,9 @@ impl QueryExecutor {
                 (matcher_filter(matchers, None, None), prefilter)
             }
             None => {
-                let prepared = PreparedLogQuery::new(&crate::logql::parse_search(query));
+                let parsed = crate::logql::parse_search(query);
+                parsed.check_patterns()?;
+                let prepared = PreparedLogQuery::new(&parsed);
                 let prefilter = prepared.column_prefilter_without_extra();
                 let keep = move |log: &parqtel_core::LogRecord| prepared.matches(log, &extra);
                 (std::sync::Arc::new(keep), prefilter)
@@ -305,6 +307,7 @@ impl QueryExecutor {
         limit: usize,
         order_desc: bool,
     ) -> Result<LogQueryResult> {
+        search.check_patterns()?;
         // Prepared once for the same reason as the predicate search.
         let prepared = crate::logql::PreparedLogQuery::new(search);
         let prefilter = prepared.column_prefilter_without_extra();

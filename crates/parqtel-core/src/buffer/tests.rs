@@ -627,27 +627,41 @@ async fn a_partly_evicted_run_is_still_dropped_with_its_block() {
     assert_eq!(stamps(&buf, "m").await, vec![4]);
 }
 
-/// Rows the bounds keep out are remembered with the time they covered.
+/// Rows the bounds keep out are remembered with the time they covered, and any
+/// read of that window says it is short until their block has had time to publish.
 #[tokio::test]
 async fn lost_rows_are_remembered_by_time_range() {
-    let within = std::time::Duration::from_secs(60);
+    use crate::storage::scanner::{cancel_on_drop, incomplete_reasons};
+    let minute = std::time::Duration::from_secs(60);
     for policy in [
         crate::config::BufferOverflowPolicy::DropOldest,
         crate::config::BufferOverflowPolicy::RejectNew,
     ] {
-        let buffer = MemoryBuffer::with_limits(2, 0, policy);
+        let buffer = MemoryBuffer::with_limits(2, 0, policy).with_flush_periods([
+            minute,
+            std::time::Duration::ZERO,
+            minute,
+        ]);
         let point = |timestamp_ns| DataPoint {
             timestamp_ns,
             value: crate::models::metrics::MetricValue::Double(1.0),
             labels: Default::default(),
         };
+        let warned = |from, to| {
+            let buffer = buffer.clone();
+            cancel_on_drop(async move {
+                buffer.scan_metrics("m", from, to).await;
+                !incomplete_reasons().is_empty()
+            })
+        };
         buffer.push_metrics("m", &[point(100), point(200)]).await;
-        let lost = |from, to| buffer.lost_rows(SignalType::Metrics, from, to, within);
-        assert!(!lost(0, 1_000), "{policy:?}");
+        assert!(!warned(0, 1_000).await, "{policy:?}");
         buffer.push_metrics("m", &[point(300)]).await;
-        assert!(lost(0, 1_000), "{policy:?}");
-        assert!(!lost(400, 1_000), "{policy:?}");
-        assert!(!buffer.lost_rows(SignalType::Metrics, 0, 1_000, std::time::Duration::ZERO));
-        assert!(!buffer.lost_rows(SignalType::Logs, 0, 1_000, within));
+        assert!(warned(0, 1_000).await, "{policy:?}");
+        assert!(!warned(400, 1_000).await, "{policy:?}");
+        // A signal with no flush period never reports.
+        assert!(!buffer.lost_rows(SignalType::Logs, None, 0, 1_000));
+        // Losing `m` says nothing about another metric.
+        assert!(!buffer.lost_rows(SignalType::Metrics, Some("other"), 0, 1_000));
     }
 }
