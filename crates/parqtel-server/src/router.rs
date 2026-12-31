@@ -11,7 +11,7 @@ use axum::{
 };
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 use tower_http::{
     cors::{Any, CorsLayer},
     limit::RequestBodyLimitLayer,
@@ -94,7 +94,8 @@ async fn scan_share(
     let queries = principal.filter(|_| is_query_path(req.uri().path()));
     let query = state.inner.query_shares.permit(queries).await;
     let memory = state.inner.memory_shares.memory(queries);
-    let run = state.inner.scan_shares.run(principal, next.run(req));
+    // Boxed: held in both arms below, it overflowed a debug build's stack.
+    let run = Box::pin(state.inner.scan_shares.run(principal, next.run(req)));
     let response = match &memory {
         Some(memory) => {
             let response =

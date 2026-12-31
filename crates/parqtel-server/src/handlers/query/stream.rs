@@ -93,7 +93,7 @@ pub async fn stream_logs(
             let memory = state.inner.memory_shares.memory(principal);
             let limited = async {
                 _query = state.inner.query_shares.permit(principal).await;
-                let run = state.inner.scan_shares.run(principal, slice);
+                let run = Box::pin(state.inner.scan_shares.run(principal, slice));
                 match &memory {
                     Some(memory) => {
                         parqtel_core::storage::scanner::with_query_memory(memory.clone(), run).await

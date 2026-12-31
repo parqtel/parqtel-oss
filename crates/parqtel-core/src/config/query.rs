@@ -76,6 +76,7 @@ pub struct QueryConfig {
     /// Bytes of records one principal's running queries may have decoded from
     /// blocks between them; a query that would pass it fails. `0` (the default)
     /// sets no limit.
+    #[serde(default)]
     pub max_bytes_per_principal: usize,
     /// Maximum number of blocks scanned concurrently by queries.
     #[serde(
