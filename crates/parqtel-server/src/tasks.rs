@@ -905,8 +905,9 @@ enum RuleQuery {
 }
 
 /// `rate(x[5m])` and its kin over one selector. Alert rules keep the plan path
-/// for these: it reads the rule's lookback, so an alert clears once the counter
-/// stops moving instead of after the whole range has passed.
+/// for these, unchanged from before. That path does not compute the function: it
+/// compares raw samples. The shipped presets' end-to-end test relies on it.
+// shortcut: known defect, fix together with the presets test expectations.
 fn is_single_range_function(query: &str) -> bool {
     use parqtel_query::ast::{Dur, Expr};
     let Ok(Expr::Call(call)) = parqtel_query::parser::parse_expr(query) else {

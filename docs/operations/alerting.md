@@ -20,8 +20,18 @@ through an Alertmanager-compatible route tree.
   observed condition clears can still clear. The server logs the rule ID
   and reasons and increments `parqtel_alert_evals_incomplete_total`. Watch
   this counter on the evaluator: persistent missing data can hold alerts open.
-- Threshold rules threshold the last sample of every result series. One alert
-  instance exists per series, fingerprinted by rule id plus labels.
+- A rule query is read as `/api/v1/query` reads it, so `avg(x)` or
+  `max by (service) (x)` raises one alert per group, not one per stored series.
+  Threshold rules check the value of each result series at the evaluation time.
+  One alert instance exists per result series, fingerprinted by rule id plus
+  labels.
+- **Known defect:** a lone `rate`, `increase`, `delta` or `irate` over a
+  selector is not computed. The rule compares the raw sample values, so
+  `rate(x_total[5m]) > 5` fires as soon as the counter itself exceeds 5. Inside
+  an aggregation or arithmetic, such as `sum(rate(x_total[5m]))`, the function is
+  computed as `/api/v1/query` computes it.
+- Rules created or changed through `/api/v1/rules` are not saved. They are lost
+  on restart; keep permanent rules in `alerts.rules_dir`.
 - Learned anomaly rules query a baseline window, require at least five samples,
   and fire when the latest sample deviates from the median by more than
   `sensitivity` MADs.

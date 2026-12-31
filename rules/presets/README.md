@@ -104,8 +104,9 @@ Two consequences shape every rule here:
 1. **The shipped rules use a single selector.** Error rules threshold absolute
    rates (`rate(...) > N/s`) or window counts (`increase(...[5m]) > N`) rather
    than ratios — tune the numbers to your traffic.
-2. **A lone `rate` or `increase` reads the 5-minute lookback,** not its range,
-   so an alert clears once the counter stops moving.
+2. **Known defect:** a lone `rate` or `increase` is not computed; the rule
+   compares the raw counter value. Check thresholds of the shipped rate rules
+   against the counter's value until this is fixed.
 
 Each rule carries a `summary`, a `description` with tuning guidance and
 the metric-name fallbacks, and a `runbook` link.
