@@ -20,6 +20,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REPO="parqtel/parqtel-oss"
 IMAGE="ghcr.io/parqtel/parqtel-oss"
+MCP_IMAGE="ghcr.io/parqtel/parqtel-mcp-parqtel"
 CHART="oci://ghcr.io/parqtel/charts/parqtel"
 
 TAG=""
@@ -181,35 +182,38 @@ if [[ "$DO_IMAGE" -eq 1 ]]; then
       fi
     fi
 
-    reference_digest=""
-    for tag in "$VERSION" "$MAJOR.$MINOR" "$MAJOR" "latest"; do
-      output="$(inspect "$IMAGE:$tag")"
-      if [[ -z "$output" ]]; then
-        fail "image tag $tag not found (or not readable)"
-        continue
-      fi
-      digest="$(sed -n 's/^Digest: *//p' <<<"$output" | head -n 1)"
-      if [[ -z "$digest" ]]; then
-        digest="$(grep -o 'sha256:[0-9a-f]\{64\}' <<<"$output" | head -n 1)"
-      fi
-      pass "image tag $tag -> ${digest:-unknown}"
-      if [[ -z "$reference_digest" ]]; then
-        reference_digest="$digest"
-      elif [[ "$digest" != "$reference_digest" ]]; then
-        fail "image tag $tag points at $digest, not $reference_digest"
+    for image in "$IMAGE" "$MCP_IMAGE"; do
+      name="${image##*/}"
+      reference_digest=""
+      for tag in "$VERSION" "$MAJOR.$MINOR" "$MAJOR" "latest"; do
+        output="$(inspect "$image:$tag")"
+        if [[ -z "$output" ]]; then
+          fail "$name tag $tag not found (or not readable)"
+          continue
+        fi
+        digest="$(sed -n 's/^Digest: *//p' <<<"$output" | head -n 1)"
+        if [[ -z "$digest" ]]; then
+          digest="$(grep -o 'sha256:[0-9a-f]\{64\}' <<<"$output" | head -n 1)"
+        fi
+        pass "$name tag $tag -> ${digest:-unknown}"
+        if [[ -z "$reference_digest" ]]; then
+          reference_digest="$digest"
+        elif [[ "$digest" != "$reference_digest" ]]; then
+          fail "$name tag $tag points at $digest, not $reference_digest"
+        fi
+      done
+
+      # `gh attestation` landed in gh 2.49; older clients cannot verify, and
+      # this must not look like a release defect. The release workflow runs the
+      # same check with the runner's gh after the attestation is created.
+      if ! gh attestation verify --help >/dev/null 2>&1; then
+        skip "provenance signature needs gh >= 2.49 ($(gh --version | head -n 1))"
+      elif gh attestation verify "oci://$image:$VERSION" --owner parqtel >/dev/null 2>&1; then
+        pass "$name build provenance attestation verifies"
+      else
+        fail "$name build provenance attestation missing or invalid"
       fi
     done
-
-    # `gh attestation` landed in gh 2.49; older clients cannot verify, and
-    # this must not look like a release defect. The release workflow runs the
-    # same check with the runner's gh after the attestation is created.
-    if ! gh attestation verify --help >/dev/null 2>&1; then
-      skip "provenance signature needs gh >= 2.49 ($(gh --version | head -n 1))"
-    elif gh attestation verify "oci://$IMAGE:$VERSION" --owner parqtel >/dev/null 2>&1; then
-      pass "build provenance attestation verifies"
-    else
-      fail "build provenance attestation missing or invalid"
-    fi
   fi
 
   echo

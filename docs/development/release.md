@@ -24,7 +24,10 @@ attempt failed on exactly that.
 The images are assembled from these binaries, never rebuilt: `docker-image`
 builds `--target runtime-prebuilt` with the tarball as its `dist` build
 context and pushes `X.Y.Z-amd64` / `X.Y.Z-arm64`; `docker-manifest` merges
-both into `X.Y.Z`, `X.Y`, `X` and `latest`. A change to the Dockerfile stages
+both into `X.Y.Z`, `X.Y`, `X` and `latest`. The same jobs publish
+`ghcr.io/parqtel/parqtel-mcp-parqtel` (`--target mcp-prebuilt`) with the same
+tags, attestation and signature; it is not a release asset. The report-only
+Trivy image scan covers both images. A change to the Dockerfile stages
 that shape the runtime rootfs therefore affects the release image, the CI
 smoke image (`--target runtime`, built from source) and must keep both green.
 
@@ -155,7 +158,9 @@ publishing token is the only one guaranteed to read the package).
 
 ### Package visibility
 
-A new GHCR package starts **private**, whatever the image or chart. The image
+A new GHCR package starts **private**, whatever the image or chart. After the
+first release that publishes `parqtel-mcp-parqtel`, make that package public
+too. The image
 package inherits public visibility once set; a newly created
 `parqtel/charts/parqtel` package does not, so `helm install` fails for every
 anonymous user.

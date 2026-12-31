@@ -170,6 +170,42 @@ USER 65532:65532
 ENTRYPOINT ["parqtel"]
 CMD ["serve"]
 
+# ── Parqtel MCP server image from the prebuilt release binary ───────────────
+# release.yml: `--target mcp-prebuilt` with `parqtel-mcp-parqtel` in the `dist`
+# context. Same base and layout rules as `runtime-prebuilt`.
+FROM ubuntu:24.04 AS mcp-libs
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=dist --chmod=755 parqtel-mcp-parqtel /usr/local/bin/parqtel-mcp-parqtel
+COPY --from=probe /usr/local/bin/healthcheck /usr/local/bin/healthcheck
+COPY --link --chmod=755 docker/collect-runtime-libs.sh /usr/local/bin/collect-runtime-libs
+RUN collect-runtime-libs /usr/local/bin/parqtel-mcp-parqtel /usr/local/bin/healthcheck
+
+FROM scratch AS mcp-prebuilt
+
+LABEL org.opencontainers.image.source="https://github.com/parqtel/parqtel-oss"
+LABEL org.opencontainers.image.description="MCP server for querying Parqtel"
+LABEL org.opencontainers.image.licenses="Apache-2.0"
+
+COPY --from=mcp-libs /out/ /
+COPY --from=dist --chmod=755 parqtel-mcp-parqtel /usr/local/bin/parqtel-mcp-parqtel
+COPY --from=probe /usr/local/bin/healthcheck /usr/local/bin/healthcheck
+
+ENV MCP_HOST=0.0.0.0 \
+    MCP_PORT=3000 \
+    HEALTH_PORT=3000 \
+    PARQTEL_API_URL=http://127.0.0.1:8080
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD ["/usr/local/bin/healthcheck"]
+
+EXPOSE 3000
+
+USER 65532:65532
+ENTRYPOINT ["parqtel-mcp-parqtel"]
+
 # ── Stage 7: Final scratch image (default target, built from source) ────────
 # No OS packages, no shell, no OpenSSL — just the binary + its glibc deps.
 FROM scratch AS runtime

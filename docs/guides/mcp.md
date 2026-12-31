@@ -35,6 +35,17 @@ The MCP server:
 - Has no authentication of its own. With `PARQTEL_API_TOKEN` set it sends that token to Parqtel for every caller, so anyone who can reach port `3007` reads with it. Compose publishes the port on `127.0.0.1` only
 - Refuses requests whose `Origin` is not `localhost`, `127.0.0.1` or `[::1]`, so a web page on another host cannot drive it
 
+### Release image
+
+Releases after 0.6.3 publish `ghcr.io/parqtel/parqtel-mcp-parqtel:X.Y.Z` for
+linux/amd64 and linux/arm64. It listens on `3000`:
+
+```bash
+docker run --rm -p 127.0.0.1:3007:3000 \
+  -e PARQTEL_API_URL=http://host.docker.internal:9090 \
+  ghcr.io/parqtel/parqtel-mcp-parqtel:X.Y.Z
+```
+
 ### Connecting from Cline / Claude Desktop / any agent
 
 ```json
