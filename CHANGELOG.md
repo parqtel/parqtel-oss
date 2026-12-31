@@ -133,6 +133,7 @@ build cannot reach a registry or the release page.
 - name a reader's blocks under the query's guard, spans too
 - keep a writer's flushed rows until readers have the block (#170)
 - read rows for a block at the very start of the time range
+- do not queue chunk fetches behind a failed one
 - bound remote calls and probe compare-and-swap before publishing
 - keep environment client settings; require a retry budget of one request
 - read through the alert scan slot, not the query pool
@@ -173,6 +174,7 @@ build cannot reach a registry or the release page.
 - bound what filling a block's cached samples can allocate
 - stop a cache fill before decoding histograms or summaries
 - answer long ranges from per-block 5-minute samples on request (#176)
+- share one range request between readers missing the same chunk
 - read alert blocks through up to four background slots
 - keep row lists of log attribute values beside each block
 - bound the memory an attribute list build takes
