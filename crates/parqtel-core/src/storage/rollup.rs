@@ -384,6 +384,7 @@ pub fn read_rollup_metric(
         if kind.is_empty() && !kinds.is_empty() {
             kind = kinds.value(0).to_string();
         }
+        crate::storage::scanner::charge(batch.num_rows() * std::mem::size_of::<Bucket>());
         for r in 0..batch.num_rows() {
             flat.push(Bucket {
                 ts: ts.value(r),
