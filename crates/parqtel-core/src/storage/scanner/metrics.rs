@@ -1243,6 +1243,9 @@ impl Scanner {
                 crate::storage::scanner::Count::RowsDecoded,
                 record_batch.num_rows() as u64,
             );
+            crate::storage::scanner::charge(
+                record_batch.num_rows() * std::mem::size_of::<DataPoint>(),
+            );
             for row in 0..record_batch.num_rows() {
                 // Cheap filters first: no allocations unless the row matches.
                 let t = ts_arr.value(row);
@@ -1569,6 +1572,7 @@ impl Scanner {
                 crate::storage::scanner::Count::RowsDecoded,
                 batch.num_rows() as u64,
             );
+            crate::storage::scanner::charge(batch.num_rows() * std::mem::size_of::<DataPoint>());
             let mut row = 0;
             let filled = out.samples.len();
             while row < batch.num_rows() {

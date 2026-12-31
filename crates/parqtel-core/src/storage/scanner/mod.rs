@@ -7,10 +7,11 @@
 //!   of [`Scanner`].
 
 mod context;
+pub(crate) use context::charge;
 pub(crate) use context::reader_id;
 pub use context::{
     as_bulk, cancel_on_drop, carry_cancel, check_cancelled, count, in_background_slot, query_cost,
-    with_scan_share, with_step_cache, QueryCost,
+    with_query_memory, with_scan_share, with_step_cache, QueryCost, QueryMemory,
 };
 pub use context::{Count, Fallbacks};
 mod block;

@@ -20,6 +20,8 @@ pub struct AppState {
 pub struct AppStateInner {
     pub scan_shares: crate::limits::ScanShares,
     pub query_shares: crate::limits::ScanShares,
+    /// One permit a KiB of `query.max_bytes_per_principal`.
+    pub memory_shares: crate::limits::ScanShares,
     pub ingestion_service: IngestionService,
     pub log_ingestion_service: LogIngestionService,
     pub trace_ingestion_service: TraceIngestionService,
@@ -176,6 +178,9 @@ impl AppState {
                 scan_shares: crate::limits::ScanShares::new(config.query.max_scans_per_principal),
                 query_shares: crate::limits::ScanShares::new(
                     config.query.max_queries_per_principal,
+                ),
+                memory_shares: crate::limits::ScanShares::new(
+                    config.query.max_bytes_per_principal.div_ceil(1024),
                 ),
                 ingestion_service,
                 log_ingestion_service,
