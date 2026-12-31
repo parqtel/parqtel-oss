@@ -16,15 +16,18 @@
 use bytes::Bytes;
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::reader::{ChunkReader, Length};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Read;
 #[cfg(not(unix))]
 use std::io::{Seek, SeekFrom};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 /// Size of a cached chunk, and the alignment of every range request.
 pub const CHUNK_BYTES: u64 = 1024 * 1024;
+
+/// How many chunks one open of a block holds on to, beyond the shared cache.
+const RECENT_CHUNKS: usize = 8;
 
 /// Blocks smaller than this are cheaper to download whole than to read by range:
 /// the fixed cost of a request outweighs the bytes saved.
@@ -170,6 +173,9 @@ fn io_err(e: std::io::Error) -> ParquetError {
 
 /// A block in an object store, read by byte range.
 pub struct RemoteBlock {
+    /// The chunks this open used last, so that a shared cache too small for the
+    /// work in hand does not make a scan fetch them again for every page.
+    recent: Mutex<VecDeque<(u64, Bytes)>>,
     store: Arc<dyn object_store::ObjectStore>,
     path: object_store::path::Path,
     location: String,
@@ -178,6 +184,8 @@ pub struct RemoteBlock {
     cache: Arc<ChunkCache>,
     fetched: std::sync::atomic::AtomicU64,
     missing: std::sync::atomic::AtomicBool,
+    /// Whom this open of the block reads for, for the cache.
+    reader: u64,
 }
 
 impl RemoteBlock {
@@ -189,6 +197,8 @@ impl RemoteBlock {
         cache: Arc<ChunkCache>,
     ) -> Self {
         Self {
+            recent: Mutex::new(VecDeque::with_capacity(RECENT_CHUNKS)),
+            reader: crate::storage::scanner::reader_id(),
             location: path.to_string(),
             store,
             path,
@@ -236,38 +246,93 @@ impl RemoteBlock {
     }
 
     /// Chunks `first..=last`, from the cache where held and from the store, in as
-    /// few range requests as there are runs of missing chunks, where not.
+    /// few range requests as there are runs of missing chunks, where not. A
+    /// chunk another reader is already fetching is waited for, not asked again.
+    /// A reader that waited and still finds a chunk missing (its fetch failed or
+    /// the cache could not hold it) fetches it itself, so failures do not queue.
     fn chunks(&self, first: u64, last: u64) -> ParquetResult<Vec<Bytes>> {
-        let mut found: Vec<Option<Bytes>> = (first..=last)
-            .map(|i| self.cache.get(&self.location, i))
-            .collect();
-        let mut i = 0;
-        while i < found.len() {
-            if found[i].is_some() {
-                i += 1;
+        let mut found: Vec<Option<Bytes>> = (first..=last).map(|_| None).collect();
+        let mut waited = false;
+        loop {
+            for (slot, i) in found.iter_mut().zip(first..) {
+                if slot.is_none() {
+                    // The shared cache first: it counts the use.
+                    *slot = self
+                        .cache
+                        .get(&self.location, i, self.reader)
+                        .or_else(|| self.recent_chunk(i));
+                }
+            }
+            let wanted = found
+                .iter()
+                .zip(first..)
+                .filter(|(slot, _)| slot.is_none())
+                .map(|(_, i)| i);
+            let mut claim = if waited {
+                self.cache.unshared(&self.location, wanted)
+            } else {
+                self.cache.claim(&self.location, wanted)
+            };
+            if claim.mine.is_empty() {
+                if found.iter().all(Option::is_some) {
+                    break;
+                }
+                // All still missing are being fetched by others.
+                claim.wait();
+                waited = true;
                 continue;
             }
-            let run_start = i;
-            while i < found.len() && found[i].is_none() {
-                i += 1;
-            }
             let chunk_bytes = self.chunk_bytes();
-            let from = (first + run_start as u64) * chunk_bytes;
-            let to = ((first + i as u64) * chunk_bytes).min(self.len);
-            let bytes = self.get_range(from, to)?;
-            for (j, slot) in found[run_start..i].iter_mut().enumerate() {
-                let lo = (j as u64 * chunk_bytes) as usize;
-                let hi = (lo + chunk_bytes as usize).min(bytes.len());
-                let chunk = bytes.slice(lo..hi);
-                self.cache.put(
-                    &self.location,
-                    first + (run_start + j) as u64,
-                    chunk.clone(),
-                );
-                *slot = Some(chunk);
+            let mine = claim.mine.clone();
+            for run in mine.chunk_by(|a, b| a + 1 == *b) {
+                let start = run[0];
+                let from = start * chunk_bytes;
+                let to = ((start + run.len() as u64) * chunk_bytes).min(self.len);
+                let bytes = self.get_range(from, to)?;
+                for (j, i) in run.iter().enumerate() {
+                    let lo = (j as u64 * chunk_bytes) as usize;
+                    let hi = (lo + chunk_bytes as usize).min(bytes.len());
+                    // A slice would keep the whole response alive for as long
+                    // as any one of its chunks is held, past every budget.
+                    let chunk = if run.len() == 1 {
+                        bytes.clone()
+                    } else {
+                        Bytes::copy_from_slice(&bytes[lo..hi])
+                    };
+                    self.cache
+                        .put(&self.location, *i, chunk.clone(), self.reader);
+                    found[(*i - first) as usize] = Some(chunk);
+                }
+                // Each run's waiters go as soon as its chunks are cached.
+                claim.release(run);
             }
         }
-        Ok(found.into_iter().flatten().collect())
+        let found: Vec<Bytes> = found.into_iter().flatten().collect();
+        self.remember(first, &found);
+        Ok(found)
+    }
+
+    fn recent(&self) -> MutexGuard<'_, VecDeque<(u64, Bytes)>> {
+        self.recent.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn recent_chunk(&self, chunk: u64) -> Option<Bytes> {
+        let recent = self.recent();
+        recent
+            .iter()
+            .find(|(i, _)| *i == chunk)
+            .map(|(_, bytes)| bytes.clone())
+    }
+
+    fn remember(&self, first: u64, chunks: &[Bytes]) {
+        let mut recent = self.recent();
+        for (i, bytes) in (first..).zip(chunks) {
+            recent.retain(|(held, _)| *held != i);
+            if recent.len() == RECENT_CHUNKS {
+                recent.pop_front();
+            }
+            recent.push_back((i, bytes.clone()));
+        }
     }
 
     fn get_range(&self, from: u64, to: u64) -> ParquetResult<Bytes> {
@@ -304,15 +369,88 @@ impl RemoteBlock {
     }
 }
 
-/// An in-memory LRU of chunks, shared by every remote block of a store and
-/// bounded in bytes.
+/// An in-memory cache of chunks, shared by every remote block of a store and
+/// bounded in bytes. Chunks a second query came back for are kept in
+/// preference to those only one has read, so a scan over more than the cache
+/// holds does not empty it of what queries reuse. Within each group the least
+/// recently used go first.
 pub struct ChunkCache {
     inner: Mutex<CacheInner>,
     chunk_bytes: u64,
+    /// Chunks some reader is fetching now.
+    fetching: Mutex<HashSet<(String, u64)>>,
+    fetched: Condvar,
+}
+
+/// The chunks one reader has undertaken to fetch, and those it waits for.
+/// `registered` is false for a fetch that did not claim its chunks.
+struct Claim<'a> {
+    cache: &'a ChunkCache,
+    location: &'a str,
+    mine: Vec<u64>,
+    theirs: Vec<u64>,
+    registered: bool,
+}
+
+impl Claim<'_> {
+    /// Returns once the awaited fetches have ended.
+    fn wait(&self) {
+        let wait = || {
+            let fetching = self.cache.fetching();
+            let busy = |f: &mut HashSet<(String, u64)>| {
+                self.theirs
+                    .iter()
+                    .any(|i| f.contains(&(self.location.to_string(), *i)))
+            };
+            drop(
+                self.cache
+                    .fetched
+                    .wait_while(fetching, busy)
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(wait);
+        } else {
+            wait();
+        }
+    }
+}
+
+impl Claim<'_> {
+    /// Stops claiming `chunks`, which are cached or will never be, and wakes waiters.
+    fn release(&mut self, chunks: &[u64]) {
+        self.mine.retain(|i| !chunks.contains(i));
+        if !self.registered || chunks.is_empty() {
+            return;
+        }
+        let mut fetching = self.cache.fetching();
+        for i in chunks {
+            fetching.remove(&(self.location.to_string(), *i));
+        }
+        drop(fetching);
+        self.cache.fetched.notify_all();
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let mine = std::mem::take(&mut self.mine);
+        self.release(&mine);
+    }
+}
+
+struct Entry {
+    bytes: Bytes,
+    used: u64,
+    /// The query that fetched it.
+    reader: u64,
+    /// Another one has read it since.
+    reused: bool,
 }
 
 struct CacheInner {
-    entries: HashMap<(String, u64), (Bytes, u64)>,
+    entries: HashMap<(String, u64), Entry>,
     bytes: usize,
     budget: usize,
     tick: u64,
@@ -327,6 +465,33 @@ impl std::fmt::Debug for ChunkCache {
 }
 
 impl ChunkCache {
+    fn fetching(&self) -> MutexGuard<'_, HashSet<(String, u64)>> {
+        self.fetching.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn claim<'a>(&'a self, location: &'a str, wanted: impl Iterator<Item = u64>) -> Claim<'a> {
+        let mut fetching = self.fetching();
+        let (mine, theirs) = wanted.partition(|i| fetching.insert((location.to_string(), *i)));
+        Claim {
+            cache: self,
+            location,
+            mine,
+            theirs,
+            registered: true,
+        }
+    }
+
+    /// The chunks to fetch without claiming them: nobody waits on this fetch.
+    fn unshared<'a>(&'a self, location: &'a str, wanted: impl Iterator<Item = u64>) -> Claim<'a> {
+        Claim {
+            cache: self,
+            location,
+            mine: wanted.collect(),
+            theirs: Vec::new(),
+            registered: false,
+        }
+    }
+
     pub fn new(budget_bytes: usize) -> Self {
         Self::with_chunk_bytes(budget_bytes, CHUNK_BYTES)
     }
@@ -336,6 +501,8 @@ impl ChunkCache {
     pub fn with_chunk_bytes(budget_bytes: usize, chunk_bytes: u64) -> Self {
         Self {
             chunk_bytes: chunk_bytes.max(1),
+            fetching: Mutex::new(HashSet::new()),
+            fetched: Condvar::new(),
             inner: Mutex::new(CacheInner {
                 entries: HashMap::new(),
                 bytes: 0,
@@ -345,20 +512,21 @@ impl ChunkCache {
         }
     }
 
-    fn get(&self, location: &str, chunk: u64) -> Option<Bytes> {
+    fn get(&self, location: &str, chunk: u64, reader: u64) -> Option<Bytes> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.tick += 1;
         let tick = inner.tick;
         inner
             .entries
             .get_mut(&(location.to_string(), chunk))
-            .map(|(bytes, used)| {
-                *used = tick;
-                bytes.clone()
+            .map(|entry| {
+                entry.used = tick;
+                entry.reused |= entry.reader != reader;
+                entry.bytes.clone()
             })
     }
 
-    fn put(&self, location: &str, chunk: u64, bytes: Bytes) {
+    fn put(&self, location: &str, chunk: u64, bytes: Bytes, reader: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if bytes.len() > inner.budget {
             return;
@@ -366,28 +534,45 @@ impl ChunkCache {
         inner.tick += 1;
         let tick = inner.tick;
         inner.bytes += bytes.len();
-        if let Some((old, _)) = inner
-            .entries
-            .insert((location.to_string(), chunk), (bytes, tick))
-        {
-            inner.bytes -= old.len();
+        let entry = Entry {
+            bytes,
+            used: tick,
+            reader,
+            reused: false,
+        };
+        if let Some(old) = inner.entries.insert((location.to_string(), chunk), entry) {
+            inner.bytes -= old.bytes.len();
         }
         if inner.bytes <= inner.budget {
             return;
         }
-        let mut by_age: Vec<((String, u64), u64)> = inner
+        // Reused chunks hold at most half the budget, so new ones always have
+        // room to show they are wanted. The oldest beyond that lose the mark.
+        let (mut held, half) = (0, inner.budget / 2);
+        let mut reused: Vec<(u64, usize, &mut bool)> = inner
+            .entries
+            .values_mut()
+            .filter(|e| e.reused)
+            .map(|e| (e.used, e.bytes.len(), &mut e.reused))
+            .collect();
+        reused.sort_unstable_by_key(|(used, ..)| std::cmp::Reverse(*used));
+        for (_, len, mark) in reused {
+            held += len;
+            *mark = held <= half;
+        }
+        let mut order: Vec<((bool, u64), (String, u64))> = inner
             .entries
             .iter()
-            .map(|(k, (_, used))| (k.clone(), *used))
+            .map(|(k, e)| ((e.reused, e.used), k.clone()))
             .collect();
-        by_age.sort_unstable_by_key(|(_, used)| *used);
+        order.sort_unstable_by_key(|(rank, _)| *rank);
         let target = inner.budget / 4 * 3;
-        for (key, _) in by_age {
+        for (_, key) in order {
             if inner.bytes <= target {
                 break;
             }
-            if let Some((evicted, _)) = inner.entries.remove(&key) {
-                inner.bytes -= evicted.len();
+            if let Some(evicted) = inner.entries.remove(&key) {
+                inner.bytes -= evicted.bytes.len();
             }
         }
     }
@@ -442,6 +627,149 @@ mod tests {
             assert_eq!(got.as_ref(), &data[start..start + len], "{start}+{len}");
         }
         assert_eq!(source.len(), data.len() as u64);
+    }
+
+    /// Readers of one cold range share its request, and a failed one does not
+    /// leave the others waiting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_misses_of_a_chunk_are_one_request() {
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        let inner = object_store::memory::InMemory::new();
+        let path = object_store::path::Path::from("blocks/big.parquet");
+        let data = body();
+        inner.put(&path, data.clone().into()).await.unwrap();
+        let slow = ThrottleConfig {
+            wait_get_per_call: std::time::Duration::from_millis(200),
+            ..Default::default()
+        };
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(ThrottledStore::new(inner, slow));
+        let cache = Arc::new(ChunkCache::new(64 << 20));
+        let read_all = |path: object_store::path::Path| {
+            let blocks: Vec<_> = (0..8)
+                .map(|_| {
+                    Arc::new(RemoteBlock::new(
+                        store.clone(),
+                        path.clone(),
+                        data.len() as u64,
+                        tokio::runtime::Handle::current(),
+                        cache.clone(),
+                    ))
+                })
+                .collect();
+            let reads: Vec<_> = blocks
+                .iter()
+                .map(|block| {
+                    let block = block.clone();
+                    tokio::task::spawn_blocking(move || block.read(10, 3 * CHUNK_BYTES as usize))
+                })
+                .collect();
+            (blocks, reads)
+        };
+        let (blocks, reads) = read_all(path.clone());
+        for read in reads {
+            let got = read.await.unwrap().unwrap();
+            assert_eq!(got.as_ref(), &data[10..10 + 3 * CHUNK_BYTES as usize]);
+        }
+        let fetched: u64 = blocks.iter().map(|b| b.fetched_bytes()).sum();
+        assert_eq!(fetched, 4 * CHUNK_BYTES);
+
+        // Eight failures one after another would take 1.6 s; the owner's and
+        // then the waiters' together take two request delays.
+        let started = std::time::Instant::now();
+        let (_, reads) = read_all(object_store::path::Path::from("blocks/absent"));
+        for read in reads {
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), read).await;
+            assert!(outcome.expect("a reader hung").unwrap().is_err());
+        }
+        assert!(started.elapsed() < std::time::Duration::from_millis(1200));
+    }
+
+    /// A scan over far more than the cache holds does not push out what queries
+    /// keep coming back to, though it opens and reads each of its blocks twice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sweeping_scan_does_not_evict_reused_chunks() {
+        use crate::storage::scanner::{cancel_on_drop, carry_cancel};
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let path = object_store::path::Path::from("blocks/big.parquet");
+        let body: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        store.put(&path, body.clone().into()).await.unwrap();
+        // 64 chunks of 64 bytes; the cache holds 16 of them.
+        let cache = Arc::new(ChunkCache::with_chunk_bytes(1024, 64));
+        let (len, handle) = (body.len() as u64, tokio::runtime::Handle::current());
+        let shared = cache.clone();
+        let open = Arc::new(move || {
+            RemoteBlock::new(
+                store.clone(),
+                path.clone(),
+                len,
+                handle.clone(),
+                shared.clone(),
+            )
+        });
+        // One query: runs `work` on a scan thread that carries its identity.
+        let query = |work: Box<dyn FnOnce() + Send>| {
+            cancel_on_drop(async move {
+                tokio::task::spawn_blocking(carry_cancel(work))
+                    .await
+                    .unwrap();
+            })
+        };
+        for _ in 0..2 {
+            let open = open.clone();
+            query(Box::new(move || drop(open().read(0, 256).unwrap()))).await;
+        }
+        let sweep = open.clone();
+        query(Box::new(move || {
+            for chunk in 4..64u64 {
+                for _ in 0..2 {
+                    sweep().read(chunk * 64, 64).unwrap();
+                }
+            }
+        }))
+        .await;
+        query(Box::new(move || {
+            let after = open();
+            after.read(0, 256).unwrap();
+            assert_eq!(after.fetched_bytes(), 0, "the reused chunks were evicted");
+        }))
+        .await;
+        assert!(cache.cached_bytes() <= 1024);
+    }
+
+    /// One open of a block going back and forth over a few chunks fetches each
+    /// once, even when the shared cache can keep only one of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_open_does_not_refetch_the_chunks_it_is_working_on() {
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let path = object_store::path::Path::from("blocks/big.parquet");
+        let body: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        store.put(&path, body.clone().into()).await.unwrap();
+        let block = RemoteBlock::new(
+            store,
+            path,
+            body.len() as u64,
+            tokio::runtime::Handle::current(),
+            Arc::new(ChunkCache::with_chunk_bytes(64, 64)),
+        );
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..3 {
+                for chunk in 0..4u64 {
+                    let got = block.read(chunk * 64, 64).unwrap();
+                    let at = chunk as usize * 64;
+                    assert_eq!(got.as_ref(), &body[at..at + 64]);
+                }
+            }
+            assert_eq!(block.fetched_bytes(), 4 * 64);
+            // Four chunks from one response each own their bytes: none keeps
+            // the others allocated.
+            let chunks = block.chunks(4, 7).unwrap();
+            drop(block);
+            assert!(chunks.iter().all(Bytes::is_unique));
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -292,7 +292,7 @@ fn footer_cache_counters_are_recorded_by_block_level() {
         .position(|level| *level == "l0")
         .unwrap();
     let before = Scanner::scan_metrics_snapshot();
-    super::super::record_scan_block(&indexed.path);
+    super::super::record_scan_block(&indexed.path, indexed.row_count);
     assert!(open_block(&indexed.path, 0).unwrap().is_some());
     assert!(open_block(&indexed.path, 0).unwrap().is_some());
     let after = Scanner::scan_metrics_snapshot();

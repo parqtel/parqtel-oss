@@ -59,6 +59,9 @@ prefix = "prod"
 cache_dir = "/var/lib/parqtel/cache"
 cache_bytes = 4294967296
 catalog_interval_secs = 5
+# Deadlines on remote calls; these are the defaults.
+request_timeout_secs = 30
+retry_timeout_secs = 180
 ```
 
 Credentials come from the standard AWS chain. To pin static credentials:
@@ -83,6 +86,14 @@ region = "us-east-1"
 
 `http://` enables plaintext for that endpoint. Use `https://` outside a trusted
 network.
+
+S3 requests are path-style (`<endpoint>/<bucket>/<key>`). For virtual-hosted
+style, set `AWS_VIRTUAL_HOSTED_STYLE_REQUEST=true` and, when you set `endpoint`,
+include the bucket in it (`https://<bucket>.s3.example.com`). This is read from
+the environment only and has no TOML key.
+
+Profiles in `~/.aws/config` and `~/.aws/credentials` are not read. Use keys,
+web identity, or container or instance credentials.
 
 ## Azure Blob Storage and Google Cloud Storage
 
@@ -123,6 +134,7 @@ The identity needs, on the configured prefix:
 - `s3:PutObject`
 - `s3:GetObject` (also authorizes HEAD)
 - `s3:DeleteObject`
+- `s3:AbortMultipartUpload` (discards the parts of an upload that failed)
 - `s3:ListBucket` on the bucket, restricted to the prefix
 
 Example policy (replace account, bucket and prefix):
@@ -139,7 +151,7 @@ Example policy (replace account, bucket and prefix):
     },
     {
       "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"],
       "Resource": "arn:aws:s3:::parqtel-blocks/prod/*"
     }
   ]
@@ -166,6 +178,28 @@ versioning makes accidental deletion recoverable.
 2. The temporary file is renamed to its final block name.
 3. `BlockStore::publish` uploads the final object: one PUT below 64 MiB, 8 MiB parts at or above it. See ADR 0001 for how no-overwrite holds on the multipart path.
 4. The local catalog task publishes metadata as one delta object. A reader lists the deltas, then sends the snapshot's last ETag in `If-None-Match`, so an unchanged snapshot costs a 304 with no body (`parqtel_catalog_not_modified_total`), and a delta body it already holds is not fetched again.
+
+A multipart upload that fails is aborted. One cut off by a crash or a killed
+process is not: its parts stay in the bucket, are billed, and do not appear in
+an object listing. Parqtel does not sweep them. Add a lifecycle rule that does,
+for example on S3:
+
+```json
+{
+  "Rules": [
+    {
+      "ID": "abort-incomplete-uploads",
+      "Status": "Enabled",
+      "Filter": {"Prefix": "prod/"},
+      "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1}
+    }
+  ]
+}
+```
+
+It removes only unfinished uploads, never a block. `put-bucket-lifecycle-configuration`
+replaces the bucket's whole lifecycle configuration, so merge this with any
+rules already there.
 
 The upload is deliberately **after** the rename. A `.tmp_` key is never a
 readable block, and compaction never sees a half-written name.
@@ -302,6 +336,10 @@ docker run \
   ...
 ```
 
+On Linux, `SSL_CERT_FILE=/path/to/ca.crt` also works and names the certificates
+to trust **instead of** the system bundle. It has no effect on macOS, where the
+system keychain decides.
+
 ## Verification checklist
 
 ```bash
@@ -339,7 +377,15 @@ QA results in the project workspace (outside this repository).
 - The cache is a read cache, not a second durable copy. Losing it is safe.
 - Retention deletes objects; bucket lifecycle rules must not delete live
   blocks behind Parqtel's back.
-- Object storage does not change dataset isolation. One process serves one
-  dataset and uses one prefix.
+- One process serves one dataset, and each dataset needs its own `prefix`.
+  The first writing node records its `server.dataset` in
+  `<prefix>/_catalog/dataset`, and a node with another dataset refuses to start.
+  Until that object exists, a node that does not publish, such as a reader,
+  sees an empty catalog.
+- To rename a dataset, stop **every** reader, writer and compactor on the
+  prefix, delete `<prefix>/_catalog/dataset`, then start them all with the new
+  name. A running node does not check the object again, so a rolling rename
+  would leave both names using the prefix. Reuse a prefix only for the same
+  owner of the data: its existing blocks become the new dataset's.
 - S3 request cost scales with block fan-out and cache misses. Keep the L1
   rollup healthy so queries touch fewer blocks.
