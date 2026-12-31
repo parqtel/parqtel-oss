@@ -2145,7 +2145,7 @@ function switchSig(sig,fromUrl=false){
   document.querySelectorAll('.viewer-pane').forEach(p=>p.classList.toggle('active',p.id===`view-${sig}`));
   E.sevBar.classList.toggle('visible',sig==='logs');
   E.mCtrls.style.display=sig==='metrics'?'flex':'none';
-  E.kbHints.classList.add('visible');
+  E.kbHints.classList.toggle('visible',sig==='alerts');
   $('toolbar').style.display=sig==='alerts'||sig==='overview'?'none':'flex';
   $('volume-histogram').style.display=sig==='alerts'||sig==='traces'||sig==='overview'?'none':'block';
   // Context-aware search: clear value, update placeholder + signal badge
@@ -2309,14 +2309,19 @@ function syncSql(){
   sqlStars();
   sqlRender();
 }
+/* "2026-12-31T23:43:52.996065Z" (UTC) as local "2027-01-01 03:43:52.996065". */
+function sqlLocalTs(v){
+  const m=/^(.{19})(\.\d+)?Z$/.exec(v),d=m&&new Date(m[1]+'Z');
+  return d&&!isNaN(d)?toISO(d).slice(0,10)+' '+d.toTimeString().slice(0,8)+(m[2]||''):v;
+}
 function sqlTable(r){
   const t=document.createElement('table');t.className='sql-tbl';
   const cap=document.createElement('caption');cap.textContent='SQL result';t.appendChild(cap);
   const hr=document.createElement('tr');
-  r.columns.forEach(c=>{const h=document.createElement('th');h.scope='col';h.textContent=`${c.name} (${c.type})`;hr.appendChild(h);});
+  r.columns.forEach(c=>{const h=document.createElement('th');h.scope='col';h.textContent=`${c.name} (${c.type==='timestamp'?'local time':c.type})`;hr.appendChild(h);});
   const thead=document.createElement('thead');thead.appendChild(hr);t.appendChild(thead);
   const tb=document.createElement('tbody'),from=SQL.page*SQL_PAGE;
-  r.rows.slice(from,from+SQL_PAGE).forEach(row=>{const tr=document.createElement('tr');row.forEach(v=>{const td=document.createElement('td');if(v===null){td.textContent='NULL';td.className='sql-null';}else td.textContent=String(v);tr.appendChild(td);});tb.appendChild(tr);});
+  r.rows.slice(from,from+SQL_PAGE).forEach(row=>{const tr=document.createElement('tr');row.forEach((v,i)=>{const td=document.createElement('td');if(v===null){td.textContent='NULL';td.className='sql-null';}else if(r.columns[i].type==='timestamp'){td.textContent=sqlLocalTs(String(v));td.title=String(v);}else td.textContent=String(v);tr.appendChild(td);});tb.appendChild(tr);});
   t.appendChild(tb);return t;
 }
 /* Finite numeric columns after the leading timestamp column, sorted by time with stable ties. Nulls stay null so the line breaks. */
@@ -2329,10 +2334,10 @@ function sqlChart(r){
   const num=[];for(let c=1;c<cols.length;c++)if(cols[c].type==='number'||cols[c].type==='integer')num.push(c);
   const picked=num.slice(0,6).map((c,k)=>({name:cols[c].name,color:COLORS[k%COLORS.length],ys:order.map(i=>{const v=r.rows[i][c];if(typeof v==='number')return cols[c].type==='integer'&&!Number.isSafeInteger(v)?null:(Number.isFinite(v)?v:null);if(cols[c].type==='integer'&&typeof v==='string'&&/^-?\d+$/.test(v)&&Number.isSafeInteger(Number(v)))return Number(v);return null;})})).filter(s=>s.ys.some(y=>y!==null));
   if(!picked.length)return null;
-  return{xs:order.map(i=>xs[i]),series:picked,names:picked.map(s=>s.name),omitted:num.length-Math.min(num.length,6)};
+  return{xs:order.map(i=>xs[i]),points:cols.some((c,i)=>i>0&&c.type==='text'),series:picked,names:picked.map(s=>s.name),omitted:num.length-Math.min(num.length,6)};
 }
-/* Canvas line plot shared by SQL results. series: [{color,ys}] aligned to xs (ms); hidden: Set of series indexes. */
-function drawLineChart(area,xs,series,hidden){
+/* Canvas line or point plot for SQL results. series: [{color,ys}] aligned to xs (ms); hidden: Set of series indexes. */
+function drawLineChart(area,xs,series,hidden,points){
   const W=area.clientWidth||800,H=area.clientHeight||200,pad={t:12,r:12,b:26,l:56};
   const cW=W-pad.l-pad.r,cH=H-pad.t-pad.b;
   const canvas=document.createElement('canvas');canvas.width=W*2;canvas.height=H*2;canvas.style.cssText=`width:${W}px;height:${H}px;display:block;`;canvas.setAttribute('aria-hidden','true');
@@ -2347,16 +2352,16 @@ function drawLineChart(area,xs,series,hidden){
   for(let i=0;i<=4;i++){const y=pad.t+cH*i/4;ctx.beginPath();ctx.moveTo(pad.l,y);ctx.lineTo(pad.l+cW,y);ctx.stroke();ctx.fillText((yMax-yRange*i/4).toPrecision(4),pad.l-6,y+3);}
   ctx.textAlign='center';const step=Math.max(1,Math.floor(xs.length/Math.min(xs.length,6)));
   for(let i=0;i<xs.length;i+=step)ctx.fillText(new Date(xs[i]).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'}),toX(xs[i]),H-6);
-  series.forEach((s,i)=>{if(hidden.has(i))return;ctx.strokeStyle=s.color;ctx.lineWidth=2;ctx.lineJoin='round';ctx.beginPath();let pen=false;s.ys.forEach((y,j)=>{if(y===null){pen=false;return;}const x=toX(xs[j]),py=toY(y);if(pen)ctx.lineTo(x,py);else ctx.moveTo(x,py);pen=true;});ctx.stroke();});
+  series.forEach((s,i)=>{if(hidden.has(i))return;ctx.strokeStyle=s.color;ctx.lineWidth=2;ctx.lineJoin='round';ctx.beginPath();let pen=false;s.ys.forEach((y,j)=>{if(y===null){pen=false;return;}const x=toX(xs[j]),py=toY(y);if(points){ctx.moveTo(x+2,py);ctx.arc(x,py,2,0,2*Math.PI);return;}if(pen)ctx.lineTo(x,py);else ctx.moveTo(x,py);pen=true;});ctx.stroke();});
   area.appendChild(canvas);
   return{pad,xMin,xRange,yMin,yRange,cW,cH,series,xs};
 }
 function sqlChartRender(){
   const box=$('sql-chart'),c=SQL.chart;box.textContent='';box.hidden=!(c&&sqlOn());if(box.hidden)return;
   const lab=document.createElement('div');lab.className='sql-chart-lab';
-  lab.textContent=`Line chart plots ${c.names.join(', ')}${c.omitted?`; ${c.omitted} more numeric column(s) not plotted`:''}. The table below is the accessible alternative.`;
+  lab.textContent=`${c.points?'Point chart':'Line chart'} plots ${c.names.join(', ')}${c.omitted?`; ${c.omitted} more numeric column(s) not plotted`:''}. The table below is the accessible alternative.`;
   const plot=document.createElement('div');plot.className='sql-plot';box.append(lab,plot);
-  drawLineChart(plot,c.xs,c.series,new Set());
+  drawLineChart(plot,c.xs,c.series,new Set(),c.points);
 }
 /* The server refuses a query that would read too much; only a shorter range helps. */
 const sqlTooBig=m=>/reads more than \d+ (source rows|raw samples|blocks)|SQL input exceeds/.test(m);
@@ -2399,17 +2404,19 @@ async function runSql(){
     let r,narrowed=0;
     try{r=await post(start);}
     catch(e){
-      /* An example asks for the newest 100 rows. A shorter range that still returns 100 holds the same rows. */
+      /* An example asks for the newest 100 rows. Any range ending now that returns 100 holds the same rows.
+         Search between a range that is too short (fewer rows) and one over the limit: data may have stopped a while ago. */
       if(q!==SQL_EX[sig]||!sqlTooBig(e.message))throw e;
-      for(const secs of [900,300,60,10]){
-        if(end-secs<=start)continue;
-        try{const n=await post(end-secs);if(n.data.rows.length===SQL_EX_ROWS){r=n;narrowed=secs;}break;}
-        catch(x){if(!sqlTooBig(x.message))throw x;}
+      let short=0,big=end-start,secs=Math.min(900,big>>1);
+      for(let i=0;i<20&&secs>short&&secs<big;i++){
+        try{const n=await post(end-secs);if(n.data.rows.length===SQL_EX_ROWS){r=n;narrowed=secs;break;}short=secs;}
+        catch(x){if(!sqlTooBig(x.message))throw x;big=secs;}
+        secs=Math.floor((short+big)/2);
       }
       if(!r)throw e;
     }
     if(gen!==SQL.gen)return;
-    SQL.res=r.data;SQL.page=0;SQL.chart=sqlChart(r.data);sqlStatus(`${r.data.rows.length} row(s)${r.data.truncated?', preview truncated':''}${narrowed?`, newest rows read from the last ${narrowed>=60?narrowed/60+'m':narrowed+'s'}`:''}`);
+    SQL.res=r.data;SQL.page=0;SQL.chart=sqlChart(r.data);sqlStatus(`${r.data.rows.length} row(s)${r.data.truncated?', preview truncated':''}${narrowed?`, newest rows read from the last ${narrowed>=60?Math.round(narrowed/60)+'m':narrowed+'s'}`:''}`);
   }catch(e){if(gen!==SQL.gen||e.name==='AbortError')return;SQL.res={error:e.message};sqlStatus('');}
   finally{if(gen===SQL.gen){SQL.ctl=null;$('sql-results').setAttribute('aria-busy','false');E.lb.classList.remove('on');sqlRender();}}
 }
