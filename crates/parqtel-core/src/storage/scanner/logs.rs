@@ -3,7 +3,7 @@
 use super::block::{open_block, OpenedBlock};
 use super::keep_newest_blocks;
 use super::pruning::{
-    page_ranges_in_time, plan_row_selection, project_present, restrict_to_ranges,
+    page_ranges_in_time, plan_row_selection, prefetch_columns, project_present, restrict_to_ranges,
     row_groups_in_range,
 };
 use super::ScanRequest;
@@ -503,37 +503,6 @@ fn intersect_ranges(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
         }
     }
     out
-}
-
-/// Plans the reads of `columns` (all when `None`) for `ranges` of the block:
-/// see [`crate::storage::block_source::BlockSource::prefetch`].
-fn prefetch_columns(
-    opened: &OpenedBlock,
-    ranges: &[(u64, u64)],
-    columns: Option<&[usize]>,
-) -> Result<()> {
-    let md = opened.meta.metadata();
-    let (groups, _) = plan_row_selection(md, ranges);
-    let rows: u64 = groups
-        .iter()
-        .map(|g| md.row_group(*g).num_rows().max(0) as u64)
-        .sum();
-    if rows == 0 {
-        return Ok(());
-    }
-    let wanted: u64 = ranges.iter().map(|(a, b)| b - a).sum();
-    let mut spans = Vec::new();
-    for group in groups {
-        let group = md.row_group(group);
-        match columns {
-            Some(columns) => spans.extend(columns.iter().map(|c| group.column(*c).byte_range())),
-            None => spans.extend(group.columns().iter().map(|c| c.byte_range())),
-        }
-    }
-    opened
-        .source
-        .prefetch(&spans, wanted as f64 / rows as f64)
-        .map_err(|e| Error::Parquet(e.to_string()))
 }
 
 fn log_row_ranges(
@@ -1138,7 +1107,12 @@ impl Scanner {
             Some(pre) if !pre.is_empty() => Some(project_present(schema, &pre.columns())),
             _ => project.as_ref().map(|names| project_present(schema, names)),
         };
-        prefetch_columns(&opened, &ranges, first.as_deref())?;
+        prefetch_columns(
+            &opened.source,
+            opened.meta.metadata(),
+            &ranges,
+            first.as_deref(),
+        )?;
         let reader_builder = restrict_to_ranges(reader_builder, &ranges);
 
         // Late materialisation: decide from the prefilter columns alone, then
@@ -1293,7 +1267,7 @@ impl Scanner {
             return Ok(None);
         }
         cost.candidate_rows += candidates;
-        prefetch_columns(opened, &ranges, Some(&cols))?;
+        prefetch_columns(&opened.source, opened.meta.metadata(), &ranges, Some(&cols))?;
         let mask = ProjectionMask::leaves(builder.parquet_schema(), cols);
 
         // Where each range starts in the stream the reader will produce, to turn
