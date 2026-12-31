@@ -278,7 +278,7 @@ pub struct MemoryBuffer {
     linger: Duration,
     /// The rows the bounds last kept out of the buffer, by signal and, for
     /// metrics, by name: losing one metric says nothing about another.
-    lost: Arc<std::sync::Mutex<HashMap<(usize, String), Lost>>>,
+    lost: Arc<std::sync::Mutex<[LostRows; 3]>>,
     /// Per signal, how long a block takes to publish: until then a lost row is
     /// readable nowhere. Zero never reports a loss to queries.
     flush: [Duration; 3],
@@ -319,6 +319,28 @@ fn signal_slot(signal: SignalType) -> usize {
         SignalType::Metrics => 0,
         SignalType::Logs => 1,
         SignalType::Traces => 2,
+    }
+}
+
+/// The losses of one signal.
+#[derive(Default)]
+struct LostRows {
+    /// By metric name, at most [`MAX_LOST_NAMES`].
+    named: HashMap<String, Lost>,
+    /// Logs, spans, and metrics past the cap: it counts against every read.
+    rest: Option<Lost>,
+    pruned: Option<std::time::Instant>,
+}
+
+/// How many metrics' losses are told apart, so that a churn of refused names
+/// cannot grow memory or slow queries without bound.
+const MAX_LOST_NAMES: usize = 1024;
+
+impl Lost {
+    fn widen(&mut self, other: Lost) {
+        self.at = other.at;
+        self.from_ns = self.from_ns.min(other.from_ns);
+        self.to_ns = self.to_ns.max(other.to_ns);
     }
 }
 
@@ -421,13 +443,13 @@ impl MemoryBuffer {
         // A dropped row shows again once its block is flushed and readers have it.
         let within = self.flush[slot] + self.linger;
         let lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
-        lost.iter().any(|((at, name), l)| {
-            *at == slot
-                && metric.is_none_or(|m| m == name)
-                && l.at.elapsed() < within
-                && l.from_ns <= end_ns
-                && l.to_ns >= start_ns
-        })
+        let hit = |l: &Lost| l.at.elapsed() < within && l.from_ns <= end_ns && l.to_ns >= start_ns;
+        let rows = &lost[slot];
+        rows.rest.as_ref().is_some_and(hit)
+            || match metric {
+                Some(name) => rows.named.get(name).is_some_and(hit),
+                None => rows.named.values().any(hit),
+            }
     }
 
     /// Marks the running query incomplete, when the returned guard drops, if
@@ -456,18 +478,36 @@ impl MemoryBuffer {
         if from_ns > to_ns {
             return;
         }
+        let slot = signal_slot(signal);
+        let new = Lost {
+            at: std::time::Instant::now(),
+            from_ns,
+            to_ns,
+        };
         let mut lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
-        // shortcut: ranges only widen, until the process restarts.
-        let entry = lost
-            .entry((signal_slot(signal), metric.to_string()))
-            .or_insert(Lost {
-                at: std::time::Instant::now(),
-                from_ns,
-                to_ns,
-            });
-        entry.at = std::time::Instant::now();
-        entry.from_ns = entry.from_ns.min(from_ns);
-        entry.to_ns = entry.to_ns.max(to_ns);
+        let rows = &mut lost[slot];
+        // shortcut: a range only widens while its entry lives.
+        if let Some(entry) = rows.named.get_mut(metric) {
+            return entry.widen(new);
+        }
+        if !metric.is_empty() {
+            if rows.named.len() >= MAX_LOST_NAMES {
+                let within = self.flush[slot] + self.linger;
+                let pause = within.min(Duration::from_secs(1));
+                if rows.pruned.is_none_or(|at| at.elapsed() >= pause) {
+                    rows.named.retain(|_, l| l.at.elapsed() < within);
+                    rows.pruned = Some(new.at);
+                }
+            }
+            if rows.named.len() < MAX_LOST_NAMES {
+                rows.named.insert(metric.to_string(), new);
+                return;
+            }
+        }
+        match &mut rows.rest {
+            Some(rest) => rest.widen(new),
+            None => rows.rest = Some(new),
+        }
     }
 
     /// Keeps flushed rows for `linger` after their drop is asked for. A writer
