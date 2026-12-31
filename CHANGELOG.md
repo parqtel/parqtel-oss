@@ -49,6 +49,7 @@ Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 - limit the queries one principal runs at once
 - report the scanned blocks' row estimate in explain
 - say in explain why blocks were read the slower way
+- per-principal budget for decoded records
 
 #### Bug Fixes
 
