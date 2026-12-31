@@ -360,6 +360,44 @@ jobs:
           sarif_file: trivy-results.sarif
           category: trivy-image-scan
 
+      # The MCP server image, scanned the same way. always(): findings or a
+      # scan error on the server image must not skip this one.
+      - name: Fetch the prebuilt MCP server
+        if: always()
+        uses: actions/download-artifact@v4
+        with:
+          name: mcp-x86_64-unknown-linux-gnu
+          path: dist-mcp
+      - name: Build local MCP scan target
+        if: always()
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: mcp-prebuilt
+          build-contexts: |
+            dist=./dist-mcp
+          platforms: linux/amd64
+          load: true
+          tags: parqtel-mcp:scan
+      - name: Run Trivy on the MCP image
+        if: always()
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: parqtel-mcp:scan
+          format: sarif
+          output: trivy-mcp-results.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: 0
+          version: v0.76.2
+          cache-dir: /tmp/trivy-cache
+      - name: Upload MCP scan results
+        if: ${{ always() && hashFiles('trivy-mcp-results.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-mcp-results.sarif
+          category: trivy-mcp-image-scan
+
   # ── Sign Image with Cosign ──────────────────────────────────────────────
   sign-image:
     name: Sign Image (cosign)

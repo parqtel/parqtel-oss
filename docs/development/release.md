@@ -26,8 +26,8 @@ builds `--target runtime-prebuilt` with the tarball as its `dist` build
 context and pushes `X.Y.Z-amd64` / `X.Y.Z-arm64`; `docker-manifest` merges
 both into `X.Y.Z`, `X.Y`, `X` and `latest`. The same jobs publish
 `ghcr.io/parqtel/parqtel-mcp-parqtel` (`--target mcp-prebuilt`) with the same
-tags, attestation and signature; it is not a release asset and is not covered by
-the Trivy image scan. A change to the Dockerfile stages
+tags, attestation and signature; it is not a release asset. The report-only
+Trivy image scan covers both images. A change to the Dockerfile stages
 that shape the runtime rootfs therefore affects the release image, the CI
 smoke image (`--target runtime`, built from source) and must keep both green.
 
