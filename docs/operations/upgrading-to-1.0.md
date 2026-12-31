@@ -53,6 +53,17 @@ filter file for each older log and metric block, and an attribute list file
    Keep the mixed period short: a 0.6.3 node does not know the lease, and may
    briefly see a catalog change that was never committed.
 
+## Alert rules on counters
+
+0.6.3 did not compute a lone `rate`, `increase`, `delta` or `irate` in an alert
+rule: it compared the raw counter value. Such rules now compare the function's
+result over their own range, so re-check their thresholds. An alert already open
+from such a rule may carry different labels; resolve it once by hand.
+
+The shipped `service-red` rules changed to `sum_over_time`, because span metrics
+are one point per span. Change your own `rate` or `increase` rules over
+`traces_service_*` the same way.
+
 ## Alert rules that aggregate
 
 0.6.3 added the series of each group together for `max by (...)` or

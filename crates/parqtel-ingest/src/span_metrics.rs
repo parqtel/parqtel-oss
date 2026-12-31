@@ -3,7 +3,8 @@
 //! services get out-of-the-box RED dashboards without hand-written PromQL.
 //!
 //! Derived metrics (labels: `service`, `operation`):
-//! - `traces_service_requests_total`  — one point per span (rate via `rate()`)
+//! - `traces_service_requests_total`  — one point per span (count with `sum_over_time()`;
+//!   not a cumulative counter, so `rate()` does not apply)
 //! - `traces_service_errors_total`    — 1 when the span status is ERROR
 //! - `traces_service_duration_ms`     — span duration in milliseconds (gauge)
 

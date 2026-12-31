@@ -995,6 +995,50 @@ async fn an_alert_rule_aggregates_across_series() {
     );
 }
 
+/// A lone `increase()` is computed, not read as the counter's raw value.
+#[tokio::test]
+async fn an_alert_rule_computes_a_lone_counter_function() {
+    let state = setup_test_state_from(temp_config()).await;
+    let buffer = state.inner.query_executor.memory_buffer();
+    let now = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+    for (name, values) in [("flat_total", [100.0, 100.0]), ("up_total", [100.0, 130.0])] {
+        let points: Vec<parqtel_core::DataPoint> = values
+            .into_iter()
+            .zip([now - 60_000_000_000, now])
+            .map(|(value, timestamp_ns)| parqtel_core::DataPoint {
+                timestamp_ns,
+                value: parqtel_core::MetricValue::Double(value),
+                labels: Default::default(),
+            })
+            .collect();
+        buffer.push_metrics(name, &points).await;
+        let rule: parqtel_alert::AlertRule = serde_json::from_value(serde_json::json!({
+            "id": name, "name": name, "query": format!("increase({name}[5m])"),
+            "severity": "critical",
+            "condition": {"type": "threshold", "operator": ">", "value": 5.0}
+        }))
+        .unwrap();
+        state.inner.alert_registry.insert(rule).await;
+    }
+    let task = crate::tasks::spawn_alert_eval_task(state.clone(), 1);
+    let mut alerts = Vec::new();
+    for _ in 0..200 {
+        alerts = state.inner.alert_store.list_active().await;
+        if !alerts.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    task.abort();
+    let [alert] = alerts.as_slice() else {
+        panic!("only the rising counter alerts: {alerts:?}");
+    };
+    assert_eq!(alert.rule_id, "up_total");
+    // The rise of 30, extrapolated a little; never the counter's 130.
+    let value = alert.value.unwrap();
+    assert!((30.0..60.0).contains(&value), "{value}");
+}
+
 /// Grafana SimpleJSON has only its series list to carry the warning.
 #[tokio::test]
 async fn a_simplejson_answer_names_what_is_missing() {

@@ -54,7 +54,19 @@ fn all_presets_are_valid_and_evaluable() -> Result<(), Box<dyn Error>> {
                     rule.id
                 ));
             }
-            // The runtime loop parses this exact string every 15s.
+            // The runtime loop parses this exact string every 15s, on the AST
+            // engine for anything that is not a plain selector.
+            if parqtel_query::needs_ast(&rule.query) {
+                if let Err(e) = parqtel_query::parser::parse_expr(&rule.query) {
+                    problems.push(format!(
+                        "{}: rule {:?} query {:?} does not parse: {e}",
+                        path.display(),
+                        rule.id,
+                        rule.query
+                    ));
+                }
+                continue;
+            }
             let parsed = match parse_query(&rule.query) {
                 Ok(p) => p,
                 Err(e) => {

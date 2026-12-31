@@ -904,22 +904,6 @@ enum RuleQuery {
     Plan(Box<parqtel_query::QueryPlan>),
 }
 
-/// `rate(x[5m])` and its kin over one selector. Alert rules keep the plan path
-/// for these, unchanged from before. That path does not compute the function: it
-/// compares raw samples. The shipped presets' end-to-end test relies on it.
-// shortcut: known defect, fix together with the presets test expectations.
-fn is_single_range_function(query: &str) -> bool {
-    use parqtel_query::ast::{Dur, Expr};
-    let Ok(Expr::Call(call)) = parqtel_query::parser::parse_expr(query) else {
-        return false;
-    };
-    matches!(call.name.as_str(), "rate" | "increase" | "delta" | "irate")
-        && matches!(call.args.as_slice(), [Expr::Range(r)]
-            if matches!(*r.expr, Expr::Selector(_))
-                && matches!(r.offset_ns, Dur::Resolved { ns: 0, .. })
-                && r.at_ns.is_none())
-}
-
 /// Whether a series can disappear from the result just because the rule stopped
 /// being true. Its alert would then never resolve.
 fn can_drop_series_when_false(expr: &parqtel_query::ast::Expr) -> bool {
@@ -970,7 +954,7 @@ fn rule_query(
     step_ns: Option<i64>,
     max_points: usize,
 ) -> parqtel_core::Result<RuleQuery> {
-    if parqtel_query::needs_ast(query) && !is_single_range_function(query) {
+    if parqtel_query::needs_ast(query) {
         let expr = parqtel_query::parser::parse_expr(query)?;
         if can_drop_series_when_false(&expr) {
             return Err(parqtel_core::Error::Validation(
@@ -2605,21 +2589,6 @@ mod receipt_tests {
 mod rule_query_tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::{rule_query, RuleQuery};
-
-    #[test]
-    fn only_a_lone_range_function_keeps_the_plan_path() {
-        let plan = |query| {
-            matches!(
-                rule_query(query, 0, 300_000_000_000, None, 1000),
-                Ok(RuleQuery::Plan(_))
-            )
-        };
-        assert!(plan(r#"increase(restarts_total{pod="a"}[15m])"#));
-        assert!(plan("rate(errors_total[5m])"));
-        assert!(!plan("sum(rate(errors_total[5m]))"));
-        assert!(!plan("sum by (service) (errors_total)"));
-        assert!(!plan("rate(errors_total[5m]) / rate(requests_total[5m])"));
-    }
 
     #[test]
     fn a_long_aggregated_window_still_ends_on_now() {

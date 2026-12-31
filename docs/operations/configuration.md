@@ -1035,10 +1035,6 @@ A rule query is read as `/api/v1/query` reads it, so an aggregation such as
 checks the value of each result series at the evaluation time. Comparisons,
 arithmetic and `absent()` are not supported; such a rule is logged and skipped.
 
-One shape is wrong: a lone `rate`, `increase`, `delta` or `irate` over a
-selector is not computed, and the rule compares the raw sample values. Inside an
-aggregation or arithmetic the function is computed.
-
 Learned anomaly rules use a `source` block with `type: learned_anomaly`,
 `model`, `baseline_window_days`, `sensitivity` and `updated_at` (all required).
 The rule still needs a `condition`, which is ignored. The loop queries the baseline, computes
