@@ -75,12 +75,9 @@ block retired just before the query read it can raise it once.
 | `parqtel_catalog_publish_retries_total` | Refused conditional creates while appending a catalog delta; a sustained rise means the store is rejecting them |
 | `parqtel_catalog_fold_retries_total` | Snapshot swaps a fold lost to another folder; a few are normal when a compactor and a writer both fold |
 
-A rising `parqtel_scan_low_priority_skips_total` means alert evaluation (and
-the compaction pass) are being deferred because interactive queries are using
-the budget. That is the intended priority order, but if alerts are skipping
-too often, reduce the query fan-out: narrow the alert rule's window, or roll
-metric blocks up into L1 and L2 windows more aggressively by lowering
-`PARQTEL__STORAGE__COMPACTION_INTERVAL_SECS`.
+A rising `parqtel_scan_low_priority_skips_total` means background work is being
+deferred because interactive queries are using the budget. That is the intended
+priority order. Alert evaluation is not part of it: it has a slot of its own.
 
 ## 3. Storage & Disk Issues
 

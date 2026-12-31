@@ -119,7 +119,7 @@ impl Scanner {
                 let waited = waiting.elapsed();
                 let spans = tokio::task::spawn_blocking(move || {
                     let _permit = permit.enter();
-                    record_scan_block(&block.path);
+                    record_scan_block(&block.path, block.row_count);
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         Self::scan_trace_block(&block, start_ns, end_ns, limit, trace_id_filter)
                     }))
@@ -570,7 +570,7 @@ impl Scanner {
                     let permit = acquire_scan_slot().await?;
                     tokio::task::spawn_blocking(move || {
                         let _permit = permit.enter();
-                        record_scan_block(&block.path);
+                        record_scan_block(&block.path, block.row_count);
                         let plan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             Self::trace_phase_one(
                                 &block,
