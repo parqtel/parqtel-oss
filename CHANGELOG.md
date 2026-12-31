@@ -159,6 +159,7 @@ Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 - make the systemd unit start
 - report buffer overflow, refuse broken patterns and unbuilt forwarding
 - bound what the buffer remembers about dropped metrics
+- aggregate across series in alert rules
 
 #### Performance
 
