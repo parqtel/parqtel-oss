@@ -542,6 +542,8 @@ mcp:
     replicaCount: 1
     image:
       repository: ghcr.io/parqtel/parqtel-mcp-parqtel
+      # -- Required. Releases publish no MCP image: build
+      # deploy/compose/mcp/Dockerfile.parqtel and push it to `repository`.
       tag: ""
       pullPolicy: IfNotPresent
     containerPort: 3000
@@ -551,7 +553,8 @@ mcp:
     # The MCP server has no authentication of its own: use a `read` token.
     secretName: ""
     env:
-      PARQTEL_API_URL: "http://parqtel:8080"
+      # -- Parqtel to query. Empty means this release's own Service.
+      PARQTEL_API_URL: ""
     service:
       type: ClusterIP
       port: 3000

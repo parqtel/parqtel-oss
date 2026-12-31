@@ -21,7 +21,7 @@ spec:
       serviceAccountName: {{ .Values.mcp.parqtel.serviceAccountName }}
       containers:
         - name: parqtel
-          image: "{{ .Values.mcp.parqtel.image.repository }}:{{ .Values.mcp.parqtel.image.tag }}"
+          image: "{{ .Values.mcp.parqtel.image.repository }}:{{ required "mcp.parqtel.image.tag is required: releases publish no MCP image, so build deploy/compose/mcp/Dockerfile.parqtel and push it" .Values.mcp.parqtel.image.tag }}"
           imagePullPolicy: {{ .Values.mcp.parqtel.image.pullPolicy }}
           ports:
             - name: http
@@ -35,7 +35,7 @@ spec:
             - name: MCP_RATE_LIMIT
               value: "{{ .Values.mcp.parqtel.rateLimit }}"
             - name: PARQTEL_API_URL
-              value: {{ .Values.mcp.parqtel.env.PARQTEL_API_URL | quote }}
+              value: {{ .Values.mcp.parqtel.env.PARQTEL_API_URL | default (printf "http://%s:%v" (include "parqtel.fullname" .) .Values.service.port) | quote }}
             {{- with .Values.mcp.parqtel.secretName }}
             - name: PARQTEL_API_TOKEN
               valueFrom:
