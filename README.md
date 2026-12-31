@@ -368,7 +368,7 @@ parqtel export             # Export metric data to CSV
 
 ## MCP Integrations
 
-Parqtel ships one Model Context Protocol (MCP) server, `parqtel-mcp-parqtel`, which gives LLM agents read access to Parqtel for incident response. It exposes ten tools (`query_metrics`, `query_metrics_labels`, `query_logs`, `query_traces`, `ingest_rates`, `get_alert_history`, `get_topology`, `get_noise_statistics`, `get_storage_stats`, `get_pipelines`) at `POST /mcp` on port `3007` in the Compose stack. Notification integrations for Slack, PagerDuty, Jira, Notion, Discord and Google Docs are not part of this repository; alert delivery uses the built-in Alertmanager-compatible receivers instead.
+Parqtel ships one Model Context Protocol (MCP) server, `parqtel-mcp-parqtel`, which gives LLM agents read access to Parqtel for incident response. It exposes eleven tools (`query_metrics`, `query_metrics_labels`, `query_logs`, `query_traces`, `ingest_rates`, `get_alert_history`, `get_topology`, `get_noise_statistics`, `get_storage_stats`, `get_pipelines`, `correlate`) at `POST /mcp` on port `3007` in the Compose stack. Notification integrations for Slack, PagerDuty, Jira, Notion, Discord and Google Docs are not part of this repository; alert delivery uses the built-in Alertmanager-compatible receivers instead.
 
 See [docs/guides/mcp.md](docs/guides/mcp.md) for configuration and tool schemas.
 

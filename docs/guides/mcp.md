@@ -57,6 +57,7 @@ The MCP server:
 | `MCP_PORT` | Listen port | `3000` |
 | `MCP_RATE_LIMIT` | Requests per minute per `client_id` (the Compose file sets `600`) | `60` |
 | `PARQTEL_API_URL` | Parqtel server URL (e.g., `http://parqtel:9090` in Compose) | `http://127.0.0.1:8080` |
+| `PARQTEL_API_TOKEN` | Bearer token sent to Parqtel, for a server with `[auth]` enabled. The MCP server has no authentication of its own, so anyone who can reach it uses this token: give it `read` scope and keep the port private | unset |
 
 ## Tools (`parqtel-mcp-parqtel`)
 
@@ -113,9 +114,26 @@ blocks/rows/bytes, metric count, sidecar bytes, and compaction lag. When some
 blocks do not record their services (written by older versions), the
 `dataset` object is `available: false` with `unknown_blocks` and no counts.
 
+`object_store` is `{"enabled": false}` on local storage. Otherwise it gives the
+provider (`s3`, `azure`, `gcs`), bucket, prefix and endpoint, whether this node
+lost its writer lease, and its request and byte counters since start. It never
+includes credentials and describes only the node `PARQTEL_API_URL` points at.
+
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `dataset` | string | | `service.name` to summarize |
+
+### `correlate`
+Records of one signal related to a record of another, through `/v1/correlate`.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `anchor_signal` | string | yes | `metrics`, `logs` or `traces` |
+| `anchor_timestamp_ns` | integer | yes | Anchor time, epoch nanoseconds |
+| `anchor_labels` | object | yes | Anchor labels, e.g. `trace_id` or `service.name` |
+| `target_signal` | string | yes | Signal to return |
+| `window_secs` | number | | Window around the anchor (default 5) |
+| `limit` | number | | At most 2000 (default 50) |
 
 ### `get_pipelines`
 Recording-rule and pipeline registry status: generation, definitions, load

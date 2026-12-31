@@ -1227,6 +1227,22 @@ paths:
                           metrics_points: { type: integer }
                           logs: { type: integer }
                           spans: { type: integer }
+                      object_store:
+                        type: object
+                        description: >
+                          `{enabled: false}` on local storage. Otherwise where
+                          blocks go and this node's counters since start; never
+                          credentials.
+                        properties:
+                          enabled: { type: boolean }
+                          provider: { type: string, enum: [s3, azure, gcs] }
+                          bucket: { type: string }
+                          prefix: { type: string }
+                          endpoint: { type: string, nullable: true }
+                          writer_lease_lost: { type: boolean }
+                          io:
+                            type: object
+                            additionalProperties: { type: integer }
                       config:
                         type: object
                         description: Effective config (data dirs, retention, block duration, compression, limits).

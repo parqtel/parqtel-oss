@@ -64,8 +64,24 @@ impl ParqtelClient {
     /// Build a client for the Parqtel server at `base_url`
     /// (e.g. `http://parqtel:9090`). Trailing slashes are trimmed.
     pub fn new(base_url: &str) -> Result<Self, McpError> {
+        Self::with_token(base_url, None)
+    }
+
+    /// Like [`Self::new`], sending `token` as a bearer token on every request,
+    /// for a server with `[auth]` enabled.
+    pub fn with_token(base_url: &str, token: Option<&str>) -> Result<Self, McpError> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) {
+            let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| {
+                    McpError::ApplicationError("PARQTEL_API_TOKEN is not a valid header".into())
+                })?;
+            value.set_sensitive(true);
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+        }
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            .default_headers(headers)
             .build()
             .map_err(|e| McpError::ApplicationError(format!("http client init failed: {e}")))?;
         Ok(Self {
@@ -79,7 +95,7 @@ impl ParqtelClient {
     pub fn from_env() -> Result<Self, McpError> {
         let base = std::env::var("PARQTEL_API_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
-        Self::new(&base)
+        Self::with_token(&base, std::env::var("PARQTEL_API_TOKEN").ok().as_deref())
     }
 
     /// Base URL this client talks to (diagnostics/logging).
@@ -246,6 +262,11 @@ impl ParqtelClient {
             params.push(("trace_id", trace_id.to_string()));
         }
         self.get("/v1/traces/search", &params).await
+    }
+
+    /// Records of `target_signal` around one anchor (`/v1/correlate`).
+    pub async fn correlate(&self, params: &[(&str, String)]) -> Result<Value, McpError> {
+        self.get("/v1/correlate", params).await
     }
 
     /// Storage snapshot, optionally scoped to a service (`dataset`).

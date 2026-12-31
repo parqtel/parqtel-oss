@@ -135,6 +135,8 @@ services:
       # Reach the Parqtel service over the compose network. Override with
       # host.docker.internal:9090 to point at a Parqtel running outside compose.
       PARQTEL_API_URL: "${PARQTEL_API_URL:-http://parqtel:9090}"
+      # Only for a Parqtel with [auth] enabled; give the token read scope.
+      PARQTEL_API_TOKEN: "${PARQTEL_API_TOKEN:-}"
     depends_on:
       parqtel:
         condition: service_healthy

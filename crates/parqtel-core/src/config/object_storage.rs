@@ -71,6 +71,20 @@ impl Default for ObjectStoreConfig {
 }
 
 impl ObjectStoreConfig {
+    /// `endpoint` safe to report: without user info or a query string, either of
+    /// which can carry a credential.
+    pub fn public_endpoint(&self) -> Option<String> {
+        let endpoint = self.endpoint.as_deref()?;
+        let endpoint = endpoint.split(['?', '#']).next().unwrap_or_default();
+        let (scheme, rest) = endpoint
+            .split_once("://")
+            .map_or(("", endpoint), |(s, r)| (s, r));
+        let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        let separator = if scheme.is_empty() { "" } else { "://" };
+        Some(format!("{scheme}{separator}{host}{path}"))
+    }
+
     pub fn validate_into(&self, errors: &mut Vec<String>) {
         if !self.enabled {
             return;
@@ -114,6 +128,7 @@ impl ObjectStoreConfig {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     #[test]
@@ -137,6 +152,24 @@ mod tests {
         let mut errors = Vec::new();
         cfg.validate_into(&mut errors);
         assert_eq!(errors.len(), 4);
+    }
+
+    #[test]
+    fn the_reported_endpoint_carries_no_credential() {
+        let report = |endpoint: &str| {
+            ObjectStoreConfig {
+                endpoint: Some(endpoint.into()),
+                ..Default::default()
+            }
+            .public_endpoint()
+            .unwrap()
+        };
+        assert_eq!(report("http://minio:9000"), "http://minio:9000");
+        assert_eq!(
+            report("https://user:p@ss@host:1/a?sig=s"),
+            "https://host:1/a"
+        );
+        assert_eq!(report("user:secret@host"), "host");
     }
 
     #[test]

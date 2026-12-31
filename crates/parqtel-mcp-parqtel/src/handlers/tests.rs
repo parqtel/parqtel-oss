@@ -345,3 +345,35 @@ async fn storage_stats_forwards_an_unavailable_dataset() {
     assert_eq!(out, stats);
     assert!(out["dataset"].get("blocks").is_none());
 }
+
+#[tokio::test]
+async fn correlate_sends_the_anchor_and_the_token() {
+    async fn echo(
+        headers: axum::http::HeaderMap,
+        axum::extract::Query(query): axum::extract::Query<
+            std::collections::HashMap<String, String>,
+        >,
+    ) -> Json<Value> {
+        let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+        Json(json!({"status": "success", "data": {"query": query, "auth": auth}}))
+    }
+    let app = axum::Router::new().route("/v1/correlate", axum::routing::get(echo));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = ParqtelClient::with_token(&base, Some("read-token")).unwrap();
+    let params = json!({
+        "anchor_signal": "logs",
+        "anchor_timestamp_ns": 1_700_000_000_123_456_789_i64,
+        "anchor_labels": {"trace_id": "ab"},
+        "target_signal": "traces",
+        "limit": 9000,
+    });
+    let out = handle_correlate(&client, &params).await.unwrap();
+    assert_eq!(out["auth"], "Bearer read-token");
+    assert_eq!(out["query"]["anchor_timestamp_ns"], "1700000000123456789");
+    assert_eq!(out["query"]["anchor_labels"], r#"{"trace_id":"ab"}"#);
+    assert_eq!(out["query"]["window_ns"], "5000000000");
+    assert_eq!(out["query"]["limit"], "2000");
+    assert!(handle_correlate(&client, &json!({})).await.is_err());
+}
