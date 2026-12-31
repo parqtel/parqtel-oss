@@ -58,14 +58,19 @@ pub(super) fn encode<'a>(
 }
 
 /// The files that live and die with the block at `block`.
-pub fn sidecars_of(block: &Path) -> [PathBuf; 2] {
-    [path_of(block), super::term_index::path_of(block)]
+pub fn sidecars_of(block: &Path) -> [PathBuf; 3] {
+    [
+        path_of(block),
+        super::term_index::path_of(block),
+        super::attr_index::path_of(block),
+    ]
 }
 
 /// Writes the files a log block's index yields.
 pub fn write_log(block: &Path, source: Source, index: &super::log_index::LogIndexTable) {
     write(block, source, &index.block_filter);
     store(&super::term_index::path_of(block), source, &index.terms);
+    store(&super::attr_index::path_of(block), source, &index.attrs);
 }
 
 /// The label a metric's name is held under; no series carries it as a label.
