@@ -42,6 +42,7 @@ build cannot reach a registry or the release page.
 - report the work of a query on every route (#150)
 - limit the scan slots one principal may hold
 - limit the scan slots one principal may hold (#156)
+- say in explain why blocks were read the slower way
 - report the scanned blocks' row estimate in explain
 - limit the queries one principal runs at once
 - report read and evaluate time in explain
