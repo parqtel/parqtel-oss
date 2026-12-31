@@ -122,7 +122,8 @@ store that ignores them.
 | MinIO (S3 API) | local container | full contract |
 | Azurite (Azure API) | local container, generated account | full contract |
 | fake-gcs-server | local container | ignores create preconditions, so only reads, writes and the startup refusal are checked |
-| AWS S3, Azure, GCS, Ceph RGW | live services | **not tested** |
+| Ceph RGW 19.2.9 | local container, one in-memory OSD, no authentication between daemons | full contract and the scale cycle |
+| AWS S3, Azure, GCS | live services | **not tested** |
 
 The suite is `crates/parqtel-core/tests/object_store_contract.rs`; its header
 shows how to point it at a service.
