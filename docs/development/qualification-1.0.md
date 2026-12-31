@@ -19,7 +19,7 @@ All 11 CI checks passed on `2dae367`.
 | Ingestion | short runs only | see [ingest rates](#ingest-rates) |
 | Elasticity | partly | scale and reader checks pass; see [not tested](#not-tested) |
 | Migration and rollback | partly | single node checked; sharded rollback not tested |
-| Storage contracts | partly | emulators only; GCS in part, Ceph RGW not run |
+| Storage contracts | partly | emulators and a one-node Ceph; GCS in part, no live cloud provider |
 | SearchBench parity | not started | a competitive target that does not block release |
 
 ## Other checks
@@ -95,7 +95,7 @@ Order of work: [upgrading from 0.6.3](../operations/upgrading-to-1.0.md).
 
 `cargo test -p parqtel-core --test object_store_contract`. A real service runs
 only when `PARQTEL_CONTRACT_PROVIDER` is set; without it that test skips and
-reports success. All results are emulators, none a live cloud provider.
+reports success. All results are local emulators or a local Ceph, none a live cloud provider.
 
 | Backend | Result |
 |---|---|
@@ -103,7 +103,7 @@ reports success. All results are emulators, none a live cloud provider.
 | MinIO (S3) | pass |
 | Azurite (Azure), generated account | pass |
 | `fake-gcs-server` (GCS), earlier commit | ignores create preconditions: reads, writes and the startup refusal only |
-| Ceph RGW | not run |
+| Ceph RGW 19.2.9, one in-memory OSD | pass, and `scripts/checks/scale_cycle.py` passes on it |
 
 `scripts/bench/live_s3.py` runs a capped test against a real bucket. It has not
 been run against a live provider.
