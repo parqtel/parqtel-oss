@@ -68,6 +68,11 @@ pub struct QueryConfig {
     /// no limit; without authentication there is no principal to limit.
     #[serde(default)]
     pub max_scans_per_principal: usize,
+    /// Queries one authenticated principal may run at once; more wait. `0` (the
+    /// default) sets no limit. Bounds the memory one client's queries hold to
+    /// this many times what a single query may.
+    #[serde(default)]
+    pub max_queries_per_principal: usize,
     /// Maximum number of blocks scanned concurrently by queries.
     #[serde(
         default = "default_max_concurrent_scans",
@@ -261,6 +266,7 @@ impl Default for QueryConfig {
             writer_fanout_timeout_ms: default_writer_fanout_timeout_ms(),
             max_scan_blocks: default_max_scan_blocks(),
             max_scans_per_principal: 0,
+            max_queries_per_principal: 0,
             max_concurrent_scans: default_max_concurrent_scans(),
             compaction_scan_slots: default_compaction_scan_slots(),
         }

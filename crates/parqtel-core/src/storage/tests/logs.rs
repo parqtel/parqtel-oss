@@ -734,3 +734,97 @@ async fn test_counts_from_the_block_index_match_the_rows() {
         assert!(got_stats.cost.summarised_blocks > 0);
     }
 }
+
+/// Whether a condition keeps every row, one row or none, pushing it into the
+/// scan changes neither the rows nor the counts.
+#[tokio::test]
+async fn universal_rare_and_absent_predicates_match_the_row_filter() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("selectivity_logs.parquet");
+    let logs: Vec<LogRecord> = (0..20_000i64)
+        .map(|i| {
+            let id = if i == 12_345 { "needle" } else { "hay" };
+            LogRecord::new(
+                i + 1,
+                i + 1,
+                9,
+                "INFO".into(),
+                format!("request {id}"),
+                LabelSet::try_from_iter(vec![("env", "prod"), ("id", id)]).unwrap(),
+                LabelSet::try_from_iter(vec![("service.name", "api")]).unwrap(),
+                [0u8; 16],
+                [0u8; 8],
+                0,
+                "".into(),
+                "".into(),
+            )
+        })
+        .collect();
+    write_logs_parquet(&path, &logs);
+    let meta = BlockMetadata {
+        path,
+        start_timestamp_ns: 1,
+        end_timestamp_ns: 20_000,
+        row_count: logs.len(),
+        size_bytes: 0,
+        metric_names: HashSet::new(),
+        label_names: HashSet::new(),
+        label_values: Default::default(),
+        signal_type: SignalType::Logs,
+        wal_range: None,
+        services: None,
+        log_counts: None,
+        source_crc: None,
+    };
+
+    // (what the row predicate asks, the pushed form, rows it keeps)
+    let body = |needle: &'static str, matches: usize| {
+        let filter: LogRowFilter = Arc::new(move |l: &LogRecord| l.body.contains(needle));
+        let pre = scanner::LogColumnPrefilter {
+            body_contains_lower: vec![needle.into()],
+            exact: true,
+            ..Default::default()
+        };
+        (filter, pre, matches)
+    };
+    let pair = |name: &'static str, value: &'static str, matches: usize| {
+        let filter: LogRowFilter =
+            Arc::new(move |l: &LogRecord| l.attributes.get(name) == Some(value));
+        let pre = scanner::LogColumnPrefilter {
+            attr_equals: vec![(name.into(), value.into())],
+            ..Default::default()
+        };
+        (filter, pre, matches)
+    };
+    for (filter, pre, matches) in [
+        body("request", 20_000),
+        body("needle", 1),
+        body("absent", 0),
+        pair("env", "prod", 20_000),
+        pair("id", "needle", 1),
+        pair("id", "absent", 0),
+    ] {
+        let scan = |prefilter| {
+            Scanner::scan_logs_counted_prefiltered(
+                vec![meta.clone()],
+                LogScan {
+                    start_ns: 0,
+                    end_ns: 30_000,
+                    limit: 10,
+                    signal: LogParts {
+                        keep_newest: true,
+                        filter: Some(filter.clone()),
+                        prefilter,
+                        project: None,
+                    },
+                },
+            )
+        };
+        let (want, want_stats) = scan(None).await.unwrap();
+        let (got, got_stats) = scan(Some(pre.clone())).await.unwrap();
+        assert_eq!(got, want, "{pre:?}");
+        assert_eq!(want_stats.total_matched, matches, "{pre:?}");
+        assert_eq!(got_stats.total_matched, matches, "{pre:?}");
+        assert_eq!(got_stats.volume_buckets, want_stats.volume_buckets);
+    }
+}
