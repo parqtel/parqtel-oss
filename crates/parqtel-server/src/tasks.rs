@@ -920,6 +920,43 @@ fn is_single_range_function(query: &str) -> bool {
                 && r.at_ns.is_none())
 }
 
+/// Whether a series can disappear from the result just because the rule stopped
+/// being true. Its alert would then never resolve.
+fn can_drop_series_when_false(expr: &parqtel_query::ast::Expr) -> bool {
+    use parqtel_query::ast::Expr;
+    let any = can_drop_series_when_false;
+    match expr {
+        Expr::Binary(_) => true,
+        Expr::Call(c) => {
+            matches!(c.name.as_str(), "absent" | "absent_over_time") || c.args.iter().any(any)
+        }
+        Expr::Aggregation(a) => any(&a.expr),
+        Expr::Range(r) => any(&r.expr),
+        Expr::Paren(e) | Expr::Unary(_, e) => any(e),
+        Expr::Selector(_) | Expr::Number(_) | Expr::Str(_) => false,
+    }
+}
+
+/// Rounds a step up to a divisor or a multiple of an hour. Over a window of
+/// whole hours the points then still land on the window's end when the executor
+/// widens the step to a rollup tier's 5 minutes or 1 hour.
+fn rollup_safe_step(step_ns: i64) -> i64 {
+    const SECOND: i64 = 1_000_000_000;
+    const HOUR: i64 = 3600 * SECOND;
+    if step_ns > HOUR {
+        return step_ns.saturating_add(HOUR - 1) / HOUR * HOUR;
+    }
+    // A threshold rule's window is minutes: rollups never serve it.
+    if step_ns < 60 * SECOND {
+        return step_ns;
+    }
+    [60, 120, 300, 600, 900, 1200, 1800]
+        .into_iter()
+        .map(|s| s * SECOND)
+        .find(|s| *s >= step_ns)
+        .unwrap_or(HOUR)
+}
+
 /// Steps a threshold rule is evaluated over, for the alert's evidence graph.
 const EVIDENCE_STEPS: i64 = 30;
 
@@ -934,6 +971,14 @@ fn rule_query(
     max_points: usize,
 ) -> parqtel_core::Result<RuleQuery> {
     if parqtel_query::needs_ast(query) && !is_single_range_function(query) {
+        let expr = parqtel_query::parser::parse_expr(query)?;
+        if can_drop_series_when_false(&expr) {
+            return Err(parqtel_core::Error::Validation(
+                "comparisons, arithmetic and absent() are not supported in alert rules; \
+                 put the threshold in `condition`"
+                    .into(),
+            ));
+        }
         // The steps end exactly on `now_ns`, where the condition is decided.
         // Widen a too-fine step here: the executor would otherwise widen it
         // after the alignment, and no point would fall on `now_ns`.
@@ -945,9 +990,10 @@ fn rule_query(
             step_ns,
             max_points.saturating_sub(1).max(1),
         )?;
+        let step_ns = rollup_safe_step(step_ns);
         let steps = now_ns.saturating_sub(start_ns) / step_ns;
         return Ok(RuleQuery::Ast {
-            expr: Box::new(parqtel_query::parser::parse_expr(query)?),
+            expr: Box::new(expr),
             start_ns: now_ns - steps * step_ns,
             end_ns: now_ns,
             step_ns,
@@ -2593,5 +2639,24 @@ mod rule_query_tests {
         assert_eq!((end_ns - start_ns) % step_ns, 0);
         assert!((end_ns - start_ns) / step_ns < 1000);
         assert!(start_ns >= start);
+        // Still on the grid if rollup history widens the step.
+        assert_eq!((end_ns - start_ns) % (60 * minute), 0);
+        assert_eq!((60 * minute) % step_ns, 0);
+    }
+
+    #[test]
+    fn a_rule_whose_series_vanish_when_false_is_refused() {
+        for query in [
+            "sum(cpu) > 0.9",
+            "rate(errors_total[5m]) > 5",
+            "sum(a) / sum(b)",
+            "absent(up)",
+            "max(absent_over_time(up[5m]))",
+        ] {
+            assert!(
+                rule_query(query, 0, 300_000_000_000, None, 1000).is_err(),
+                "{query}"
+            );
+        }
     }
 }

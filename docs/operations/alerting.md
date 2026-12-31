@@ -30,6 +30,10 @@ through an Alertmanager-compatible route tree.
   `rate(x_total[5m]) > 5` fires as soon as the counter itself exceeds 5. Inside
   an aggregation or arithmetic, such as `sum(rate(x_total[5m]))`, the function is
   computed as `/api/v1/query` computes it.
+- Comparisons, arithmetic between expressions and `absent()` are not supported:
+  their series disappear when the condition stops holding, so an alert could
+  never resolve. Such a rule is logged and skipped; put the threshold in
+  `condition`.
 - Rules created or changed through `/api/v1/rules` are not saved. They are lost
   on restart; keep permanent rules in `alerts.rules_dir`.
 - Learned anomaly rules query a baseline window, require at least five samples,

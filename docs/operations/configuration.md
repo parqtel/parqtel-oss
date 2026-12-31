@@ -1032,7 +1032,8 @@ enabled: true
 
 A rule query is read as `/api/v1/query` reads it, so an aggregation such as
 `avg(x)` or `max by (service) (x)` raises one alert per group. A threshold rule
-checks the value of each result series at the evaluation time.
+checks the value of each result series at the evaluation time. Comparisons,
+arithmetic and `absent()` are not supported; such a rule is logged and skipped.
 
 One shape is wrong: a lone `rate`, `increase`, `delta` or `irate` over a
 selector is not computed, and the rule compares the raw sample values. Inside an
