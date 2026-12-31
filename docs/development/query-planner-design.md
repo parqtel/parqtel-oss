@@ -174,11 +174,32 @@ severity condition every record meets, it saved nothing with the 1 MiB chunks
 production uses (21 requests either way, because the index arrives with the
 footer), and 3 of 111 requests with 64 KiB chunks. It was not kept.
 
-The scans do choose between access paths in places: counts from the block index
+A fourth trial is in the code. Before a log scan reads a remote block it picks
+one of two plans: read chunks as they are needed, or fetch the missing ones
+first, one request for each contiguous run. It takes the second when the bytes
+the candidate rows would leave unused are less than 256 KiB for each request
+saved. The inputs are the candidate fraction from the skip index and row groups,
+which chunks are already cached, and the requests each plan needs. It fetches at
+most the 8 chunks one open keeps.
+
+| Cold requests, 20 ms each | Demand reads | With the choice |
+|---|---:|---:|
+| newest 10, word in every record | 24 | 12 |
+| newest 10, word in one record in ten | 24 | 12 |
+| rare word, skip index | 7 | 7 |
+| universal word, skip index | 21 | 9 |
+| universal word, no skip index | 18 | 6 |
+
+Bytes were the same in each pair. The newest-10 searches took 131 ms against
+227 ms, one run each. The exchange rate is a constant, not measured from the
+store, and the store in these tests had no bandwidth limit.
+
+The scans also choose between access paths elsewhere: counts from the block index
 instead of rows, a cached whole block instead of range reads, range reads only
-for large blocks, rollup tiers, and word indexes for ranked search. These are
-fixed rules. No route estimates cardinality, cache residency and remote cost
-against each other, which the project brief asks for.
+for large blocks, rollup tiers, and word indexes for ranked search. Those
+are fixed rules. Only the log scan weighs cardinality, cache residency and remote
+cost against each other; metric and trace scans do not, which the project brief
+asks for.
 
 ## Decisions needed
 

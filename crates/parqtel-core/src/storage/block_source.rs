@@ -16,7 +16,7 @@
 use bytes::Bytes;
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::reader::{ChunkReader, Length};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Read;
 #[cfg(not(unix))]
@@ -28,6 +28,12 @@ pub const CHUNK_BYTES: u64 = 1024 * 1024;
 
 /// How many chunks one open of a block holds on to, beyond the shared cache.
 const RECENT_CHUNKS: usize = 8;
+
+/// The extra bytes worth transferring to save one request, for
+/// [`RemoteBlock::prefetch`].
+// shortcut: a fixed exchange rate (about 2.5 ms at 100 MB/s); measure the
+// store's latency and bandwidth if a deployment needs it tuned.
+const REQUEST_WORTH_BYTES: u64 = 256 * 1024;
 
 /// Blocks smaller than this are cheaper to download whole than to read by range:
 /// the fixed cost of a request outweighs the bytes saved.
@@ -57,6 +63,18 @@ impl BlockSource {
         match self {
             Self::Local(_) => CHUNK_BYTES,
             Self::Remote(remote) => remote.chunk_bytes(),
+        }
+    }
+
+    /// Before a scan that will read `spans` (byte offset and length) and
+    /// expects to use `wanted` of them, between 0 and 1: fetches a remote
+    /// block's missing chunks in one request per run when that is the cheaper
+    /// plan, and otherwise leaves them to be read as they are needed. A local
+    /// block has nothing to do.
+    pub(crate) fn prefetch(&self, spans: &[(u64, u64)], wanted: f64) -> ParquetResult<()> {
+        match self {
+            Self::Local(_) => Ok(()),
+            Self::Remote(remote) => remote.prefetch(spans, wanted),
         }
     }
 
@@ -216,6 +234,37 @@ impl RemoteBlock {
 
     fn chunk_bytes(&self) -> u64 {
         self.cache.chunk_bytes
+    }
+
+    /// Reading on demand takes a request for each missing chunk; fetching runs
+    /// takes one for each run, and transfers whatever of them goes unused.
+    /// Holds at most [`RECENT_CHUNKS`], so what it fetches is still there when
+    /// the scan gets to it.
+    fn prefetch(&self, spans: &[(u64, u64)], wanted: f64) -> ParquetResult<()> {
+        let chunk_bytes = self.chunk_bytes();
+        let chunks: BTreeSet<u64> = spans
+            .iter()
+            .filter(|(_, len)| *len > 0)
+            .flat_map(|(start, len)| {
+                let end = start.saturating_add(*len).min(self.len);
+                start / chunk_bytes..=end.saturating_sub(1) / chunk_bytes
+            })
+            .collect();
+        let missing: Vec<u64> = chunks
+            .into_iter()
+            .filter(|i| !self.cache.holds(&self.location, *i) && self.recent_chunk(*i).is_none())
+            .take(RECENT_CHUNKS)
+            .collect();
+        let runs = || missing.chunk_by(|a, b| a + 1 == *b);
+        let saved = (missing.len() - runs().count()) as u64;
+        let unused = (1.0 - wanted) * (missing.len() as u64 * chunk_bytes) as f64;
+        if saved == 0 || unused > (saved * REQUEST_WORTH_BYTES) as f64 {
+            return Ok(());
+        }
+        for run in runs() {
+            self.chunks(run[0], run[run.len() - 1])?;
+        }
+        Ok(())
     }
 
     fn read(&self, start: u64, length: usize) -> ParquetResult<Bytes> {
@@ -512,6 +561,12 @@ impl ChunkCache {
         }
     }
 
+    /// Whether the chunk is held, without counting it as a use.
+    fn holds(&self, location: &str, chunk: u64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.entries.contains_key(&(location.to_string(), chunk))
+    }
+
     fn get(&self, location: &str, chunk: u64, reader: u64) -> Option<Bytes> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.tick += 1;
@@ -767,6 +822,48 @@ mod tests {
             let chunks = block.chunks(4, 7).unwrap();
             drop(block);
             assert!(chunks.iter().all(Bytes::is_unique));
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Dense, cold reads are fetched ahead; sparse or cached ones are not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefetch_fetches_dense_cold_chunks_only() {
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let path = object_store::path::Path::from("blocks/big.parquet");
+        let body = vec![7u8; 8 << 20];
+        store.put(&path, body.clone().into()).await.unwrap();
+        let (len, handle) = (body.len() as u64, tokio::runtime::Handle::current());
+        let cache = Arc::new(ChunkCache::new(64 << 20));
+        tokio::task::spawn_blocking(move || {
+            let open = || {
+                RemoteBlock::new(
+                    store.clone(),
+                    path.clone(),
+                    len,
+                    handle.clone(),
+                    cache.clone(),
+                )
+            };
+            let spans = [(0, 4 * CHUNK_BYTES)];
+            let sparse = open();
+            sparse.prefetch(&spans, 0.1).unwrap();
+            assert_eq!(sparse.fetched_bytes(), 0);
+            let dense = open();
+            dense.prefetch(&spans, 1.0).unwrap();
+            assert_eq!(dense.fetched_bytes(), 4 * CHUNK_BYTES);
+            dense.read(0, 4 * CHUNK_BYTES as usize).unwrap();
+            assert_eq!(dense.fetched_bytes(), 4 * CHUNK_BYTES);
+            let warm = open();
+            warm.prefetch(&spans, 1.0).unwrap();
+            assert_eq!(warm.fetched_bytes(), 0);
+            // No more than one open keeps.
+            let wide = open();
+            wide.prefetch(&[(4 * CHUNK_BYTES, 4 * CHUNK_BYTES)], 1.0)
+                .unwrap();
+            assert!(wide.fetched_bytes() <= RECENT_CHUNKS as u64 * CHUNK_BYTES);
         })
         .await
         .unwrap();
