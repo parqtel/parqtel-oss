@@ -865,6 +865,9 @@ pub(crate) fn spawn_alert_eval_task(state: AppState, interval_secs: u64) -> Join
     tokio::spawn(async move {
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(interval_secs.max(1)));
+        // A cycle that overruns its period is not followed by a burst of
+        // back-to-back cycles.
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
             let rules = state.inner.alert_registry.list_enabled().await;
@@ -927,12 +930,12 @@ pub(crate) fn spawn_alert_eval_task(state: AppState, interval_secs: u64) -> Join
                     Ok(p) => p,
                     Err(_) => continue,
                 };
-                let Some(_scan_slot) = parqtel_core::Scanner::try_reserve_background_scan_slot()
-                else {
-                    tracing::debug!(rule_id = %rule.id, "skipping alert evaluation while its scan slot is busy");
-                    continue;
-                };
-                let evaluated = state.inner.query_executor.execute(plan).await;
+                // Its block reads wait for the slots reserved for alerts, not
+                // behind queries.
+                let evaluated = parqtel_core::storage::scanner::in_background_slot(
+                    state.inner.query_executor.execute(plan),
+                )
+                .await;
                 // A rule that cannot be evaluated cannot fire; say so.
                 if let Err(e) = &evaluated {
                     tracing::warn!(rule_id = %rule.id, "alert rule not evaluated: {e}");

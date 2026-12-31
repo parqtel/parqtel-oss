@@ -4,7 +4,8 @@
 use crate::{Error, Result};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The work a query did, for `explain=true`. Counts and times only, never
@@ -15,6 +16,9 @@ pub struct QueryCost {
     pub blocks_scanned: u64,
     /// Blocks ruled out by their filter files or footers before the scan.
     pub blocks_pruned: u64,
+    /// Rows the block index records for the scanned blocks: what a scan was
+    /// expected to read at most, beside what it decoded.
+    pub block_rows: u64,
     /// Scanned blocks read without a series table or log skip index.
     pub blocks_unindexed: u64,
     /// Rows decoded from blocks, once per pass: a read that filters first and
@@ -26,6 +30,41 @@ pub struct QueryCost {
     pub slot_wait_us: u64,
     /// Time scan threads held a slot, summed over threads.
     pub scan_us: u64,
+    /// Wall time during which at least one scan thread held a slot.
+    pub read_us: u64,
+    /// The rest of the query's time so far: evaluation and merging, and also
+    /// any wait for a slot or an object store while nothing was being read.
+    pub evaluate_us: u64,
+}
+
+/// The wall time covered by the scans of one query, which may overlap.
+#[derive(Default)]
+struct Reading {
+    active: u32,
+    since: Option<Instant>,
+    total: Duration,
+}
+
+impl Reading {
+    fn begin(&mut self, now: Instant) {
+        if self.active == 0 {
+            self.since = Some(now);
+        }
+        self.active += 1;
+    }
+
+    fn end(&mut self, now: Instant) {
+        self.active = self.active.saturating_sub(1);
+        if self.active == 0 {
+            if let Some(since) = self.since.take() {
+                self.total += now.duration_since(since);
+            }
+        }
+    }
+
+    fn total(&self, now: Instant) -> Duration {
+        self.total + self.since.map_or(Duration::ZERO, |s| now.duration_since(s))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -33,6 +72,7 @@ pub(crate) enum Count {
     BlocksScanned,
     BlocksPruned,
     BlocksUnindexed,
+    BlockRows,
     RowsDecoded,
     RowsReturned,
     SlotWaitUs,
@@ -42,20 +82,33 @@ pub(crate) enum Count {
 #[derive(Default)]
 pub(crate) struct QueryContext {
     cancelled: AtomicBool,
-    counts: [AtomicU64; 7],
+    counts: [AtomicU64; 8],
+    reading: Mutex<Reading>,
+    started: Option<Instant>,
 }
 
 impl QueryContext {
+    fn reading(&self) -> MutexGuard<'_, Reading> {
+        self.reading.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn cost(&self) -> QueryCost {
+        let now = Instant::now();
+        let micros = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+        let read_us = micros(self.reading().total(now));
+        let elapsed = self.started.map_or(0, |s| micros(now.duration_since(s)));
         let get = |what: Count| self.counts[what as usize].load(Ordering::Relaxed);
         QueryCost {
             blocks_scanned: get(Count::BlocksScanned),
             blocks_pruned: get(Count::BlocksPruned),
             blocks_unindexed: get(Count::BlocksUnindexed),
+            block_rows: get(Count::BlockRows),
             rows_decoded: get(Count::RowsDecoded),
             rows_returned: get(Count::RowsReturned),
             slot_wait_us: get(Count::SlotWaitUs),
             scan_us: get(Count::ScanUs),
+            read_us,
+            evaluate_us: elapsed.saturating_sub(read_us),
         }
     }
 }
@@ -64,7 +117,18 @@ tokio::task_local! {
     static QUERY: Arc<QueryContext>;
     static SHARE: Arc<Semaphore>;
     static STEPS: ();
+    static BACKGROUND: ();
     static BULK: ();
+}
+
+/// Runs `work` with its block reads taken from the background pool, so it does
+/// not wait behind queries holding every slot of theirs.
+pub async fn in_background_slot<F: std::future::Future>(work: F) -> F::Output {
+    BACKGROUND.scope((), work).await
+}
+
+pub(super) fn in_background() -> bool {
+    BACKGROUND.try_with(|()| ()).is_ok()
 }
 
 /// Marks `work` as a bulk export: all such work together holds at most half of
@@ -113,6 +177,21 @@ pub(crate) fn current() -> Option<Arc<QueryContext>> {
     QUERY.try_with(Arc::clone).ok()
 }
 
+/// Marks a scan of this thread's query as holding, or no longer holding, a slot.
+pub(crate) fn reading(active: bool) {
+    THREAD.with_borrow(|context| {
+        if let Some(context) = context {
+            let now = Instant::now();
+            let mut reading = context.reading();
+            if active {
+                reading.begin(now);
+            } else {
+                reading.end(now);
+            }
+        }
+    });
+}
+
 /// Puts `context` on this thread until [`leave`].
 pub(crate) fn enter(context: Option<Arc<QueryContext>>) {
     THREAD.set(context);
@@ -149,7 +228,10 @@ pub async fn cancel_on_drop<F: std::future::Future>(query: F) -> F::Output {
             self.0.cancelled.store(true, Ordering::Relaxed);
         }
     }
-    let context = Arc::new(QueryContext::default());
+    let context = Arc::new(QueryContext {
+        started: Some(Instant::now()),
+        ..Default::default()
+    });
     let _cancel = Cancel(Arc::clone(&context));
     QUERY.scope(context, query).await
 }
@@ -183,4 +265,24 @@ pub fn check_cancelled() -> Result<()> {
         return Err(Error::Internal("query cancelled".into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_reads_count_their_wall_time_once() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut reading = Reading::default();
+        reading.begin(at(0));
+        reading.begin(at(2));
+        reading.end(at(5));
+        assert_eq!(reading.total(at(6)), Duration::from_millis(6));
+        reading.end(at(8));
+        reading.begin(at(20));
+        reading.end(at(21));
+        assert_eq!(reading.total(at(30)), Duration::from_millis(9));
+    }
 }

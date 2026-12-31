@@ -136,7 +136,8 @@ datasets = ["api-*"]
 ```
 
 - A non-default dataset prefixes `<storage.data_dir>/<dataset>` and
-  `<logs.data_dir>/<dataset>`.
+  `<logs.data_dir>/<dataset>`. It does not change `object_store.prefix`: give
+  each dataset its own, or the second node refuses to start.
 - A token with a non-empty `datasets` list may access only matching names;
   `*` is a glob.
 - A conflicting `X-Parqtel-Dataset` header returns 403. Dataset names allow

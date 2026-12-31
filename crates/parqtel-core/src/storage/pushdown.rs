@@ -28,6 +28,9 @@ pub enum Pushdown {
     },
     /// A label, attribute or resource attribute `name` equals `value`.
     Pair(String, String),
+    /// A record's field of this bare name, its attribute or else its resource
+    /// attribute, equals `value`.
+    Field(String, String),
     /// A label passes a test that an absent label never does.
     LabelTest(String, ValueTest),
     /// The metric has this name, compared as the language compares it.
@@ -59,6 +62,8 @@ impl Pushdown {
             exact: true,
             ..Default::default()
         };
+        // Whether columns and row lists together say all the tree says.
+        let (mut listed, mut fields) = (true, false);
         for leaf in self.leaves() {
             match leaf {
                 Pushdown::MinSeverity(min) => {
@@ -80,10 +85,21 @@ impl Pushdown {
                         pre.attr_equals.push((name.clone(), value.clone()));
                     }
                     pre.exact = false;
+                    listed = false;
                 }
-                _ => pre.exact = false,
+                Pushdown::Field(name, value) => {
+                    pre.attr_equals.push((name.clone(), value.clone()));
+                    pre.exact = false;
+                    fields = true;
+                }
+                _ => {
+                    pre.exact = false;
+                    listed = false;
+                }
             }
         }
+        // A service pair only narrows here; its column decides it.
+        pre.exact_with_lists = listed && fields;
         pre
     }
 
@@ -102,7 +118,7 @@ impl Pushdown {
                     }
                     selector.service.get_or_insert_with(|| value.clone());
                 }
-                Pushdown::Pair(name, value) => {
+                Pushdown::Pair(name, value) | Pushdown::Field(name, value) => {
                     selector.equals.push((name.clone(), value.clone()));
                 }
                 Pushdown::LabelTest(name, test) => {
