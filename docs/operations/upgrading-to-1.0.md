@@ -53,6 +53,17 @@ filter file for each older log and metric block, and an attribute list file
    Keep the mixed period short: a 0.6.3 node does not know the lease, and may
    briefly see a catalog change that was never committed.
 
+## Alert rules that aggregate
+
+0.6.3 added the series of each group together for `max by (...)` or
+`avg by (...)`, and raised one alert per series for `avg(x)` without `by`. Both
+now return what `/api/v1/query` returns, so re-check the thresholds of rules that
+aggregate.
+
+Their alerts also carry new labels. An alert already open under the old labels is
+not evaluated again and stays open: resolve it once by hand in the console or
+with `POST /api/v1/alerts/:id/resolve`.
+
 ## Rolling back
 
 Stop the new version and start 0.6.3 on the same data.
