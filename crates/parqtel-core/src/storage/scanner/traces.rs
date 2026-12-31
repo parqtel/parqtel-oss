@@ -461,6 +461,10 @@ impl Scanner {
                 crate::storage::scanner::Count::RowsDecoded,
                 record_batch.num_rows() as u64,
             );
+            crate::storage::scanner::charge(
+                record_batch.get_array_memory_size()
+                    + record_batch.num_rows() * std::mem::size_of::<Span>(),
+            );
             for row in 0..record_batch.num_rows() {
                 match decode(&record_batch, row) {
                     Ok(span) => spans.push(span),

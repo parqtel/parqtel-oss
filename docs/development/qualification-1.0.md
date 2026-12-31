@@ -162,9 +162,11 @@ Refused batches get `UNAVAILABLE`, which OTLP clients retry.
   flush.
 - A reader takes at most 1,000,000 buffered rows from each writer.
 - An invalid regular expression matches nothing without an error.
-- Severity, trace ID and span ID have no postings. Dense bitmaps are built in
-  memory, not stored.
-- The per-principal limit counts queries, not bytes.
+- Severity, trace ID and span ID have no postings, by choice: block counts and
+  columns cover severity, and trace ID lists cost about 3.2 bytes a record. Dense
+  bitmaps are built in memory, not stored.
+- The per-principal byte budget counts records decoded from blocks only, not
+  unflushed or remote rows, aggregation state or the response.
 - The query planner follows a fixed order; it does not choose a plan from
   measured cost ([measurements](query-planner-design.md)).
 - Disk has no tier for range-read chunks, and unfinished multipart uploads need a

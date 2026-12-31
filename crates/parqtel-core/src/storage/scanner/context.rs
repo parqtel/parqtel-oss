@@ -105,6 +105,70 @@ pub(crate) struct QueryContext {
     counts: [AtomicU64; 11],
     reading: Mutex<Reading>,
     started: Option<Instant>,
+    memory: std::sync::OnceLock<Arc<QueryMemory>>,
+}
+
+/// What one query has taken of its principal's memory budget, held in KiB as
+/// permits of the principal's semaphore and given back when dropped.
+pub struct QueryMemory {
+    share: Arc<Semaphore>,
+    held: Mutex<Option<OwnedSemaphorePermit>>,
+    exceeded: AtomicBool,
+}
+
+impl QueryMemory {
+    /// A budget with one permit of `share` a KiB.
+    pub fn new(share: Arc<Semaphore>) -> Arc<Self> {
+        Arc::new(Self {
+            share,
+            held: Mutex::default(),
+            exceeded: AtomicBool::new(false),
+        })
+    }
+
+    /// Whether a charge did not fit. The query's results are then incomplete.
+    #[must_use]
+    pub fn exceeded(&self) -> bool {
+        self.exceeded.load(Ordering::Relaxed)
+    }
+
+    fn charge(&self, bytes: usize) {
+        let kib = u32::try_from(bytes.div_ceil(1024)).unwrap_or(u32::MAX);
+        match Arc::clone(&self.share).try_acquire_many_owned(kib) {
+            Ok(permit) => {
+                let mut held = self
+                    .held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match held.as_mut() {
+                    Some(held) => held.merge(permit),
+                    None => *held = Some(permit),
+                }
+            }
+            Err(_) => self.exceeded.store(true, Ordering::Relaxed),
+        }
+    }
+}
+
+/// Charges the records `query` decodes from blocks to `memory`. Once a charge
+/// does not fit, its block reads fail. Call inside [`cancel_on_drop`].
+pub async fn with_query_memory<F: std::future::Future>(
+    memory: Arc<QueryMemory>,
+    query: F,
+) -> F::Output {
+    if let Some(context) = current() {
+        let _ = context.memory.set(memory);
+    }
+    query.await
+}
+
+/// Charges `bytes` of decoded records to the query this thread works for.
+pub(crate) fn charge(bytes: usize) {
+    THREAD.with_borrow(|context| {
+        if let Some(memory) = context.as_ref().and_then(|c| c.memory.get()) {
+            memory.charge(bytes);
+        }
+    });
 }
 
 impl QueryContext {
@@ -294,6 +358,17 @@ pub fn carry_cancel<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
 
 /// Fails once the query this thread is working for has been dropped.
 pub fn check_cancelled() -> Result<()> {
+    let exceeded = THREAD.with_borrow(|context| {
+        context
+            .as_ref()
+            .and_then(|context| context.memory.get())
+            .is_some_and(|memory| memory.exceeded())
+    });
+    if exceeded {
+        return Err(Error::Validation(
+            "query exceeds query.max_bytes_per_principal".into(),
+        ));
+    }
     let cancelled = THREAD.with_borrow(|context| {
         context
             .as_ref()

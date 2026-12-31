@@ -41,6 +41,15 @@ impl ScanShares {
         self.of(principal?)?.acquire_owned().await.ok()
     }
 
+    /// A memory budget for one of `principal`'s queries, when there is a limit.
+    pub fn memory(
+        &self,
+        principal: Option<&str>,
+    ) -> Option<Arc<parqtel_core::storage::scanner::QueryMemory>> {
+        let share = self.of(principal?)?;
+        Some(parqtel_core::storage::scanner::QueryMemory::new(share))
+    }
+
     /// Runs `query` within `principal`'s share, when there is a limit and a
     /// principal to apply it to.
     pub async fn run<F: std::future::Future>(
