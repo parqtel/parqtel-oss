@@ -6,7 +6,7 @@ build, on one Apple M1 (8 cores, 8 GB, local disk) on 2026-12-31, unless a
 section names an earlier commit. The machine was also in use: load averages of 9
 to 16 and about 4 GB of swap around the runs.
 
-All 11 CI checks passed on `2dae367`.
+All 11 CI checks passed on `028d53c`, the commit of the 10 M latency columns.
 
 ## Gates
 
@@ -14,7 +14,7 @@ All 11 CI checks passed on `2dae367`.
 |---|---|---|
 | Interactive logs, 10 B | **not measured** | passes at 10 M only |
 | Interactive metrics, 10 B points | **not measured** | at reduced scale the 24-hour dashboard passes under [mixed ingest](#the-dashboard-without-pre-aggregation) only with `preaggregated=true` |
-| Correlation drill-down under 1 s | passes with 10 M logs and spans | `exemplar_to_logs`: worst p95 441 ms idle, 765 ms under load |
+| Correlation drill-down under 1 s | passes with 10 M logs and spans | `exemplar_to_logs`: worst p95 499 ms idle, 980 ms under load |
 | Correctness | no unexplained differences in the checks below | one known rollback difference |
 | Ingestion | short runs only | see [ingest rates](#ingest-rates) |
 | Elasticity | partly | scale and reader checks pass; see [not tested](#not-tested) |
@@ -33,28 +33,41 @@ over every file in `deploy/helm/parqtel/ci/` passed.
 `scripts/bench/qualification.json` (three runs, concurrency 1 and 8). Both runs
 are reduced scale, so the runner reports `not a qualification`. The loaded
 columns repeat the warm passes while `otlp_load ... mixed` sends 200,000 items a
-second over OTLP/gRPC; both loads held that rate with no refused batch (150 s and
-90 s). Worst warm p95:
+second over OTLP/gRPC; both loads held that rate with no refused batch. The 10 M
+columns ran on `028d53c` (the higher of an idle-only and a loaded run), the one
+day columns on `2dae367`. Worst warm p95:
 
 | Gate | 10 M, idle | 10 M, loaded | One day, idle | One day, loaded | Limit |
 |---|---:|---:|---:|---:|---:|
-| trace lookup | 19 ms | 120 ms | — | — | 1 s |
-| newest 100 filtered logs | 106 ms | 191 ms | — | — | 1 s |
-| selective text | 34 ms | 128 ms | — | — | 1 s |
-| indexed count | 197 ms | 319 ms | — | — | 1 s |
-| exact metric selector | 3 ms | 7 ms | 2 ms | 5 ms | 1 s |
-| one-hour rate over 100 series | 14 ms | 22 ms | 14 ms | 21 ms | 1 s |
-| 24-hour dashboard, `preaggregated=true` | 95 ms | 216 ms | 302 ms | 421 ms | 1 s |
-| trace to logs, from a known trace id | 347 ms | 681 ms | — | — | 1 s |
-| exemplar to logs | 441 ms | 765 ms | — | — | 1 s |
-| delay until searchable | 10 ms | 15 ms | 17 ms | 15 ms | 2 s |
+| trace lookup | 20 ms | 167 ms | — | — | 1 s |
+| newest 100 filtered logs | 147 ms | 298 ms | — | — | 1 s |
+| selective text | 42 ms | 135 ms | — | — | 1 s |
+| indexed count | 211 ms | 509 ms | — | — | 1 s |
+| exact metric selector | 4 ms | 10 ms | 2 ms | 5 ms | 1 s |
+| one-hour rate over 100 series | 18 ms | 108 ms | 14 ms | 21 ms | 1 s |
+| 24-hour dashboard, `preaggregated=true` | 118 ms | 409 ms | 302 ms | 421 ms | 1 s |
+| trace to logs, from a known trace id | 380 ms | 776 ms | — | — | 1 s |
+| exemplar to logs | 499 ms | 980 ms | — | — | 1 s |
+| delay until searchable | 7 ms | 24 ms | 17 ms | 15 ms | 2 s |
 
 10 M means 10 M logs, 10 M spans and 10 M metric points; one day means 57.6 M
 points. Both used 10,000 series against a frozen target of 100,000. The 10 M
 metric data spans about 4 h, so only the day columns test a full day.
 
-The loaded columns for trace and log gates are higher than idle by up to 90 ms
-for single-signal queries and 334 ms for correlation.
+The machine's load average was 10 to 13 during the `028d53c` runs, and those
+figures are higher than the earlier ones. To separate the code from the machine,
+the loaded 10 M run was then repeated alternately on the two commits:
+
+| Loaded worst p95 | `2dae367` | `028d53c` | `2dae367` |
+|---|---:|---:|---:|
+| newest 100 filtered logs | 297 ms | 260 ms | 220 ms |
+| indexed count | 367 ms | 398 ms | 378 ms |
+| 24-hour dashboard | 353 ms | 281 ms | 298 ms |
+| exemplar to logs | 870 ms | 798 ms | 839 ms |
+
+No gate differs beyond the spread of the two runs of the same build by more than
+a few tens of milliseconds. Exemplar to logs came within 20 ms of its 1 s limit
+in one run (980 ms).
 
 ## The dashboard without pre-aggregation
 
@@ -145,8 +158,9 @@ Refused batches get `UNAVAILABLE`, which OTLP clients retry.
 - 100 M, 1 B and 10 B records. `qualify.py --plan` estimates 360 GB of data,
   720 GB with compaction headroom and 83 hours of ingest for 10 B of each
   signal; this machine has about 10 GB free.
-- Mixed 0.6.3 and new nodes against one bucket, and rollback of a sharded
-  deployment.
+- Rollback of a sharded deployment. A rolling upgrade from 0.6.3 was tested once
+  on MinIO, for log records only
+  ([upgrading](../operations/upgrading-to-1.0.md)).
 - A backfill killed part way. Unit tests cover missing, damaged and stale filter
   files, and each file is written to a temporary name and renamed.
 - A paused old leader and racing compactors as separate processes.
