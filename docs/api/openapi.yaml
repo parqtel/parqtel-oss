@@ -4192,7 +4192,8 @@ paths:
           schema:
             type: integer
             default: 50
-          description: Maximum number of correlated events returned.
+            maximum: 10000
+          description: Maximum number of correlated events returned; a larger value is lowered to 10000.
       responses:
         "200":
           description: Correlated events
