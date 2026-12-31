@@ -19,10 +19,8 @@ use crate::state::AppState;
 ///
 /// Every buffered row in the window is returned: a row leaves the buffer once its
 /// block is published.
-// shortcut: a reader that has adopted the block before the drop (one WAL commit
-// later) sees those rows twice, and one that has not yet adopted it sees them on
-// neither side for up to a catalog interval; tag buffered rows with their block
-// to close both.
+// A reader names the blocks it has, so their rows are left out, and a writer
+// keeps flushed rows for three catalog intervals. A reader older than that says so.
 pub async fn buffer_query(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -80,32 +78,30 @@ pub async fn buffer_query(
                 .into_iter()
                 .map(|point| (metric.to_string(), point))
                 .collect();
+            let truncated = out.len() > limit;
             out.truncate(limit);
             RemoteBufferRows {
+                truncated,
                 points: out,
                 ..Default::default()
             }
         }
         RemoteSignal::Logs => {
-            let logs = buffer
-                .scan_logs_outside(start_ns, end_ns, &listed)
-                .await
-                .into_iter()
-                .take(limit)
-                .collect::<Vec<_>>();
+            let mut logs = buffer.scan_logs_outside(start_ns, end_ns, &listed).await;
+            let truncated = logs.len() > limit;
+            logs.truncate(limit);
             RemoteBufferRows {
+                truncated,
                 logs,
                 ..Default::default()
             }
         }
         RemoteSignal::Traces => {
-            let spans = buffer
-                .scan_spans_outside(start_ns, end_ns, &listed)
-                .await
-                .into_iter()
-                .take(limit)
-                .collect::<Vec<_>>();
+            let mut spans = buffer.scan_spans_outside(start_ns, end_ns, &listed).await;
+            let truncated = spans.len() > limit;
+            spans.truncate(limit);
             RemoteBufferRows {
+                truncated,
                 spans,
                 ..Default::default()
             }

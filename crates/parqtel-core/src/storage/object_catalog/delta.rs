@@ -83,6 +83,37 @@ pub struct CatalogView {
     deltas: BTreeMap<String, Arc<CatalogDelta>>,
 }
 
+impl CatalogView {
+    /// Keys retired lately: by recent folds and by the deltas not yet folded.
+    #[must_use]
+    pub fn retired(&self) -> Vec<String> {
+        let folded = self.snapshot.recent_retired.iter().flat_map(|r| &r.keys);
+        let pending = self.deltas.values().flat_map(|d| merged_away(d));
+        folded.chain(pending).cloned().collect()
+    }
+}
+
+/// How long a snapshot remembers merged-away keys: far longer than the three
+/// catalog intervals a writer holds their rows.
+// shortcut: wrong past a catalog interval of 200 s.
+const RETIRED_FOR_SECS: u64 = 600;
+
+/// Keys a delta retired because it lists their merge. Retention and withdrawals
+/// add nothing, and no writer holds rows that old.
+fn merged_away(delta: &CatalogDelta) -> &[String] {
+    if delta.add.is_empty() {
+        &[]
+    } else {
+        &delta.retire
+    }
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// Applies `deltas` to `base`. With `fold`, the retires become the new
 /// tombstones; otherwise the base's tombstones stand.
 pub(super) fn apply<'a>(
@@ -98,10 +129,12 @@ pub(super) fn apply<'a>(
         .map(|block| (block.key.clone(), block))
         .collect();
     let mut folded_retires = BTreeSet::new();
+    let mut merged = BTreeSet::new();
     for delta in deltas {
         for block in &delta.add {
             by_key.insert(block.key.clone(), block.clone());
         }
+        merged.extend(merged_away(delta).iter().cloned());
         for key in &delta.retire {
             retired.insert(key.clone());
             folded_retires.insert(key.clone());
@@ -119,6 +152,16 @@ pub(super) fn apply<'a>(
     blocks.sort_by(|a, b| (a.start_timestamp_ns, &a.key).cmp(&(b.start_timestamp_ns, &b.key)));
     manifest.blocks = blocks;
     if fold {
+        let now = unix_secs();
+        manifest
+            .recent_retired
+            .retain(|r| now.saturating_sub(r.at_secs) < RETIRED_FOR_SECS);
+        if !merged.is_empty() {
+            manifest.recent_retired.push(super::RetiredAt {
+                at_secs: now,
+                keys: merged,
+            });
+        }
         manifest.tombstones = folded_retires;
     }
     manifest
@@ -626,6 +669,33 @@ mod tests {
         assert!(catalog.list_deltas().await.unwrap().is_empty());
         let refreshed = catalog.read_view(Some(held)).await.unwrap().unwrap();
         assert_eq!(keys(&refreshed), ["snap", "d1", "d2"]);
+    }
+
+    #[test]
+    fn merged_away_keys_are_remembered_by_time_not_by_fold() {
+        let mut manifest = CatalogManifest::default();
+        for i in 0..20 {
+            let merge = CatalogDelta {
+                add: vec![block(&format!("merged{i}"), i)],
+                retire: vec![format!("k{i}")],
+                ..Default::default()
+            };
+            manifest = apply(&manifest, [&merge], true);
+        }
+        let expired = CatalogDelta {
+            retire: vec!["by-retention".into()],
+            ..Default::default()
+        };
+        manifest = apply(&manifest, [&expired], true);
+        let keys = |m: &CatalogManifest| -> Vec<String> {
+            let all = m.recent_retired.iter().flat_map(|r| &r.keys);
+            all.cloned().collect()
+        };
+        assert_eq!(keys(&manifest).len(), 20, "{:?}", keys(&manifest));
+        assert!(!keys(&manifest).contains(&"by-retention".to_string()));
+        manifest.recent_retired[0].at_secs -= RETIRED_FOR_SECS;
+        manifest = apply(&manifest, std::iter::empty(), true);
+        assert_eq!(keys(&manifest).len(), 19);
     }
 
     /// A stale writer's add of a key a fold already retired stays filtered.

@@ -55,6 +55,21 @@ bucket while the query ran, so the result may be incomplete.
 `parqtel_scan_missing_blocks_total` counts those reads; alert when it rises. A
 block retired just before the query read it can raise it once.
 
+`x-parqtel-incomplete: true` means the answer may be missing rows, and
+`warnings` in the body says why:
+
+- a writer did not answer, so its unflushed rows are missing;
+- a writer held more unflushed rows than one reply carries (1,000,000);
+- the reader has not synced the catalog for three `catalog_interval_secs`;
+- the endpoint does not read writers at all. On a reader that is SQL, the live
+  tail, the metric, label and field lists, and a search that does not name its
+  metric.
+
+The log export (`/api/v1/logs/stream`) adds a `{"warning": "..."}` line instead,
+and MCP tools copy `warnings` into their results. Grafana SimpleJSON answers are
+arrays, so they carry only the header, which Grafana does not show; the reader
+logs the reasons.
+
 | Metric | What it tells you |
 |--------|-------------------|
 | `parqtel_scan_slots_in_use` | Slots currently held by scans |

@@ -40,6 +40,9 @@ pub(crate) fn is_query_path(path: &str) -> bool {
         // Grafana SimpleJSON queries scan the same blocks.
         || path == "/query"
         || path == "/search"
+        || path == "/tag-keys"
+        // Dashboard rendering runs each panel's query.
+        || (path.starts_with("/api/v1/dashboards/") && path.ends_with("/render"))
 }
 
 /// OTLP/HTTP ingest paths guarded by the concurrency limit.
@@ -84,6 +87,44 @@ async fn query_timeout(
 
 /// Keeps a principal's queries within its limit and their scans within its
 /// share of the slots. Inner to authentication, which names the principal.
+/// Says so when an answer may be missing rows: a header on every response, and
+/// Prometheus-style `warnings` on a JSON object body.
+pub(crate) async fn report_incomplete(response: Response, reasons: Vec<String>) -> Response {
+    if reasons.is_empty() || !response.status().is_success() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    parts
+        .headers
+        .insert("x-parqtel-incomplete", HeaderValue::from_static("true"));
+    // Anything else may be an endless stream, so only JSON is read back.
+    let json_body = parts
+        .headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    if !json_body {
+        return Response::from_parts(parts, body);
+    }
+    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Ok(serde_json::Value::Object(mut json)) = serde_json::from_slice(&bytes) else {
+        // Grafana SimpleJSON answers are arrays with nowhere to say why.
+        tracing::warn!(?reasons, "a query answer may be missing rows");
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    };
+    let warnings = json
+        .entry("warnings")
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    if let Some(warnings) = warnings.as_array_mut() {
+        warnings.extend(reasons.into_iter().map(serde_json::Value::String));
+    }
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    let body = serde_json::Value::Object(json).to_string();
+    Response::from_parts(parts, axum::body::Body::from(body))
+}
+
 async fn scan_share(
     State(state): State<AppState>,
     req: Request<axum::body::Body>,
@@ -109,6 +150,9 @@ async fn scan_share(
         }
         None => run.await,
     };
+    // Here, so the permits below still cover the rewritten body.
+    let reasons = parqtel_core::storage::scanner::incomplete_reasons();
+    let response = report_incomplete(response, reasons).await;
     if query.is_none() && memory.is_none() {
         return response;
     }

@@ -518,7 +518,8 @@ macro_rules! handler_for {
         let client = Arc::new($client);
         Arc::new(move |params: Value| {
             let client = client.clone();
-            Box::pin(async move { $handle(&client, &params).await }) as BoxToolFuture
+            Box::pin(async move { crate::client::with_warnings($handle(&client, &params)).await })
+                as BoxToolFuture
         })
     }};
 }

@@ -198,6 +198,7 @@ impl QueryExecutor {
                         .collect()
                 };
                 names.extend(self.buffer.metric_names().await);
+                self.mark_without_writers("the search for metric names");
                 for metric_name in names {
                     // Matchers are exact names, so try each spelling in turn.
                     for spelling in 0..2 {

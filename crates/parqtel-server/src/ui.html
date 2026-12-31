@@ -753,7 +753,8 @@ function exitCorrelation(){ST.correlation={active:false};$('correlation-bar').cl
 $('corr-exit').onclick=exitCorrelation;
 $('corr-widen').onclick=()=>{if(ST.correlation){ST.correlation.windowMs*=2;$('corr-window').textContent=`±${ST.correlation.windowMs/1000}s from ${new Date(ST.correlation.anchorTs).toLocaleTimeString()}`;}};
 /* API */
-async function apiFetch(url){if(abortCtrl)abortCtrl.abort();abortCtrl=new AbortController();const r=await fetch(url,{signal:abortCtrl.signal});if(r.status===401&&!location.pathname.startsWith('/auth/')){location.href='/auth/login?redirect='+encodeURIComponent(location.pathname+location.search);throw new Error('authentication required');}if(!r.ok){let m=`HTTP ${r.status}`;try{const j=await r.json();m=j.error||j.message||m;}catch{}throw new Error(m);}return r.json();}
+async function apiFetch(url){if(abortCtrl)abortCtrl.abort();abortCtrl=new AbortController();const r=await fetch(url,{signal:abortCtrl.signal});if(r.status===401&&!location.pathname.startsWith('/auth/')){location.href='/auth/login?redirect='+encodeURIComponent(location.pathname+location.search);throw new Error('authentication required');}if(!r.ok){let m=`HTTP ${r.status}`;try{const j=await r.json();m=j.error||j.message||m;}catch{}throw new Error(m);}const j=await r.json();if(j)warnOnce(j.warnings);return j;}
+let lastWarn='',lastWarnAt=0;function warnOnce(w){const m=(w||[]).filter(x=>!x.includes('does not include writers')).join('; ');if(!m)return;if(m===lastWarn&&Date.now()-lastWarnAt<60000)return;lastWarn=m;lastWarnAt=Date.now();toast(m,'error');}
 async function apiPost(url,body,signal){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{}),signal});if(!r.ok){let m=`HTTP ${r.status}`;try{const j=await r.json();m=j.error||j.message||m;}catch{}throw new Error(m);}return r.json();}
 /* One in-flight GET per URL plus a short-lived result, so the overview refresh, the
    alert poller and prefetch share one request when a single event wakes them all.
@@ -764,7 +765,7 @@ function sharedJson(url,maxAgeMs,force){
   const hit=sharedGets.get(url),now=Date.now();
   if(!force&&hit&&(hit.pending||now-hit.at<maxAgeMs))return hit.p;
   const e={at:now,pending:true};
-  e.p=fetch(url).then(r=>r.ok?r.json():null).catch(()=>null).then(v=>{e.pending=false;e.at=Date.now();if(v===null&&sharedGets.get(url)===e)sharedGets.delete(url);return v;});
+  e.p=fetch(url).then(r=>r.ok?r.json():null).catch(()=>null).then(v=>{if(v)warnOnce(v.warnings);e.pending=false;e.at=Date.now();if(v===null&&sharedGets.get(url)===e)sharedGets.delete(url);return v;});
   sharedGets.set(url,e);return e.p;
 }
 const SHARED_MS=2000;
@@ -2000,7 +2001,7 @@ function loadOverview(){
 async function loadOverviewOnce(){
   const run=++ovwRun,w=ovwWindow();
   ['ovw-logs-win','ovw-traces-win','ovw-vol-win','ovw-alerts-win'].forEach(id=>tx($(id),`· last ${w.label}`));
-  const j=u=>fetch(u).then(r=>r.ok?r.json():null).catch(()=>null);
+  const j=u=>fetch(u).then(r=>r.ok?r.json():null).then(v=>{if(v)warnOnce(v.warnings);return v;}).catch(()=>null);
   const lg=`/api/v1/logs?query=%7B%7D&start=${w.start}&end=${w.end}&limit=1&order=desc`;
   const [logsJ,errJ,tracesJ,alertsJ,statsJ,svcJ,svcLblJ,lblJ]=await Promise.all([
     j(lg),j(`${lg}&severity_min=17`),

@@ -169,13 +169,14 @@ Refused batches get `UNAVAILABLE`, which OTLP clients retry.
 
 ## Known limits
 
-- A reader that takes longer than three catalog intervals to sync can miss a
-  writer's newest rows.
-- A block merged before a reader ever saw it can show its rows twice while the
-  writer still holds them.
+- A reader reports, rather than prevents, an answer that may be missing a
+  writer's unflushed rows (`x-parqtel-incomplete`,
+  [troubleshooting](../operations/troubleshooting.md)). Alert rules evaluated on
+  a reader do not act on that report.
+- A writer whose query buffer overflows (`parqtel_buffer_dropped_total`) does
+  not report it: those rows are invisible until their block is published.
 - Records with equal timestamps can be chosen differently before and after a
   flush.
-- A reader takes at most 1,000,000 buffered rows from each writer.
 - An invalid regular expression matches nothing without an error.
 - Severity, trace ID and span ID have no postings, by choice: block counts and
   columns cover severity, and trace ID lists cost about 3.2 bytes a record. Dense
@@ -190,7 +191,7 @@ Refused batches get `UNAVAILABLE`, which OTLP clients retry.
   bucket lifecycle rule.
 - Storage has no tenant, dataset or partition keys.
 
-The items on equal timestamps, buffered rows and regular expressions, and the two on reader timing, come from reading the code and have no reproducing test.
+The items on equal timestamps, buffer overflow and regular expressions come from reading the code and have no reproducing test.
 
 ## To finish qualification
 

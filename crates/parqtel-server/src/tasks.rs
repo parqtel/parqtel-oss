@@ -214,8 +214,12 @@ pub(crate) fn spawn_catalog_sync_task(
             let read_started = std::time::Instant::now();
             let read = catalog.refresh().await;
             parqtel_core::storage::object_io::record_catalog_sync(read_started.elapsed());
+            let mut retired = Vec::new();
             let remote = match read {
-                Ok(view) => view.map(|view| view.manifest),
+                Ok(view) => view.map(|view| {
+                    retired = view.retired();
+                    view.manifest
+                }),
                 Err(e) => {
                     tracing::warn!(error = %e, "catalog read failed");
                     continue;
@@ -472,43 +476,22 @@ pub(crate) fn spawn_catalog_sync_task(
             // bucket object stays until the compactor's grace period or the
             // retention sweep deletes it, so a reader still scanning from an
             // older catalog snapshot never hits a missing object.
-            let mut doomed: Vec<std::path::PathBuf> = Vec::new();
+            // Per signal. Removals are applied together with the adoptions
+            // below, so no query sees a source gone and its merge not yet there.
+            let mut removals: [Vec<std::path::PathBuf>; 3] = Default::default();
             for path in &plan.prune_local {
                 if let Some(&signal) = path_signal.get(path) {
-                    let mut idx = indexes[signal].write().await;
-                    idx.remove(path);
-                    stores[signal].mark_dirty();
+                    removals[signal].push(path.clone());
                 }
                 if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
                     published_keys.remove(name);
                 }
-                doomed.push(path.clone());
             }
             for key in &plan.prune_adopted {
                 adopted_keys.remove(key);
-                if let Some(pair) = path_by_key.get(key) {
-                    let (signal, path) = pair;
-                    let mut idx = indexes[*signal].write().await;
-                    idx.remove(path);
-                    stores[*signal].mark_dirty();
-                    doomed.push(path.clone());
+                if let Some((signal, path)) = path_by_key.get(key) {
+                    removals[*signal].push(path.clone());
                 }
-            }
-            if !doomed.is_empty() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    for path in doomed {
-                        if let Err(e) =
-                            parqtel_core::storage::block_store::store().discard_local(&path)
-                        {
-                            tracing::debug!(
-                                path = ?path,
-                                error = %e,
-                                "cannot drop a pruned block copy"
-                            );
-                        }
-                    }
-                })
-                .await;
             }
 
             // A reader must not claim blocks: a publish names its node as the
@@ -554,7 +537,7 @@ pub(crate) fn spawn_catalog_sync_task(
             }
 
             let local_node = node_id.as_deref().unwrap_or_default();
-            let mut filters = Vec::new();
+            let mut adoptions: [Vec<parqtel_core::storage::CatalogBlock>; 3] = Default::default();
             for block in remote_blocks {
                 // Compaction and retention consult this registry before
                 // retiring a block; a key another writer owns must survive
@@ -563,19 +546,52 @@ pub(crate) fn spawn_catalog_sync_task(
                 if remaining_keys.contains(&block.key) || plan.retire.contains(&block.key) {
                     continue;
                 }
-                let signal = block.signal_type.index();
+                adoptions[block.signal_type.index()].push(block);
+            }
+
+            let mut filters = Vec::new();
+            let mut doomed: Vec<std::path::PathBuf> = Vec::new();
+            let changes = removals.into_iter().zip(adoptions);
+            for (signal, (removed, added)) in changes.enumerate() {
                 let mut idx = indexes[signal].write().await;
-                let path = dirs[signal].join(&block.key);
-                if idx.blocks.iter().any(|existing| existing.path == path) {
-                    continue;
+                if !removed.is_empty() || !added.is_empty() {
+                    stores[signal].mark_dirty();
                 }
-                idx.add(block.to_metadata(&dirs[signal]));
-                if block.signal_type != parqtel_core::models::storage::SignalType::Traces {
-                    filters.push(path);
+                for path in &removed {
+                    idx.remove(path);
                 }
-                adopted_keys.insert(block.key.clone());
-                stores[signal].mark_dirty();
-                tracing::info!(key = %block.key, "adopted remote block from catalog");
+                doomed.extend(removed);
+                for block in added {
+                    let path = dirs[signal].join(&block.key);
+                    if idx.blocks.iter().any(|existing| existing.path == path) {
+                        continue;
+                    }
+                    idx.add(block.to_metadata(&dirs[signal]));
+                    if block.signal_type != parqtel_core::models::storage::SignalType::Traces {
+                        filters.push(path);
+                    }
+                    adopted_keys.insert(block.key.clone());
+                    tracing::info!(key = %block.key, "adopted remote block from catalog");
+                }
+                // Under the same lock: the index now holds the merged blocks
+                // that replaced `retired`.
+                idx.synced(read_started, retired.clone());
+            }
+            if !doomed.is_empty() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    for path in doomed {
+                        if let Err(e) =
+                            parqtel_core::storage::block_store::store().discard_local(&path)
+                        {
+                            tracing::debug!(
+                                path = ?path,
+                                error = %e,
+                                "cannot drop a pruned block copy"
+                            );
+                        }
+                    }
+                })
+                .await;
             }
 
             fetch_filters(filters);
@@ -1910,6 +1926,148 @@ mod receipt_tests {
         }
         task.abort();
         assert_eq!(listed_keys().await, ["m_l1_c.parquet"]);
+    }
+
+    /// A block merged away before this reader ever saw it must still be named
+    /// to the writers, or they would serve its rows a second time.
+    #[tokio::test]
+    async fn a_reader_names_blocks_retired_before_it_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(ObjectCatalog::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "p",
+        ));
+        let entry = |name: &str| {
+            let meta = block(dir.path().join(name), (0, 0));
+            parqtel_core::storage::CatalogBlock::from_metadata(&meta).unwrap()
+        };
+        catalog
+            .add_blocks(vec![entry("m_l0_a.parquet")])
+            .await
+            .unwrap();
+        catalog
+            .publish_with_retirements(
+                vec![entry("m_l1_c.parquet")],
+                None,
+                &["m_l0_a.parquet".to_string()].into_iter().collect(),
+            )
+            .await
+            .unwrap();
+        let dirs = [
+            dir.path().into(),
+            dir.path().join("t"),
+            dir.path().join("l"),
+        ];
+        let indexes = dirs.clone().map(|d: std::path::PathBuf| {
+            Arc::new(tokio::sync::RwLock::new(parqtel_core::BlockIndex::new(&d)))
+        });
+        let mut stores = Vec::new();
+        for index in &indexes {
+            stores.push(Arc::new(parqtel_core::BlockIndexStore::new(
+                &*index.read().await,
+            )));
+        }
+        let task = super::spawn_catalog_sync_task(
+            catalog,
+            indexes.clone(),
+            stores.try_into().ok().unwrap(),
+            dirs,
+            1,
+            Some("reader".into()),
+            false,
+            Arc::new(parqtel_core::OwnershipRegistry::compactor()),
+            None,
+        );
+        let mut listed = indexes[0].read().await.names_for(&[]);
+        for _ in 0..100 {
+            if listed.synced_at.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            listed = indexes[0].read().await.names_for(&[]);
+        }
+        task.abort();
+        assert!(listed.synced_at.is_some());
+        assert_eq!(listed.names, ["m_l0_a.parquet"]);
+    }
+
+    /// A query reading the index as soon as the sync first changes it must see
+    /// the sources or their merge, never neither.
+    #[tokio::test]
+    async fn a_reader_swaps_merged_sources_in_one_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(ObjectCatalog::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "p",
+        ));
+        let entry = |name: &str| {
+            let meta = block(dir.path().join(name), (0, 0));
+            parqtel_core::storage::CatalogBlock::from_metadata(&meta).unwrap()
+        };
+        let sources = ["m_l0_a.parquet", "m_l0_b.parquet"];
+        catalog
+            .add_blocks(sources.map(entry).to_vec())
+            .await
+            .unwrap();
+        let dirs = [
+            dir.path().into(),
+            dir.path().join("t"),
+            dir.path().join("l"),
+        ];
+        let indexes = dirs.clone().map(|d: std::path::PathBuf| {
+            Arc::new(tokio::sync::RwLock::new(parqtel_core::BlockIndex::new(&d)))
+        });
+        let mut stores = Vec::new();
+        for index in &indexes {
+            stores.push(Arc::new(parqtel_core::BlockIndexStore::new(
+                &*index.read().await,
+            )));
+        }
+        let task = super::spawn_catalog_sync_task(
+            catalog.clone(),
+            indexes.clone(),
+            stores.try_into().ok().unwrap(),
+            dirs,
+            1,
+            Some("reader".into()),
+            false,
+            Arc::new(parqtel_core::OwnershipRegistry::compactor()),
+            None,
+        );
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(10));
+        while indexes[0].read().await.blocks.len() < 2 {
+            pause().await;
+        }
+        catalog
+            .publish_with_retirements(
+                vec![entry("m_l1_c.parquet")],
+                None,
+                &sources.map(str::to_string).into_iter().collect(),
+            )
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            let held = indexes[0].read().await;
+            // A queued writer turns new readers away.
+            while indexes[0].try_read().is_ok() {
+                pause().await;
+            }
+            // Queued behind that writer, so it runs right after it.
+            let next = indexes[0].clone().read_owned();
+            let (seen, ()) = tokio::join!(next, async { drop(held) });
+            let mut names: Vec<String> = seen
+                .blocks
+                .iter()
+                .map(|b| b.path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            if names == ["m_l1_c.parquet"] {
+                task.abort();
+                return;
+            }
+            assert_eq!(names, sources);
+        }
+        panic!("the merge was never adopted");
     }
 
     /// Killed between renaming a merged block and uploading it.

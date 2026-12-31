@@ -121,7 +121,9 @@ impl ParqtelClient {
                 "parqtel returned a non-JSON response ({status}): {e}"
             ))
         })?;
-        parse_envelope(status, body)
+        let body = parse_envelope(status, body)?;
+        note_warnings(&body);
+        Ok(body)
     }
 
     /// Instant (Prometheus `query`) evaluation of `query`.
@@ -298,6 +300,37 @@ fn encode(segment: &str) -> String {
         }
     }
     out
+}
+
+tokio::task_local! {
+    static WARNINGS: std::cell::RefCell<std::collections::BTreeSet<String>>;
+}
+
+fn note_warnings(body: &Value) {
+    let found = body["warnings"].as_array().into_iter().flatten();
+    let _ = WARNINGS.try_with(|seen| {
+        let found = found.filter_map(Value::as_str).map(str::to_string);
+        seen.borrow_mut().extend(found);
+    });
+}
+
+/// Runs a tool and adds Parqtel's `warnings` to its result, so a partial
+/// answer is not read as a complete one.
+pub(crate) async fn with_warnings(
+    tool: impl std::future::Future<Output = Result<Value, McpError>>,
+) -> Result<Value, McpError> {
+    WARNINGS
+        .scope(Default::default(), async {
+            let mut out = tool.await?;
+            let warnings = WARNINGS.with(|seen| seen.take());
+            if !warnings.is_empty() {
+                if let Some(out) = out.as_object_mut() {
+                    out.insert("warnings".into(), serde_json::json!(warnings));
+                }
+            }
+            Ok(out)
+        })
+        .await
 }
 
 /// Unwrap Parqtel's `{status, data|error}` envelope. HTTP-level failures
@@ -567,5 +600,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("unknown severity_min"));
+    }
+
+    #[tokio::test]
+    async fn warnings_reach_the_tool_result() {
+        let out = with_warnings(async {
+            note_warnings(&serde_json::json!({"warnings": ["rows are missing"]}));
+            Ok(serde_json::json!({"data": []}))
+        })
+        .await
+        .unwrap();
+        assert_eq!(out["warnings"], serde_json::json!(["rows are missing"]));
     }
 }

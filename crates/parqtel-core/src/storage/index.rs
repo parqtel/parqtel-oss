@@ -84,6 +84,17 @@ pub struct BlockIndex {
     label_values_path: PathBuf,
     /// File names of recently removed blocks, with when each left.
     departed: Vec<(std::time::Instant, String)>,
+    /// File names the object catalog lists as retired, maybe never seen here.
+    retired: Vec<String>,
+    /// When the catalog read this index last caught up with was started.
+    synced_at: Option<std::time::Instant>,
+}
+
+/// What a reader tells writers it already has, and how old that view is.
+#[derive(Debug, Clone, Default)]
+pub struct Listed {
+    pub names: Vec<String>,
+    pub synced_at: Option<std::time::Instant>,
 }
 
 /// How long [`BlockIndex::departed`] remembers a removed block: far longer than
@@ -100,6 +111,8 @@ impl BlockIndex {
             sidecar_path: data_dir.join("index.json"),
             label_values_path: data_dir.join("label_values.json"),
             departed: Vec::new(),
+            retired: Vec::new(),
+            synced_at: None,
         }
     }
 
@@ -253,12 +266,23 @@ impl BlockIndex {
     /// this index, and of blocks removed lately, whose rows a merged block in
     /// `blocks` holds. Call it under the guard that listed `blocks`: a block
     /// added and removed later was never read.
-    pub fn names_for(&self, blocks: &[BlockMetadata]) -> Vec<String> {
-        blocks
-            .iter()
-            .filter_map(|b| Some(b.path.file_name()?.to_string_lossy().into_owned()))
-            .chain(self.departed.iter().map(|(_, name)| name.clone()))
-            .collect()
+    pub fn names_for(&self, blocks: &[BlockMetadata]) -> Listed {
+        Listed {
+            names: blocks
+                .iter()
+                .filter_map(|b| Some(b.path.file_name()?.to_string_lossy().into_owned()))
+                .chain(self.departed.iter().map(|(_, name)| name.clone()))
+                .chain(self.retired.iter().cloned())
+                .collect(),
+            synced_at: self.synced_at,
+        }
+    }
+
+    /// Records that this index holds everything the catalog listed at `read_at`,
+    /// and which blocks it lists as retired.
+    pub fn synced(&mut self, read_at: std::time::Instant, retired: Vec<String>) {
+        self.synced_at = Some(read_at);
+        self.retired = retired;
     }
 
     /// Replaces a set of blocks with `new`, dropping any whose path is in

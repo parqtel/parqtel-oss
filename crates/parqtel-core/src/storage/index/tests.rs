@@ -518,3 +518,15 @@ fn service_membership_derivation() {
     );
     assert_eq!(BlockMetadata::union_services(&[known, unknown]), None);
 }
+
+#[test]
+fn a_retired_block_never_seen_here_is_still_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut index = BlockIndex::new(dir.path());
+    assert!(index.names_for(&[]).synced_at.is_none());
+    let at = std::time::Instant::now();
+    index.synced(at, vec!["merged-away.parquet".into()]);
+    let listed = index.names_for(&[]);
+    assert_eq!(listed.names, ["merged-away.parquet"]);
+    assert_eq!(listed.synced_at, Some(at));
+}

@@ -323,6 +323,7 @@ impl QueryExecutor {
 
     /// Returns all known field names across the log schema.
     pub async fn get_log_fields(&self) -> (Vec<String>, Vec<String>) {
+        self.mark_without_writers("the log field list");
         let dedicated = vec![
             "service_name".into(),
             "service_version".into(),
@@ -356,6 +357,7 @@ impl QueryExecutor {
 
     /// Returns distinct values for a given log field, sorted by frequency.
     pub async fn get_log_field_values(&self, field: &str, limit: usize) -> Vec<String> {
+        self.mark_without_writers("the log field value list");
         // Label-value index: the log index keeps one dictionary of values
         // filled at flush time; use it instead of decoding blocks. A field it
         // has never seen falls back to scanning the most recent 5 blocks.

@@ -3,6 +3,8 @@
 //! [`QueryExecutor`] is defined here with its constructors; the queries are
 //! methods spread over the submodules by signal.
 
+use parqtel_core::storage::scanner::mark_incomplete;
+use parqtel_core::storage::Listed;
 use parqtel_core::{BlockIndex, MemoryBuffer};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -225,6 +227,13 @@ impl QueryExecutor {
         self
     }
 
+    /// Marks an answer built without asking the writers, on a node that has them.
+    pub fn mark_without_writers(&self, what: &str) {
+        if self.remote.is_some() {
+            mark_incomplete(format!("{what} does not include writers' unflushed rows"));
+        }
+    }
+
     /// Buffered rows from every configured writer. An unreachable writer is a
     /// warning, not a failed query: the reader still answers from block
     /// storage plus whichever writers did respond.
@@ -235,11 +244,12 @@ impl QueryExecutor {
         start_ns: i64,
         end_ns: i64,
         // `BlockIndex::names_for` the blocks the query reads.
-        listed: Vec<String>,
+        listed: Listed,
     ) -> crate::remote::RemoteBufferRows {
         let Some(remote) = self.remote.clone() else {
             return Default::default();
         };
+        let synced_at = listed.synced_at;
         let request = crate::remote::RemoteBufferRequest {
             signal,
             metric,
@@ -249,17 +259,36 @@ impl QueryExecutor {
             // Every candidate: a scan that completes read it or ruled it out, and
             // one past the scan limit reports its answer as incomplete.
             // shortcut: at ~90 bytes a name, some 100k blocks fill a request.
-            listed,
+            listed: listed.names,
             limit: crate::remote::MAX_BUFFER_ROWS,
         };
-        match remote.fetch(request).await {
-            Ok(rows) => rows,
+        let reply = remote.fetch(request).await;
+        // Judged after the reply: a row is gone only if it was dropped by then.
+        if let Some(max_age) = remote.max_view_age() {
+            if synced_at.is_none_or(|at| at.elapsed() >= max_age) {
+                mark_incomplete("this reader's catalog view is stale: recent rows may be missing");
+            }
+        }
+        match reply {
+            Ok(rows) => {
+                if rows.missing_writers > 0 {
+                    mark_incomplete(format!(
+                        "{} writer(s) did not answer: their unflushed rows are missing",
+                        rows.missing_writers
+                    ));
+                }
+                if rows.truncated {
+                    mark_incomplete("a writer held more unflushed rows than one reply carries");
+                }
+                rows
+            }
             Err(error) => {
                 tracing::warn!(
                     signal = ?signal,
                     error = %error,
                     "writer buffer fan-out failed; answering from block storage only"
                 );
+                mark_incomplete("writers did not answer: their unflushed rows are missing");
                 Default::default()
             }
         }
@@ -345,7 +374,7 @@ impl QueryExecutor {
         start_ns: i64,
         end_ns: i64,
         filter: Option<&parqtel_core::storage::scanner::SeriesFilter>,
-        listed: Vec<String>,
+        listed: Listed,
     ) -> Vec<parqtel_core::DataPoint> {
         let rows = self
             .remote_rows(
@@ -372,7 +401,7 @@ impl QueryExecutor {
         &self,
         start_ns: i64,
         end_ns: i64,
-        listed: Vec<String>,
+        listed: Listed,
     ) -> Vec<parqtel_core::LogRecord> {
         let rows = self
             .remote_rows(
@@ -395,7 +424,7 @@ impl QueryExecutor {
         &self,
         start_ns: i64,
         end_ns: i64,
-        listed: Vec<String>,
+        listed: Listed,
     ) -> Vec<parqtel_core::Span> {
         let rows = self
             .remote_rows(
