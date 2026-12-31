@@ -385,19 +385,11 @@ EOF
 
 ### Service File
 
-Install `deploy/systemd/parqtel.service`, but change three settings before you start it:
+Install `deploy/systemd/parqtel.service`. It caps memory at 4 GB, above the
+2 GiB default bound of the query buffer; lower `ingest.buffer_max_bytes` before
+lowering `MemoryMax` (see [memory guidance](#memory)).
 
-- `ExecStart` passes `--config` after `serve`, which clap rejects with
-  `unexpected argument '--config'`. Write
-  `ExecStart=/usr/local/bin/parqtel --config /etc/parqtel/default.toml serve`.
-- `Type=notify` must become `Type=simple`. The binary has no `sd_notify`
-  integration, so systemd waits for a readiness signal that never arrives and the
-  start times out.
-- `MemoryMax=60M` is far below the [memory guidance](#memory) (512 MB minimum)
-  and the default 2 GiB buffer bound. Raise it, or the kernel OOM-kills the
-  process under load.
-
-The unit also reads `default.toml` from `/etc/parqtel` and an optional `env` file
+The unit reads `default.toml` from `/etc/parqtel` and an optional `env` file
 from the same directory, sets `RUST_LOG=info`, `WorkingDirectory` and
 `ReadWritePaths` to `/var/lib/parqtel`, uses `Restart=on-failure`,
 `RestartSec=10s`, `TimeoutStopSec=30s` and `LimitNOFILE=65536`, and applies the
