@@ -74,16 +74,18 @@ dedicated single-replica evaluator Deployment ever evaluates alerts.
     - name: PARQTEL__SERVER__ALERT_EVALUATOR
       value: {{ .alertEvaluator | default false | quote }}
     {{- with .root.Values.sharding.objectStore.existingSecret }}
-    - name: AWS_ACCESS_KEY_ID
+    {{- $provider := $.root.Values.sharding.objectStore.provider | default "s3" }}
+    {{- $names := list "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" }}
+    {{- if eq $provider "azure" }}{{ $names = list "AZURE_STORAGE_ACCOUNT_NAME" "AZURE_STORAGE_ACCOUNT_KEY" }}{{ end }}
+    {{- if eq $provider "gcs" }}{{ $names = list "GOOGLE_SERVICE_ACCOUNT_KEY" }}{{ end }}
+    {{- $secret := . }}
+    {{- range $names }}
+    - name: {{ . }}
       valueFrom:
         secretKeyRef:
-          name: {{ . }}
-          key: AWS_ACCESS_KEY_ID
-    - name: AWS_SECRET_ACCESS_KEY
-      valueFrom:
-        secretKeyRef:
-          name: {{ . }}
-          key: AWS_SECRET_ACCESS_KEY
+          name: {{ $secret }}
+          key: {{ . }}
+    {{- end }}
     {{- end }}
     {{- with .root.Values.extraEnv }}
     {{- toYaml . | nindent 4 }}

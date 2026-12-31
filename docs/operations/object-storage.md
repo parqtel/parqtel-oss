@@ -111,6 +111,14 @@ account key. GCS reads `GOOGLE_APPLICATION_CREDENTIALS`,
 `GOOGLE_SERVICE_ACCOUNT*` and workload identity, and rejects `access_key` and
 `secret_key`. `endpoint` overrides the service URL.
 
+With Azure managed or workload identity, name the storage account in
+`access_key` (or `AZURE_STORAGE_ACCOUNT_NAME`) and leave `secret_key` unset.
+
+In the Helm chart only `mode: sharded` has `objectStore` values.
+`existingSecret` must hold the variables of the chosen provider; see
+`values.yaml`. For workload identity, leave it empty and set
+`serviceAccount.annotations` and `podLabels` as your cloud requires.
+
 Every provider must honour conditional writes. Startup probes this and refuses a
 store that ignores them.
 
@@ -121,7 +129,7 @@ store that ignores them.
 | In-memory | every `cargo test` | full contract |
 | MinIO (S3 API) | local container | full contract |
 | Azurite (Azure API) | local container, generated account | full contract |
-| fake-gcs-server | local container | ignores create preconditions, so only reads, writes and the startup refusal are checked |
+| `tustvold/fake-gcs-server` (`fsouza/fake-gcs-server` rejects the client's uploads) | local container, `PARQTEL_CONTRACT_UNCONDITIONAL=1` | ignores create preconditions, so only reads, writes and the startup refusal are checked |
 | Ceph RGW 19.2.9 | local container, one in-memory OSD, no authentication between daemons | full contract and the scale cycle |
 | AWS S3, Azure, GCS | live services | **not tested** |
 
