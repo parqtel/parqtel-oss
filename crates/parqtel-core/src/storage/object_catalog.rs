@@ -193,6 +193,10 @@ pub struct ObjectCatalog {
     lease: std::sync::Mutex<Option<Arc<lease::Lease>>>,
     /// Set when another process took the lease; nothing is written after.
     fenced: Arc<std::sync::atomic::AtomicBool>,
+    /// The dataset this process serves, once [`Self::claim_dataset`] names it.
+    dataset: std::sync::OnceLock<String>,
+    /// The prefix was seen to be claimed by that dataset.
+    claimed: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for ObjectCatalog {
@@ -200,6 +204,19 @@ impl std::fmt::Debug for ObjectCatalog {
         f.debug_struct("ObjectCatalog")
             .field("key", &self.key)
             .finish()
+    }
+}
+
+/// The store must have turned a conditional write down.
+fn refused(written: object_store::Result<object_store::PutResult>, what: &str) -> Result<()> {
+    match written {
+        Err(object_store::Error::AlreadyExists { .. })
+        | Err(object_store::Error::Precondition { .. }) => Ok(()),
+        Ok(_) => Err(Error::Validation(format!(
+            "the object store ignored a conditional {what}; the catalog needs compare-and-swap \
+             writes"
+        ))),
+        Err(e) => Err(Error::Io(std::io::Error::other(e.to_string()))),
     }
 }
 
@@ -215,6 +232,8 @@ impl ObjectCatalog {
             view: std::sync::Mutex::new(None),
             lease: Default::default(),
             fenced: Default::default(),
+            dataset: Default::default(),
+            claimed: Default::default(),
         }
     }
 
@@ -232,8 +251,9 @@ impl ObjectCatalog {
     /// Proves this process can publish, without touching the manifest.
     ///
     /// Writes a scratch object next to the manifest with a conditional create,
-    /// repeats the create and expects the store to refuse it, then deletes the
-    /// object. That shows write, conditional-put and delete rights before the
+    /// repeats the create and expects the store to refuse it, swaps it from its
+    /// version and expects a second swap from that version to be refused, then
+    /// deletes the object. That shows write, conditional-put and delete rights before the
     /// first flush, where a read-only credential or a store that ignores
     /// preconditions would otherwise fail. The manifest itself is never written:
     /// an absent manifest means "unknown" to recovery and the catalog task, and
@@ -258,25 +278,99 @@ impl ObjectCatalog {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(io(e)),
         }
-        self.store
+        let created = self
+            .store
             .put_opts(&key, "probe".into(), create())
             .await
             .map_err(io)?;
-        let second = self.store.put_opts(&key, "probe".into(), create()).await;
-        let deleted = self.store.delete(&key).await;
-        match second {
-            Err(object_store::Error::AlreadyExists { .. })
-            | Err(object_store::Error::Precondition { .. }) => {}
-            Ok(_) => {
-                return Err(Error::Validation(
-                    "the object store ignored a conditional create; the catalog needs \
-                     compare-and-swap writes"
-                        .into(),
-                ))
-            }
-            Err(e) => return Err(io(e)),
+        let checked = async {
+            refused(
+                self.store.put_opts(&key, "probe".into(), create()).await,
+                "create",
+            )?;
+            let swap = || PutOptions {
+                mode: PutMode::Update(UpdateVersion {
+                    e_tag: created.e_tag.clone(),
+                    version: created.version.clone(),
+                }),
+                ..Default::default()
+            };
+            // Different content, so the version moves on stores that use the
+            // content's digest as the version.
+            self.store
+                .put_opts(&key, "swapped".into(), swap())
+                .await
+                .map_err(io)?;
+            refused(
+                self.store.put_opts(&key, "probe".into(), swap()).await,
+                "update",
+            )
         }
+        .await;
+        let deleted = self.store.delete(&key).await;
+        checked?;
         deleted.map_err(io)
+    }
+
+    /// Binds this catalog to `dataset`, so that nodes of two datasets cannot
+    /// share a prefix and read each other's blocks. With `write`, an unclaimed
+    /// prefix is claimed now; otherwise [`Self::read_view`] returns no catalog
+    /// until a publishing node has claimed it.
+    pub async fn claim_dataset(&self, dataset: &str, write: bool) -> Result<()> {
+        let dataset = self.dataset.get_or_init(|| dataset.to_string());
+        if write {
+            let options = PutOptions {
+                mode: PutMode::Create,
+                ..Default::default()
+            };
+            let claim = dataset.clone().into();
+            match self.store.put_opts(&self.claim_key(), claim, options).await {
+                Ok(_) => {}
+                Err(object_store::Error::AlreadyExists { .. })
+                | Err(object_store::Error::Precondition { .. }) => {}
+                Err(e) => return Err(Error::Io(std::io::Error::other(e.to_string()))),
+            }
+        }
+        if self.verify_claim().await? || !write {
+            return Ok(());
+        }
+        Err(Error::Validation(format!(
+            "could not claim the object store prefix: {} is missing",
+            self.claim_key()
+        )))
+    }
+
+    fn claim_key(&self) -> object_store::path::Path {
+        self.key.parent().unwrap_or_default().join("dataset")
+    }
+
+    /// Whether the catalog may be used: the prefix belongs to this process's
+    /// dataset. `false` while unclaimed, an error when another dataset owns it.
+    async fn verify_claim(&self) -> Result<bool> {
+        use std::sync::atomic::Ordering;
+        let Some(dataset) = self.dataset.get() else {
+            return Ok(true);
+        };
+        if self.claimed.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        let io = |e: object_store::Error| Error::Io(std::io::Error::other(e.to_string()));
+        let owner = match self.store.get(&self.claim_key()).await {
+            Ok(found) => found.bytes().await.map_err(io)?,
+            Err(object_store::Error::NotFound { .. }) => return Ok(false),
+            Err(e) => return Err(io(e)),
+        };
+        if owner.as_ref() != dataset.as_bytes() {
+            return Err(Error::Validation(format!(
+                "object store prefix belongs to dataset '{}', not '{dataset}'; give each dataset \
+                 its own object_store.prefix (to rename a dataset, stop every node on the prefix, \
+                 then delete {})",
+                String::from_utf8_lossy(&owner),
+                self.claim_key()
+            )));
+        }
+        self.claimed.store(true, Ordering::Relaxed);
+        Ok(true)
     }
 
     /// The merged catalog: the snapshot with every delta applied. `None` when
@@ -669,6 +763,34 @@ mod tests {
             HashSet::from(["new.parquet"]),
             "the settled block is withdrawn, the unsettled one stays"
         );
+    }
+
+    #[tokio::test]
+    async fn a_prefix_serves_one_dataset() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let of = |prefix| ObjectCatalog::new(store.clone(), prefix);
+        // A reader that starts first is told of nothing, not even blocks
+        // published without a claim, and learns the owner when there is one.
+        let early = of("p");
+        early.claim_dataset("b", false).await.unwrap();
+        of("p").add_blocks(vec![block("x", 1)]).await.unwrap();
+        assert!(early.manifest().await.unwrap().is_none());
+
+        let writer = of("p");
+        writer.claim_dataset("a", true).await.unwrap();
+        of("p").claim_dataset("a", true).await.unwrap();
+        let reader = of("p");
+        reader.claim_dataset("a", false).await.unwrap();
+        assert!(reader.manifest().await.unwrap().is_some());
+
+        let refused = |error: Error| error.to_string().contains("belongs to dataset 'a'");
+        assert!(refused(early.manifest().await.unwrap_err()));
+        for write in [true, false] {
+            assert!(refused(
+                of("p").claim_dataset("b", write).await.unwrap_err()
+            ));
+        }
+        of("q").claim_dataset("b", true).await.unwrap();
     }
 
     /// The probe must never create or change the manifest: an absent one means
@@ -1352,6 +1474,102 @@ mod tests {
                 path: location.to_string(),
                 source: "denied: read-only credential".into(),
             })
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_check_fails_on_a_store_that_ignores_update_preconditions() {
+        let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let store = Arc::new(LastWriterStore {
+            inner: inner.clone(),
+        });
+        let error = ObjectCatalog::new(store, "p")
+            .check_publish("node-a")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("conditional update"), "{error}");
+        // The honest store passes and is left clean.
+        let catalog = ObjectCatalog::new(inner.clone(), "p");
+        catalog.check_publish("node-a").await.unwrap();
+        let left = inner.list_with_delimiter(Some(&"p/_catalog".into())).await;
+        assert!(left.unwrap().objects.is_empty());
+    }
+
+    /// Create is conditional; an update is applied whatever its version.
+    #[derive(Debug)]
+    struct LastWriterStore {
+        inner: Arc<dyn ObjectStore>,
+    }
+
+    impl std::fmt::Display for LastWriterStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "last-writer({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for LastWriterStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            mut opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            if matches!(opts.mode, PutMode::Update(_)) {
+                opts.mode = PutMode::Overwrite;
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
         }
 
         async fn get_opts(

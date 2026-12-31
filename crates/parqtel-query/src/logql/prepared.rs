@@ -260,8 +260,17 @@ impl PreparedClause {
                 value: value.clone(),
                 indexed: true,
             },
-            PreparedClause::Eq { field, value } => indexed_pair_name(field, bare_ok)
-                .map_or(Pushdown::Opaque, |name| Pushdown::Pair(name, value.clone())),
+            PreparedClause::Eq { field, value } => {
+                indexed_pair_name(field, bare_ok).map_or(Pushdown::Opaque, |name| {
+                    // The ids are columns; `attr.` and `res.` say where to look.
+                    let bare = name == *field && !matches!(name.as_str(), "trace_id" | "span_id");
+                    if bare {
+                        Pushdown::Field(name, value.clone())
+                    } else {
+                        Pushdown::Pair(name, value.clone())
+                    }
+                })
+            }
             _ => Pushdown::Opaque,
         }
     }

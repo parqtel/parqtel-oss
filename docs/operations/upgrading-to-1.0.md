@@ -19,16 +19,26 @@ back.
 - **Summaries**: update rules and dashboards that read a summary by its bare
   name. That name now returns quantiles; use `_sum` and `_count`.
 - **OTLP senders**: server-side failures are now retryable.
+- **Metrics**: `parqtel_alert_eval_skipped_total` is gone. Alerts wait for their
+  own scan slot and are no longer skipped.
 - **Aggregations over more than 1,000 series**: 0.6.3 summed only 1,000 of
   them. Values change to the true ones, so check alert thresholds tuned on the
   old numbers. A query that reads more than `query.max_raw_samples` samples now
   fails with HTTP 400.
+- **Object store prefixes.** A prefix now serves one dataset. If nodes with
+  different `server.dataset` values share a prefix, they could read each other's
+  blocks; all but the first to start now refuse to run. Give each its own prefix.
+  Upgrade a writer or the compactor before the readers: an upgraded reader sees
+  nothing until one of them has claimed the prefix.
+  A prefix that two datasets already shared holds both datasets' blocks, and the
+  one that claims it sees them all: move to new prefixes if that matters.
 
 ## Single node
 
 Stop 0.6.3, start the new version on the same data directory. No block is
 rewritten and there is no migration step. In the background the node writes a
-filter file for each older log and metric block; queries work meanwhile.
+filter file for each older log and metric block, and an attribute list file
+(`.parquet.attrs`) for each older log block; queries work meanwhile.
 
 ## Sharded, with object storage
 
