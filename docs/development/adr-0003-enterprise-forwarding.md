@@ -181,9 +181,16 @@ Rules that make this exactly-once:
   arriving with a different checksum is rejected: the key is supposed to be immutable, so a
   mismatch means corruption or a bug.
 - **In-order acks.** Each block is acked by key, and enterprise also returns `acked_seq`: the
-  contiguous low-water mark, meaning the highest `batch_seq` for which it holds every lower sequence. The sender releases every block at or below `acked_seq`. Gaps are
-  allowed, because an out-of-order block is still deduped by key, but release happens only up to
-  the contiguous prefix.
+  contiguous low-water mark, meaning the highest `batch_seq` for which every lower sequence is
+  either ingested or skipped. An out-of-order block is still deduped by key. Release happens only
+  up to the contiguous prefix.
+- **Skipped sequences.** A block dropped by a hold bound never reaches enterprise. Without a
+  signal, its sequence stays a gap, `acked_seq` stops there, and every later block stays held
+  until it is dropped too. So the sender reports each dropped sequence to enterprise. It sends
+  the sequences in `skipped_seqs` on its next `ForwardBlockRequest` and on `ForwardStatus`, and
+  enterprise counts them as received for the low-water mark. The sender keeps sending a skipped
+  sequence until enterprise confirms it in `acked_seq`. Enterprise records skipped sequences
+  durably and idempotently, the same way it records ingested blocks, so a repeat is harmless.
 - **Resume.** On start, the sender reads the ledger and re-drives every `pending` and `uploaded`
   block in `batch_seq` order. It then calls `ForwardStatus` once to learn enterprise's `acked_seq`,
   and marks every block at or below it as acked without re-sending.
@@ -233,6 +240,10 @@ message ForwardBlockRequest {
   uint64 row_count = 7;
   int64 start_ns = 8;
   int64 end_ns = 9;
+  // Sequences the sender dropped before upload (hold bound). Enterprise treats them as received
+  // for the low-water mark, so one drop does not stall every later block. Repeated until
+  // acked_seq passes them.
+  repeated uint64 skipped_seqs = 10;
 }
 
 message ForwardBlockResponse {
@@ -247,6 +258,8 @@ message ForwardBlockResponse {
 message ForwardStatusRequest {
   string source_id = 1;
   Signal signal = 2;
+  // Dropped sequences not yet confirmed by acked_seq (same meaning as in ForwardBlockRequest).
+  repeated uint64 skipped_seqs = 3;
 }
 
 message ForwardStatusResponse {
@@ -281,7 +294,7 @@ caller cannot name another tenant.
 | Failure | Behaviour |
 |---|---|
 | Enterprise unreachable | blocks stay `pending` or `uploaded` and held. The sender retries with exponential backoff and jitter. Local ingest is unaffected |
-| Hold bound reached (size or age) | the oldest held blocks are released to retention with an error log and an `forward_dropped_blocks_total` counter. This is the only loss path. It is explicit, observable and configurable |
+| Hold bound reached (size or age) | the oldest held blocks are marked `dropped` in the ledger, released to retention, and their sequences are sent in `skipped_seqs` so the low-water mark can pass them. This is the only loss path. It is explicit, observable and configurable |
 | Bucket unreachable | upload fails and the block stays `pending`, retried like the above |
 | Quota exceeded | enterprise returns 429. The block stays held and is retried after the quota window |
 | Checksum mismatch | enterprise rejects with 409. The sender re-uploads under a new key and logs an error, since this indicates corruption |
