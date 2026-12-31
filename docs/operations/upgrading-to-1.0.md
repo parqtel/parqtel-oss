@@ -25,6 +25,8 @@ back.
   them. Values change to the true ones, so check alert thresholds tuned on the
   old numbers. A query that reads more than `query.max_raw_samples` samples now
   fails with HTTP 400.
+- **Correlation**: `/v1/correlate` returns at most 10,000 events; a larger
+  `limit` is lowered to that.
 - **Object store prefixes.** A prefix now serves one dataset. If nodes with
   different `server.dataset` values share a prefix, they could read each other's
   blocks; all but the first to start now refuse to run. Give each its own prefix.

@@ -11,6 +11,9 @@ build cannot reach a registry or the release page.
 
 ## [Unreleased]
 
+Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
+[upgrading from 0.6.3](docs/operations/upgrading-to-1.0.md) first.
+
 <!-- changelog:auto-start -->
 #### Features
 
