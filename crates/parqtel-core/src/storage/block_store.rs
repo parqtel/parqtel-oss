@@ -331,8 +331,12 @@ pub fn client(config: &ObjectStoreConfig) -> Result<Arc<dyn object_store::Object
             if let Some(endpoint) = endpoint {
                 builder = builder.with_endpoint(endpoint.to_string());
             }
-            if let Some((account, key)) = credentials {
-                builder = builder.with_account(account).with_access_key(key);
+            // Separately: managed identity needs the account name and no key.
+            if let Some(account) = config.access_key.as_deref() {
+                builder = builder.with_account(account);
+            }
+            if let Some(key) = config.secret_key.as_deref() {
+                builder = builder.with_access_key(key);
             }
             Arc::new(builder.build().map_err(failed)?)
         }

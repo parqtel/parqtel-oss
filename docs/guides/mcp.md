@@ -32,7 +32,8 @@ The MCP server:
 - Implements rate limiting on `tools/call`: a token bucket per `client_id`, sized to `MCP_RATE_LIMIT` requests per minute, starting full and refilling continuously. A client identifies itself with `client_id` in the `tools/call` params; clients that send none share the `anonymous` bucket. An exhausted bucket returns a tool error `Rate limit exceeded`.
 - Registers tools with typed JSON Schema inputs
 - Sanitizes sensitive parameters before writing them to the audit log (any key containing `token`, `key`, `password`, `secret`, `credential`, `auth`, `session`, `cookie` or `private`)
-- Sends no credentials to Parqtel and has no authentication of its own. If Parqtel has `[auth]` enabled, the data routes the tools call will reject the MCP server's requests, so run it against an unauthenticated listener and keep port `3007` on a private network
+- Has no authentication of its own. With `PARQTEL_API_TOKEN` set it sends that token to Parqtel for every caller, so anyone who can reach port `3007` reads with it. Compose publishes the port on `127.0.0.1` only
+- Refuses requests whose `Origin` is not `localhost`, `127.0.0.1` or `[::1]`, so a web page on another host cannot drive it
 
 ### Connecting from Cline / Claude Desktop / any agent
 
@@ -57,6 +58,7 @@ The MCP server:
 | `MCP_PORT` | Listen port | `3000` |
 | `MCP_RATE_LIMIT` | Requests per minute per `client_id` (the Compose file sets `600`) | `60` |
 | `PARQTEL_API_URL` | Parqtel server URL (e.g., `http://parqtel:9090` in Compose) | `http://127.0.0.1:8080` |
+| `PARQTEL_API_TOKEN` | Bearer token sent to Parqtel, for a server with `[auth]` enabled. The MCP server has no authentication of its own, so anyone who can reach it uses this token: give it `read` scope and keep the port private | unset |
 
 ## Tools (`parqtel-mcp-parqtel`)
 
@@ -113,9 +115,26 @@ blocks/rows/bytes, metric count, sidecar bytes, and compaction lag. When some
 blocks do not record their services (written by older versions), the
 `dataset` object is `available: false` with `unknown_blocks` and no counts.
 
+`object_store` is `{"enabled": false}` on local storage. Otherwise it gives the
+provider (`s3`, `azure`, `gcs`), bucket, prefix and endpoint, whether this node
+lost its writer lease, and its request and byte counters since start. It never
+includes credentials and describes only the node `PARQTEL_API_URL` points at.
+
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `dataset` | string | | `service.name` to summarize |
+
+### `correlate`
+Records of one signal related to a record of another, through `/v1/correlate`.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `anchor_signal` | string | yes | `metrics`, `logs` or `traces` |
+| `anchor_timestamp_ns` | integer | yes | Anchor time, epoch nanoseconds |
+| `anchor_labels` | object | yes | Anchor labels, e.g. `trace_id` or `service.name` |
+| `target_signal` | string | yes | Signal to return |
+| `window_secs` | number | | Window around the anchor (default 5) |
+| `limit` | number | | At most 2000 (default 50) |
 
 ### `get_pipelines`
 Recording-rule and pipeline registry status: generation, definitions, load

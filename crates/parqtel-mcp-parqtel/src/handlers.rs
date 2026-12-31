@@ -243,6 +243,40 @@ pub async fn handle_get_storage_stats(
     Ok(out.get("data").cloned().unwrap_or(Value::Null))
 }
 
+// ── correlate ───────────────────────────────────────────────────────────
+
+/// Cross-signal correlation around one anchor record.
+pub async fn handle_correlate(client: &ParqtelClient, params: &Value) -> Result<Value, McpError> {
+    let required = |key: &str| {
+        p_str(params, key)
+            .map(str::to_string)
+            .ok_or_else(|| McpError::InvalidRequest(format!("'{key}' is required")))
+    };
+    let labels = params
+        .get("anchor_labels")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| McpError::InvalidRequest("'anchor_labels' must be an object".into()))?;
+    let timestamp = params
+        .get("anchor_timestamp_ns")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| {
+            McpError::InvalidRequest("'anchor_timestamp_ns' must be an integer".into())
+        })?;
+    let window_ns = (p_f64(params, "window_secs")?.unwrap_or(5.0) * 1e9) as i64;
+    let limit = p_usize(params, "limit")?.unwrap_or(50).min(2000);
+    let out = client
+        .correlate(&[
+            ("anchor_signal", required("anchor_signal")?),
+            ("anchor_timestamp_ns", timestamp.to_string()),
+            ("anchor_labels", labels.to_string()),
+            ("target_signal", required("target_signal")?),
+            ("window_ns", window_ns.to_string()),
+            ("limit", limit.to_string()),
+        ])
+        .await?;
+    Ok(out.get("data").cloned().unwrap_or(Value::Null))
+}
+
 // ── get_pipelines ───────────────────────────────────────────────────────
 
 /// Recording-rule and pipeline registry status.
@@ -532,6 +566,11 @@ pub fn make_query_traces_handler(client: ParqtelClient) -> ToolHandler {
 /// `get_storage_stats` handler
 pub fn make_get_storage_stats_handler(client: ParqtelClient) -> ToolHandler {
     handler_for!(client, handle_get_storage_stats)
+}
+
+/// `correlate` handler
+pub fn make_correlate_handler(client: ParqtelClient) -> ToolHandler {
+    handler_for!(client, handle_correlate)
 }
 
 /// `get_pipelines` handler

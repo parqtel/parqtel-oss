@@ -136,6 +136,7 @@ pub async fn stats(State(state): State<AppState>, Query(params): Query<StatsPara
                 "spans": buf_spans,
             },
             "dataset": dataset,
+            "object_store": object_store_status(&state),
             "config": {
                 "storage": {
                     "data_dir": cfg.storage.data_dir,
@@ -168,6 +169,33 @@ pub async fn stats(State(state): State<AppState>, Query(params): Query<StatsPara
         }
     }))
     .into_response()
+}
+
+/// Where blocks live and what this process has moved to and from it since it
+/// started. Never the credentials.
+fn object_store_status(state: &AppState) -> serde_json::Value {
+    let config = &state.inner.config.object_store;
+    if !config.enabled {
+        return serde_json::json!({ "enabled": false });
+    }
+    let io = parqtel_core::storage::object_io::snapshot();
+    serde_json::json!({
+        "enabled": true,
+        "provider": config.provider,
+        "bucket": config.bucket,
+        "prefix": config.prefix,
+        "endpoint": config.public_endpoint(),
+        "writer_lease_lost": state.inner.object_catalog.as_ref().is_some_and(|c| c.is_fenced()),
+        "io": {
+            "get_requests": io.get_requests,
+            "get_bytes": io.get_bytes,
+            "put_requests": io.put_requests,
+            "put_bytes": io.put_bytes,
+            "catalog_reads": io.catalog_reads,
+            "catalog_publish_retries": io.catalog_publish_retries,
+            "catalog_manifest_bytes": io.catalog_manifest_bytes,
+        },
+    })
 }
 
 /// Handler for GET /api/v1/ingest_rates — live per-signal ingestion rates
@@ -285,6 +313,34 @@ mod tests {
 
     use super::*;
     use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn stats_reports_the_object_store_without_credentials() {
+        let mut config = parqtel_core::Config::default();
+        let store = &mut config.object_store;
+        store.bucket = "blocks".into();
+        store.access_key = Some("AKID-not-to-leak".into());
+        store.secret_key = Some("SECRET-not-to-leak".into());
+        // Reporting reads the config; the test state keeps its local store.
+        let mut state = AppState::default_for_tests_with_config(config).await;
+        let report = |state: AppState| async {
+            let response = stats(State(state), Query(StatsParams { dataset: None })).await;
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            String::from_utf8(body.to_vec()).unwrap()
+        };
+        assert!(report(state.clone())
+            .await
+            .contains(r#""object_store":{"enabled":false}"#));
+        std::sync::Arc::get_mut(&mut state.inner)
+            .unwrap()
+            .config
+            .object_store
+            .enabled = true;
+        let body = report(state).await;
+        assert!(body.contains(r#""bucket":"blocks""#), "{body}");
+        assert!(body.contains(r#""provider":"s3""#), "{body}");
+        assert!(!body.contains("not-to-leak"), "{body}");
+    }
 
     #[tokio::test]
     async fn stats_includes_replica_identity() {

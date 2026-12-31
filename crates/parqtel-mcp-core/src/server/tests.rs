@@ -350,3 +350,30 @@ async fn mcp_tool_failure_sets_is_error() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["result"]["isError"], true);
 }
+
+/// A web page on another host cannot drive the server, whatever it rebinds
+/// its DNS to; clients without an `Origin` and local pages still can.
+#[tokio::test]
+async fn foreign_origins_are_refused() {
+    use tower::ServiceExt;
+    for (origin, expected) in [
+        (None, 200),
+        (Some("http://localhost:6274"), 200),
+        (Some("http://127.0.0.1"), 200),
+        (Some("http://[::1]:3000"), 200),
+        (Some("http://evil.example"), 403),
+        (Some("http://localhost.evil.example"), 403),
+        (Some("null"), 403),
+    ] {
+        let mut request = axum::http::Request::get("/tools/list");
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        let response = test_server()
+            .build_router()
+            .oneshot(request.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), expected, "{origin:?}");
+    }
+}

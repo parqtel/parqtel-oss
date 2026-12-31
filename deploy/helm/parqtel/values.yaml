@@ -196,8 +196,11 @@ sharding:
     cacheBytes: 2147483648
     # -- How often the manifest is published/polled, in seconds.
     catalogIntervalSecs: 5
-    # -- Secret with AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY. Empty uses the
-    # standard AWS chain (instance role, IRSA, environment).
+    # -- Secret holding the provider's credentials under these keys. s3:
+    # AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. azure:
+    # AZURE_STORAGE_ACCOUNT_NAME and AZURE_STORAGE_ACCOUNT_KEY. gcs:
+    # GOOGLE_SERVICE_ACCOUNT_KEY (the service account JSON). Empty uses the
+    # provider's workload or instance identity.
     existingSecret: ""
   # -- Shared bearer token guarding the writers' `/internal/v1/buffer`
   # endpoint. The readers use it to fetch rows the writers have not flushed
@@ -539,14 +542,19 @@ mcp:
     replicaCount: 1
     image:
       repository: ghcr.io/parqtel/parqtel-mcp-parqtel
+      # -- Required. Releases publish no MCP image: build
+      # deploy/compose/mcp/Dockerfile.parqtel and push it to `repository`.
       tag: ""
       pullPolicy: IfNotPresent
     containerPort: 3000
     rateLimit: 60
     serviceAccountName: default
+    # -- Secret with key PARQTEL_API_TOKEN, for a Parqtel with `[auth]` enabled.
+    # The MCP server has no authentication of its own: use a `read` token.
     secretName: ""
     env:
-      PARQTEL_API_URL: "http://parqtel:8080"
+      # -- Parqtel to query. Empty means this release's own Service.
+      PARQTEL_API_URL: ""
     service:
       type: ClusterIP
       port: 3000

@@ -127,7 +127,7 @@ services:
     image: parqtel-mcp-parqtel:local
     container_name: mcp-parqtel
     ports:
-      - "${MCP_PARQTEL_PORT:-3007}:3000"
+      - "127.0.0.1:${MCP_PARQTEL_PORT:-3007}:3000"
     environment:
       MCP_HOST: "0.0.0.0"
       MCP_PORT: "3000"
@@ -135,6 +135,8 @@ services:
       # Reach the Parqtel service over the compose network. Override with
       # host.docker.internal:9090 to point at a Parqtel running outside compose.
       PARQTEL_API_URL: "${PARQTEL_API_URL:-http://parqtel:9090}"
+      # Only for a Parqtel with [auth] enabled; give the token read scope.
+      PARQTEL_API_TOKEN: "${PARQTEL_API_TOKEN:-}"
     depends_on:
       parqtel:
         condition: service_healthy

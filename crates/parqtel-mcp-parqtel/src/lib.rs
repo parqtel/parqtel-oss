@@ -242,13 +242,44 @@ pub fn make_query_traces_tool() -> McpTool {
     }
 }
 
+/// Create a parqtel correlation tool
+pub fn make_correlate_tool() -> McpTool {
+    McpTool {
+        name: "correlate".to_string(),
+        description: "Records of one signal related to a record of another around its time. \
+                      Logs and traces join on a trace_id label when given; otherwise, and \
+                      for metrics, by pod, namespace or service.name, and the result says \
+                      inferred: true. truncated: true means more matched than returned."
+            .to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "anchor_signal": { "type": "string", "enum": ["metrics", "logs", "traces"] },
+                "anchor_timestamp_ns": { "type": "integer", "description": "Anchor time, epoch nanoseconds" },
+                "anchor_labels": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "Labels of the anchor, e.g. {\"trace_id\": \"…\"} or {\"service.name\": \"api\"}"
+                },
+                "target_signal": { "type": "string", "enum": ["metrics", "logs", "traces"] },
+                "window_secs": { "type": "number", "description": "Window around the anchor (default 5)" },
+                "limit": { "type": "number", "description": "Maximum records, capped at 2000 (default 50)" }
+            },
+            "required": ["anchor_signal", "anchor_timestamp_ns", "anchor_labels", "target_signal"]
+        }),
+    }
+}
+
 /// Create a parqtel storage stats tool
 pub fn make_get_storage_stats_tool() -> McpTool {
     McpTool {
         name: "get_storage_stats".to_string(),
-        description: "Storage, buffer, and config snapshot. Pass dataset=<service.name> for \
-                      matching block/row/byte counts, metric count, sidecar bytes and \
-                      compaction lag."
+        description: "Storage, buffer, and config snapshot. object_store says whether \
+                      blocks go to S3/MinIO, Azure Blob or GCS, which bucket and prefix, \
+                      whether this node lost its writer lease, and its request and byte \
+                      counters since start. It describes only the node queried. Pass \
+                      dataset=<service.name> for matching block/row/byte counts, metric \
+                      count, sidecar bytes and compaction lag."
             .to_string(),
         input_schema: json!({
             "type": "object",
