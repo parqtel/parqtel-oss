@@ -42,6 +42,10 @@ build cannot reach a registry or the release page.
 - report the work of a query on every route (#150)
 - limit the scan slots one principal may hold
 - limit the scan slots one principal may hold (#156)
+- report read and evaluate time in explain
+- limit the queries one principal runs at once
+- report the scanned blocks' row estimate in explain
+- say in explain why blocks were read the slower way
 
 #### Bug Fixes
 
@@ -131,6 +135,14 @@ build cannot reach a registry or the release page.
 - name a reader's blocks under the query's guard, spans too
 - keep a writer's flushed rows until readers have the block (#170)
 - read rows for a block at the very start of the time range
+- keep datasets from sharing an object store prefix
+- keep the query permit until the response is sent
+- read through the alert scan slot, not the query pool
+- no burst after a slow cycle; keep alert waits out of query admission metrics
+- bound remote calls and probe compare-and-swap before publishing
+- keep environment client settings; require a retry budget of one request
+- do not queue chunk fetches behind a failed one
+- cap correlate results at 10,000
 
 #### Performance
 
@@ -165,6 +177,17 @@ build cannot reach a registry or the release page.
 - bound what filling a block's cached samples can allocate
 - stop a cache fill before decoding histograms or summaries
 - answer long ranges from per-block 5-minute samples on request (#176)
+- skip blocks whose best BM25 score cannot reach the top results
+- count logs by service and severity from the block index
+- prepare the summary filter once
+- keep row lists of log attribute values beside each block
+- bound the memory an attribute list build takes
+- bound the attribute list builder's dictionary
+- share one range request between readers missing the same chunk
+- leave half the scan slots free of streamed exports
+- keep reused chunks in memory through a wide scan
+- do not refetch the chunks a scan is working on
+- read alert blocks through up to four background slots
 
 #### Refactoring
 
