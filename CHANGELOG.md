@@ -151,6 +151,7 @@ Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 - charge rollup reads; keep the step cache through a budget failure
 - a failed prefetch does not fail the scan
 - Azure managed identity and per-provider Helm credentials
+- refuse foreign origins and publish the Compose port on localhost
 
 #### Performance
 
