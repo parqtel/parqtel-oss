@@ -86,6 +86,26 @@ fn chart_default_image_matches_release_workflow() {
 }
 
 #[test]
+fn chart_mcp_image_matches_release_workflow() {
+    let root = repo_root();
+    let workflow = std::fs::read_to_string(root.join(".github/workflows/release.yml"))
+        .expect("read release.yml");
+    let values = std::fs::read_to_string(root.join("deploy/helm/parqtel/values.yaml"))
+        .expect("read values.yaml");
+    assert!(
+        workflow.contains("MCP_IMAGE_NAME: ${{ github.repository_owner }}/parqtel-mcp-parqtel"),
+        "release.yml no longer publishes the MCP image under this name"
+    );
+    let owner = REPO_SLUG.split('/').next().unwrap();
+    assert!(
+        values.contains(&format!(
+            "repository: ghcr.io/{owner}/parqtel-mcp-parqtel\n"
+        )),
+        "chart mcp.parqtel.image.repository does not match the published MCP image"
+    );
+}
+
+#[test]
 fn chart_app_version_is_a_semver_tag() {
     // `image.tag` defaults to "", which resolves to Chart.appVersion, and the
     // release workflow tags images with the workspace version. If the two drift, a

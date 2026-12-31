@@ -13,6 +13,7 @@ permissions:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
+  MCP_IMAGE_NAME: ${{ github.repository_owner }}/parqtel-mcp-parqtel
 
 jobs:
   # ── Quality Gate ──────────────────────────────────────────────────────────
@@ -78,6 +79,16 @@ jobs:
           path: |
             target/${{ matrix.target }}/release-dist/${{ matrix.artifact }}.tar.gz
             target/${{ matrix.target }}/release-dist/${{ matrix.artifact }}.tar.gz.sha256
+      # The MCP server ships only as an image, so Linux only. The artifact name
+      # stays outside `parqtel-*`, which github-release attaches to the release.
+      - name: Build the MCP server
+        if: runner.os == 'Linux'
+        run: cargo build --profile release-dist --locked -p parqtel-mcp-parqtel --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: mcp-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release-dist/parqtel-mcp-parqtel
 
   # ── Docker Image ─────────────────────────────────────────────────────────
   docker-image:
@@ -97,9 +108,11 @@ jobs:
           - arch: amd64
             os: ubuntu-latest
             artifact: parqtel-linux-amd64
+            target: x86_64-unknown-linux-gnu
           - arch: arm64
             os: ubuntu-24.04-arm
             artifact: parqtel-linux-arm64
+            target: aarch64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v4
 
@@ -108,6 +121,12 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: artifact
+
+      - name: Fetch the prebuilt MCP server
+        uses: actions/download-artifact@v4
+        with:
+          name: mcp-${{ matrix.target }}
+          path: dist-mcp
 
       - name: Stage the image context
         # The Dockerfile's `dist` build context is exactly one file: the
@@ -149,6 +168,23 @@ jobs:
           provenance: true
           sbom: true
 
+      - name: Build and push the MCP server, linux/${{ matrix.arch }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: mcp-prebuilt
+          build-contexts: |
+            dist=./dist-mcp
+          platforms: linux/${{ matrix.arch }}
+          push: true
+          tags: ${{ env.REGISTRY }}/${{ env.MCP_IMAGE_NAME }}:${{ steps.ver.outputs.version }}-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/parqtel/parqtel-oss
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.ver.outputs.version }}
+          provenance: true
+          sbom: true
+
   docker-manifest:
     name: Docker Manifest
     runs-on: ubuntu-latest
@@ -156,6 +192,7 @@ jobs:
     outputs:
       version: ${{ steps.ver.outputs.version }}
       digest: ${{ steps.manifest.outputs.digest }}
+      mcp_digest: ${{ steps.mcp.outputs.digest }}
     steps:
       - uses: docker/setup-buildx-action@v3
 
@@ -223,6 +260,37 @@ jobs:
         run: |
           gh attestation verify \
             "oci://${REGISTRY}/${IMAGE_NAME}@${{ steps.manifest.outputs.digest }}" \
+            --repo "$GITHUB_REPOSITORY"
+
+      - name: Create the MCP server manifest
+        id: mcp
+        run: |
+          image="${REGISTRY}/${MCP_IMAGE_NAME}"
+          version="${{ steps.ver.outputs.version }}"
+          args=()
+          while IFS= read -r tag; do
+            args+=(-t "$image:${tag##*:}")
+          done < /tmp/tags
+          docker buildx imagetools create "${args[@]}" \
+            --annotation "index:org.opencontainers.image.description=MCP server for querying Parqtel" \
+            "$image:$version-amd64" "$image:$version-arm64"
+          digest=$(docker buildx imagetools inspect "$image:$version" --format '{{.Manifest.Digest}}')
+          test -n "$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest the MCP server image
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.MCP_IMAGE_NAME }}
+          subject-digest: ${{ steps.mcp.outputs.digest }}
+          push-to-registry: true
+
+      - name: Verify the MCP server attestation
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh attestation verify \
+            "oci://${REGISTRY}/${MCP_IMAGE_NAME}@${{ steps.mcp.outputs.digest }}" \
             --repo "$GITHUB_REPOSITORY"
 
   # ── Image Security Scan ──────────────────────────────────────────────────
@@ -308,7 +376,9 @@ jobs:
       - name: Sign image
         env:
           COSIGN_EXPERIMENTAL: "true"
-        run: cosign sign --yes ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.docker-manifest.outputs.digest }}
+        run: |
+          cosign sign --yes ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.docker-manifest.outputs.digest }}
+          cosign sign --yes ${{ env.REGISTRY }}/${{ env.MCP_IMAGE_NAME }}@${{ needs.docker-manifest.outputs.mcp_digest }}
 
   # ── Helm Chart ───────────────────────────────────────────────────────────
   helm-publish:

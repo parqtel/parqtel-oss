@@ -21,7 +21,7 @@ spec:
       serviceAccountName: {{ .Values.mcp.parqtel.serviceAccountName }}
       containers:
         - name: parqtel
-          image: "{{ .Values.mcp.parqtel.image.repository }}:{{ required "mcp.parqtel.image.tag is required: releases publish no MCP image, so build deploy/compose/mcp/Dockerfile.parqtel and push it" .Values.mcp.parqtel.image.tag }}"
+          image: "{{ .Values.mcp.parqtel.image.repository }}:{{ .Values.mcp.parqtel.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.mcp.parqtel.image.pullPolicy }}
           ports:
             - name: http
