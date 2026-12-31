@@ -133,7 +133,9 @@ fn build_runtime(limits: ScanLimits) -> ScanRuntime {
             limits.max_concurrent_scans,
         ))),
         compaction: Arc::new(tokio::sync::Semaphore::new(limits.compaction_scan_slots)),
-        background: Arc::new(tokio::sync::Semaphore::new(BACKGROUND_BLOCK_SCANS)),
+        background: Arc::new(tokio::sync::Semaphore::new(background_slots(
+            limits.max_concurrent_scans,
+        ))),
     }
 }
 
@@ -236,11 +238,14 @@ fn validate_limits(limits: ScanLimits) -> std::result::Result<(), &'static str> 
     Ok(())
 }
 
-/// Dedicated slot for alert evaluation, so a saturating query load cannot
-/// starve the alert loop. This is one scan above the query budget on purpose:
-/// the alternative (carving it out of the configured pool) reduces query
-/// throughput and trace parallelism for every deployment.
-const BACKGROUND_BLOCK_SCANS: usize = 1;
+/// Dedicated slots for alert evaluation, so a saturating query load cannot
+/// starve the alert loop: half the query budget, at most four. They are above
+/// that budget on purpose: carving them out of it reduces query throughput for
+/// every deployment. One slot made a rule over a week of hourly blocks take
+/// nearly twice as long (`tests/alert_cost.rs` in `parqtel-query`).
+fn background_slots(query_slots: usize) -> usize {
+    (query_slots / 2).clamp(1, 4)
+}
 
 /// Rows read per Arrow batch. The default (1024) makes per-batch setup - and,
 /// for dictionary columns, per-batch resolution - a visible share of the work.
@@ -746,7 +751,7 @@ impl Scanner {
             active_slots: metrics.active_slots.load(Ordering::Relaxed),
             slot_limit: limits.max_concurrent_scans as u64,
             background_active_slots: metrics.background_active_slots.load(Ordering::Relaxed),
-            background_slot_limit: BACKGROUND_BLOCK_SCANS as u64,
+            background_slot_limit: background_slots(limits.max_concurrent_scans) as u64,
             compaction_active_slots: metrics.compaction_active_slots.load(Ordering::Relaxed),
             compaction_slot_limit: limits.compaction_scan_slots as u64,
             compaction_skips: metrics.compaction_skips.load(Ordering::Relaxed),
