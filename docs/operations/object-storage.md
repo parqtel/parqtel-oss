@@ -123,6 +123,7 @@ The identity needs, on the configured prefix:
 - `s3:PutObject`
 - `s3:GetObject` (also authorizes HEAD)
 - `s3:DeleteObject`
+- `s3:AbortMultipartUpload` (discards the parts of an upload that failed)
 - `s3:ListBucket` on the bucket, restricted to the prefix
 
 Example policy (replace account, bucket and prefix):
@@ -139,7 +140,7 @@ Example policy (replace account, bucket and prefix):
     },
     {
       "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"],
       "Resource": "arn:aws:s3:::parqtel-blocks/prod/*"
     }
   ]
@@ -166,6 +167,28 @@ versioning makes accidental deletion recoverable.
 2. The temporary file is renamed to its final block name.
 3. `BlockStore::publish` uploads the final object: one PUT below 64 MiB, 8 MiB parts at or above it. See ADR 0001 for how no-overwrite holds on the multipart path.
 4. The local catalog task publishes metadata as one delta object. A reader lists the deltas, then sends the snapshot's last ETag in `If-None-Match`, so an unchanged snapshot costs a 304 with no body (`parqtel_catalog_not_modified_total`), and a delta body it already holds is not fetched again.
+
+A multipart upload that fails is aborted. One cut off by a crash or a killed
+process is not: its parts stay in the bucket, are billed, and do not appear in
+an object listing. Parqtel does not sweep them. Add a lifecycle rule that does,
+for example on S3:
+
+```json
+{
+  "Rules": [
+    {
+      "ID": "abort-incomplete-uploads",
+      "Status": "Enabled",
+      "Filter": {"Prefix": "prod/"},
+      "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1}
+    }
+  ]
+}
+```
+
+It removes only unfinished uploads, never a block. `put-bucket-lifecycle-configuration`
+replaces the bucket's whole lifecycle configuration, so merge this with any
+rules already there.
 
 The upload is deliberately **after** the rename. A `.tmp_` key is never a
 readable block, and compaction never sees a half-written name.
