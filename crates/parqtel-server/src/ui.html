@@ -531,7 +531,7 @@ body.sql-on #search-wrap,body.sql-on #metrics-ctrls,body.sql-on #btn-build,body.
     <div class="sql-editor">
       <label for="sql-input" class="sql-lab">SQL query</label>
       <textarea id="sql-input" class="sql-input" spellcheck="false" rows="5" aria-describedby="sql-hint sql-range-hint" placeholder="SELECT … FROM metrics, logs or traces"></textarea>
-      <p id="sql-range-hint" class="sql-range-hint">The selected time range applies to every table.</p>
+      <p id="sql-range-hint" class="sql-range-hint">The selected time range applies to every table. A query reads all of its rows, up to a server limit, before LIMIT applies.</p>
     </div>
     <div class="sql-side">
       <details class="sql-schema"><summary>Tables &amp; columns</summary><div id="sql-schema-body"></div></details>
@@ -2278,6 +2278,7 @@ $('help-modal').addEventListener('click',e=>{if(e.target.id==='help-modal')$('he
 /* ═══ SQL WORKSPACE ═══ */
 const SQL_SIGS=['metrics','logs','traces'];
 const SQL_PAGE=50;
+const SQL_EX_ROWS=100;
 const SQL_EX={metrics:'SELECT timestamp_ns, metric_name, value_float, value_int FROM metrics ORDER BY timestamp_ns DESC LIMIT 100',logs:'SELECT timestamp_ns, severity_text, service_name, body FROM logs ORDER BY timestamp_ns DESC LIMIT 100',traces:'SELECT start_time_ns, span_name, service_name, duration_ns, trace_id FROM traces ORDER BY start_time_ns DESC LIMIT 100'};
 const SQL_SCHEMA={metrics:'timestamp_ns timestamp, metric_name text, service_name text?, value_float float?, value_int int?, labels text',logs:'timestamp_ns timestamp, severity_number int, severity_text text, service_name text?, body text, trace_id text?, span_id text?, attributes text, resource_attributes text',traces:'start_time_ns timestamp, end_time_ns timestamp, duration_ns bigint, trace_id text, span_id text, parent_span_id text?, span_name text, service_name text?, status_code int, attributes text'};
 const SQL={cap:null,mode:{metrics:'native',logs:'native',traces:'native'},draft:{metrics:'',logs:'',traces:''},ndraft:{metrics:'',logs:'',traces:''},seeded:{},key:'',pending:false,ctl:null,gen:0,res:null,chart:null,page:0};
@@ -2287,6 +2288,8 @@ function sqlOn(){return sqlMode()&&SQL.cap===true;}
 function sqlStatus(msg){tx($('sql-status'),msg);}
 function abortSql(){if(SQL.ctl){SQL.ctl.abort();SQL.ctl=null;}SQL.gen++;E.lb.classList.remove('on');$('sql-results').setAttribute('aria-busy','false');}
 function sqlInvalidate(){if(!sqlMode())return;abortSql();SQL.res=null;SQL.chart=null;SQL.page=0;sqlStatus('');sqlRender();}
+/* A shown or running result belongs to the old range: run it again. */
+function sqlRangeChanged(){const had=SQL.res!==null||SQL.ctl!==null;sqlInvalidate();if(had&&sqlOn())runSql();}
 function sqlStars(){const sb=$('sql-star-body');sb.textContent='';(savedViews()[ST.sig]||[]).filter(v=>v.lang==='sql').forEach(v=>{const b=document.createElement('button');b.type='button';b.className='corr-btn';b.textContent=v.name;b.onclick=()=>openSavedView(ST.sig,v);sb.appendChild(b);});}
 function syncSql(){
   const sig=ST.sig,ws=sqlWs(),ta=$('sql-input'),key=sig+(sqlMode()?':sql':':native');
@@ -2355,10 +2358,19 @@ function sqlChartRender(){
   const plot=document.createElement('div');plot.className='sql-plot';box.append(lab,plot);
   drawLineChart(plot,c.xs,c.series,new Set());
 }
+/* The server refuses a query that would read too much; only a shorter range helps. */
+const sqlTooBig=m=>/reads more than \d+ (source rows|raw samples|blocks)|SQL input exceeds/.test(m);
+function sqlError(msg){
+  const d=document.createElement('div');d.className='sql-err';d.textContent=msg;
+  if(!sqlTooBig(msg))return d;
+  const bar=document.createElement('div');bar.className='sql-pager';
+  [15,5,1].filter(m=>m*60e9<ST.range.endNs-ST.range.startNs).forEach(m=>{const b=document.createElement('button');b.type='button';b.className='corr-btn';b.textContent=`Run on last ${m}m`;b.onclick=()=>{setRange(m,false);runSql();};bar.appendChild(b);});
+  d.appendChild(bar);return d;
+}
 function sqlRender(){
   const out=$('sql-out');out.textContent='';sqlChartRender();const r=SQL.res;
   if(!r){out.textContent=sqlOn()?'Run a SQL query to see results':'';return;}
-  if(r.error){const d=document.createElement('div');d.className='sql-err';d.textContent=r.error;out.appendChild(d);return;}
+  if(r.error){out.appendChild(sqlError(r.error));return;}
   const n=r.rows.length,from=SQL.page*SQL_PAGE;
   if(r.truncated){const w=document.createElement('div');w.className='sql-trunc';w.textContent='Result preview truncated';out.appendChild(w);}
   if(!n){const e=document.createElement('div');e.className='sql-empty';e.textContent='No rows in this time range';out.appendChild(e);}
@@ -2375,14 +2387,29 @@ async function runSql(){
   const sig=ST.sig,ta=$('sql-input'),q=(ta.value||'').trim();
   SQL.draft[sig]=ta.value;
   if(!q){syncSql();return;}
-  if(E.tFrom.value&&E.tTo.value){ST.range.startNs=new Date(E.tFrom.value).getTime()*1e6;ST.range.endNs=new Date(E.tTo.value).getTime()*1e6;}
-  if(!ST.range.startNs||!ST.range.endNs||ST.range.startNs>=ST.range.endNs)setRange(ST.range.presetMin||360,false);
+  /* The date inputs hold whole minutes: a preset ends now, so the newest rows are read. */
+  if(ST.range.presetMin){ST.range.endNs=Date.now()*1e6;ST.range.startNs=ST.range.endNs-ST.range.presetMin*60e9;}
+  else if(E.tFrom.value&&E.tTo.value){ST.range.startNs=new Date(E.tFrom.value).getTime()*1e6;ST.range.endNs=new Date(E.tTo.value).getTime()*1e6;}
+  if(!ST.range.startNs||!ST.range.endNs||ST.range.startNs>=ST.range.endNs)setRange(360,false);
   abortSql();const gen=SQL.gen,ctl=new AbortController();SQL.ctl=ctl;
   SQL.res=null;SQL.chart=null;sqlRender();sqlStatus('Running SQL…');$('sql-results').setAttribute('aria-busy','true');E.lb.classList.add('on');updateUrl();
   try{
-    const r=await apiPost('/api/v1/sql',{query:q,start:Math.round(ST.range.startNs/1e9),end:Math.round(ST.range.endNs/1e9)},ctl.signal);
+    const start=Math.floor(ST.range.startNs/1e9),end=Math.ceil(ST.range.endNs/1e9);
+    const post=from=>apiPost('/api/v1/sql',{query:q,start:from,end},ctl.signal);
+    let r,narrowed=0;
+    try{r=await post(start);}
+    catch(e){
+      /* An example asks for the newest 100 rows. A shorter range that still returns 100 holds the same rows. */
+      if(q!==SQL_EX[sig]||!sqlTooBig(e.message))throw e;
+      for(const secs of [900,300,60,10]){
+        if(end-secs<=start)continue;
+        try{const n=await post(end-secs);if(n.data.rows.length===SQL_EX_ROWS){r=n;narrowed=secs;}break;}
+        catch(x){if(!sqlTooBig(x.message))throw x;}
+      }
+      if(!r)throw e;
+    }
     if(gen!==SQL.gen)return;
-    SQL.res=r.data;SQL.page=0;SQL.chart=sqlChart(r.data);sqlStatus(`${r.data.rows.length} row(s)${r.data.truncated?', preview truncated':''}`);
+    SQL.res=r.data;SQL.page=0;SQL.chart=sqlChart(r.data);sqlStatus(`${r.data.rows.length} row(s)${r.data.truncated?', preview truncated':''}${narrowed?`, newest rows read from the last ${narrowed>=60?narrowed/60+'m':narrowed+'s'}`:''}`);
   }catch(e){if(gen!==SQL.gen||e.name==='AbortError')return;SQL.res={error:e.message};sqlStatus('');}
   finally{if(gen===SQL.gen){SQL.ctl=null;$('sql-results').setAttribute('aria-busy','false');E.lb.classList.remove('on');sqlRender();}}
 }
@@ -2408,8 +2435,8 @@ function sqlInit(){
   $('sql-ex').addEventListener('click',()=>{if(ta.value.trim()&&!confirm('Replace the SQL draft with the example?'))return;ta.value=SQL_EX[ST.sig];SQL.draft[ST.sig]=ta.value;sqlInvalidate();syncSql();});
   $('sql-lang').addEventListener('change',e=>{if(e.target.name==='sql-lang')setSqlLang(e.target.value);});
   $('sql-native').addEventListener('click',()=>setSqlLang('native'));
-  E.tFrom.addEventListener('change',sqlInvalidate);E.tTo.addEventListener('change',sqlInvalidate);
-  $('quick-ranges').addEventListener('click',sqlInvalidate);$('btn-zoom-out').addEventListener('click',sqlInvalidate);$('btn-now').addEventListener('click',sqlInvalidate);
+  E.tFrom.addEventListener('change',sqlRangeChanged);E.tTo.addEventListener('change',sqlRangeChanged);
+  $('quick-ranges').addEventListener('click',e=>{if(e.target.closest('button'))sqlRangeChanged();});$('btn-now').addEventListener('click',sqlRangeChanged);
   const body=$('sql-schema-body');
   SQL_SIGS.forEach(s=>{const h=document.createElement('div');h.className='sql-tname';h.textContent=s;body.appendChild(h);const ul=document.createElement('ul');SQL_SCHEMA[s].split(', ').forEach(c=>{const li=document.createElement('li');li.textContent=c;ul.appendChild(li);});body.appendChild(ul);});
   new ResizeObserver(()=>{if(sqlOn()&&SQL.chart)sqlChartRender();}).observe($('sql-chart'));

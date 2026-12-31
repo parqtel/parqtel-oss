@@ -70,6 +70,13 @@ HTTP request bodies may be gzip-compressed; the gRPC server accepts gzip too.
 | GET | `/api/v1/label/:name/values` | List values for a label |
 | GET | `/api/v1/metadata` | Metric name to `type`, `help` and `unit` (`metric`, `limit`, `limit_per_metric`) |
 
+A SQL request reads every row of each table it names in `[start, end)` before
+`ORDER BY` or `LIMIT` apply, and fails if that is more than
+`min(query.max_pipeline_rows, query.max_raw_samples, 250000)` rows. Narrow the
+range. In the console's SQL mode, an example query that is over the limit runs
+on a shorter recent range when that still returns the same newest rows, and any
+other query over the limit offers shorter ranges to run.
+
 Instant queries use a 5-minute lookback (`query.lookback_delta_ns`, default
 `300000000000`). Range steps run from `start` up to and including `end` if it
 falls on the step grid. Times are Unix seconds; `step` can be seconds or a
