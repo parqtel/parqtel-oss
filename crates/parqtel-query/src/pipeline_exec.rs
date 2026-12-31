@@ -495,6 +495,11 @@ impl Counts {
     }
 
     pub(crate) fn add(&mut self, row: &Row, by: &[String]) {
+        self.add_many(row, by, 1);
+    }
+
+    /// Counts `rows` rows alike in everything the query reads.
+    pub(crate) fn add_many(&mut self, row: &Row, by: &[String], rows: usize) {
         if self.full {
             return;
         }
@@ -510,9 +515,9 @@ impl Counts {
             .groups
             .entry(key_str)
             .or_insert_with(|| (key, Default::default()));
-        *group.1.entry(bucket).or_default() += 1;
+        *group.1.entry(bucket).or_default() += rows as u64;
         self.buckets.insert(bucket);
-        self.rows += 1;
+        self.rows = self.rows.saturating_add(rows);
         let cells = self.groups.len().saturating_mul(self.buckets.len());
         self.full = cells.saturating_mul(self.aggs) > MAX_STATS_CELLS
             || (self.rows > self.budget && cells > self.budget);

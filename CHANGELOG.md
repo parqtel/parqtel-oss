@@ -42,7 +42,8 @@ build cannot reach a registry or the release page.
 - report the work of a query on every route (#150)
 - limit the scan slots one principal may hold
 - limit the scan slots one principal may hold (#156)
-- report the scanned blocks' row estimate in explain
+- limit the queries one principal runs at once
+- report read and evaluate time in explain
 
 #### Bug Fixes
 
@@ -132,6 +133,13 @@ build cannot reach a registry or the release page.
 - name a reader's blocks under the query's guard, spans too
 - keep a writer's flushed rows until readers have the block (#170)
 - read rows for a block at the very start of the time range
+- do not queue chunk fetches behind a failed one
+- bound remote calls and probe compare-and-swap before publishing
+- keep environment client settings; require a retry budget of one request
+- read through the alert scan slot, not the query pool
+- no burst after a slow cycle; keep alert waits out of query admission metrics
+- keep the query permit until the response is sent
+- keep datasets from sharing an object store prefix
 
 #### Performance
 
@@ -166,6 +174,15 @@ build cannot reach a registry or the release page.
 - bound what filling a block's cached samples can allocate
 - stop a cache fill before decoding histograms or summaries
 - answer long ranges from per-block 5-minute samples on request (#176)
+- share one range request between readers missing the same chunk
+- read alert blocks through up to four background slots
+- keep row lists of log attribute values beside each block
+- bound the memory an attribute list build takes
+- bound the attribute list builder's dictionary
+- count logs by service and severity from the block index
+- prepare the summary filter once
+- skip blocks whose best BM25 score cannot reach the top results
+- skip blocks whose best BM25 score cannot reach the top results (#178)
 
 #### Refactoring
 

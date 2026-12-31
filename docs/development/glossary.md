@@ -65,7 +65,7 @@ This document defines key terms and concepts used within the Parqtel ecosystem.
 
 ### I (interning and admission)
 - **Label Interner**: A process-wide table of distinct label sets (`ingest.label_interner_capacity`, default 1 048 576). Points of one series share a single copy of their labels; below the working set, memory grows with points instead of series.
-- **Scan Admission / Scan Budget**: The process-wide budget of concurrent block scans (`query.max_concurrent_scans`, default `min(cpus, 8)`). Queries wait for a slot; compaction draws from its own `query.compaction_scan_slots` budget and alert evaluation keeps a single slot, so background work skips its cycle instead of competing with dashboards.
+- **Scan Admission / Scan Budget**: The process-wide budget of concurrent block scans (`query.max_concurrent_scans`, default `min(cpus, 8)`). Queries wait for a slot; compaction draws from its own `query.compaction_scan_slots` budget so it skips its cycle instead of competing with dashboards, and alert evaluation reads through a single slot of its own.
 - **Scoped Ownership**: With an object store, the registry that limits compaction and retention to blocks this node produced, so a sharded node never retires a peer's block.
 
 ### P (provenance)
