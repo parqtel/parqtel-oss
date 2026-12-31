@@ -4088,6 +4088,8 @@ async fn every_query_route_explains_its_work() {
         assert_eq!(!explain.is_null(), explained, "{uri}: {body}");
         if explained {
             assert_eq!(explain["blocks_scanned"], 1, "{uri}: {body}");
+        assert!(explain["read_us"].as_u64() > Some(0), "{uri}: {body}");
+        assert!(explain["evaluate_us"].is_u64(), "{uri}: {body}");
             assert!(explain["rows_decoded"].as_u64() >= Some(1), "{uri}: {body}");
             assert!(explain["rows_returned"].as_u64() >= Some(1), "{uri}: {body}");
         }
