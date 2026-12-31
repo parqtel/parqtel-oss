@@ -207,6 +207,19 @@ impl std::fmt::Debug for ObjectCatalog {
     }
 }
 
+/// The store must have turned a conditional write down.
+fn refused(written: object_store::Result<object_store::PutResult>, what: &str) -> Result<()> {
+    match written {
+        Err(object_store::Error::AlreadyExists { .. })
+        | Err(object_store::Error::Precondition { .. }) => Ok(()),
+        Ok(_) => Err(Error::Validation(format!(
+            "the object store ignored a conditional {what}; the catalog needs compare-and-swap \
+             writes"
+        ))),
+        Err(e) => Err(Error::Io(std::io::Error::other(e.to_string()))),
+    }
+}
+
 impl ObjectCatalog {
     pub fn new(store: Arc<dyn ObjectStore>, prefix: &str) -> Self {
         let key = object_store::path::Path::from(prefix)
@@ -238,8 +251,9 @@ impl ObjectCatalog {
     /// Proves this process can publish, without touching the manifest.
     ///
     /// Writes a scratch object next to the manifest with a conditional create,
-    /// repeats the create and expects the store to refuse it, then deletes the
-    /// object. That shows write, conditional-put and delete rights before the
+    /// repeats the create and expects the store to refuse it, swaps it from its
+    /// version and expects a second swap from that version to be refused, then
+    /// deletes the object. That shows write, conditional-put and delete rights before the
     /// first flush, where a read-only credential or a store that ignores
     /// preconditions would otherwise fail. The manifest itself is never written:
     /// an absent manifest means "unknown" to recovery and the catalog task, and
@@ -264,24 +278,37 @@ impl ObjectCatalog {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(io(e)),
         }
-        self.store
+        let created = self
+            .store
             .put_opts(&key, "probe".into(), create())
             .await
             .map_err(io)?;
-        let second = self.store.put_opts(&key, "probe".into(), create()).await;
-        let deleted = self.store.delete(&key).await;
-        match second {
-            Err(object_store::Error::AlreadyExists { .. })
-            | Err(object_store::Error::Precondition { .. }) => {}
-            Ok(_) => {
-                return Err(Error::Validation(
-                    "the object store ignored a conditional create; the catalog needs \
-                     compare-and-swap writes"
-                        .into(),
-                ))
-            }
-            Err(e) => return Err(io(e)),
+        let checked = async {
+            refused(
+                self.store.put_opts(&key, "probe".into(), create()).await,
+                "create",
+            )?;
+            let swap = || PutOptions {
+                mode: PutMode::Update(UpdateVersion {
+                    e_tag: created.e_tag.clone(),
+                    version: created.version.clone(),
+                }),
+                ..Default::default()
+            };
+            // Different content, so the version moves on stores that use the
+            // content's digest as the version.
+            self.store
+                .put_opts(&key, "swapped".into(), swap())
+                .await
+                .map_err(io)?;
+            refused(
+                self.store.put_opts(&key, "probe".into(), swap()).await,
+                "update",
+            )
         }
+        .await;
+        let deleted = self.store.delete(&key).await;
+        checked?;
         deleted.map_err(io)
     }
 
@@ -1447,6 +1474,102 @@ mod tests {
                 path: location.to_string(),
                 source: "denied: read-only credential".into(),
             })
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_check_fails_on_a_store_that_ignores_update_preconditions() {
+        let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let store = Arc::new(LastWriterStore {
+            inner: inner.clone(),
+        });
+        let error = ObjectCatalog::new(store, "p")
+            .check_publish("node-a")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("conditional update"), "{error}");
+        // The honest store passes and is left clean.
+        let catalog = ObjectCatalog::new(inner.clone(), "p");
+        catalog.check_publish("node-a").await.unwrap();
+        let left = inner.list_with_delimiter(Some(&"p/_catalog".into())).await;
+        assert!(left.unwrap().objects.is_empty());
+    }
+
+    /// Create is conditional; an update is applied whatever its version.
+    #[derive(Debug)]
+    struct LastWriterStore {
+        inner: Arc<dyn ObjectStore>,
+    }
+
+    impl std::fmt::Display for LastWriterStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "last-writer({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for LastWriterStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            mut opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            if matches!(opts.mode, PutMode::Update(_)) {
+                opts.mode = PutMode::Overwrite;
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
         }
 
         async fn get_opts(
