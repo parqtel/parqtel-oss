@@ -530,3 +530,13 @@ fn a_retired_block_never_seen_here_is_still_listed() {
     assert_eq!(listed.names, ["merged-away.parquet"]);
     assert_eq!(listed.synced_at, Some(at));
 }
+
+/// A writer on a slow interval must not outlast what a node on a fast one
+/// remembers, whatever the two are set to.
+#[test]
+fn no_writer_keeps_rows_longer_than_names_are_remembered() {
+    for (interval, kept) in [(10, 30), (200, 600), (300, 600), (u64::MAX, 600)] {
+        assert_eq!(writer_linger_secs(interval), kept);
+        assert!(writer_linger_secs(interval) <= REMEMBER_SECS);
+    }
+}

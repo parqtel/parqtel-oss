@@ -24,7 +24,7 @@ pub use block_file::{read_compacted_sources_from, write_block_file, FooterIndex}
 pub use block_store::{BlockObject, BlockStore, LocalBlockStore};
 pub use compactor::Compactor;
 pub use index::{
-    advance_wal_commit, block_footer_wal_range, reconcile, set_catalog_interval, BlockIndex,
+    advance_wal_commit, block_footer_wal_range, reconcile, writer_linger_secs, BlockIndex,
     BlockIndexStore, BufferedRows, DatasetStats, IndexReceipt, Listed, PendingIndex,
 };
 pub use index_region::{index_text, index_text_from, RegionPointer};

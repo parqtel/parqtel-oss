@@ -155,8 +155,6 @@ pub(crate) async fn run_server(
         receipt_catalog.clone(),
     );
 
-    parqtel_core::storage::set_catalog_interval(config.object_store.catalog_interval_secs);
-
     // Create shared in-memory buffer for stream-queryable data. The writer and
     // WAL hold the same rows, so the bounds govern queryability, not durability.
     // A role without ingest never writes it; it still exists because the query
@@ -168,7 +166,9 @@ pub(crate) async fn run_server(
             && config.object_store.enabled
             && config.query.internal_auth_token.is_some()
         {
-            true => config.object_store.catalog_interval_secs.saturating_mul(3),
+            true => {
+                parqtel_core::storage::writer_linger_secs(config.object_store.catalog_interval_secs)
+            }
             false => 0,
         };
         parqtel_core::MemoryBuffer::with_limits(
@@ -426,7 +426,9 @@ pub(crate) async fn run_server(
             // Without an object store readers have no catalog to fall behind.
             let fanout = match config.object_store.enabled {
                 true => fanout.with_max_view_age(std::time::Duration::from_secs(
-                    config.object_store.catalog_interval_secs.saturating_mul(3),
+                    parqtel_core::storage::writer_linger_secs(
+                        config.object_store.catalog_interval_secs,
+                    ),
                 )),
                 false => fanout,
             };

@@ -150,7 +150,7 @@ pub(super) fn apply<'a>(
         let now = unix_secs();
         manifest
             .recent_retired
-            .retain(|r| now.saturating_sub(r.at_secs) < crate::storage::index::remember_secs());
+            .retain(|r| now.saturating_sub(r.at_secs) < crate::storage::index::REMEMBER_SECS);
         if !merged.is_empty() {
             manifest.recent_retired.push(super::RetiredAt {
                 at_secs: now,
@@ -688,7 +688,7 @@ mod tests {
         };
         assert_eq!(keys(&manifest).len(), 20, "{:?}", keys(&manifest));
         assert!(!keys(&manifest).contains(&"by-retention".to_string()));
-        manifest.recent_retired[0].at_secs -= crate::storage::index::remember_secs();
+        manifest.recent_retired[0].at_secs -= crate::storage::index::REMEMBER_SECS;
         manifest = apply(&manifest, std::iter::empty(), true);
         assert_eq!(keys(&manifest).len(), 19);
     }

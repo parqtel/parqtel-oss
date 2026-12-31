@@ -97,19 +97,16 @@ pub struct Listed {
     pub synced_at: Option<std::time::Instant>,
 }
 
-static REMEMBER_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(600);
+/// How long every node remembers removed and merged-away block names. It is one
+/// constant so that nodes with different catalog intervals agree on it.
+pub(crate) const REMEMBER_SECS: u64 = 600;
 
-/// Sizes how long this process remembers removed and merged-away block names:
-/// twice as long as a writer on the same catalog interval keeps flushed rows,
-/// and never under ten minutes.
-// shortcut: the folding node's interval is used for every writer's rows.
-pub fn set_catalog_interval(secs: u64) {
-    let remember = secs.saturating_mul(6).max(600);
-    REMEMBER_SECS.store(remember, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub(crate) fn remember_secs() -> u64 {
-    REMEMBER_SECS.load(std::sync::atomic::Ordering::Relaxed)
+/// How long a writer keeps flushed rows: three catalog intervals, so readers can
+/// sync, but never longer than the block names are remembered. Beyond that, a
+/// writer could serve rows a reader already counts in a merged block.
+#[must_use]
+pub fn writer_linger_secs(catalog_interval_secs: u64) -> u64 {
+    catalog_interval_secs.saturating_mul(3).min(REMEMBER_SECS)
 }
 
 impl BlockIndex {
@@ -264,7 +261,7 @@ impl BlockIndex {
 
     /// Removes a block from the index. **Does not persist.**
     pub fn remove(&mut self, path: &Path) {
-        let kept = std::time::Duration::from_secs(remember_secs());
+        let kept = std::time::Duration::from_secs(REMEMBER_SECS);
         self.departed.retain(|(at, _)| at.elapsed() < kept);
         if let Some(name) = path.file_name() {
             let name = name.to_string_lossy().into_owned();

@@ -61,7 +61,7 @@ block retired just before the query read it can raise it once.
 - a writer did not answer, so its unflushed rows are missing;
 - a writer held more unflushed rows than one reply carries (1,000,000);
 - the reader has not synced the catalog for as long as writers keep flushed rows
-  (three of the writer's `catalog_interval_secs`);
+  (three of the writer's `catalog_interval_secs`, at most 10 minutes);
 - a writer's query buffer overflowed for that time range, less than one block
   duration ago (`parqtel_buffer_dropped_total` rises);
 - the endpoint does not read writers at all. On a reader that is SQL, the live
