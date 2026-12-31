@@ -13,7 +13,7 @@ use super::QueryExecutor;
 use crate::logql::{PreparedLogQuery, SearchQuery};
 use crate::models::LogQueryResult;
 use parqtel_core::models::storage::BlockMetadata;
-use parqtel_core::storage::scanner::check_cancelled;
+use parqtel_core::storage::scanner::{check_cancelled, Count};
 use parqtel_core::storage::term_index::TermIndex;
 use parqtel_core::storage::{LogColumnPrefilter, LogRowFilter};
 use parqtel_core::storage::{LogParts, LogScan};
@@ -189,6 +189,7 @@ fn measure_indexed(
     for block in blocks {
         check_cancelled()?;
         let Some(index) = usable(&block, start_ns, end_ns) else {
+            parqtel_core::storage::scanner::count(Count::NoWordIndex, 1);
             others.push(block);
             continue;
         };
@@ -459,7 +460,14 @@ impl QueryExecutor {
                 .await
                 .map_err(|e| Error::Internal(e.to_string()))??
             }
-            None => (Vec::new(), Vec::new(), blocks),
+            None => {
+                let unsupported = blocks.len() as u64;
+                parqtel_core::storage::scanner::count(
+                    Count::WordIndexUnsupportedQuery,
+                    unsupported,
+                );
+                (Vec::new(), Vec::new(), blocks)
+            }
         };
         {
             let mut corpus = lock(&corpus);
@@ -744,6 +752,43 @@ mod tests {
             skipped_any |= skipped > 0;
         }
         assert!(skipped_any);
+    }
+
+    /// `explain` says why ranked search scanned blocks instead of using words.
+    #[tokio::test]
+    async fn a_block_without_a_word_index_is_reported() {
+        use parqtel_core::storage::scanner::{query_cost, Count};
+        let block = BlockMetadata {
+            path: "no-such-block".into(),
+            start_timestamp_ns: 1,
+            end_timestamp_ns: 1,
+            row_count: 1,
+            size_bytes: 0,
+            metric_names: Default::default(),
+            label_names: Default::default(),
+            label_values: Default::default(),
+            services: Default::default(),
+            signal_type: parqtel_core::models::storage::SignalType::Logs,
+            wal_range: None,
+            log_counts: None,
+            source_crc: None,
+        };
+        let words = Words {
+            wanted: Arc::new(vec!["x".into()]),
+            excluded: Vec::new(),
+            near: Vec::new(),
+        };
+        let cost = cancel_on_drop(async {
+            let measure = carry_cancel(move || {
+                measure_indexed(vec![block], 0, 2, &words, &Mutex::new(Corpus::default()))
+            });
+            assert_eq!(measure().unwrap().2.len(), 1);
+            parqtel_core::storage::scanner::count(Count::WordIndexUnsupportedQuery, 2);
+            query_cost().unwrap()
+        })
+        .await;
+        assert_eq!(cost.fallbacks.no_word_index, 1);
+        assert_eq!(cost.fallbacks.word_index_unsupported_query, 2);
     }
 
     /// Both passes over the word index stop once their query is gone.

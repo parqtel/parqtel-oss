@@ -8,10 +8,10 @@
 
 mod context;
 pub use context::{
-    as_bulk, cancel_on_drop, carry_cancel, check_cancelled, in_background_slot, query_cost,
+    as_bulk, cancel_on_drop, carry_cancel, check_cancelled, count, in_background_slot, query_cost,
     with_scan_share, with_step_cache, QueryCost,
 };
-pub(crate) use context::{count, Count};
+pub use context::{Count, Fallbacks};
 mod block;
 mod logs;
 mod metrics;
