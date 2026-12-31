@@ -388,6 +388,7 @@ impl ScanPermit {
     /// Takes the slot onto the blocking thread that will do the reading.
     pub fn enter(mut self) -> EnteredScan {
         context::enter(self.context.take());
+        context::reading(true);
         EnteredScan {
             _permit: self,
             entered: std::time::Instant::now(),
@@ -404,6 +405,7 @@ pub struct EnteredScan {
 impl Drop for EnteredScan {
     fn drop(&mut self) {
         context::count(context::Count::ScanUs, micros(self.entered.elapsed()));
+        context::reading(false);
         context::leave();
     }
 }
@@ -621,9 +623,12 @@ impl Scanner {
         let terms_missing = meta.signal_type == SignalType::Logs
             && crate::storage::term_index::enabled()
             && !crate::storage::term_index::TermIndex::is_settled(&meta.path, meta.source());
+        let attrs_missing = meta.signal_type == SignalType::Logs
+            && !crate::storage::attr_index::is_intact(&meta.path, meta.source());
         if meta.signal_type == SignalType::Traces
             || (crate::storage::block_filter::is_intact(&meta.path, meta.source())
-                && !terms_missing)
+                && !terms_missing
+                && !attrs_missing)
         {
             return Ok(false);
         }
