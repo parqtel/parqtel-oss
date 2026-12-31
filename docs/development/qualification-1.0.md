@@ -35,7 +35,8 @@ are reduced scale, so the runner reports `not a qualification`. The loaded
 columns repeat the warm passes while `otlp_load ... mixed` sends 200,000 items a
 second over OTLP/gRPC; both loads held that rate with no refused batch. The 10 M
 columns ran on `028d53c` (the higher of an idle-only and a loaded run), the one
-day columns on `2dae367`. Worst warm p95:
+day columns on `2dae367`. Both are commits of pull request #201,
+whose code reached `main` as a rebased pull request. Worst warm p95:
 
 | Gate | 10 M, idle | 10 M, loaded | One day, idle | One day, loaded | Limit |
 |---|---:|---:|---:|---:|---:|
