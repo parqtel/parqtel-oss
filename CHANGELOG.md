@@ -212,6 +212,10 @@ Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 #### Reverts
 
 - drop the PR template trailer comments
+
+#### Build
+
+- publish the parqtel-mcp-parqtel image
 <!-- changelog:auto-end -->
 
 #### Upgrade notes
