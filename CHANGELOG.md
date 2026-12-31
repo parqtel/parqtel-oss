@@ -147,6 +147,7 @@ Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 - keep environment client settings; require a retry budget of one request
 - do not queue chunk fetches behind a failed one
 - cap correlate results at 10,000
+- charge rollup reads; keep the step cache through a budget failure
 
 #### Performance
 
