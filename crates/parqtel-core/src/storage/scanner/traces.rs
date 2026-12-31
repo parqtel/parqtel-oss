@@ -1,8 +1,8 @@
 //! Trace scans.
 
 use super::pruning::{
-    page_ranges_in_time, project_present, restrict_to_ranges, row_groups_in_range,
-    row_groups_matching_trace_ids,
+    page_ranges_in_time, prefetch_columns, project_present, restrict_to_ranges,
+    row_groups_in_range, row_groups_matching_trace_ids,
 };
 use super::ScanRequest;
 use super::Scanner;
@@ -250,6 +250,18 @@ impl Scanner {
                 "trace block is missing start_time_ns or trace_id".into(),
             ));
         }
+        // A pass that stops at `stop_at` rows is planned only that far.
+        let mut left = stop_at.map_or(u64::MAX, |n| n as u64);
+        let planned: Vec<(u64, u64)> = source_ranges
+            .iter()
+            .map(|&(a, b)| {
+                let end = b.min(a.saturating_add(left));
+                left -= end - a;
+                (a, end)
+            })
+            .filter(|(a, b)| a < b)
+            .collect();
+        prefetch_columns(&file, &metadata, &planned, Some(&columns));
         let mask = parquet::arrow::ProjectionMask::leaves(&parquet_schema, columns);
         let phase_one = if let Some(ranges) = &page_ranges {
             restrict_to_ranges(base, ranges)
@@ -413,7 +425,24 @@ impl Scanner {
     ) -> Result<Vec<Span>> {
         let arrow_meta = ArrowReaderMetadata::try_new(metadata, options)
             .map_err(|e| Error::Parquet(e.to_string()))?;
+        let source = file.clone();
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, arrow_meta);
+        // Columns every selected row is read for: the filtered ones when the
+        // read filters first, else all it decodes.
+        let first = match (&filter, &requested) {
+            (Some((columns, _)), _) | (None, Some(columns)) => {
+                Some(project_present(builder.parquet_schema(), &columns.names()))
+            }
+            (None, None) => None,
+        };
+        if !selected_ranges.is_empty() {
+            prefetch_columns(
+                &source,
+                builder.metadata(),
+                selected_ranges,
+                first.as_deref(),
+            );
+        }
         let builder = if !selected_ranges.is_empty() {
             restrict_to_ranges(builder, selected_ranges)
         } else {
@@ -460,6 +489,10 @@ impl Scanner {
             crate::storage::scanner::count(
                 crate::storage::scanner::Count::RowsDecoded,
                 record_batch.num_rows() as u64,
+            );
+            crate::storage::scanner::charge(
+                record_batch.get_array_memory_size()
+                    + record_batch.num_rows() * std::mem::size_of::<Span>(),
             );
             for row in 0..record_batch.num_rows() {
                 match decode(&record_batch, row) {

@@ -318,6 +318,37 @@ pub(super) fn page_ranges_in_time(
     Some(out)
 }
 
+/// Plans the reads of `columns` (all when `None`) for `ranges` of a block: see
+/// [`BlockSource::prefetch`]. Only a hint: the reader fetches whatever is not
+/// there, so a failure here is logged and its own reads decide what fails.
+pub(super) fn prefetch_columns(
+    source: &crate::storage::block_source::BlockSource,
+    md: &parquet::file::metadata::ParquetMetaData,
+    ranges: &[(u64, u64)],
+    columns: Option<&[usize]>,
+) {
+    let (groups, _) = plan_row_selection(md, ranges);
+    let rows: u64 = groups
+        .iter()
+        .map(|g| md.row_group(*g).num_rows().max(0) as u64)
+        .sum();
+    if rows == 0 {
+        return;
+    }
+    let wanted: u64 = ranges.iter().map(|(a, b)| b - a).sum();
+    let mut spans = Vec::new();
+    for group in groups {
+        let group = md.row_group(group);
+        match columns {
+            Some(columns) => spans.extend(columns.iter().map(|c| group.column(*c).byte_range())),
+            None => spans.extend(group.columns().iter().map(|c| c.byte_range())),
+        }
+    }
+    if let Err(e) = source.prefetch(&spans, wanted as f64 / rows as f64) {
+        tracing::warn!("prefetch failed, reading on demand: {e}");
+    }
+}
+
 /// Restricts a reader to the given file row ranges: only the row groups that
 /// hold them are visited, and a selection skips the rest inside those groups.
 /// When the ranges are whole groups no selection is needed.

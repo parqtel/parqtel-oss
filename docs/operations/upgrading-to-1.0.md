@@ -25,11 +25,13 @@ back.
   them. Values change to the true ones, so check alert thresholds tuned on the
   old numbers. A query that reads more than `query.max_raw_samples` samples now
   fails with HTTP 400.
+- **Correlation**: `/v1/correlate` returns at most 10,000 events; a larger
+  `limit` is lowered to that.
 - **Object store prefixes.** A prefix now serves one dataset. If nodes with
   different `server.dataset` values share a prefix, they could read each other's
   blocks; all but the first to start now refuse to run. Give each its own prefix.
-  Upgrade a writer or the compactor before the readers: an upgraded reader sees
-  nothing until one of them has claimed the prefix.
+  Upgrade the compactor or a writer before the readers: until one of them has
+  claimed the prefix, an upgraded reader sees only unflushed rows.
   A prefix that two datasets already shared holds both datasets' blocks, and the
   one that claims it sees them all: move to new prefixes if that matters.
 
@@ -44,9 +46,12 @@ filter file for each older log and metric block, and an attribute list file
 
 1. Give every writer a stable, unique `server.node_id` and run one compactor. A
    duplicate now refuses to start.
-2. Upgrade readers, then writers, then the compactor. Keep the mixed period
-   short: a 0.6.3 node does not know the lease, and may briefly see a catalog
-   change that was never committed.
+2. Upgrade the compactor, then the readers, then the writers. Do not start with
+   the readers: in a test with flushed blocks, a reader upgraded first returned
+   6,000 of 30,000 records. In the order above the upgraded reader returned every
+   record at each step. 0.6.3 readers missed some rows even before the upgrade.
+   Keep the mixed period short: a 0.6.3 node does not know the lease, and may
+   briefly see a catalog change that was never committed.
 
 ## Rolling back
 

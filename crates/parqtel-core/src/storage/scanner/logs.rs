@@ -3,7 +3,7 @@
 use super::block::{open_block, OpenedBlock};
 use super::keep_newest_blocks;
 use super::pruning::{
-    page_ranges_in_time, plan_row_selection, project_present, restrict_to_ranges,
+    page_ranges_in_time, plan_row_selection, prefetch_columns, project_present, restrict_to_ranges,
     row_groups_in_range,
 };
 use super::ScanRequest;
@@ -827,6 +827,9 @@ impl Scanner {
                 crate::storage::scanner::Count::RowsDecoded,
                 batch.num_rows() as u64,
             );
+            crate::storage::scanner::charge(
+                batch.get_array_memory_size() + batch.num_rows() * std::mem::size_of::<LogRecord>(),
+            );
             for row in 0..batch.num_rows() {
                 out.push(StorageModel::row_to_log(
                     &batch,
@@ -1093,8 +1096,23 @@ impl Scanner {
         if ranges.is_empty() {
             return Ok((Vec::new(), 0, vec![0; 60]));
         }
-        let reader_builder =
-            ParquetRecordBatchReaderBuilder::new_with_metadata(opened.source, opened.meta);
+        let reader_builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
+            opened.source.clone(),
+            opened.meta.clone(),
+        );
+        // Columns every candidate row is read for: the filtered ones when the
+        // scan filters first, else all it decodes.
+        let schema = reader_builder.parquet_schema();
+        let first = match &prefilter {
+            Some(pre) if !pre.is_empty() => Some(project_present(schema, &pre.columns())),
+            _ => project.as_ref().map(|names| project_present(schema, names)),
+        };
+        prefetch_columns(
+            &opened.source,
+            opened.meta.metadata(),
+            &ranges,
+            first.as_deref(),
+        );
         let reader_builder = restrict_to_ranges(reader_builder, &ranges);
 
         // Late materialisation: decide from the prefilter columns alone, then
@@ -1172,6 +1190,10 @@ impl Scanner {
                 crate::storage::scanner::Count::RowsDecoded,
                 record_batch.num_rows() as u64,
             );
+            crate::storage::scanner::charge(
+                record_batch.get_array_memory_size()
+                    + record_batch.num_rows() * std::mem::size_of::<LogRecord>(),
+            );
             for row in 0..record_batch.num_rows() {
                 let timestamp_ns = ts_arr.value(row);
                 if timestamp_ns < start_ns || timestamp_ns > end_ns {
@@ -1245,6 +1267,7 @@ impl Scanner {
             return Ok(None);
         }
         cost.candidate_rows += candidates;
+        prefetch_columns(&opened.source, opened.meta.metadata(), &ranges, Some(&cols));
         let mask = ProjectionMask::leaves(builder.parquet_schema(), cols);
 
         // Where each range starts in the stream the reader will produce, to turn
@@ -1365,6 +1388,9 @@ impl Scanner {
             crate::storage::scanner::count(
                 crate::storage::scanner::Count::RowsDecoded,
                 batch.num_rows() as u64,
+            );
+            crate::storage::scanner::charge(
+                batch.get_array_memory_size() + batch.num_rows() * std::mem::size_of::<LogRecord>(),
             );
             for row in 0..batch.num_rows() {
                 logs.push(StorageModel::row_to_log(

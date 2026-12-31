@@ -4110,6 +4110,82 @@ async fn a_principal_over_its_query_limit_waits_while_others_are_served() {
         .await;
 }
 
+/// The records a principal's queries have decoded stay charged until the
+/// response holding them has been sent.
+#[tokio::test]
+async fn a_principal_over_its_memory_budget_is_refused() {
+    use parqtel_core::config::{AuthConfig, AuthScope, AuthTokenConfig};
+
+    let mut config = temp_config();
+    // Room for one of these queries, not two.
+    config.query.max_bytes_per_principal = 192 * 1024;
+    let token = |name: &str| AuthTokenConfig {
+        name: name.into(),
+        token: Some(format!("{name}-token")),
+        token_sha256: None,
+        actions: vec![AuthScope::Read],
+        datasets: Vec::new(),
+    };
+    config.auth = AuthConfig {
+        enabled: true,
+        tokens: vec![token("one"), token("two")],
+        header: "authorization".into(),
+        oidc: None,
+    };
+    let state = setup_test_state_from(config).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = parqtel_ingest::writer::LogWriter::new(parqtel_core::config::LogBlockConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..state.inner.config.logs.clone()
+    });
+    for i in 1..=20 {
+        let log = parqtel_core::LogRecord::new(
+            i * 1_000_000_000,
+            i * 1_000_000_000,
+            9,
+            "INFO".into(),
+            "x".repeat(4096),
+            Default::default(),
+            Default::default(),
+            [0; 16],
+            [0; 8],
+            0,
+            String::new(),
+            String::new(),
+        );
+        assert!(writer.push(log).unwrap().is_none());
+    }
+    let block = writer.flush().unwrap();
+    let executor = &state.inner.query_executor;
+    executor.log_blocks().write().await.add(block);
+    let app = build_router(state);
+    let send = |name: &'static str, uri: &'static str| {
+        let request = Request::builder()
+            .uri(uri)
+            .header("authorization", format!("Bearer {name}-token"))
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(request)
+    };
+    let logs = "/api/v1/logs?query=xxx&start=0&end=30&limit=100";
+
+    let unread = send("one", logs).await.unwrap();
+    assert_eq!(unread.status(), StatusCode::OK);
+    let refused = send("one", logs).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("max_bytes_per_principal"));
+    // Another principal has a budget of its own.
+    let other = send("two", logs).await.unwrap();
+    assert_eq!(other.status(), StatusCode::OK);
+    // Sending the first response gives its bytes back.
+    drop(unread);
+    let again = send("one", logs).await.unwrap();
+    assert_eq!(again.status(), StatusCode::OK);
+}
+
 /// A slow client's responses still occupy memory, so they still count.
 #[tokio::test]
 async fn an_unread_response_keeps_its_query_permit() {

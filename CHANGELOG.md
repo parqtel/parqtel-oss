@@ -11,6 +11,9 @@ build cannot reach a registry or the release page.
 
 ## [Unreleased]
 
+Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
+[upgrading from 0.6.3](docs/operations/upgrading-to-1.0.md) first.
+
 <!-- changelog:auto-start -->
 #### Features
 
@@ -46,6 +49,7 @@ build cannot reach a registry or the release page.
 - limit the queries one principal runs at once
 - report the scanned blocks' row estimate in explain
 - say in explain why blocks were read the slower way
+- per-principal budget for decoded records
 
 #### Bug Fixes
 
@@ -142,6 +146,9 @@ build cannot reach a registry or the release page.
 - bound remote calls and probe compare-and-swap before publishing
 - keep environment client settings; require a retry budget of one request
 - do not queue chunk fetches behind a failed one
+- cap correlate results at 10,000
+- charge rollup reads; keep the step cache through a budget failure
+- a failed prefetch does not fail the scan
 
 #### Performance
 
@@ -188,6 +195,8 @@ build cannot reach a registry or the release page.
 - leave half the scan slots free of streamed exports
 - keep reused chunks in memory through a wide scan
 - do not refetch the chunks a scan is working on
+- fetch a remote block's chunks ahead when a log scan will use them
+- choose how metric and trace scans read a remote block too
 
 #### Refactoring
 

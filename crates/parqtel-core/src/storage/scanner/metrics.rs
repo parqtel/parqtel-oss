@@ -2,7 +2,7 @@
 
 use super::block::{open_block, OpenedBlock};
 use super::pruning::{
-    page_ranges_in_time, plan_row_selection, project_present, restrict_to_ranges,
+    page_ranges_in_time, plan_row_selection, prefetch_columns, project_present, restrict_to_ranges,
     row_groups_in_range, row_groups_matching_value,
 };
 use super::step_cache::{self, MAX_ENTRY_SAMPLES, STEP_CACHE_NS, VOLUME_CELL_NS};
@@ -1243,6 +1243,9 @@ impl Scanner {
                 crate::storage::scanner::Count::RowsDecoded,
                 record_batch.num_rows() as u64,
             );
+            crate::storage::scanner::charge(
+                record_batch.num_rows() * std::mem::size_of::<DataPoint>(),
+            );
             for row in 0..record_batch.num_rows() {
                 // Cheap filters first: no allocations unless the row matches.
                 let t = ts_arr.value(row);
@@ -1434,6 +1437,9 @@ impl Scanner {
         ) {
             Ok(series) => series,
             Err(Error::Validation(_)) => {
+                // A query that ran out of memory budget says nothing about
+                // whether the block can be cached; other queries share the entry.
+                check_cancelled()?;
                 step_cache::put(key, None);
                 return Ok(None);
             }
@@ -1479,7 +1485,8 @@ impl Scanner {
         }
         let file = opened.source.clone();
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, opened.meta.clone());
-        let (groups, selection) = plan_row_selection(builder.metadata(), &row_ranges(index, ids));
+        let ranges = row_ranges(index, ids);
+        let (groups, selection) = plan_row_selection(builder.metadata(), &ranges);
         // A value column that holds nothing but nulls in every row group read,
         // as `value_int` and `value_complex` do for float series, is not decoded.
         let columns = builder.parquet_schema().columns();
@@ -1496,6 +1503,12 @@ impl Scanner {
         };
         let mut leaves = project_present(builder.parquet_schema(), &INDEXED_SCAN_COLUMNS);
         leaves.retain(holds_values);
+        prefetch_columns(
+            &opened.source,
+            opened.meta.metadata(),
+            &ranges,
+            Some(&leaves),
+        );
         let mask = ProjectionMask::leaves(builder.parquet_schema(), leaves);
         let reader = builder
             .with_row_groups(groups)
@@ -1569,6 +1582,7 @@ impl Scanner {
                 crate::storage::scanner::Count::RowsDecoded,
                 batch.num_rows() as u64,
             );
+            crate::storage::scanner::charge(batch.num_rows() * std::mem::size_of::<DataPoint>());
             let mut row = 0;
             let filled = out.samples.len();
             while row < batch.num_rows() {

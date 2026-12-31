@@ -153,3 +153,36 @@ async fn unknown_target_signal_is_rejected() {
         .await
         .is_err());
 }
+
+/// `limit` cannot make one request hold an unbounded number of records.
+#[tokio::test]
+async fn correlate_caps_the_limit() {
+    let (exec, _dir) = otlp_fixture().await;
+    let many: Vec<_> = (0..10_001)
+        .map(|i| {
+            parqtel_core::LogRecord::new(
+                20_000 + i,
+                20_000 + i,
+                9,
+                "INFO".into(),
+                "x".into(),
+                LabelSet::default(),
+                LabelSet::default(),
+                [3; 16],
+                [1; 8],
+                0,
+                String::new(),
+                String::new(),
+            )
+        })
+        .collect();
+    exec.buffer.push_logs(&many).await;
+    let id = hex::encode([3u8; 16]);
+    let labels = LabelSet::try_from_iter(vec![("trace_id", id.as_str())]).unwrap();
+    let res = exec
+        .correlate("traces", 20_000, labels, "logs", 1_000_000, usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(res.correlated.len(), 10_000);
+    assert!(res.truncated);
+}
