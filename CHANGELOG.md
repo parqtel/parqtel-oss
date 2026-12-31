@@ -153,6 +153,7 @@ Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 - Azure managed identity and per-provider Helm credentials
 - refuse foreign origins and publish the Compose port on localhost
 - point the MCP server at its own release and require an image tag
+- report or prevent partial results on readers
 
 #### Performance
 
