@@ -216,6 +216,7 @@ Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 #### Build
 
 - publish the parqtel-mcp-parqtel image
+- scan the MCP image with Trivy
 <!-- changelog:auto-end -->
 
 #### Upgrade notes
