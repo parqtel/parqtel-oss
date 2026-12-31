@@ -133,6 +133,8 @@ build cannot reach a registry or the release page.
 - name a reader's blocks under the query's guard, spans too
 - keep a writer's flushed rows until readers have the block (#170)
 - read rows for a block at the very start of the time range
+- bound remote calls and probe compare-and-swap before publishing
+- keep environment client settings; require a retry budget of one request
 - read through the alert scan slot, not the query pool
 - no burst after a slow cycle; keep alert waits out of query admission metrics
 - keep the query permit until the response is sent
