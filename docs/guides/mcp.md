@@ -32,7 +32,8 @@ The MCP server:
 - Implements rate limiting on `tools/call`: a token bucket per `client_id`, sized to `MCP_RATE_LIMIT` requests per minute, starting full and refilling continuously. A client identifies itself with `client_id` in the `tools/call` params; clients that send none share the `anonymous` bucket. An exhausted bucket returns a tool error `Rate limit exceeded`.
 - Registers tools with typed JSON Schema inputs
 - Sanitizes sensitive parameters before writing them to the audit log (any key containing `token`, `key`, `password`, `secret`, `credential`, `auth`, `session`, `cookie` or `private`)
-- Sends no credentials to Parqtel and has no authentication of its own. If Parqtel has `[auth]` enabled, the data routes the tools call will reject the MCP server's requests, so run it against an unauthenticated listener and keep port `3007` on a private network
+- Has no authentication of its own. With `PARQTEL_API_TOKEN` set it sends that token to Parqtel for every caller, so anyone who can reach port `3007` reads with it. Compose publishes the port on `127.0.0.1` only
+- Refuses requests whose `Origin` is not `localhost`, `127.0.0.1` or `[::1]`, so a web page on another host cannot drive it
 
 ### Connecting from Cline / Claude Desktop / any agent
 

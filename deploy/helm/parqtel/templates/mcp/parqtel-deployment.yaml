@@ -36,6 +36,13 @@ spec:
               value: "{{ .Values.mcp.parqtel.rateLimit }}"
             - name: PARQTEL_API_URL
               value: {{ .Values.mcp.parqtel.env.PARQTEL_API_URL | quote }}
+            {{- with .Values.mcp.parqtel.secretName }}
+            - name: PARQTEL_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: PARQTEL_API_TOKEN
+            {{- end }}
           {{- if .Values.mcp.parqtel.resources }}
           resources:
             {{- toYaml .Values.mcp.parqtel.resources | nindent 12 }}

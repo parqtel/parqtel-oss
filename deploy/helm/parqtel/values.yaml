@@ -547,6 +547,8 @@ mcp:
     containerPort: 3000
     rateLimit: 60
     serviceAccountName: default
+    # -- Secret with key PARQTEL_API_TOKEN, for a Parqtel with `[auth]` enabled.
+    # The MCP server has no authentication of its own: use a `read` token.
     secretName: ""
     env:
       PARQTEL_API_URL: "http://parqtel:8080"

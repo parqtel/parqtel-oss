@@ -127,7 +127,7 @@ services:
     image: parqtel-mcp-parqtel:local
     container_name: mcp-parqtel
     ports:
-      - "${MCP_PARQTEL_PORT:-3007}:3000"
+      - "127.0.0.1:${MCP_PARQTEL_PORT:-3007}:3000"
     environment:
       MCP_HOST: "0.0.0.0"
       MCP_PORT: "3000"

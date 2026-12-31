@@ -183,6 +183,7 @@ impl McpServer {
             )
             .route("/tools/list", get(tools_list_handler))
             .route("/tools/call", post(tools_call_handler))
+            .layer(axum::middleware::from_fn(refuse_foreign_origin))
             .with_state(Arc::new(self))
     }
 
@@ -206,6 +207,33 @@ impl McpServer {
 /// and an accurate tool count — servers previously registered their own
 /// `/health` on top of `build_router()`, which made axum panic at boot with
 /// "Overlapping method route".
+/// Refuses requests a web page on another host sent. Browsers name the page in
+/// `Origin`, so this stops DNS rebinding from using the server's token; other
+/// clients send no `Origin`.
+async fn refuse_foreign_origin(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let local = |origin: &axum::http::HeaderValue| {
+        let host =
+            origin
+                .to_str()
+                .ok()
+                .and_then(|o| o.split_once("://"))
+                .map(|(_, rest)| match rest.strip_prefix('[') {
+                    Some(v6) => v6.split(']').next().unwrap_or_default(),
+                    None => rest.split(':').next().unwrap_or_default(),
+                });
+        matches!(host, Some("localhost" | "127.0.0.1" | "::1"))
+    };
+    match request.headers().get(axum::http::header::ORIGIN) {
+        Some(origin) if !local(origin) => {
+            axum::response::IntoResponse::into_response(axum::http::StatusCode::FORBIDDEN)
+        }
+        _ => next.run(request).await,
+    }
+}
+
 async fn health_handler(State(server): State<Arc<McpServer>>) -> Json<Value> {
     Json(serde_json::json!({
         "status": "ok",
