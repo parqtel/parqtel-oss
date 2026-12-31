@@ -470,10 +470,22 @@ components:
           type: string
           enum: [vector, matrix, scalar]
         result:
-          description: An array of series for vector and matrix results; for a scalar, one `[timestamp, "value"]` pair.
-          type: array
-          items:
-            $ref: "#/components/schemas/TimeSeries"
+          description: >
+            An array of series for vector and matrix results. For a scalar (PromQL
+            only; ParqtelQL returns a vector), one `[timestamp, "value"]` pair.
+          oneOf:
+            - type: array
+              title: Series (vector and matrix)
+              items:
+                $ref: "#/components/schemas/TimeSeries"
+            - type: array
+              title: Sample (scalar)
+              minItems: 2
+              maxItems: 2
+              items:
+                oneOf:
+                  - type: number
+                  - type: string
         explain:
           allOf:
             - $ref: "#/components/schemas/QueryCost"
@@ -497,13 +509,13 @@ components:
           type: array
           description: >
             Single sample `[timestamp, "value"]`. Present for instant queries
-            (resultType=vector); omitted for range queries.
+            (resultType=vector).
+          minItems: 2
+          maxItems: 2
           items:
-            type: array
-            items:
-              oneOf:
-                - type: number
-                - type: string
+            oneOf:
+              - type: number
+              - type: string
         values:
           type: array
           items:
