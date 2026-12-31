@@ -168,7 +168,8 @@ Refused batches get `UNAVAILABLE`, which OTLP clients retry.
 - The per-principal byte budget counts records decoded from blocks only, not
   unflushed or remote rows, aggregation state or the response.
 - The query planner follows a fixed order; it does not choose a plan from
-  measured cost ([measurements](query-planner-design.md)).
+  measured cost ([measurements](query-planner-design.md)). The project brief
+  requires this, and it is not met.
 - Disk has no tier for range-read chunks, and unfinished multipart uploads need a
   bucket lifecycle rule.
 - Storage has no tenant, dataset or partition keys.

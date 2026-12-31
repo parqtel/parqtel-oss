@@ -167,6 +167,19 @@ evicted before the same scan came back to them. With the 256 MiB the default
 saves. Rerun with
 `cargo test --release -p parqtel-core --test plan_passes -- --ignored --nocapture`.
 
+A third trial made one decision per block: do not read a remote block's log skip
+index when it cannot rule out any row (no body condition, the window holds the
+block, and its recorded counts show every row passes). On three 6 MB blocks and a
+severity condition every record meets, it saved nothing with the 1 MiB chunks
+production uses (21 requests either way, because the index arrives with the
+footer), and 3 of 111 requests with 64 KiB chunks. It was not kept.
+
+The scans do choose between access paths in places: counts from the block index
+instead of rows, a cached whole block instead of range reads, range reads only
+for large blocks, rollup tiers, and word indexes for ranked search. These are
+fixed rules. No route estimates cardinality, cache residency and remote cost
+against each other, which the project brief asks for.
+
 ## Decisions needed
 
 - Make tail matching case-insensitive? It changes results for existing clients.
