@@ -475,7 +475,7 @@ impl QueryExecutor {
             })
         };
         // One guard over both, as in `fetch_log_rows`.
-        let (blocks, listed) = {
+        let (mut blocks, listed) = {
             let idx = self.log_index.read().await;
             let blocks = idx.query(start_ns, end_ns, None);
             self.buffer
@@ -484,6 +484,35 @@ impl QueryExecutor {
             let listed = idx.names_for(&blocks);
             (blocks, listed)
         };
+        if let Some(by_service) = summary_reads(first_filter, by) {
+            let mut groups = groups.lock().unwrap_or_else(|e| e.into_inner());
+            // Once, not per block: it compiles the filter's regexes.
+            let filter = first_filter.as_ref().map(PreparedRowPredicate::new);
+            blocks.retain(|block| {
+                let inside =
+                    block.start_timestamp_ns >= start_ns && block.end_timestamp_ns <= end_ns;
+                let one_bucket = interval_ns.is_none_or(|i| {
+                    block.start_timestamp_ns.div_euclid(i.max(1))
+                        == block.end_timestamp_ns.div_euclid(i.max(1))
+                });
+                let counts = block.log_counts.as_ref().filter(|counts| {
+                    // Without the resource's name, an attribute may stand in.
+                    inside
+                        && one_bucket
+                        && (!by_service || counts.iter().all(|c| c.service.is_some()))
+                });
+                let Some(counts) = counts else {
+                    return true;
+                };
+                for count in counts {
+                    let row = summary_row(block.start_timestamp_ns, count);
+                    if filter.as_ref().is_none_or(|f| f.matches(&row)) {
+                        groups.add_many(&row, by, count.rows as usize);
+                    }
+                }
+                false
+            });
+        }
         if !blocks.is_empty() {
             let (_, stats) = Scanner::scan_logs_counted_prefiltered(
                 blocks,
@@ -630,6 +659,60 @@ impl QueryExecutor {
         }
         Ok(rows)
     }
+}
+
+/// Whether a filter and grouping read only what a block's row counts record,
+/// its service and severity, and if so whether they read the service.
+fn summary_reads(filter: &Option<crate::logql::Predicate>, by: &[String]) -> Option<bool> {
+    let mut names: Vec<&str> = by.iter().map(String::as_str).collect();
+    if let Some(filter) = filter {
+        filter_fields(filter, &mut names)?;
+    }
+    names
+        .iter()
+        .all(|n| matches!(*n, "service" | "service.name" | "severity_number"))
+        .then(|| names.iter().any(|n| *n != "severity_number"))
+}
+
+/// Adds the field names a filter reads; `None` when it searches the body.
+fn filter_fields<'a>(pred: &'a crate::logql::Predicate, names: &mut Vec<&'a str>) -> Option<()> {
+    use crate::logql::{Atom, Predicate};
+    let clause = match pred {
+        Predicate::And(parts) | Predicate::Or(parts) => {
+            return parts.iter().try_for_each(|p| filter_fields(p, names));
+        }
+        Predicate::Not(inner) => return filter_fields(inner, names),
+        Predicate::Atom(Atom::Term(_)) => return None,
+        Predicate::Atom(Atom::Clause(clause)) => clause,
+    };
+    clause_field(clause, names);
+    Some(())
+}
+
+fn clause_field<'a>(clause: &'a crate::logql::Clause, names: &mut Vec<&'a str>) {
+    use crate::logql::Clause;
+    match clause {
+        Clause::Not(inner) => clause_field(inner, names),
+        Clause::SeverityMin(_) => names.push("severity_number"),
+        Clause::Eq { field, .. }
+        | Clause::Ne { field, .. }
+        | Clause::Re { field, .. }
+        | Clause::Cmp { field, .. }
+        | Clause::Range { field, .. }
+        | Clause::Exists { field } => names.push(field),
+    }
+}
+
+/// A row standing for those a block counts under one service and severity.
+fn summary_row(timestamp_ns: i64, count: &parqtel_core::models::storage::LogCount) -> Row {
+    let mut fields = std::collections::BTreeMap::new();
+    if let Some(service) = &count.service {
+        fields.insert("service".to_string(), json!(service));
+        fields.insert("service.name".to_string(), json!(service));
+    }
+    fields.insert("timestamp_ns".to_string(), json!(timestamp_ns));
+    fields.insert("severity_number".to_string(), json!(count.severity));
+    Row { fields }
 }
 
 /// The row form of a log record, which pipeline filters and stages read.

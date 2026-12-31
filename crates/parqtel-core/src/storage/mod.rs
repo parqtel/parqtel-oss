@@ -1,3 +1,4 @@
+pub mod attr_index;
 pub mod block_file;
 pub mod block_filter;
 pub mod block_source;
