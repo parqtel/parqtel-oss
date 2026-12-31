@@ -193,6 +193,7 @@ Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 - keep reused chunks in memory through a wide scan
 - do not refetch the chunks a scan is working on
 - read alert blocks through up to four background slots
+- skip blocks whose best BM25 score cannot reach the top results (#178)
 
 #### Refactoring
 
