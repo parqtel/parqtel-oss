@@ -155,6 +155,7 @@ Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 - point the MCP server at its own release and require an image tag
 - report or prevent partial results on readers
 - close the remaining reader partial-result gaps
+- never keep flushed rows longer than block names are remembered
 
 #### Performance
 
