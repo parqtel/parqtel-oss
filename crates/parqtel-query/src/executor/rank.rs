@@ -87,7 +87,9 @@ fn bm25(counts: impl Iterator<Item = f64>, idf: &[f64], length: f64, average: f6
     let norm = K1 * (1.0 - B + B * length / average.max(1.0));
     counts
         .zip(idf)
-        .map(|(tf, idf)| idf * tf * (K1 + 1.0) / (tf + norm))
+        // In this form every step is monotone under rounding, so more
+        // occurrences or a shorter row never score lower: see `Bound`.
+        .map(|(tf, idf)| idf * (K1 + 1.0) / (1.0 + norm / tf))
         .sum()
 }
 
@@ -126,6 +128,55 @@ fn usable(block: &BlockMetadata, start_ns: i64, end_ns: i64) -> Option<TermIndex
         .flatten()
 }
 
+/// A block's matching rows, and how often each row holds each wanted term.
+fn matches(
+    block: &BlockMetadata,
+    index: &TermIndex,
+    words: &Words,
+) -> Result<(Vec<Vec<u32>>, Vec<usize>)> {
+    let read = |terms: &[String]| {
+        terms
+            .iter()
+            .map(|w| frequencies(block, index, w))
+            .collect::<Result<Vec<_>>>()
+    };
+    let wanted = read(&words.wanted)?;
+    let excluded = read(&words.excluded)?;
+    let near = words
+        .near
+        .iter()
+        .map(|(w, slop, negate)| Ok((index.near(w, *slop)?, *negate)))
+        .collect::<Result<Vec<_>>>()?;
+    let rows = (0..index.timestamps.len())
+        .filter(|&row| {
+            wanted.iter().all(|w| w[row] != 0)
+                && excluded.iter().all(|w| w[row] == 0)
+                && near.iter().all(|(holds, negate)| holds[row] != *negate)
+        })
+        .collect();
+    Ok((wanted, rows))
+}
+
+/// What the first pass learns of a block's matches: enough to say how high any of
+/// them can score.
+#[derive(Clone)]
+struct Bound {
+    matched: usize,
+    /// The most a matching row holds of each wanted term.
+    most: Vec<u32>,
+    /// The fewest words of a matching row.
+    shortest: u32,
+}
+
+impl Bound {
+    /// A score no match of the block exceeds: [`bm25`] rises with how often a
+    /// row holds a term and falls with the row's length.
+    fn score(&self, idf: &[f64], average: f64) -> f64 {
+        let most = self.most.iter().map(|&n| f64::from(n));
+        bm25(most, idf, f64::from(self.shortest), average)
+    }
+}
+
 /// Adds the indexed blocks to the corpus and separates them from the rest.
 fn measure_indexed(
     blocks: Vec<BlockMetadata>,
@@ -133,8 +184,8 @@ fn measure_indexed(
     end_ns: i64,
     words: &Words,
     corpus: &Mutex<Corpus>,
-) -> Result<(Vec<BlockMetadata>, Vec<BlockMetadata>)> {
-    let (mut indexed, mut others) = (Vec::new(), Vec::new());
+) -> Result<(Vec<BlockMetadata>, Vec<Bound>, Vec<BlockMetadata>)> {
+    let (mut indexed, mut bounds, mut others) = (Vec::new(), Vec::new(), Vec::new());
     for block in blocks {
         check_cancelled()?;
         let Some(index) = usable(&block, start_ns, end_ns) else {
@@ -142,14 +193,19 @@ fn measure_indexed(
             others.push(block);
             continue;
         };
-        let containing = words
-            .wanted
+        let (wanted, rows) = matches(&block, &index, words)?;
+        let containing: Vec<u64> = wanted
             .iter()
-            .map(|w| {
-                let found = frequencies(&block, &index, w)?;
-                Ok(found.iter().filter(|n| **n > 0).count() as u64)
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .map(|found| found.iter().filter(|n| **n > 0).count() as u64)
+            .collect();
+        bounds.push(Bound {
+            matched: rows.len(),
+            most: wanted
+                .iter()
+                .map(|found| rows.iter().map(|&r| found[r]).max().unwrap_or(0))
+                .collect(),
+            shortest: rows.iter().map(|&r| index.lengths[r]).min().unwrap_or(0),
+        });
         let mut corpus = lock(corpus);
         corpus.docs += index.lengths.len() as u64;
         corpus.words += index.lengths.iter().map(|&n| u64::from(n)).sum::<u64>();
@@ -158,7 +214,7 @@ fn measure_indexed(
         }
         indexed.push(block);
     }
-    Ok((indexed, others))
+    Ok((indexed, bounds, others))
 }
 
 /// Score, timestamp and, unless its record is already read, block and row.
@@ -167,48 +223,43 @@ type Candidate = (f64, i64, Option<(usize, u64)>);
 /// Score, timestamp, block and row of a match in an indexed block.
 type Ranked = (f64, i64, usize, u64);
 
-/// Scores every match of the indexed blocks, returning how many there are and
-/// the best `limit`.
+/// The best `limit` matches of the indexed blocks, and how many blocks could not
+/// hold one and so were not loaded again.
 fn rank_indexed(
     blocks: &[BlockMetadata],
+    bounds: &[Bound],
     words: &Words,
     average: f64,
     idf: &[f64],
     limit: usize,
 ) -> Result<(usize, Vec<Ranked>)> {
-    let mut matched = 0;
+    let ceilings: Vec<f64> = bounds.iter().map(|b| b.score(idf, average)).collect();
+    let mut order: Vec<usize> = (0..blocks.len())
+        .filter(|&n| bounds[n].matched > 0)
+        .collect();
+    // The best a block can hold: its ceiling at its newest instant.
+    let ceiling = |n: usize| (ceilings[n], blocks[n].end_timestamp_ns);
+    let above = |a: (f64, i64), b: (f64, i64)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+    order.sort_by(|&a, &b| above(ceiling(b), ceiling(a)));
+    let mut read = 0;
     let mut best: Vec<Ranked> = Vec::new();
-    for (number, block) in blocks.iter().enumerate() {
+    for &number in &order {
         check_cancelled()?;
+        // Later blocks are no better, and one that only ties is still read.
+        let last = limit.checked_sub(1).and_then(|at| best.get(at));
+        if last.is_some_and(|last| above(ceiling(number), (last.0, last.1)).is_lt()) {
+            break;
+        }
+        read += 1;
+        let block = &blocks[number];
         let Some(index) = TermIndex::load(&block.path, block.source(), block.row_count) else {
             return Err(Error::SourceChanged(format!(
                 "block {:?} changed while being searched",
                 block.path
             )));
         };
-        let wanted = words
-            .wanted
-            .iter()
-            .map(|w| frequencies(block, &index, w))
-            .collect::<Result<Vec<_>>>()?;
-        let excluded = words
-            .excluded
-            .iter()
-            .map(|w| frequencies(block, &index, w))
-            .collect::<Result<Vec<_>>>()?;
-        let near = words
-            .near
-            .iter()
-            .map(|(w, slop, negate)| Ok((index.near(w, *slop)?, *negate)))
-            .collect::<Result<Vec<_>>>()?;
-        for row in 0..index.timestamps.len() {
-            if wanted.iter().any(|w| w[row] == 0)
-                || excluded.iter().any(|w| w[row] != 0)
-                || near.iter().any(|(holds, negate)| holds[row] == *negate)
-            {
-                continue;
-            }
-            matched += 1;
+        let (wanted, rows) = matches(block, &index, words)?;
+        for row in rows {
             let counts = wanted.iter().map(|w| f64::from(w[row]));
             let score = bm25(counts, idf, f64::from(index.lengths[row]), average);
             best.push((score, index.timestamps[row], number, row as u64));
@@ -216,7 +267,7 @@ fn rank_indexed(
         best.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
         keep_ties(&mut best, limit, |c| (c.0, c.1));
     }
-    Ok((matched, best))
+    Ok((blocks.len() - read, best))
 }
 
 /// Sets aside the blocks wholly inside the range that hold no word of `terms`:
@@ -341,6 +392,7 @@ impl QueryExecutor {
         // reach the closure that counts it.
         let mut prefilter = clauses.column_prefilter_without_extra();
         prefilter.exact = false;
+        prefilter.exact_with_lists = false;
 
         let corpus = Arc::new(Mutex::new(Corpus {
             containing: vec![0; terms.len()],
@@ -397,7 +449,7 @@ impl QueryExecutor {
         };
         let mut blocks = blocks;
         blocks.drain(..dropped);
-        let (indexed, blocks) = match &words {
+        let (indexed, bounds, blocks) = match &words {
             Some(words) => {
                 let (words, corpus) = (words.clone(), corpus.clone());
                 let slot = Scanner::scan_slot().await?;
@@ -414,7 +466,7 @@ impl QueryExecutor {
                     Count::WordIndexUnsupportedQuery,
                     unsupported,
                 );
-                (Vec::new(), blocks)
+                (Vec::new(), Vec::new(), blocks)
             }
         };
         {
@@ -477,14 +529,15 @@ impl QueryExecutor {
         // Rows of indexed blocks are read only once they are among the best.
         if let (Some(words), false) = (words, indexed.is_empty()) {
             let slot = Scanner::scan_slot().await?;
-            let (found, top, indexed) = tokio::task::spawn_blocking(move || {
+            matched += bounds.iter().map(|b| b.matched).sum::<usize>();
+            let (skipped, top, indexed) = tokio::task::spawn_blocking(move || {
                 let _slot = slot.enter();
-                rank_indexed(&indexed, &words, average, &idf, limit)
-                    .map(|(found, top)| (found, top, indexed))
+                rank_indexed(&indexed, &bounds, &words, average, &idf, limit)
+                    .map(|(skipped, top)| (skipped, top, indexed))
             })
             .await
             .map_err(|e| Error::Internal(e.to_string()))??;
-            matched += found;
+            stats.cost.bound_skipped_blocks = skipped as u64;
             let mut candidates: Vec<Candidate> = top
                 .into_iter()
                 .map(|(score, ts, block, row)| (score, ts, Some((block, row))))
@@ -623,6 +676,84 @@ mod tests {
         assert_eq!(corpus, (0, 0));
     }
 
+    /// Skipping by ceiling returns what scoring every row does.
+    #[test]
+    fn block_ceilings_never_change_the_best() {
+        parqtel_core::storage::term_index::enable();
+        let dir = tempfile::tempdir().unwrap();
+        let mut seed = 7u64;
+        let mut next = move |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        let blocks: Vec<BlockMetadata> = (0..40)
+            .map(|i| {
+                let path = dir.path().join(format!("{i}"));
+                let mut builder = LogIndexBuilder::new();
+                // Blocks differ in how many terms and filler words rows hold,
+                // and some repeat one line, so scores tie.
+                let (repeats, filler) = (1 + next(3), next(6));
+                for row in 0..30 {
+                    let mut body = "timeout ".repeat(1 + next(repeats) as usize);
+                    body.push_str(&"word ".repeat(filler as usize));
+                    let at = i * 100 + row;
+                    builder.push_row(at, 9, &body, &Default::default(), &Default::default());
+                }
+                let source = parqtel_core::storage::block_filter::Source { size: 0, crc: None };
+                parqtel_core::storage::block_filter::write_log(&path, source, &builder.finish());
+                BlockMetadata {
+                    path,
+                    start_timestamp_ns: i * 100,
+                    end_timestamp_ns: i * 100 + 29,
+                    row_count: 30,
+                    size_bytes: 0,
+                    metric_names: Default::default(),
+                    label_names: Default::default(),
+                    label_values: Default::default(),
+                    signal_type: parqtel_core::models::storage::SignalType::Logs,
+                    wal_range: None,
+                    services: None,
+                    log_counts: None,
+                    source_crc: None,
+                }
+            })
+            .collect();
+        let words = Words {
+            wanted: Arc::new(vec!["timeout".into()]),
+            excluded: Vec::new(),
+            near: Vec::new(),
+        };
+        let corpus = Mutex::new(Corpus {
+            containing: vec![0],
+            ..Default::default()
+        });
+        let (indexed, bounds, others) =
+            measure_indexed(blocks, 0, i64::MAX, &words, &corpus).unwrap();
+        assert!(others.is_empty());
+        let average = {
+            let corpus = lock(&corpus);
+            corpus.words as f64 / corpus.docs as f64
+        };
+        let mut skipped_any = false;
+        for limit in [1, 3, 10, 50, 200, 5_000] {
+            let run = |bounds: &[Bound]| {
+                rank_indexed(&indexed, bounds, &words, average, &[0.3], limit).unwrap()
+            };
+            // Ceilings no block can fall below: everything is read.
+            let open = Bound {
+                matched: 1,
+                most: vec![u32::MAX],
+                shortest: 0,
+            };
+            let (none, every) = run(&vec![open; indexed.len()]);
+            let (skipped, best) = run(&bounds);
+            assert_eq!(none, 0, "limit {limit}");
+            assert_eq!(best, every, "limit {limit}");
+            skipped_any |= skipped > 0;
+        }
+        assert!(skipped_any);
+    }
+
     /// `explain` says why ranked search scanned blocks instead of using words.
     #[tokio::test]
     async fn a_block_without_a_word_index_is_reported() {
@@ -651,7 +782,7 @@ mod tests {
             let measure = carry_cancel(move || {
                 measure_indexed(vec![block], 0, 2, &words, &Mutex::new(Corpus::default()))
             });
-            assert_eq!(measure().unwrap().1.len(), 1);
+            assert_eq!(measure().unwrap().2.len(), 1);
             parqtel_core::storage::scanner::count(Count::WordIndexUnsupportedQuery, 2);
             query_cost().unwrap()
         })
@@ -695,7 +826,13 @@ mod tests {
                 excluded: Vec::new(),
                 near: Vec::new(),
             };
-            let rank = carry_cancel(move || rank_indexed(&blocks, &words, 1.0, &[1.0], 1));
+            let bound = Bound {
+                matched: 1,
+                most: vec![1],
+                shortest: 1,
+            };
+            let rank =
+                carry_cancel(move || rank_indexed(&blocks, &[bound], &words, 1.0, &[1.0], 1));
             (measure, rank)
         })
         .await;

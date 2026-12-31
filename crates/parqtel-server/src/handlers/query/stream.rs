@@ -3,7 +3,8 @@
 //! Each time slice is executed through the normal log query path, so filters,
 //! ordering, and limits stay identical; only the response is streamed instead
 //! of materialised as one JSON array. A 10M-row query is still bounded by the
-//! per-slice limit, not by the whole result set.
+//! per-slice limit, not by the whole result set. Streams are bulk exports and
+//! leave half of the scan slots to other queries.
 
 use super::logs::{query_logs, LogQuery};
 use crate::auth::Principal;
@@ -27,6 +28,7 @@ async fn bounded_slice(
     deadline: Duration,
     query: impl std::future::Future<Output = Response>,
 ) -> Response {
+    let query = parqtel_core::storage::scanner::as_bulk(query);
     let query = parqtel_core::storage::scanner::cancel_on_drop(query);
     match tokio::time::timeout(deadline, query).await {
         Ok(response) => response,
@@ -84,10 +86,15 @@ pub async fn stream_logs(
             };
             let slice = query_logs(State(state.clone()), Ok(Query(chunk)));
             // The body runs after the middleware has returned, so each slice
-            // takes the principal's share itself.
+            // takes the principal's limits itself.
             let principal = principal.as_ref().map(|Extension(p)| p.0.as_str());
-            let slice = state.inner.scan_shares.run(principal, slice);
-            let response = bounded_slice(deadline, slice).await;
+            // Held until the slice's rows have been taken by the client.
+            let mut _query = None;
+            let limited = async {
+                _query = state.inner.query_shares.permit(principal).await;
+                state.inner.scan_shares.run(principal, slice).await
+            };
+            let response = bounded_slice(deadline, limited).await;
             let status = response.status();
             if !status.is_success() {
                 let body = axum::body::to_bytes(response.into_body(), 1 << 20)

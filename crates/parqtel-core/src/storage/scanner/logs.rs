@@ -125,6 +125,9 @@ pub struct LogColumnPrefilter {
     /// columns only for the rows it returns. Set it only when nothing else
     /// constrains a row.
     pub exact: bool,
+    /// As `exact`, once the rows are narrowed to those the block's attribute
+    /// lists give and the lists are exact for them.
+    pub exact_with_lists: bool,
     /// Every column the row filter looks at, besides the time. When set, the
     /// filter first runs on these alone and only passing rows are decoded in
     /// full. A column left out reads as empty there, so list all of them.
@@ -265,6 +268,9 @@ pub struct LogScanCost {
     pub pruned_blocks: u64,
     /// Blocks answered from their word index, not opened for searching.
     pub indexed_blocks: u64,
+    /// Indexed blocks a ranked search did not load again: none of their rows
+    /// could reach the best.
+    pub bound_skipped_blocks: u64,
     /// Blocks counted from the block index without being opened.
     pub summarised_blocks: u64,
     /// Time spent waiting for a scan slot.
@@ -282,6 +288,7 @@ impl LogScanCost {
         self.summarised_blocks += other.summarised_blocks;
         self.pruned_blocks += other.pruned_blocks;
         self.indexed_blocks += other.indexed_blocks;
+        self.bound_skipped_blocks += other.bound_skipped_blocks;
     }
 }
 
@@ -481,6 +488,23 @@ fn log_prefilter_mask(
 /// With the block's skip index these are the granules that might hold a match
 /// (see [`LogSkipIndex::candidate_ranges`]); without one, the row groups whose
 /// timestamp statistics overlap the window.
+/// The rows in both of two ascending lists of half-open ranges.
+fn intersect_ranges(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    while let (Some(&x), Some(&y)) = (a.get(i), b.get(j)) {
+        let both = (x.0.max(y.0), x.1.min(y.1));
+        if both.0 < both.1 {
+            out.push(both);
+        }
+        if x.1 < y.1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
 fn log_row_ranges(
     opened: &OpenedBlock,
     window: (u64, u64),
@@ -624,7 +648,7 @@ impl Scanner {
         // there are scan slots, and each is merged as soon as its turn comes.
         let block_rows: u64 = blocks.iter().map(|b| b.row_count as u64).sum();
         let parts = blocks.into_iter().flat_map(|block| {
-            record_scan_block(&block.path);
+            record_scan_block(&block.path, block.row_count);
             row_windows(block.row_count, scan_slot_limit()).map(move |w| (block.clone(), w))
         });
         let tasks = stream::iter(parts)
@@ -934,7 +958,7 @@ impl Scanner {
             prefetch_block_footers(&blocks).await;
             let mut tasks = Vec::new();
             for (position, block) in batch {
-                record_scan_block(&block.path);
+                record_scan_block(&block.path, block.row_count);
                 stats.cost.block_rows += block.row_count as u64;
                 for (part, window) in row_windows(block.row_count, scan_slot_limit()).enumerate() {
                     let permit = acquire_scan_slot().await?;
@@ -1029,10 +1053,26 @@ impl Scanner {
             // Counted once per block, on its first part.
             super::count(super::Count::BlocksUnindexed, 1);
         }
-        if let Some(pre) = prefilter.as_ref().filter(|p| p.exact && !p.is_empty()) {
+        // Rows the block's attribute lists allow, when they can say.
+        let listed = prefilter
+            .as_ref()
+            .filter(|p| !p.attr_equals.is_empty())
+            .and_then(|p| {
+                crate::storage::attr_index::matching(
+                    &meta.path,
+                    meta.source(),
+                    meta.row_count,
+                    &p.attr_equals,
+                )
+            });
+        let decided = |p: &LogColumnPrefilter| {
+            p.exact || p.exact_with_lists && listed.as_ref().is_some_and(|l| l.exact)
+        };
+        if let Some(pre) = prefilter.as_ref().filter(|p| decided(p) && !p.is_empty()) {
             if let Some(found) = Self::scan_log_block_exact(
                 &opened,
                 window,
+                listed.as_ref().map(|l| l.ranges.as_slice()),
                 pre,
                 start_ns,
                 end_ns,
@@ -1045,7 +1085,10 @@ impl Scanner {
                 return Ok(found);
             }
         }
-        let ranges = log_row_ranges(&opened, window, start_ns, end_ns, prefilter.as_ref());
+        let mut ranges = log_row_ranges(&opened, window, start_ns, end_ns, prefilter.as_ref());
+        if let Some(listed) = &listed {
+            ranges = intersect_ranges(&ranges, &listed.ranges);
+        }
         cost.candidate_rows += ranges.iter().map(|(a, b)| b - a).sum::<u64>();
         if ranges.is_empty() {
             return Ok((Vec::new(), 0, vec![0; 60]));
@@ -1175,6 +1218,7 @@ impl Scanner {
     fn scan_log_block_exact(
         opened: &OpenedBlock,
         window: (u64, u64),
+        listed: Option<&[(u64, u64)]>,
         pre: &LogColumnPrefilter,
         start_ns: i64,
         end_ns: i64,
@@ -1183,7 +1227,10 @@ impl Scanner {
         window_ns: i64,
         cost: &mut LogScanCost,
     ) -> Result<Option<(Vec<LogRecord>, usize, Vec<u64>)>> {
-        let ranges = log_row_ranges(opened, window, start_ns, end_ns, Some(pre));
+        let mut ranges = log_row_ranges(opened, window, start_ns, end_ns, Some(pre));
+        if let Some(listed) = listed {
+            ranges = intersect_ranges(&ranges, listed);
+        }
         let candidates: u64 = ranges.iter().map(|(a, b)| b - a).sum();
         if ranges.is_empty() {
             return Ok(Some((Vec::new(), 0, vec![0; 60])));

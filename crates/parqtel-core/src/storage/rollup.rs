@@ -455,6 +455,10 @@ pub fn read_tier(
     for block in blocks {
         crate::storage::scanner::check_cancelled()?;
         crate::storage::scanner::count(crate::storage::scanner::Count::BlocksScanned, 1);
+        crate::storage::scanner::count(
+            crate::storage::scanner::Count::BlockRows,
+            block.row_count as u64,
+        );
         let window = (block.start_timestamp_ns, block.end_timestamp_ns + 1);
         if !overlaps(window, segments) {
             continue;

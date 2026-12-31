@@ -8,8 +8,8 @@
 
 mod context;
 pub use context::{
-    cancel_on_drop, carry_cancel, check_cancelled, count, query_cost, with_scan_share,
-    with_step_cache, QueryCost,
+    as_bulk, cancel_on_drop, carry_cancel, check_cancelled, count, in_background_slot, query_cost,
+    with_scan_share, with_step_cache, QueryCost,
 };
 pub use context::{Count, Fallbacks};
 mod block;
@@ -116,6 +116,8 @@ impl ScanLimits {
 struct ScanRuntime {
     limits: ScanLimits,
     query: Arc<tokio::sync::Semaphore>,
+    /// What bulk exports may hold of `query` between them.
+    bulk: Arc<tokio::sync::Semaphore>,
     compaction: Arc<tokio::sync::Semaphore>,
     background: Arc<tokio::sync::Semaphore>,
 }
@@ -126,8 +128,13 @@ fn build_runtime(limits: ScanLimits) -> ScanRuntime {
     ScanRuntime {
         limits,
         query: Arc::new(tokio::sync::Semaphore::new(limits.max_concurrent_scans)),
+        bulk: Arc::new(tokio::sync::Semaphore::new(bulk_slots(
+            limits.max_concurrent_scans,
+        ))),
         compaction: Arc::new(tokio::sync::Semaphore::new(limits.compaction_scan_slots)),
-        background: Arc::new(tokio::sync::Semaphore::new(BACKGROUND_BLOCK_SCANS)),
+        background: Arc::new(tokio::sync::Semaphore::new(background_slots(
+            limits.max_concurrent_scans,
+        ))),
     }
 }
 
@@ -230,15 +237,23 @@ fn validate_limits(limits: ScanLimits) -> std::result::Result<(), &'static str> 
     Ok(())
 }
 
-/// Dedicated slot for alert evaluation, so a saturating query load cannot
-/// starve the alert loop. This is one scan above the query budget on purpose:
-/// the alternative (carving it out of the configured pool) reduces query
-/// throughput and trace parallelism for every deployment.
-const BACKGROUND_BLOCK_SCANS: usize = 1;
+/// Dedicated slots for alert evaluation, so a saturating query load cannot
+/// starve the alert loop: half the query budget, at most four. They are above
+/// that budget on purpose: carving them out of it reduces query throughput for
+/// every deployment. One slot made a rule over a week of hourly blocks take
+/// nearly twice as long (`tests/alert_cost.rs` in `parqtel-query`).
+fn background_slots(query_slots: usize) -> usize {
+    (query_slots / 2).clamp(1, 4)
+}
 
 /// Rows read per Arrow batch. The default (1024) makes per-batch setup - and,
 /// for dictionary columns, per-batch resolution - a visible share of the work.
 const SCAN_BATCH_ROWS: usize = 8192;
+
+/// Half the query slots, and at least one.
+fn bulk_slots(query_slots: usize) -> usize {
+    (query_slots / 2).max(1)
+}
 
 fn scan_admission() -> Arc<tokio::sync::Semaphore> {
     Arc::clone(&scan_runtime().query)
@@ -311,7 +326,6 @@ async fn prefetch_block_footers(blocks: &[BlockMetadata]) {
 struct ScanMetrics {
     active_slots: AtomicU64,
     background_active_slots: AtomicU64,
-    background_skips: AtomicU64,
     compaction_active_slots: AtomicU64,
     compaction_skips: AtomicU64,
     low_priority_skips: AtomicU64,
@@ -342,7 +356,6 @@ pub struct ScanMetricsSnapshot {
     pub slot_limit: u64,
     pub background_active_slots: u64,
     pub background_slot_limit: u64,
-    pub background_skips: u64,
     pub compaction_active_slots: u64,
     pub compaction_slot_limit: u64,
     pub compaction_skips: u64,
@@ -375,7 +388,10 @@ impl ScanMetricsSnapshot {
 pub struct ScanPermit {
     _permit: tokio::sync::OwnedSemaphorePermit,
     _share: Option<tokio::sync::OwnedSemaphorePermit>,
+    _bulk: Option<tokio::sync::OwnedSemaphorePermit>,
     slots: u64,
+    /// Taken from the background pool.
+    background: bool,
     context: Option<Arc<context::QueryContext>>,
 }
 
@@ -383,6 +399,7 @@ impl ScanPermit {
     /// Takes the slot onto the blocking thread that will do the reading.
     pub fn enter(mut self) -> EnteredScan {
         context::enter(self.context.take());
+        context::reading(true);
         EnteredScan {
             _permit: self,
             entered: std::time::Instant::now(),
@@ -399,29 +416,21 @@ pub struct EnteredScan {
 impl Drop for EnteredScan {
     fn drop(&mut self) {
         context::count(context::Count::ScanUs, micros(self.entered.elapsed()));
+        context::reading(false);
         context::leave();
     }
 }
 
 impl Drop for ScanPermit {
     fn drop(&mut self) {
+        if self.background {
+            scan_metrics()
+                .background_active_slots
+                .fetch_sub(1, Ordering::Relaxed);
+        }
         scan_metrics()
             .active_slots
             .fetch_sub(self.slots, Ordering::Relaxed);
-    }
-}
-
-/// Reserved slot for alert evaluation. Separate from the query pool so a
-/// saturating query load cannot starve the alert loop.
-pub(crate) struct BackgroundScanPermit {
-    _permit: tokio::sync::OwnedSemaphorePermit,
-}
-
-impl Drop for BackgroundScanPermit {
-    fn drop(&mut self) {
-        scan_metrics()
-            .background_active_slots
-            .fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -444,21 +453,48 @@ impl Drop for CompactionScanPermit {
 async fn acquire_scan_slot() -> Result<ScanPermit> {
     let started = std::time::Instant::now();
     let share = context::share_permit().await?;
-    let permit = scan_admission()
+    let background = context::in_background();
+    // Before the query pool, so waiting exports do not queue in front of it.
+    let bulk = if !background && context::is_bulk() {
+        let admitted = Arc::clone(&scan_runtime().bulk).acquire_owned().await;
+        Some(admitted.map_err(|e| Error::Internal(e.to_string()))?)
+    } else {
+        None
+    };
+    let admission = if background {
+        background_admission()
+    } else {
+        scan_admission()
+    };
+    let permit = admission
         .acquire_owned()
         .await
         .map_err(|e| Error::Internal(e.to_string()))?;
     let metrics = scan_metrics();
     let waited = started.elapsed();
-    context::count(context::Count::SlotWaitUs, micros(waited));
-    metrics
-        .admission_wait_ns
-        .fetch_add(duration_ns(waited), Ordering::Relaxed);
-    metrics.active_slots.fetch_add(1, Ordering::Relaxed);
+    // Alert reads queue behind each other, not behind queries; their wait is
+    // not what the admission metrics report as queued queries.
+    if !background {
+        context::count(context::Count::SlotWaitUs, micros(waited));
+        metrics
+            .admission_wait_ns
+            .fetch_add(duration_ns(waited), Ordering::Relaxed);
+    }
+    let slots = if background {
+        metrics
+            .background_active_slots
+            .fetch_add(1, Ordering::Relaxed);
+        0
+    } else {
+        metrics.active_slots.fetch_add(1, Ordering::Relaxed);
+        1
+    };
     Ok(ScanPermit {
         _permit: permit,
         _share: share,
-        slots: 1,
+        _bulk: bulk,
+        background,
+        slots,
         context: context::current(),
     })
 }
@@ -483,6 +519,8 @@ fn reserve_scan_slots(count: usize) -> Option<ScanPermit> {
     Some(ScanPermit {
         _permit: permit,
         _share: None,
+        _bulk: None,
+        background: false,
         slots: u64::from(permits),
         context: None,
     })
@@ -528,8 +566,9 @@ fn record_missing_block(path: &std::path::Path) {
     tracing::warn!("Block file not found, skipping: {:?}", path);
 }
 
-fn record_scan_block(path: &std::path::Path) {
+fn record_scan_block(path: &std::path::Path, rows: usize) {
     context::count(context::Count::BlocksScanned, 1);
+    context::count(context::Count::BlockRows, rows as u64);
     let metrics = scan_metrics();
     metrics.blocks.fetch_add(1, Ordering::Relaxed);
     metrics.blocks_by_level[block_level_index(path)].fetch_add(1, Ordering::Relaxed);
@@ -605,9 +644,12 @@ impl Scanner {
         let terms_missing = meta.signal_type == SignalType::Logs
             && crate::storage::term_index::enabled()
             && !crate::storage::term_index::TermIndex::is_settled(&meta.path, meta.source());
+        let attrs_missing = meta.signal_type == SignalType::Logs
+            && !crate::storage::attr_index::is_intact(&meta.path, meta.source());
         if meta.signal_type == SignalType::Traces
             || (crate::storage::block_filter::is_intact(&meta.path, meta.source())
-                && !terms_missing)
+                && !terms_missing
+                && !attrs_missing)
         {
             return Ok(false);
         }
@@ -700,26 +742,6 @@ impl Scanner {
         max_scan_blocks()
     }
 
-    /// Reserves the dedicated alert-evaluation slot without waiting. Alert
-    /// evaluation must not consume the query pool, or a saturating dashboard
-    /// load silently skips alert cycles.
-    pub fn try_reserve_background_scan_slot() -> Option<impl Send> {
-        match background_admission().try_acquire_owned() {
-            Ok(permit) => {
-                scan_metrics()
-                    .background_active_slots
-                    .fetch_add(1, Ordering::Relaxed);
-                Some(BackgroundScanPermit { _permit: permit })
-            }
-            Err(_) => {
-                scan_metrics()
-                    .background_skips
-                    .fetch_add(1, Ordering::Relaxed);
-                None
-            }
-        }
-    }
-
     /// Cumulative process-wide scanner counters.
     pub fn scan_metrics_snapshot() -> ScanMetricsSnapshot {
         let metrics = scan_metrics();
@@ -728,8 +750,7 @@ impl Scanner {
             active_slots: metrics.active_slots.load(Ordering::Relaxed),
             slot_limit: limits.max_concurrent_scans as u64,
             background_active_slots: metrics.background_active_slots.load(Ordering::Relaxed),
-            background_slot_limit: BACKGROUND_BLOCK_SCANS as u64,
-            background_skips: metrics.background_skips.load(Ordering::Relaxed),
+            background_slot_limit: background_slots(limits.max_concurrent_scans) as u64,
             compaction_active_slots: metrics.compaction_active_slots.load(Ordering::Relaxed),
             compaction_slot_limit: limits.compaction_scan_slots as u64,
             compaction_skips: metrics.compaction_skips.load(Ordering::Relaxed),

@@ -192,6 +192,11 @@ async fn main() -> anyhow::Result<()> {
     let publishes = config.server.role.runs_catalog_publish()
         && matches!(cli.command, None | Some(Commands::Serve));
     let object_catalog = state::resolve_block_store(&config, |catalog| {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current()
+                .block_on(catalog.claim_dataset(&config.server.dataset, publishes))
+        })
+        .map_err(|e| anyhow::anyhow!("object store dataset check failed: {e}"))?;
         if !publishes {
             return Ok(());
         }
