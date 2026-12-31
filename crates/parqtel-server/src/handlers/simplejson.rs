@@ -86,6 +86,14 @@ pub async fn query(State(state): State<AppState>, Json(params): Json<SimpleJSONQ
         }
     }
 
+    // The reply is a list of series with nowhere else to say this.
+    let reasons = parqtel_core::storage::scanner::incomplete_reasons();
+    if !reasons.is_empty() {
+        all_results.push(SimpleJSONQueryResult {
+            target: format!("WARNING, results may be incomplete: {}", reasons.join("; ")),
+            datapoints: Vec::new(),
+        });
+    }
     Json(all_results).into_response()
 }
 

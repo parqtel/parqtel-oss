@@ -809,6 +809,148 @@ async fn a_reader_reports_a_writer_it_cannot_reach() {
     assert_eq!(response.headers()["x-parqtel-incomplete"], "true");
 }
 
+/// An alert must not resolve because some rows were missing, and may still fire.
+#[tokio::test]
+async fn an_alert_does_not_resolve_on_incomplete_data() {
+    use crate::remote_buffer::HttpWriterFanout;
+    use parqtel_query::QueryExecutor;
+    let state = setup_test_state_from(temp_config()).await;
+    let fanout = HttpWriterFanout::new(
+        vec!["http://127.0.0.1:1".into()],
+        None,
+        std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    let Ok(mut inner) = Arc::try_unwrap(state.inner) else {
+        panic!("the state is not shared yet");
+    };
+    let executor = QueryExecutor::new(
+        inner.index.clone(),
+        Arc::new(tokio::sync::RwLock::new(BlockIndex::new(
+            &inner.config.storage.data_dir.join("logs"),
+        ))),
+        inner.config.storage.data_dir.join("traces"),
+    )
+    .with_remote_buffer(Arc::new(fanout));
+    let buffer = executor.memory_buffer();
+    inner.query_executor = executor;
+    let state = AppState {
+        inner: Arc::new(inner),
+    };
+    let rule: parqtel_alert::AlertRule = serde_json::from_value(serde_json::json!({
+        "id": "r", "name": "r", "query": "cpu", "severity": "critical",
+        "condition": {"type": "threshold", "operator": ">", "value": 5.0}
+    }))
+    .unwrap();
+    state.inner.alert_registry.insert(rule).await;
+    let waiting: parqtel_alert::AlertRule = serde_json::from_value(serde_json::json!({
+        "id": "waiting", "name": "waiting", "query": "cpu", "severity": "critical",
+        "condition": {"type": "threshold", "operator": ">", "value": 5.0,
+                      "for_duration_secs": 3600}
+    }))
+    .unwrap();
+    state.inner.alert_registry.insert(waiting).await;
+    let task = crate::tasks::spawn_alert_eval_task(state.clone(), 1);
+    let sample = |value| {
+        let at = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+        [parqtel_core::DataPoint {
+            timestamp_ns: at,
+            value: parqtel_core::MetricValue::Double(value),
+            labels: Default::default(),
+        }]
+    };
+    let evaluations = || {
+        state
+            .inner
+            .metrics
+            .alert_evals_incomplete
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let wait_more = |from: u64| async move {
+        for _ in 0..200 {
+            // Two rules: four more evaluations include one whole later cycle.
+            if evaluations() >= from + 4 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the rule was not evaluated");
+    };
+
+    buffer.push_metrics("cpu", &sample(10.0)).await;
+    wait_more(0).await;
+    let alert = |rule: &'static str| {
+        let fingerprint = parqtel_alert::AlertInstance::compute_fingerprint(
+            rule,
+            &[("__name__".to_string(), "cpu".to_string())].into(),
+        );
+        let store = state.inner.alert_store.clone();
+        async move { store.get_by_fingerprint(fingerprint).await.map(|a| a.state) }
+    };
+    let firing = alert("r").await;
+    assert!(firing.is_some(), "a met condition still raises the alert");
+    assert_eq!(
+        alert("waiting").await,
+        Some(parqtel_alert::AlertState::Pending)
+    );
+
+    buffer.push_metrics("cpu", &sample(1.0)).await;
+    wait_more(evaluations()).await;
+    task.abort();
+    assert_eq!(alert("r").await, firing, "a fired alert must not resolve");
+    assert_eq!(
+        alert("waiting").await,
+        Some(parqtel_alert::AlertState::Resolved),
+        "a pending one still clears"
+    );
+}
+
+/// Grafana SimpleJSON has only its series list to carry the warning.
+#[tokio::test]
+async fn a_simplejson_answer_names_what_is_missing() {
+    use crate::remote_buffer::HttpWriterFanout;
+    use parqtel_query::QueryExecutor;
+    let config = temp_config();
+    let state = setup_test_state_from(config).await;
+    let fanout = HttpWriterFanout::new(
+        vec!["http://127.0.0.1:1".into()],
+        None,
+        std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    let Ok(mut inner) = Arc::try_unwrap(state.inner) else {
+        panic!("the state is not shared yet");
+    };
+    inner.query_executor = QueryExecutor::new(
+        inner.index.clone(),
+        Arc::new(tokio::sync::RwLock::new(BlockIndex::new(
+            &inner.config.storage.data_dir.join("logs"),
+        ))),
+        inner.config.storage.data_dir.join("traces"),
+    )
+    .with_remote_buffer(Arc::new(fanout));
+    let router = build_router(AppState {
+        inner: Arc::new(inner),
+    });
+    let body = serde_json::json!({
+        "range": {"from": "2026-01-01T00:00:00Z", "to": "2026-01-01T01:00:00Z"},
+        "interval_ms": 1000, "max_data_points": 100, "targets": [{"target": "cpu{}"}]
+    });
+    let request = Request::post("/query")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        json[0]["target"].as_str().unwrap().starts_with("WARNING"),
+        "{json}"
+    );
+}
+
 /// A writer says when its reply was cut at the row limit.
 #[tokio::test]
 async fn a_writer_reports_a_cut_reply() {

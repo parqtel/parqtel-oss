@@ -626,3 +626,28 @@ async fn a_partly_evicted_run_is_still_dropped_with_its_block() {
     buf.drop_epoch_metrics(&[(0, 1)]).await;
     assert_eq!(stamps(&buf, "m").await, vec![4]);
 }
+
+/// Rows the bounds keep out are remembered with the time they covered.
+#[tokio::test]
+async fn lost_rows_are_remembered_by_time_range() {
+    let within = std::time::Duration::from_secs(60);
+    for policy in [
+        crate::config::BufferOverflowPolicy::DropOldest,
+        crate::config::BufferOverflowPolicy::RejectNew,
+    ] {
+        let buffer = MemoryBuffer::with_limits(2, 0, policy);
+        let point = |timestamp_ns| DataPoint {
+            timestamp_ns,
+            value: crate::models::metrics::MetricValue::Double(1.0),
+            labels: Default::default(),
+        };
+        buffer.push_metrics("m", &[point(100), point(200)]).await;
+        let lost = |from, to| buffer.lost_rows(SignalType::Metrics, from, to, within);
+        assert!(!lost(0, 1_000), "{policy:?}");
+        buffer.push_metrics("m", &[point(300)]).await;
+        assert!(lost(0, 1_000), "{policy:?}");
+        assert!(!lost(400, 1_000), "{policy:?}");
+        assert!(!buffer.lost_rows(SignalType::Metrics, 0, 1_000, std::time::Duration::ZERO));
+        assert!(!buffer.lost_rows(SignalType::Logs, 0, 1_000, within));
+    }
+}

@@ -171,10 +171,10 @@ Refused batches get `UNAVAILABLE`, which OTLP clients retry.
 
 - A reader reports, rather than prevents, an answer that may be missing a
   writer's unflushed rows (`x-parqtel-incomplete`,
-  [troubleshooting](../operations/troubleshooting.md)). Alert rules evaluated on
-  a reader do not act on that report.
-- A writer whose query buffer overflows (`parqtel_buffer_dropped_total`) does
-  not report it: those rows are invisible until their block is published.
+  [troubleshooting](../operations/troubleshooting.md)).
+- The buffer overflow report covers readers asking writers. A single node whose
+  query buffer overflows still answers without those rows until their block is
+  published, and only counts them in `parqtel_buffer_dropped_total`.
 - Records with equal timestamps can be chosen differently before and after a
   flush.
 - An invalid regular expression matches nothing without an error.
@@ -191,7 +191,7 @@ Refused batches get `UNAVAILABLE`, which OTLP clients retry.
   bucket lifecycle rule.
 - Storage has no tenant, dataset or partition keys.
 
-The items on equal timestamps, buffer overflow and regular expressions come from reading the code and have no reproducing test.
+The items on equal timestamps, single-node buffer overflow and regular expressions come from reading the code and have no reproducing test.
 
 ## To finish qualification
 

@@ -125,6 +125,12 @@ impl RemoteBuffer for HttpWriterFanout {
                     .len()
                     .max(reply.logs.len())
                     .max(reply.spans.len());
+                rows.overflowed |= reply.overflowed;
+                let keeps = reply
+                    .keeps_flushed_secs
+                    .or(self.max_view_age.map(|age| age.as_secs()));
+                rows.keeps_flushed_secs =
+                    [rows.keeps_flushed_secs, keeps].into_iter().flatten().min();
                 // Writers before the `truncated` field only show it by a full reply.
                 if reply.truncated || most >= MAX_BUFFER_ROWS {
                     tracing::warn!(rows = most, "writer buffer reply is full; rows are missing");

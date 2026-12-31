@@ -93,11 +93,6 @@ impl CatalogView {
     }
 }
 
-/// How long a snapshot remembers merged-away keys: far longer than the three
-/// catalog intervals a writer holds their rows.
-// shortcut: wrong past a catalog interval of 200 s.
-const RETIRED_FOR_SECS: u64 = 600;
-
 /// Keys a delta retired because it lists their merge. Retention and withdrawals
 /// add nothing, and no writer holds rows that old.
 fn merged_away(delta: &CatalogDelta) -> &[String] {
@@ -155,7 +150,7 @@ pub(super) fn apply<'a>(
         let now = unix_secs();
         manifest
             .recent_retired
-            .retain(|r| now.saturating_sub(r.at_secs) < RETIRED_FOR_SECS);
+            .retain(|r| now.saturating_sub(r.at_secs) < crate::storage::index::remember_secs());
         if !merged.is_empty() {
             manifest.recent_retired.push(super::RetiredAt {
                 at_secs: now,
@@ -693,7 +688,7 @@ mod tests {
         };
         assert_eq!(keys(&manifest).len(), 20, "{:?}", keys(&manifest));
         assert!(!keys(&manifest).contains(&"by-retention".to_string()));
-        manifest.recent_retired[0].at_secs -= RETIRED_FOR_SECS;
+        manifest.recent_retired[0].at_secs -= crate::storage::index::remember_secs();
         manifest = apply(&manifest, std::iter::empty(), true);
         assert_eq!(keys(&manifest).len(), 19);
     }

@@ -97,9 +97,20 @@ pub struct Listed {
     pub synced_at: Option<std::time::Instant>,
 }
 
-/// How long [`BlockIndex::departed`] remembers a removed block: far longer than
-/// a writer keeps flushed rows.
-const DEPARTED_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+static REMEMBER_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(600);
+
+/// Sizes how long this process remembers removed and merged-away block names:
+/// twice as long as a writer on the same catalog interval keeps flushed rows,
+/// and never under ten minutes.
+// shortcut: the folding node's interval is used for every writer's rows.
+pub fn set_catalog_interval(secs: u64) {
+    let remember = secs.saturating_mul(6).max(600);
+    REMEMBER_SECS.store(remember, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn remember_secs() -> u64 {
+    REMEMBER_SECS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 impl BlockIndex {
     /// Creates a new [BlockIndex] for the given data directory.
@@ -253,7 +264,8 @@ impl BlockIndex {
 
     /// Removes a block from the index. **Does not persist.**
     pub fn remove(&mut self, path: &Path) {
-        self.departed.retain(|(at, _)| at.elapsed() < DEPARTED_FOR);
+        let kept = std::time::Duration::from_secs(remember_secs());
+        self.departed.retain(|(at, _)| at.elapsed() < kept);
         if let Some(name) = path.file_name() {
             let name = name.to_string_lossy().into_owned();
             self.departed.push((std::time::Instant::now(), name));

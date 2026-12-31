@@ -155,6 +155,8 @@ pub(crate) async fn run_server(
         receipt_catalog.clone(),
     );
 
+    parqtel_core::storage::set_catalog_interval(config.object_store.catalog_interval_secs);
+
     // Create shared in-memory buffer for stream-queryable data. The writer and
     // WAL hold the same rows, so the bounds govern queryability, not durability.
     // A role without ingest never writes it; it still exists because the query

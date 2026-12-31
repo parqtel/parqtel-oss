@@ -10,6 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use parqtel_core::models::storage::SignalType;
 use parqtel_query::remote::{RemoteBufferRequest, RemoteBufferRows, RemoteSignal, MAX_BUFFER_ROWS};
 
 use crate::state::AppState;
@@ -59,7 +60,26 @@ pub async fn buffer_query(
     let buffer = state.inner.query_executor.memory_buffer();
     let listed: std::collections::HashSet<String> = request.listed.into_iter().collect();
 
-    let rows = match request.signal {
+    // A dropped row shows again once its block is flushed and readers have it.
+    let config = &state.inner.config;
+    let trace_secs = config
+        .storage
+        .for_traces(Default::default())
+        .block_duration_secs;
+    let (signal, flush_secs) = match request.signal {
+        RemoteSignal::Metrics => (SignalType::Metrics, config.storage.block_duration_secs),
+        RemoteSignal::Logs => (SignalType::Logs, config.logs.block_duration_secs),
+        RemoteSignal::Traces => (SignalType::Traces, trace_secs),
+    };
+    let overflowed = buffer.lost_rows(
+        signal,
+        start_ns,
+        end_ns,
+        std::time::Duration::from_secs(flush_secs) + buffer.linger(),
+    );
+    let keeps_flushed_secs = Some(buffer.linger().as_secs()).filter(|&secs| secs > 0);
+
+    let mut rows = match request.signal {
         RemoteSignal::Metrics => {
             let Some(metric) = request.metric.as_deref() else {
                 return (
@@ -108,6 +128,8 @@ pub async fn buffer_query(
         }
     };
 
+    rows.overflowed = overflowed;
+    rows.keeps_flushed_secs = keeps_flushed_secs;
     Json(rows).into_response()
 }
 

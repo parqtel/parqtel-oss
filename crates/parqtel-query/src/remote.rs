@@ -60,6 +60,12 @@ pub struct RemoteBufferRows {
     /// The writer had more rows than the request's limit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// The writer's buffer dropped rows in the window that may be in no block yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overflowed: bool,
+    /// How long the writer keeps flushed rows; after a fan-out, the shortest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeps_flushed_secs: Option<u64>,
     /// Writers that did not answer.
     #[serde(skip)]
     pub missing_writers: usize,

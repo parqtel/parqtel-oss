@@ -264,7 +264,13 @@ impl QueryExecutor {
         };
         let reply = remote.fetch(request).await;
         // Judged after the reply: a row is gone only if it was dropped by then.
-        if let Some(max_age) = remote.max_view_age() {
+        // The writers say how long they keep rows; the node's own setting is
+        // the fallback for one that does not.
+        let reported = reply.as_ref().ok().and_then(|rows| rows.keeps_flushed_secs);
+        let max_age = remote
+            .max_view_age()
+            .map(|own| reported.map_or(own, std::time::Duration::from_secs));
+        if let Some(max_age) = max_age {
             if synced_at.is_none_or(|at| at.elapsed() >= max_age) {
                 mark_incomplete("this reader's catalog view is stale: recent rows may be missing");
             }
@@ -276,6 +282,11 @@ impl QueryExecutor {
                         "{} writer(s) did not answer: their unflushed rows are missing",
                         rows.missing_writers
                     ));
+                }
+                if rows.overflowed {
+                    mark_incomplete(
+                        "a writer's query buffer overflowed: recent rows may be missing",
+                    );
                 }
                 if rows.truncated {
                     mark_incomplete("a writer held more unflushed rows than one reply carries");
