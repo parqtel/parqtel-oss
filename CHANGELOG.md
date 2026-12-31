@@ -175,6 +175,7 @@ build cannot reach a registry or the release page.
 - bound what filling a block's cached samples can allocate
 - stop a cache fill before decoding histograms or summaries
 - answer long ranges from per-block 5-minute samples on request (#176)
+- leave half the scan slots free of streamed exports
 - share one range request between readers missing the same chunk
 - read alert blocks through up to four background slots
 - keep row lists of log attribute values beside each block
