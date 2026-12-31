@@ -294,6 +294,17 @@ query API returns) or `error`; one failing panel does not blank the dashboard.
 records holding those words in that order, as whole words, with at most three
 others between the first and the last; case is ignored.
 
+Use `order=score` on `/api/v1/logs` to rank a ParqtelQL AND search by BM25
+instead of timestamp. Include a positive word or phrase in `query`. Scores
+are returned alongside the logs. For timestamp order without a match count
+or volume histogram, use `count=false`.
+
+Enable `term_index = true` under `[logs]` to write an optional positional word
+index for log blocks. It can accelerate ranked searches over whole words and
+proximity phrases. Older blocks and searches the index cannot answer fall
+back to scanning. Proximity syntax also works without the index and in
+pipeline filters. See [query cost and incomplete results](../reference/api.md#query-cost-and-incomplete-results).
+
 ## 3. PQL Pipeline — Cross-Signal Analytics
 
 The Grail-shaped command language, run via `POST /v1/search`:

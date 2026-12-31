@@ -73,7 +73,7 @@ docker run --rm -p 127.0.0.1:3007:3000 \
 
 ## Tools (`parqtel-mcp-parqtel`)
 
-`parqtel-mcp-parqtel` registers **ten** tools:
+`parqtel-mcp-parqtel` registers **eleven** read-only tools:
 
 ### `query_metrics`
 Execute a PromQL expression. Only `query` is required; the mode is chosen by the other parameters:
@@ -97,7 +97,9 @@ Discover metric/label metadata — call this before `query_metrics` to build sel
 | `label` | string | | Label name (`__name__` for metric names, `service_name`, `service.name`, `host`, …). Dotted names are accepted and URL-encoded automatically. Omit to list all indexed label names. |
 
 ### `query_logs`
-Search stored log records. Defaults to the last hour, newest first; returns matched records plus the true match count and a 60-bucket volume summary.
+Search stored log records. Defaults to the last hour, newest first. Returns
+matched records, the match count and a 60-bucket volume summary for the data
+scanned.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

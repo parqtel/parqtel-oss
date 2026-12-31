@@ -22,7 +22,7 @@ Documentation for Parqtel, an open-source SRE telemetry store.
 | [Ingestion on-ramps](guides/ingestion.md) | OTLP, generic JSON, remote_write, Kafka, pipelines, limits |
 | [PQL guide](guides/pql-guide.md) | ParQL metrics, ParqtelQL log/trace search, pipelines |
 | [Query functions](guides/query-functions.md) | Supported function surface and gaps |
-| [MCP](guides/mcp.md) | Model Context Protocol servers and tool schemas |
+| [MCP](guides/mcp.md) | Model Context Protocol server and its eleven read-only tools |
 | [Best practices](guides/best-practices.md) | Sizing and operating guidance |
 | [Argo Rollouts](guides/argo-rollouts.md) | Progressive delivery on Kubernetes |
 | [Agent on-ramps](../examples/agents/README.md) | Collector, Vector, Fluent Bit and Filebeat configurations |
@@ -33,7 +33,7 @@ Documentation for Parqtel, an open-source SRE telemetry store.
 |---|---|
 | [Configuration](operations/configuration.md) | Every knob, environment variable and TOML key |
 | [Deployment](operations/deployment.md) | Docker, Kubernetes, Helm, systemd |
-| [Object storage](operations/object-storage.md) | S3-compatible bucket, shared catalog, cache and failure modes |
+| [Object storage](operations/object-storage.md) | S3-compatible, Azure Blob and Google Cloud Storage; catalog, cache and failure modes |
 | [Security](operations/security.md) | Auth, OIDC, TLS, datasets, audit, egress |
 | [Alerting](operations/alerting.md) | Rules, routes, silences, receivers and delivery metrics |
 | [High availability](operations/high-availability.md) | Independent two-replica mode, collector fan-out, alert dedupe and rollback |

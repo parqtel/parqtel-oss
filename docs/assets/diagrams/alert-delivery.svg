@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" role="img" aria-labelledby="alert-title alert-desc">
   <title id="alert-title">Parqtel alert evaluation and delivery</title>
-  <desc id="alert-desc">Animated diagram: YAML and preset rules are evaluated on an interval with a dedicated scan slot, the state machine records transitions and a history-derived noise score, the route tree applies matchers, continue, grouping, silences and inhibition, then the dispatcher retries to Slack, PagerDuty, Teams or a generic webhook through the egress policy.</desc>
+  <desc id="alert-desc">YAML and preset rules are evaluated on an interval using background scan slots. The state machine records transitions and a history-derived noise score, the route tree applies matchers, continue, grouping, silences and inhibition, and the dispatcher retries delivery through the egress policy.</desc>
   <defs>
     <linearGradient id="al-teal" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#0d9488"/><stop offset="1" stop-color="#0284c7"/></linearGradient>
     <linearGradient id="al-warm" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#d97706"/><stop offset="1" stop-color="#e11d48"/></linearGradient>
@@ -25,7 +25,7 @@
   <rect class="lane" x="24" y="58" width="220" height="462" rx="14"/>
   <text x="42" y="82" class="h">EVALUATE</text>
   <g class="pulse"><rect class="node" x="42" y="96" width="184" height="58" rx="8"/><text x="56" y="118" class="t">YAML + presets</text><text x="56" y="136" class="s">rules_dir · canary packs</text></g>
-  <g class="pulse2"><rect class="hot" x="42" y="174" width="184" height="72" rx="8"/><text x="56" y="196" class="t">Evaluation loop</text><text x="56" y="214" class="s">alert_interval_secs</text><text x="56" y="232" class="s">dedicated scan slot</text></g>
+  <g class="pulse2"><rect class="hot" x="42" y="174" width="184" height="72" rx="8"/><text x="56" y="196" class="t">Evaluation loop</text><text x="56" y="214" class="s">alert_interval_secs</text><text x="56" y="232" class="s">background scan slots</text></g>
   <g class="pulse3"><rect class="node" x="42" y="266" width="184" height="72" rx="8"/><text x="56" y="288" class="t">Threshold / MAD</text><text x="56" y="306" class="s">last sample per series</text><text x="56" y="324" class="s">or median ± sensitivity</text></g>
   <g class="pulse"><rect class="node" x="42" y="358" width="184" height="86" rx="8"/><text x="56" y="380" class="t">State machine</text><text x="56" y="398" class="s">Inactive → Pending</text><text x="56" y="416" class="s">Firing → Resolved</text><text x="56" y="434" class="s">noise_score from history</text></g>
   <text x="42" y="486" class="s">firing + resolved → route</text>

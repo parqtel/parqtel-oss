@@ -84,8 +84,10 @@ Don't let your monitoring tool go unmonitored!
 
 ## 5. High Availability (HA)
 
-Parqtel is a single-writer engine. Object storage shares a catalog across
-nodes, but there is no writer fencing; do not point two writers at one prefix.
+Use one process per local data directory. In a sharded deployment, writers
+can share an object-store prefix if each has a distinct `server.node_id` and
+there is one compactor for the prefix. Publisher leases fence duplicate
+identities. See [Object storage](../operations/object-storage.md).
 
 For HA:
 1. **Mirror ingest**: Send the same OTLP stream to two independent instances
@@ -93,10 +95,11 @@ For HA:
    writer with fast restart.
 2. **Persistence**: Use a PersistentVolumeClaim with `ReadWriteOnce` and let
    Kubernetes reschedule the pod. WAL replay recovers acknowledged writes.
-3. **Read replicas**: A second node can adopt blocks from the same S3 prefix
-   and serve queries, but keep compaction/retention on the writer.
+3. **Read replicas**: Readers query shared blocks and can fetch unflushed rows
+   from writers with `query.writer_endpoints`. Do not treat a result marked
+   `x-parqtel-incomplete: true` as complete.
 4. **Failure detection**: Alert on `/ready`, `parqtel_flush_*`,
    `parqtel_process_rss_bytes`, catalog/upload warnings and disk pressure.
 
-For true multi-writer scale-out, use separate prefixes and aggregate at query
-time or with recording rules; do not rely on concurrent compaction.
+Keep different datasets on separate prefixes. For delta OTLP metrics, keep
+each series on one writer so its running total is not split across nodes.

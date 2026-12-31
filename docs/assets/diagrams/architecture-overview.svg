@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 640" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Parqtel runtime architecture</title>
-  <desc id="arch-desc">Animated component diagram: OTLP, generic JSON, remote_write and Kafka enter the ingest service; logs pass through pipelines; rows enter the WAL and memory buffer and become Parquet blocks on local disk or S3; the query engine serves PromQL, ParqtelQL, pipelines, alerts, the console, Grafana and MCP. Authentication and the shared object catalog span the write and read paths.</desc>
+  <desc id="arch-desc">OTLP, generic JSON, remote_write and Kafka enter ingest; logs pass through pipelines. The WAL and buffer feed Parquet blocks on local disk, optionally published to object storage. The engine serves PromQL, ParqtelQL, pipelines, SQL and alerts. Grafana, the embedded console and the separate MCP process use the HTTP API.</desc>
   <defs>
     <linearGradient id="a-teal" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#2dd4bf"/><stop offset="1" stop-color="#38bdf8"/>
@@ -90,7 +90,7 @@
   <rect class="core" x="568" y="206" width="136" height="82" rx="10"/>
   <text x="582" y="228" class="t">Query engine</text>
   <text x="582" y="246" class="s">ParQL · ParqtelQL</text>
-  <text x="582" y="262" class="s">pipelines · stats</text>
+  <text x="582" y="262" class="s">pipelines · SQL</text>
 
   <rect class="node" x="244" y="316" width="150" height="82" rx="10"/>
   <text x="258" y="338" class="t">Alert engine</text>
@@ -100,12 +100,12 @@
   <rect class="node" x="420" y="316" width="128" height="82" rx="10"/>
   <text x="434" y="338" class="t">Scheduler</text>
   <text x="434" y="356" class="s">flush · compact</text>
-  <text x="434" y="372" class="s">retention · S3</text>
+  <text x="434" y="372" class="s">retention · publish</text>
 
   <rect class="node" x="568" y="316" width="136" height="82" rx="10"/>
   <text x="582" y="338" class="t">Surfaces</text>
   <text x="582" y="356" class="s">/ui · /api/v1</text>
-  <text x="582" y="372" class="s">Grafana · MCP</text>
+  <text x="582" y="372" class="s">Grafana · SQL</text>
   <text x="582" y="388" class="s">/metrics · /oas</text>
 
   <rect class="sink" x="224" y="480" width="238" height="118" rx="12"/>
@@ -117,8 +117,8 @@
 
   <rect class="sink" x="486" y="480" width="238" height="118" rx="12"/>
   <text x="504" y="504" class="h">OBJECT STORAGE · OPTIONAL</text>
-  <text x="504" y="528" class="t">S3 / MinIO · final Parquet keys</text>
-  <text x="504" y="548" class="s">_catalog/manifest.json · CAS</text>
+  <text x="504" y="528" class="t">S3 / MinIO · GCS · Azure</text>
+  <text x="504" y="548" class="s">catalog snapshot + deltas</text>
   <text x="504" y="566" class="s">writer-owned retirement</text>
   <text x="504" y="584" class="s">publish after rename</text>
 
@@ -168,10 +168,10 @@
   <path class="edge" d="M548 247 H568"/>
   <path class="flow" d="M548 247 H568"/>
 
-  <path class="edge" d="M484 398 V480"/>
-  <path class="floww" d="M484 398 V480"/>
-  <path class="edge" d="M605 634 V480" transform="translate(0 -36)"/>
-  <path class="floww" d="M605 444 V480"/>
+  <path class="edge" d="M484 398 V461 H343 V480"/>
+  <path class="floww" d="M484 398 V461 H343 V480"/>
+  <path class="edge" d="M462 539 H486"/>
+  <path class="floww" d="M462 539 H486"/>
 
   <path class="edge" d="M636 398 V430 H724 V378"/>
   <path class="flow" d="M636 398 V430 H724 V378"/>

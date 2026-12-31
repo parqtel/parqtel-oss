@@ -170,34 +170,18 @@ while you repair it. See [Object storage](object-storage.md#failure-behaviour).
 
 ---
 
-## Object storage has no writer fencing
+## Object storage startup can wait for a lease
 
-**Symptom.** Two compactors, or two nodes sharing a `server.node_id`, run on
-one bucket prefix and blocks or catalog entries intermittently disappear.
+**Symptom.** A publishing node takes longer to start or reports that another
+live process publishes under the same name.
 
-**Why.** The shared catalog uses append-only deltas and writer-owned retirement.
-Nothing fences a writer. Several writers with
-distinct `node_id` values are supported (sharded topology), but a duplicate
-identity or a second compactor can retire blocks another process still serves.
+**Why.** Each publishing name holds a catalog lease. A second process watches
+the lease for up to three catalog intervals before taking over a stale lease;
+it refuses to start if a live holder renews it. A replaced process cannot publish.
 
 **Mitigating now.** Give every writer a unique `node_id` (the pod name under
 Helm), run exactly one `compactor`, and never run compaction on readers. A
 single `role = "all"` node with read-only peers remains the simplest shape.
-
----
-
-## Range `offset` is parsed but not applied
-
-**Symptom.** `rate(http_requests_total[5m] offset 1h)` returns the same result as the
-query without `offset`. A bare selector with `offset`, such as
-`http_requests_total offset 5m`, fails with "range vector cannot be used directly".
-
-**Why.** The parser stores `offset_ns` on the AST, but the evaluation context always
-starts with an offset of zero (`crates/parqtel-query/src/eval/mod.rs`), so no path
-shifts the evaluation time.
-
-**Mitigating now.** Move the evaluation time yourself: pass `time` to
-`/api/v1/query`, or use `/api/v1/query_range` over the window you need.
 
 ---
 

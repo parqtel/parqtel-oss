@@ -26,8 +26,7 @@ million rows (`TRACE_MERGE_MAX_ROWS`). A window that does not fit merges in
 several batches, and a large L1 block stays out of later merges. A lone L0 block
 beside such an L1 absorbs the smallest one, so the window still converges. The
 output records its sources in the footer, so a crash mid-merge is reconciled like
-the other signals, and sources are deleted after the same five-minute grace
-period. There is no trace L2 level.
+the other signals. There is no trace L2 level.
 
 Verified by `trace_compaction_keeps_every_span_and_groups_traces`,
 `trace_compaction_group_never_exceeds_the_row_cap`,
@@ -50,7 +49,9 @@ key`).
 
 ## Merge limits are configuration, and a cycle can converge
 
-- `compaction_max_merge_blocks` (default 12) replaces the literals 8 and 12. The streaming metric path clamps it to 2..=8 (`MAX_MERGE_FAN_IN` in `stream_compactor.rs`), so metrics merge at most 8 sources per group. Log groups use the setting unclamped. Trace blocks still use the classic small-block merge.
+- `compaction_max_merge_blocks` defaults to 12. The streaming metric path
+  clamps it to 2–8 sources per group. Log and trace groups enforce a minimum
+  of 2 without the metric cap of 8.
 - `compaction_max_merges_per_pass` (default 8) replaces `break`ing after the
   first merge per signal. One merge per signal per hour cannot keep up with a
   cluster whose small blocks arrive faster than that; the cycle is now bounded
@@ -112,9 +113,10 @@ merge** coalesces canonical blocks into one 5-minute window:
   `parqtel.compacted_sources`; reconcile drops superseded sources after a
   crash, and sources are deleted after a 5-minute grace period.
 
-One pass is bounded (constants in `stream_compactor.rs`: `MAX_MERGE_FAN_IN`=8, `MAX_LEVEL_MERGES_PER_PASS`=2 groups, `MAX_NORMALIZATIONS_PER_PASS`=1, `MAX_NORMALIZE_ROWS`=500 000, `MAX_COMPACTION_ROWS_PER_PASS`=16 M, `MAX_TIER_TWO_MERGES_PER_PASS`=2): 8 sources, 2 groups, 1 normalisation, 16 M rows, and its
-own scan slots (`query.compaction_scan_slots`, default 2). A pass that cannot
-reserve them is deferred rather than competing with interactive queries.
+Metric passes use the configured merge and row limits above, with up to one
+legacy normalisation per pass (500,000 rows). Compaction has its own scan slots
+(`query.compaction_scan_slots`, default 2). A pass that cannot reserve them
+is deferred.
 
 `parqtel compact` runs the same bounded passes offline. It is an offline
 maintenance command — stop the service first.
@@ -134,13 +136,14 @@ merges **completed** five-minute windows into one block per two hours.
   16 M-row budget as the L0 → L1 pass. A 72-window day fills in over a few
   cycles instead of in one long stall.
 - **Provenance.** The output records its L1 sources under
-  `parqtel.compacted_sources`; sources stay readable for the five-minute grace
-  period and are then deleted in the normal retirement path.
+  `parqtel.compacted_sources`. Local retirement leaves a five-minute query
+  grace. Object-store retirement waits for the catalog to stop listing the
+  source and gives it another five minutes after that removal is observed.
 - **Names.** Output files are `m_l2_*`; the series table and row order are the
   same contract as L0 and L1, so the scanner needs no special case.
-- **Ownership.** With an object store, only the node that produced a block may
-  merge or retire it (scoped ownership), so a compactor cannot consume a peer
-  writer's data.
+- **Ownership.** With an object store, the `compactor` role is the designated
+  authority for the shared prefix: it can merge and retire writer blocks.
+  Outside that role, scoped ownership limits a publisher to its own blocks.
 
 A six-hour range now reads three L2 blocks instead of 72 L1 blocks, and the
 level is what keeps long-range panels off the L1 fan-out as retention grows.
@@ -155,8 +158,8 @@ per-block copies were ~85 % of it.
 
 ## Verified by unit test rather than a long container run
 
-Compaction runs every `storage.compaction_interval_secs` (5 minutes for
-metrics, 1 hour for logs), so observing a trace merge end-to-end in a
+The shared online compaction loop defaults to a five-minute interval
+(`storage.compaction_interval_secs`), so observing a trace merge end-to-end in a
 short-lived container is not practical without lowering the interval and
 waiting. The merge behaviour is therefore pinned by unit tests that run the
 real `compact_once` against real Parquet blocks. Live container checks confirmed

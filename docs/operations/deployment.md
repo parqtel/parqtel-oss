@@ -3,9 +3,9 @@
 Parqtel supports multiple deployment methods, from a single Docker container to
 production Kubernetes clusters. The default mode is **single-writer per data
 root**: each process owns its WAL, buffer, indexes and compaction. An optional
-S3-compatible bucket shares a catalog and lets reader nodes adopt blocks, but
-there is no writer fencing: use a unique `node_id` per writer and one
-compactor per prefix. The Helm chart also supports an independent two-replica
+object store shares a catalog and lets reader nodes adopt blocks. A catalog
+lease prevents a replaced process from publishing. Use a unique `node_id` per
+writer and one compactor per prefix. The Helm chart also supports an independent two-replica
 HA mode with separate PVCs (see the
 [high-availability guide](high-availability.md)) and a sharded
 writer/reader/compactor mode.
@@ -174,8 +174,10 @@ The chart (`deploy/helm/parqtel`) includes:
 
 ![Sharded topology: collectors fan OTLP out to a writer StatefulSet whose pods publish Parquet blocks to a shared bucket and catalog; a reader Deployment scans the bucket, fetches buffered rows from every writer, and serves queries; one compactor merges and retires blocks](../assets/diagrams/sharded-topology.svg)
 
-`mode: sharded` renders three workloads instead of one, all reading one shared
-S3-compatible bucket:
+`mode: sharded` renders three workloads instead of one, all using one shared
+object store. `sharding.objectStore.provider` defaults to `s3`
+(AWS, MinIO or Ceph RGW); set `azure` or `gcs` for the other providers. See
+[object-store credentials](object-storage.md#azure-blob-storage-and-google-cloud-storage).
 
 | Workload | Kind | Role | Durable state |
 |----------|------|------|---------------|
@@ -227,8 +229,10 @@ The writers keep the newest seconds in memory, so a reader cannot see them from
 the bucket. The chart gives the readers `query.writer_endpoints` (one URL per
 writer pod, from the headless Service) and every pod gets
 `PARQTEL__QUERY__INTERNAL_AUTH_TOKEN` from a Secret; the endpoint answers `404`
-without the token. A reader with no reachable writer still answers correctly,
-from the bucket alone.
+if the token is unset on the writer. If a configured writer cannot answer, the
+reader uses the bucket and any replies it did get. Its successful response
+can be missing recent rows: check for `X-Parqtel-Incomplete: true` and JSON
+`warnings`. See [partial-result diagnostics](troubleshooting.md#queries-are-queued-behind-each-other).
 
 Writers, readers and the compactor always run with
 `server.alert_evaluator = false`: every replica of those workloads would
@@ -287,6 +291,30 @@ mcp:
     env:
       PARQTEL_API_URL: "http://parqtel:8080"
 ```
+
+### MCP server
+
+The separate `parqtel-mcp-parqtel` process serves Streamable HTTP at `/mcp`;
+probe its `/health` for liveness. The engine does not serve MCP itself.
+
+- **Compose:** connect to `http://127.0.0.1:3007/mcp`. The `mcp-parqtel` service
+  is on by default, binds its published port to loopback, and targets
+  `http://parqtel:9090` unless you override `PARQTEL_API_URL`. Compose defaults
+  `MCP_RATE_LIMIT` to `600`.
+- **Helm:** set `mcp.parqtel.enabled: true` (off by default). Its own
+  ClusterIP Service listens on port `3000`, and `mcp.parqtel.rateLimit`
+  defaults to `60`. It targets the release's main Parqtel Service by default
+  (the reader tier in sharded mode), or `mcp.parqtel.env.PARQTEL_API_URL` if set.
+  For authenticated Parqtel, set `mcp.parqtel.secretName` to a Secret containing
+  `PARQTEL_API_TOKEN`.
+- **Standalone MCP process:** `MCP_HOST` defaults to `0.0.0.0`, `MCP_PORT`
+  to `3000`, `MCP_RATE_LIMIT` to `60` requests per minute, and
+  `PARQTEL_API_URL` to `http://127.0.0.1:8080`. `PARQTEL_API_TOKEN` is
+  optional and sent upstream as a bearer token.
+
+MCP does not authenticate its callers. Keep it on a trusted network or behind
+an authenticating proxy. Give its upstream token only `read` access: every
+caller shares that credential and the principal's query limits.
 
 ### Local Development with k3d
 
@@ -399,8 +427,8 @@ sudo journalctl -u parqtel -f
   Typical compression ratio with Zstd: 10-20x.
 - `storage.data_dir` holds metrics and trace blocks; `logs.data_dir` is
   separate. Trace blocks live under `<data_dir>/traces`.
-- For object storage, follow [Object storage](object-storage.md). No fencing:
-  unique `node_id` per writer, one compactor; readers may adopt blocks.
+- For object storage, follow [Object storage](object-storage.md). Use a unique
+  `node_id` per writer and one compactor; readers may adopt blocks.
 - The cache is bounded by `object_store.cache_bytes`; size it for the working
   set of blocks a query touches, not the whole bucket.
 

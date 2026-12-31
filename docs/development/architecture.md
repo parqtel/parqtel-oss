@@ -34,9 +34,10 @@ rules, stream pipelines and an embedded console.
 cross-process multi-dataset serving. One process owns one dataset; independent
 datasets run as separate processes with distinct data roots.
 
-**External services:** optional S3-compatible object storage for block objects
-and the shared catalog, and optional OTLP export of Parqtel's own traces/SLI
-metrics. Neither is required for a local deployment.
+**External services:** optional object storage for block objects and the shared
+catalog (S3 and S3-compatible services, Google Cloud Storage or Azure Blob
+Storage), and optional OTLP export of Parqtel's own traces/SLI metrics. Neither
+is required for a local deployment.
 
 ## 2. Crate dependency graph
 
@@ -85,14 +86,16 @@ runs; a role that does not run a subsystem does not mount its routes, so a
 | `all` (default) | everything, on local disk or a bucket | — |
 | `writer` | WAL, rotators, flush, publish, gRPC, ingest HTTP | query and alert routes |
 | `reader` | query, console, MCP, catalog poll, optional alerting | ingest, WAL, flush, compaction, retention |
-| `compactor` | compaction and retention, catalog poll | ingest and query routes |
+| `compactor` | compaction, retention, catalog publish | ingest and query routes |
 
 ![Sharded topology: collectors fan OTLP out to a writer StatefulSet whose pods publish Parquet blocks to a shared bucket and catalog; a reader Deployment scans the bucket, fetches buffered rows from every writer, and serves queries; one compactor merges and retires blocks](../assets/diagrams/sharded-topology.svg)
 
 A reader has no ingest path, so the newest seconds are still in the writers'
-memory. It fetches the rows newer than its newest block over
-`POST /internal/v1/buffer` (bearer token from `query.internal_auth_token`) and
-merges them into every signal it serves.
+memory. For each query it sends the names of the blocks it scans to every
+writer in `query.writer_endpoints`, over `POST /internal/v1/buffer` (bearer token
+from `query.internal_auth_token`). Each writer returns its buffered rows in the
+request window except rows in the listed blocks, and the reader merges and
+dedupes them into every signal it serves.
 
 ![Reader fan-out: a query scans the reader's blocks, the reader posts a bounded buffer request to every writer, merges and dedupes the returned rows, and answers; an unreachable writer is skipped with a warning](../assets/diagrams/reader-fanout.svg)
 
@@ -111,7 +114,7 @@ re-exports the public API, so callers import from the parent module.
 | `parqtel-core` | `storage/scanner/` | Block scans: reading, predicate/series pruning, metrics, logs and traces |
 | | `storage/index.rs`, `series_index.rs`, `log_index.rs` | Block index, series table, log skip index |
 | | `storage/` | Writer, compactor, streaming L0→L1 compactor, retention, sidecars |
-| | `storage/block_store.rs`, `object_catalog.rs` | Block I/O seam, S3 cache, versioned shared catalog |
+| | `storage/block_store.rs`, `object_catalog.rs` | Block I/O seam, object-store cache, versioned shared catalog |
 | | `wal.rs`, `buffer.rs` | Write-ahead log and bounded queryable tail |
 | | `models/storage/schema.rs` | Canonical Parquet schemas |
 | `parqtel-ingest` | `service/` | Rotation, flush ordering and per-signal ingest services |
@@ -202,7 +205,10 @@ Parqtel ships three query surfaces over one storage engine:
 ![Query pruning: a request takes a scan-admission slot, looks up the block index, selects series from the footer table, prunes row groups, projects columns, applies the full predicate, merges buffer rows and evaluates on the blocking pool](../assets/diagrams/query-pruning.svg)
 
 1. **Block index** filters by time range and metric name. A reconciled block
-   with an empty name set means "unknown", not "matches nothing".
+   with an empty name set means "unknown", not "matches nothing". A `.filter`
+   file beside each block (log and metric blooms) can rule a block out before
+   it is opened. It is only a hint; a missing or invalid file falls back to the
+   footer.
 2. **Series table** in the metric footer maps label name → value → series ids
    and row ranges. It narrows candidates; the full matcher still judges every
    candidate, so a missing table falls back to a plain scan with identical
@@ -222,10 +228,12 @@ raw region after the last row group; the footer holds only a pointer, so the
 footer stays small however many series a block has. The index is parsed when the
 block's footer is first loaded and cached with it.
 
-Log search additionally uses the per-block skip index (`parqtel.log_index`):
-per 4,096-row granule it stores time bounds, the highest severity, and a bloom
-filter over body three-byte windows and attribute `name=value` pairs. A granule
-is skipped only when it provably cannot match.
+Log search uses the per-block skip index (`parqtel.log_index`), and optional
+`.terms` (word positions) and `.attrs` (exact `name = value` row lists) files
+beside the block narrow the rows read. Each is checked against its block before use.
+The skip index stores, per 4,096-row granule, time bounds, the highest severity,
+and a bloom filter over body three-byte windows and attribute `name=value` pairs.
+A granule is skipped only when it provably cannot match.
 
 ### Semantics
 
@@ -235,8 +243,8 @@ is skipped only when it provably cannot match.
 - Trace predicates are pushed into the scan before result caps are applied.
 - The memory buffer is merged with block results; drained rows never
   double-count.
-- Alert evaluation reserves its own scan slot, so dashboard load cannot starve
-  the alert loop.
+- Alert evaluation reads through its own background slots, so dashboard load
+  cannot starve the alert loop.
 
 ## 6. Storage
 
@@ -257,10 +265,17 @@ data/
 ├── m_l0_*.parquet        metric ingest blocks
 ├── m_l1_*.parquet        coalesced five-minute metric windows
 ├── m_l2_*.parquet        coalesced two-hour metric windows
+├── *.parquet.filter      per-block bloom filter, when built
 ├── index.json            metric block index (zstd PQZ1 sidecar)
 ├── label_values.json     bounded autocomplete dictionary
+├── rollups/
+│   ├── 5m/               lossy 5-minute numeric rollup blocks, own index
+│   └── 1h/               lossy 1-hour numeric rollup blocks, own index
 ├── logs/
 │   ├── *.parquet         log blocks
+│   ├── *.parquet.filter  log bloom filter
+│   ├── *.parquet.terms   word index, when built
+│   ├── *.parquet.attrs   attribute value row lists, when built
 │   └── index.json
 ├── traces/
 │   ├── traces_*.parquet  trace blocks
@@ -270,6 +285,9 @@ data/
     ├── logs/             log WAL segments
     └── traces/           trace WAL segments (gated by ingest.wal_enabled)
 ```
+
+Sidecar files (`.filter`, `.terms`, `.attrs`) are hints. A missing one only costs
+a slower scan, so they can be rebuilt or deleted.
 
 Trace blocks live under `<data_dir>/traces`; this is required for restart
 reconciliation to keep trace index entries.
@@ -341,13 +359,16 @@ to the final Parquet name. The bucket key is the block filename under the
 configured prefix. The catalog lives at
 `<prefix>/_catalog/manifest.json` (a snapshot) plus append-only delta objects
 under `<prefix>/_catalog/deltas/`, folded into the snapshot with one
-compare-and-swap; a writer retires only blocks it wrote. Readers poll the catalog, adopt unseen
-keys, and materialise a cache file for Parquet seeks. The cache is LRU-bounded
+compare-and-swap; a writer retires only blocks it wrote. Readers poll the catalog,
+adopt unseen keys, and materialise a cache file for Parquet seeks. The cache is LRU-bounded
 by `object_store.cache_bytes` and never evicts the block it is opening.
 
 Object storage is optional. Local disk remains the WAL staging area and the
-default backend. See the [object-storage guide](../operations/object-storage.md)
-for deployment and failure behaviour.
+default backend. Each prefix is bound to one dataset by a `dataset` claim object
+so two datasets cannot read each other's blocks. A node publishes under its own
+name through a head object that only one live holder may update. See the
+[object-storage guide](../operations/object-storage.md) for deployment and
+failure behaviour.
 
 ## 7. Security and tenant boundary
 
@@ -377,8 +398,9 @@ See [Security](../operations/security.md) for the full model.
 
 1. Rules load from `alerts.rules_dir` and embedded presets. A file or API rule
    with the same id always overrides a built-in.
-2. The evaluation loop runs every `server.alert_interval_secs` and uses a
-   dedicated scan slot; it skips a cycle rather than waiting behind dashboards.
+2. The evaluation loop runs every `server.alert_interval_secs` and reads through
+   the background scan slots (half the query slots, between one and four); it
+   skips a cycle rather than waiting behind dashboards.
 3. Threshold rules evaluate the last sample of every result series. Learned
    anomaly rules compute a median + MAD baseline and require at least five
    samples.
@@ -387,6 +409,7 @@ See [Security](../operations/security.md) for the full model.
    persisted. Each firing captures a bounded evidence snapshot (query, window,
    points) and deterministic analysis. `noise_score` comes from the recent
    firing window and suppresses delivery after repeated unacknowledged clears.
+   When a read is incomplete, a rule that already fired is not resolved by it.
 5. When `[alerting.routing]` is configured, firing and resolved alerts go
    through the hierarchical route tree, grouping, inhibition and silences, then
    to native Slack, PagerDuty, Teams or webhook receivers. The legacy
@@ -405,8 +428,8 @@ Configuration priority, highest wins:
 
 `Config::validate()` runs at startup. Sections map 1:1 to
 `crates/parqtel-core/src/config/`: `server`, `storage`, `logs`, `ingest`,
-`object_store`, `auth`, `audit`, `query`, `ui`, `telemetry`, `k8s_provider`,
-`alerts`, `alerting`.
+`object_store`, `forward`, `auth`, `audit`, `query`, `rollup`, `ui`, `telemetry`,
+`k8s_provider`, `alerts`, `alerting`.
 
 ## 10. Concurrency and admission control
 
@@ -421,7 +444,12 @@ Configuration priority, highest wins:
   `query.max_concurrent_scans` (default `min(cpus, 8)`); queries wait for a
   slot. Compaction reserves from its own `query.compaction_scan_slots` budget
   (default 2), so it skips its cycle instead of queueing behind dashboards.
-  Alert evaluation reads through a single slot of its own.
+  Alert evaluation reads through background slots of its own.
+- Bulk log exports (streamed NDJSON) hold at most half the query slots, and at
+  least one, so they cannot take every slot.
+- `query.max_scans_per_principal`, `query.max_queries_per_principal` and
+  `query.max_bytes_per_principal` cap one authenticated principal (token name or
+  OIDC subject). All default to `0`, meaning no limit.
 - A scan with more than `query.max_scan_blocks` candidate blocks (default
   1024) stops early, returns `warnings: ["scan truncated to N of M blocks"]`
   and sets `X-Parqtel-Truncated: true`.
@@ -452,7 +480,9 @@ builder, log facets, trace waterfall, alert evidence and rule editing.
 
 `parqtel-mcp-parqtel` is a separate process built on `parqtel-mcp-core`. It
 speaks Streamable HTTP (`/mcp`) and translates tool calls into Parqtel HTTP
-queries. It is not in the ingest path and does not link the storage engine.
+queries. It reads `MCP_HOST`, `MCP_PORT` and `MCP_RATE_LIMIT`, and `PARQTEL_API_URL`
+with optional `PARQTEL_API_TOKEN` for the Parqtel side. It is not in the ingest
+path and does not link the storage engine.
 
 ## 13. Error handling and lint policy
 

@@ -3,7 +3,7 @@
 Parqtel uses [Figment](https://github.com/SergioBenitez/Figment) for layered
 configuration. Settings resolve in this order, highest priority first:
 
-1. **CLI flags** — `--bind`, `--data-dir`, `--log-level`, `--role`, `--node-id` (and `--config`, which selects the TOML file)
+1. **CLI flags** — `--bind`, `--data-dir`, `--log-level`, `--role`, `--node-id`, `--query-language` (and `--config`, which selects the TOML file)
 2. **Environment variables** — prefix `PARQTEL__`, separator `__`
    (`PARQTEL_SERVER__BIND_ADDRESS` with a single underscore is accepted as an
    alias)
@@ -132,6 +132,8 @@ max_scan_blocks = 1024              # per-metric scan cap; must be greater than 
 compaction_scan_slots = 2           # background compaction scan budget; must be greater than 0
 max_scans_per_principal = 0         # scan slots one token or OIDC subject may hold; 0 = no limit
 max_queries_per_principal = 0       # queries one token or OIDC subject may run at once; 0 = no limit
+max_bytes_per_principal = 0         # bytes of records one principal's running queries may decode; 0 = no limit
+experimental_functions = false      # Prometheus experimental functions and range modifiers
 # Reader-tier buffer fan-out (sharded mode). Both are required for it to work:
 # writer_endpoints = ["http://parqtel-writer-0.parqtel-writer:8080"]
 # internal_auth_token = "<shared secret>"   # literal value; or set PARQTEL__QUERY__INTERNAL_AUTH_TOKEN
@@ -187,6 +189,17 @@ profiling_frequency = 99            # clamped 10..999
 # roles_claim = "roles"
 # admin_role = "parqtel-admin"
 # write_role = "parqtel-write"
+
+# Optional forwarding of flushed metric blocks to Parqtel Enterprise. Parsed and
+# validated, but no server code starts the forwarder in this build.
+# [forward]
+# enabled = false
+# endpoint = "https://parqtel.example.com"
+# api_key = "pqt_ing_..."             # or set PARQTEL__FORWARD__API_KEY
+# source_id = "node-a"
+# max_held_bytes = 10737418240
+# max_held_age_secs = 86400
+# ledger_dir = "/var/lib/parqtel/data/forward"
 
 [audit]
 enabled = true
@@ -317,8 +330,9 @@ A `reader` has no ingest path, so the newest seconds of each signal live in the
 writers' memory until the next flush. Point `query.writer_endpoints` at the
 writers' per-pod DNS names and set `query.internal_auth_token` on every pod;
 the reader then merges each writer's buffered rows into
-the query result. Without the endpoints a reader is still correct, just older
-by up to one flush interval. See
+the query result. Without endpoints the reader sees only catalogued blocks.
+If a configured writer does not answer, the reader uses the catalog and
+the replies it did receive. See [partial-result warnings](troubleshooting.md#queries-are-queued-behind-each-other) and
 [Sharded writers and stateless readers](deployment.md#sharded-writers-and-stateless-readers).
 
 Retention and compaction only act on blocks a node owns: with
@@ -353,8 +367,8 @@ key_path = "/etc/parqtel/tls.key"
 
 ## `[storage]` and `[logs]`
 
-Both blocks carry the same keys; only the defaults differ. Validation is
-shared, so a rule cannot drift between metrics and logs.
+Most keys are shared. `backend` and `[storage.traces]` are storage-only;
+`term_index` is logs-only. Validation is shared between metrics and logs.
 
 | Key | Metrics default | Logs default | Description |
 |-----|-----------------|--------------|-------------|
@@ -503,6 +517,7 @@ and traces.
 | `query.lookback_delta_ns` | Integer | `300000000000` | Instant-query lookback (5 minutes). |
 | `query.language` | String | `parql` | Default language for metrics instant/range queries: `parql` or `promql`. Set via `PARQTEL__QUERY__LANGUAGE` or `--query-language` (CLI wins over environment and TOML). |
 | `query.allow_language_override` | Boolean | `true` | Allow request param/header and route-prefix language selection. When false, all metrics queries use `query.language` regardless of selectors. |
+| `query.experimental_functions` | Boolean | `false` | Enable Prometheus experimental functions and range modifiers (`anchored`, `smoothed`, `limitk`, `limit_ratio`, and similar). Off matches Prometheus; when off these are rejected at parse time. |
 | `query.footer_cache_bytes` | Integer | `201326592` | Process-wide LRU budget for cached block footers; must be greater than 0. |
 | `query.index_cache_bytes` | Integer | `201326592` | Process-wide LRU budget for parsed series tables and log skip indexes, kept apart from footers so a few large indexes do not evict hot footers; must be greater than 0. Before this key existed, footers and indexes shared the 192 MiB of `footer_cache_bytes`; the two budgets now add up, so a node that fills both holds up to 192 MiB more than before. Lower either to keep the old total. |
 | `query.max_scan_blocks` | Integer | `1024` | Maximum blocks scanned per query metric. A scan that hits the cap returns `"warnings": ["scan truncated to N of M blocks"]` and the response header `X-Parqtel-Truncated: true`; must be greater than 0. |
@@ -518,6 +533,21 @@ and traces.
 
 `GET /api/v1/query` accepts `lookback_delta` as a duration or float seconds
 (positive, maximum 30 days), overriding the configured default for that request.
+
+## `[forward]` — not implemented in the server
+
+These settings are parsed and validated, but the server does not start a
+forwarding ledger or upload blocks to Parqtel Enterprise.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | Boolean | `false` | When set, validation requires `server.role = "all"` and `ingest.wal_enabled = true`. |
+| `endpoint` | String | `""` | Enterprise base URL; required when enabled. |
+| `api_key` | String | unset | Enterprise ingest key; required when enabled. |
+| `source_id` | String | unset | Stable source identity for a forwarding ledger. |
+| `max_held_bytes` | Integer | `10737418240` | Intended byte bound for unacknowledged blocks; must be greater than 0 when enabled. |
+| `max_held_age_secs` | Integer | `86400` | Intended age bound for unacknowledged blocks; must be greater than 0 when enabled. |
+| `ledger_dir` | Path | unset | Override for the forwarding ledger directory. |
 
 ## `[rollup]`
 
@@ -573,18 +603,20 @@ by `tier`.
 
 ## `[object_store]`
 
-Object storage is optional. When enabled, blocks are uploaded to an
-S3-compatible bucket after the local file is durable and renamed to its final
-Parquet name. Local disk remains the WAL staging area and read cache.
+Object storage is optional. When enabled, blocks are uploaded to the configured
+bucket (S3 or S3-compatible, Azure Blob or GCS, selected by `provider`) after
+the local file is durable and renamed to its final Parquet name. Local disk
+remains the WAL staging area and read cache.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `enabled` | Boolean | `false` | Upload blocks and use the shared catalog. |
-| `bucket` | String | `""` | Bucket name; required when enabled. |
-| `region` | String | `"us-east-1"` | AWS region; required when enabled. |
-| `endpoint` | String | unset | Custom S3 endpoint (MinIO, Ceph, R2). `http://` permits plaintext for local endpoints. |
-| `access_key` | String | unset | Static access key. Unset uses the AWS credential chain. |
-| `secret_key` | String | unset | Static secret key. |
+| `provider` | String | `"s3"` | `s3` (AWS and S3-compatible), `azure` (Blob container in `bucket`) or `gcs`. See [object-storage.md](object-storage.md#azure-blob-storage-and-google-cloud-storage). |
+| `bucket` | String | `""` | Bucket or container name; required when enabled. |
+| `region` | String | `"us-east-1"` | AWS region; required when enabled for `s3`. |
+| `endpoint` | String | unset | Custom service URL, e.g. MinIO, Ceph RGW, Azure private endpoint or GCS emulator. `http://` permits plaintext. |
+| `access_key` | String | unset | S3 access key ID (set together with `secret_key`), or Azure storage account name. GCS rejects this key. |
+| `secret_key` | String | unset | S3 secret access key or Azure storage account key. GCS rejects this key. |
 | `prefix` | String | `"parqtel"` | Key prefix; must not be empty. |
 | `cache_dir` | Path | unset | Read-cache directory; defaults to `<storage.data_dir>/cache`. |
 | `cache_bytes` | Integer | `1073741824` | LRU cache quota; must be greater than 0. A quarter of it, at most 256 MiB, is also held in memory as chunks of blocks read by byte range (4 MiB and larger), on top of the footer and index cache budgets. In memory, chunks a second query reused are kept, up to half that budget, ahead of chunks read by one query only, so one wide scan does not empty it. Each block being scanned also keeps the last 8 chunks it used (up to 8 MiB a scan), so a cache too small for the scan does not make it fetch them again. |
@@ -593,8 +625,9 @@ Parquet name. Local disk remains the WAL staging area and read cache.
 | `retry_timeout_secs` | Integer | `180` | Longest a request and its retries may take together. At least `request_timeout_secs`. |
 | `max_retries` | Integer | `10` | Retries of a failed request (server errors, throttling, timeouts of safe requests). `0` for none. |
 
-Validation: enabled requires non-empty bucket, region and prefix, a non-zero
-cache quota, and a non-zero catalog interval. See the
+Validation: enabled requires non-empty bucket and prefix, a region for S3,
+and positive cache, catalog interval and timeout values. The retry timeout
+must be at least the request timeout. See the
 [object-storage guide](object-storage.md) for bucket policy, multi-node
 topology and failure behaviour.
 
@@ -629,7 +662,7 @@ needs a token or OIDC identity. Public routes: `/health`, `/ready`, `/ui`,
 | `name` | String | required | Actor name used in logs and audit records. Must be unique. |
 | `token` | String | unset | Plaintext token, hashed at startup. Used literally: `${ENV_VAR}` is not expanded for auth tokens. Prefer `token_sha256` so the secret stays out of the file. |
 | `token_sha256` | String | unset | Lowercase hex SHA-256 instead of `token`. |
-| `actions` | Array | `["read"]` | `read`, `write`, `admin`. Empty means read. |
+| `actions` | Array | `[]` | `read`, `write`, `admin`. Empty grants read. |
 | `datasets` | Array | `[]` | Allowed dataset names or `*` globs. Empty means all. |
 
 At least one of `token` or `token_sha256` is required for each token.
@@ -709,9 +742,9 @@ same id in `rules_dir` or via the API always wins.
 | `routes` | Array | `[]` | Legacy severity/label webhook table. |
 | `egress` | Table | fail-closed | Outbound destination policy. |
 
-`[[alerts.notifications.routes]]` fields: `name`, `match_severity` (minimum
-severity, default `info`), `match_labels`, `webhook_url`, `repeat_minutes`
-(parsed; repeats are tracked by the router). The first matching route wins.
+`[[alerts.notifications.routes]]` requires `name` and `webhook_url`.
+`match_severity` defaults to `info`, `match_labels` to `{}`, and
+`repeat_minutes` to `240` (`0` disables repeats). The first matching route wins.
 This table is used only when `[alerting.routing]` is absent. Its `webhook_url` is
 used as written. `${VAR}` placeholders are expanded only in `[alerting.routing]`
 receivers.
@@ -749,11 +782,25 @@ when both paths are configured.
 
 ### `[alerts.postmortem]` — not implemented
 
-The section is parsed but no postmortem engine is wired up. All keys are
-inert: `enabled`, `auto_draft`, `postmortem_delay_minutes`,
-`template_path`, `auto_publish_notion`, `auto_publish_gdocs`,
-`auto_publish_slack`, `auto_create_jira_actions`, `min_duration_minutes`,
-`min_severity`, `max_knowledge_entries`.
+The section is parsed but no postmortem engine is wired up, so these keys are
+inert.
+
+| Key | Built-in default |
+|-----|------------------|
+| `enabled` | `true` |
+| `auto_draft` | `true` |
+| `postmortem_delay_minutes` | `5` |
+| `template_path` | unset |
+| `auto_publish_notion` | `false` |
+| `auto_publish_gdocs` | `false` |
+| `auto_publish_slack` | `true` |
+| `auto_create_jira_actions` | `false` |
+| `min_duration_minutes` | `5` |
+| `min_severity` | `"warning"` |
+| `max_knowledge_entries` | `1000` |
+
+When deserializing a postmortem table without the server's merged defaults,
+the field defaults for `enabled` and `auto_draft` are `false`.
 
 ## `[alerting.routing]`
 
@@ -806,12 +853,17 @@ Durations accept `ms`, `s`, `m`, `h`, `d`, `w` and compound forms (`1h30m`).
 
 ### Inhibition
 
-`source_matchers`, `target_matchers`, `equal`. A target is suppressed when a
-source alert matches and every `equal` label has the same value.
+`source_matchers`, `target_matchers` and `equal` all default to `[]`. A target
+is suppressed when a source alert matches and every `equal` label has the same
+value.
 
 ### Receivers
 
-`[[alerting.routing.receivers]]` has a `name` plus one or more channel arrays.
+`[[alerting.routing.receivers]]` requires a `name`. Each channel array
+defaults to `[]`. `send_resolved` defaults to `false` where supported;
+`headers` defaults to `{}`. URLs and routing keys below are required except for
+the PagerDuty `url`, which defaults to `https://events.pagerduty.com/v2/enqueue`.
+Other optional fields are unset unless specified.
 
 - `slack_configs`: `webhook_url`, `channel`, `username`, `icon_emoji`,
   `send_resolved`.
@@ -931,6 +983,7 @@ Options:
       --log-level <LEVEL>  Log level [env: RUST_LOG]
       --role <ROLE>        all | writer | reader | compactor [env: PARQTEL_ROLE]
       --node-id <ID>       Catalog identity [env: PARQTEL_NODE_ID]
+      --query-language <LANG>  parql | promql
   -h, --help
   -V, --version
 
@@ -939,9 +992,11 @@ Commands:
   compact   Run bounded metrics compaction passes and exit; stop serving first
   inspect   Load the index and print a storage summary
   export    Export a metric range to CSV (--metric, --start, --end, -o/--output)
+  lint      Check an expression for PromQL compatibility (--lang promql)
+  translate Translate a ParQL expression where lossless (--from parql --to promql)
 ```
 
-`--role` and `--node-id` are global and also work after a subcommand.
+`--role`, `--node-id` and `--query-language` are global and also work after a subcommand.
 
 `--data-dir` (and `PARQTEL_DATA_DIR`) overrides `storage.data_dir` and sets
 `logs.data_dir` to `<data-dir>/logs`. A non-default `server.dataset` is then
@@ -1078,7 +1133,8 @@ they are validated and compiled before storage.
 | `server` | `bind_address` non-empty; `dataset` non-empty and limited to letters, digits, `-`, `_`, `.` |
 | `server.tls` | Both `cert_path` and `key_path` set |
 | `storage` / `logs` | `data_dir` non-empty; codec in `zstd`, `snappy`, `lz4`, `none`; zstd level 1–22; `row_group_size` > 0 and ≤ `max_rows_per_block` |
-| `object_store` | Enabled requires bucket, region, prefix, `cache_bytes > 0`, `catalog_interval_secs > 0` |
+| `object_store` | Enabled requires bucket, prefix, a region for S3, positive cache quota and catalog interval, and `retry_timeout_secs ≥ request_timeout_secs > 0`; GCS rejects static key fields |
+| `forward` | Enabled requires an endpoint, API key, positive age and byte bounds, `server.role = "all"` and `ingest.wal_enabled = true` |
 | `query` | Zero values for `footer_cache_bytes`, `index_cache_bytes`, `max_raw_samples`, `max_pipeline_rows`, `max_scan_blocks`, `max_concurrent_scans` and `compaction_scan_slots` are rejected while the file is parsed, before `validate()` runs |
 | `rollup` | `retention_5m_days` > 0; `retention_1h_days` ≥ `retention_5m_days`; `interval_secs` ≥ 10; `max_points_per_build` > 0 |
 | `ingest.kafka` | Enabled requires brokers, a log topic (`topic` or `logs_topic`), a non-empty group, format `json` or `otlp_proto`, and distinct signal topics |

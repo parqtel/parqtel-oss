@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>OpenTelemetry metrics, logs and traces in compressed Parquet.</strong><br>
-  One Rust binary. PromQL-compatible queries. Optional S3-compatible storage.
+  One Rust binary. PromQL-compatible queries. Optional cloud object storage.
 </p>
 
 <p align="center">
@@ -51,15 +51,16 @@
 Parqtel is a single-binary observability backend written in Rust. It ingests
 OpenTelemetry metrics, logs and traces, stores them as compressed Apache
 Parquet, and serves PromQL-compatible queries, log/trace search, pipelines,
-dashboards, alerting, a web console and MCP. Local disk is the default; an
-S3-compatible bucket with a shared catalog is optional.
+dashboards, alerting, a web console and MCP. Local disk is the default.
+S3-compatible storage, Azure Blob Storage and Google Cloud Storage can share
+Parquet blocks through an optional object catalog.
 
 **Key design goals:**
 - **Minimal footprint** — one binary, scratch-based container, no shell
 - **Columnar storage** — Parquet + Zstd, with series and log skip indexes
 - **Drop-in compatibility** — Prometheus API, Grafana SimpleJSON, OTLP
 - **Durable by default** — WAL before acknowledgement, crash-safe replay
-- **Operable at the edge or on S3** — bounded memory, optional shared object storage
+- **Operable at the edge or in the cloud** — bounded memory, optional shared object storage
 - **AI-native** — MCP servers for LLM-driven incident response
 
 ## Common Use Cases
@@ -90,8 +91,8 @@ S3-compatible bucket with a shared catalog is optional.
 |----------|-------------|
 | **Ingestion** | OTLP gRPC (`:4317`) + HTTP protobuf/JSON; generic JSON logs; Prometheus `remote_write`; Kafka JSON consumer |
 | **Storage** | Block Parquet with Zstd/Snappy/LZ4; L0→L1→L2 compaction; retention; series table and log skip index; scan budgets with explicit truncation |
-| **Object storage** | Optional S3-compatible upload, bounded read cache and CAS shared catalog; local disk remains the WAL staging area; sharded `writer`/`reader`/`compactor` roles over one bucket |
-| **Query** | PromQL-compatible instant/range, labels, aggregations, subqueries, binary matching; ParqtelQL log/trace search; PQL pipelines |
+| **Object storage** | S3-compatible, Azure Blob or Google Cloud Storage; bounded read cache and shared catalog; local WAL staging; sharded `writer`/`reader`/`compactor` roles |
+| **Query** | PromQL-compatible instant/range and exemplars; ParqtelQL log/trace search with BM25 ranking and proximity; PQL pipelines; read-only SQL on single-node deployments |
 | **Dashboards** | Persisted multi-panel dashboards; saved searches; live tail (SSE); chunked NDJSON log streaming |
 | **Alerting** | YAML rules, threshold + median/MAD anomaly, dedicated scan slot, transition history and noise score; Alertmanager route tree, grouping, inhibition, silences, Slack/PagerDuty/Teams/webhook receivers |
 | **Pipeline** | Live log pipelines (parse, enrich, mask, metric extract, route); recording rules executed on schedule |
@@ -99,7 +100,7 @@ S3-compatible bucket with a shared catalog is optional.
 | **Tail sampling** | Trace-coherent: errors/slow traces kept; deterministic per-service ratio; RED metrics stay unsampled |
 | **Security** | Optional scoped bearer tokens, OIDC login, in-process TLS, dataset isolation, audit trail, fail-closed alert egress |
 | **Visualization** | Built-in web UI, Grafana SimpleJSON, Prometheus-compatible `/api/v1/*` |
-| **MCP** | `parqtel-mcp-parqtel`: 10 read-only tools over Streamable HTTP (`POST /mcp`) for metrics, logs, traces, alerts and topology |
+| **MCP** | `parqtel-mcp-parqtel`: 11 read-only tools over Streamable HTTP (`POST /mcp`) for metrics, logs, traces, alerts, topology and pipelines |
 | **Operations** | Health/readiness, `/metrics`, self-telemetry, profiling, graceful shutdown, CLI subcommands |
 
 ## Built-in Web UI
@@ -218,7 +219,10 @@ curl -X POST http://localhost:9090/v1/metrics/json \
 curl "http://localhost:9090/api/v1/query?query=http_requests_total"
 ```
 
-Instant queries look back 5 minutes (`query.lookback_delta_ns`); older points become queryable via `/api/v1/query_range` after the block flush (default 2h blocks, checked every 5s). See [docs/getting-started/getting-started.md](docs/getting-started/getting-started.md) for the full walkthrough.
+Instant queries default to a five-minute lookback (`query.lookback_delta_ns`).
+Use `/api/v1/query_range` with an explicit time range for older points, whether
+they are still buffered or already stored in Parquet. See the
+[getting-started guide](docs/getting-started/getting-started.md) for the walkthrough.
 
 ## API Reference
 
@@ -361,14 +365,14 @@ parqtel export             # Export metric data to CSV
 | `PARQTEL__STORAGE__RETENTION_DAYS` | Retention period | `7` |
 | `PARQTEL__INGEST__BUFFER_MAX_POINTS` | Buffered row bound | `5000000` |
 | `PARQTEL__INGEST__SERIES_LIMIT_PER_METRIC` | New-series cap per metric | `1000000` |
-| `PARQTEL__OBJECT_STORE__ENABLED` | Enable S3-compatible block upload | `false` |
+| `PARQTEL__OBJECT_STORE__ENABLED` | Enable object-store block upload | `false` |
 | `PARQTEL__OBJECT_STORE__CACHE_BYTES` | Read-cache quota | `1073741824` |
 | `PARQTEL__AUTH__ENABLED` | Require bearer/OIDC authentication | `false` |
 | `PARQTEL__ALERTS__ALLOW_RUNTIME_UPDATES` | Permit REST route/recording-rule/pipeline mutations | `false` |
 
 ## MCP Integrations
 
-Parqtel ships one Model Context Protocol (MCP) server, `parqtel-mcp-parqtel`, which gives LLM agents read access to Parqtel for incident response. It exposes eleven tools (`query_metrics`, `query_metrics_labels`, `query_logs`, `query_traces`, `ingest_rates`, `get_alert_history`, `get_topology`, `get_noise_statistics`, `get_storage_stats`, `get_pipelines`, `correlate`) at `POST /mcp` on port `3007` in the Compose stack. Notification integrations for Slack, PagerDuty, Jira, Notion, Discord and Google Docs are not part of this repository; alert delivery uses the built-in Alertmanager-compatible receivers instead.
+Parqtel ships one Model Context Protocol (MCP) server, `parqtel-mcp-parqtel`, which gives LLM agents read access to Parqtel for incident response. It exposes eleven read-only tools (`query_metrics`, `query_metrics_labels`, `query_logs`, `query_traces`, `ingest_rates`, `get_alert_history`, `get_topology`, `get_noise_statistics`, `get_storage_stats`, `get_pipelines`, `correlate`) at `POST /mcp` on port `3007` in the Compose stack. Notification integrations for Slack, PagerDuty, Jira, Notion, Discord and Google Docs are not part of this repository; alert delivery uses the built-in Alertmanager-compatible receivers instead.
 
 See [docs/guides/mcp.md](docs/guides/mcp.md) for configuration and tool schemas.
 
@@ -389,10 +393,10 @@ Parqtel uses a **block-based storage model**:
 
 - **Metrics blocks**: 2-hour duration, up to 1M rows, Zstd compressed
 - **Log blocks**: 30-minute duration, up to 200K rows, Zstd compressed
-- **Compaction**: Log merges plus a streaming L0→L1 metric rollup every 5 minutes
+- **Compaction**: Two levels of metric and log block merges; one level for traces
 - **Retention**: Configurable per-signal (default: 7 days metrics, 3 days logs)
 - **Index**: In-memory block index with compressed sidecars; series table and log skip index
-- **Object storage**: Optional S3-compatible upload and shared catalog; local disk remains the WAL staging area
+- **Object storage**: Optional S3-compatible, Azure Blob or Google Cloud Storage and shared catalog; local disk remains the WAL staging area
 
 Each block is a self-contained Parquet file with row groups optimized for columnar scans.
 
