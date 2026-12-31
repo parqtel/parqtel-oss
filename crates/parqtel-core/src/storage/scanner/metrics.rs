@@ -1437,6 +1437,9 @@ impl Scanner {
         ) {
             Ok(series) => series,
             Err(Error::Validation(_)) => {
+                // A query that ran out of memory budget says nothing about
+                // whether the block can be cached; other queries share the entry.
+                check_cancelled()?;
                 step_cache::put(key, None);
                 return Ok(None);
             }
