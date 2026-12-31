@@ -9,8 +9,8 @@ measurement showed an optimisation was not worth doing, that is recorded as well
 |---|---|
 | [Correctness and latency harness](harness.md) | Seeded OTLP checks against brute-force answers, and what is still unmeasured |
 | [Hot-path optimisations](hot-path.md) | First round of ingest and scan changes |
-| [Query evaluation](query-evaluation.md) | Label sets, streaming steps, prepared log queries |
-| [Block and row-group pruning](block-pruning.md) | Statistics, bloom filters, projection |
+| [Query evaluation](query-evaluation.md) | Streaming steps, scan budgets, query costs and pre-aggregated samples |
+| [Block and row-group pruning](block-pruning.md) | Statistics, block filters, row-group bloom filters and projection |
 | [Series table](series-index.md) | Per-block series index for metric blocks |
 | [Log search](log-index.md) | Per-block skip index and two-phase scan for logs |
 | [Compaction](compaction.md) | Merging blocks and keeping their indexes |
@@ -32,7 +32,7 @@ Raw outputs: `e2e_before.txt` / `e2e_after.txt` (three runs each) and
 ### Method
 
 - Machine: Apple M1, 8 cores, 8 GB RAM, release build (`lto = "fat"`).
-- Driver: `parqtel-server/examples/e2e_bench.rs`, a Rust client that sends real
+- Driver: `crates/parqtel-server/examples/e2e_bench.rs`, a Rust client that sends real
   OTLP/HTTP **protobuf** from 8 concurrent connections, then runs each read
   query with one client (no queueing, so latency is the cost of the query).
 - Fixed workload so both builds read identical data: `--reqs 1200` is 2.4 M
@@ -110,7 +110,7 @@ landed between a block becoming durable and its WAL commit and the block's rows
 came back a second time; blocks now record the WAL span they cover and startup
 skips it (covered by a test, since that window is milliseconds wide).
 
-### The most recent work: bounding scans and rolling blocks up
+### Bounding scans and rolling blocks up
 
 The two changes with the largest effect on a real deployment are the
 **process-wide scan budget** (Phase 0, now `query.max_concurrent_scans`) and

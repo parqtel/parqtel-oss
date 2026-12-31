@@ -14,6 +14,12 @@ through an Alertmanager-compatible route tree.
 - The loop runs every `server.alert_interval_secs` (default 15 s).
 - Alert evaluation reserves its **own** scan slot. It never waits behind
   dashboard queries. Rules are evaluated one after another through it.
+- If a reader cannot get all the rows (for example, a writer does not answer),
+  a rule can still go pending or fire on the samples it has. It does not
+  resolve an already-fired alert on incomplete data; a pending alert whose
+  observed condition clears can still clear. The server logs the rule ID
+  and reasons and increments `parqtel_alert_evals_incomplete_total`. Watch
+  this counter on the evaluator: persistent missing data can hold alerts open.
 - Threshold rules threshold the last sample of every result series. One alert
   instance exists per series, fingerprinted by rule id plus labels.
 - Learned anomaly rules query a baseline window, require at least five samples,

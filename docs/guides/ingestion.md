@@ -41,16 +41,32 @@ decompressed size.
 
 ### Temporality
 
-Delta sums and histograms are added into cumulative ones as they
-arrive, so `rate()` and `increase()` work on them. The running totals are kept
-in memory:
+Delta sums and both explicit-bucket and exponential histograms are accumulated
+as cumulative series for queries such as `rate()` and `increase()`. Running
+totals are kept in memory:
 
 - a restart starts them again from zero, which queries see as a counter reset;
 - a point no newer than the last one of its series is dropped as a retry, so
   out-of-order delta points are lost;
-- send each series to one node, or each node keeps its own partial total.
+- send each series to one node, or each node keeps its own partial total;
+- the state table holds up to one million delta series; admitting another
+  series at capacity clears the table and resets the running totals.
 
 Start times are not stored.
+
+### Summaries and exemplars
+
+An OTLP summary is stored as ordinary numeric series: `<name>{quantile="…"}`
+for the reported quantiles, `<name>_sum` for the sum and `<name>_count` for the
+count. The combined summary is not stored as a single sample, and the
+reported quantiles cannot be combined into a fleet-wide quantile.
+
+Exemplars attached to OTLP metric points are kept separately on the ingest
+node. That node reloads up to `ingest.max_exemplars` (default 100,000; `0`
+disables collection) on restart. Query them at `/api/v1/query_exemplars`.
+With `ingest.classic_histogram_series` enabled, an explicit-bucket histogram's
+exemplars are attached to its `_bucket` series. Use a returned `trace_id`
+to look up the linked trace. See the [HTTP API reference](../reference/api.md#metrics-query-prometheus-compatible).
 
 ## Generic JSON logs
 

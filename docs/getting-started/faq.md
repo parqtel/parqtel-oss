@@ -17,10 +17,16 @@ Rust provides the memory safety and performance required for high-throughput ing
 Parquet blocks are immutable once written, so `rsync` or a filesystem snapshot of the `data/` directory is safe. Include each signal's `index.json` and `label_values.json` for a faster startup; reconciliation can rebuild a missing index from block footers. With object storage enabled, enable bucket versioning (or replicate the bucket) as well as backing up the local WAL and cache.
 
 #### Can I store data in S3/GCS/Azure?
-Yes for S3-compatible storage: set `[object_store]` and Parqtel uploads final Parquet blocks after the local rename, keeps a bounded LRU read cache, and shares a versioned catalog across nodes. GCS and Azure Blob are not implemented. See [Object storage](../operations/object-storage.md).
+Yes. Enable `[object_store]` and choose `provider = "s3"` (the default),
+`"azure"` or `"gcs"`. Parqtel uploads Parquet blocks and shares a catalog
+across nodes, while keeping the WAL on local disk. See
+[Object storage](../operations/object-storage.md).
 
 #### Is Parqtel multi-writer?
-No. Run one writer per data root or object-store prefix. Additional nodes can read/adopt blocks from the shared catalog, but there is no writer fencing.
+One process owns each local data directory. In a sharded object-store
+deployment, writers can share a prefix with distinct `server.node_id` values
+and one compactor. A publisher lease prevents two live processes with the same
+identity from publishing concurrently.
 
 ### Ingestion
 
@@ -28,7 +34,9 @@ No. Run one writer per data root or object-store prefix. Additional nodes can re
 Parqtel does not run a Prometheus scrape loop. It is push-first: use the **OpenTelemetry Collector** to scrape and export OTLP, or point Prometheus `remote_write` at `POST /api/v1/write`.
 
 #### Why doesn't my metric show up in instant queries?
-`/api/v1/query` uses a 5-minute lookback window (`query.lookback_delta_ns`, default 300s — the Prometheus default). Send data stamped within the last 5 minutes, or use `/api/v1/query_range` with an explicit range covering your flushed blocks.
+`/api/v1/query` defaults to a five-minute lookback (`query.lookback_delta_ns`).
+Use `/api/v1/query_range` with a time range covering older points. It can read
+buffered as well as flushed points.
 
 #### Can I filter metrics by service?
 Yes — resource attributes like `service.name` are stored in dedicated Parquet columns and injected back as labels, so PromQL matchers like `http_requests_total{service.name="api"}` work for both freshly-buffered and flushed data.

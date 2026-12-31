@@ -279,7 +279,7 @@ Compaction and retention operate through the same `BlockStore`:
   does not decide query recency. A reader lists a new block only at its next
   catalog sync, so a writer with an object store and
   `query.internal_auth_token` keeps flushed rows for three
-  `catalog_interval_secs` (15 s by default) and returns them to readers that do
+  `catalog_interval_secs` (15 s by default, at most 10 minutes) and returns them to readers that do
   not name the block. Those rows count toward the buffer limits for that time.
 
 Retention also keeps an expired object for five minutes after the catalog drops
@@ -327,7 +327,10 @@ A block of 4 MiB or more that is not already whole in the cache is read by byte 
 | Cache disk full | Cache materialisation fails; query fails for that remote block. Free space or raise the cache disk |
 | Cache eviction race | Active block is retained; another cached block is evicted |
 
-Readiness (`/ready`) checks the local storage path, not S3 reachability. The
+Readiness (`/ready`) checks the local storage path, not S3 reachability. It
+returns `503` with `"writer lease lost"` once a publishing node has been fenced
+off its catalog lease, so the orchestrator restarts it. `/api/v1/stats` reports
+the same condition as `writer_lease_lost`. The
 object-store metrics are `parqtel_object_store_*` (GET and PUT requests and
 bytes) and `parqtel_catalog_*` (manifest size, reads, sync time and CAS
 retries); see [troubleshooting](troubleshooting.md). Alert on the catalog and

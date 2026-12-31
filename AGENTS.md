@@ -74,6 +74,8 @@ make docker        # Build Docker image
 - **Allocator**: `tikv-jemallocator` is the global allocator on non-MSVC targets (linked statically, so the runtime image is unchanged).
 - **Releases**: `[workspace.package].version` in `Cargo.toml` is the only hand-edited version; `scripts/release/release_tool.py` writes every other site and `check` enforces agreement across the Helm chart, OpenAPI, README, versioned docs and `Cargo.lock`. `scripts/release/release.sh` (`make cut-release`) drives a release. The block between `<!-- changelog:auto-start -->` and `<!-- changelog:auto-end -->` is generated from conventional commits by git-cliff; CI fails when the committed block is stale (`make changelog` refreshes it). Semver: feat→minor, fix/perf/refactor/build→patch, breaking→minor while `0.x`. Details: `docs/development/release.md`.
 - **Process roles**: `server.role` (`--role` / `PARQTEL_ROLE`) selects `all` (default), `writer`, `reader` or `compactor`; a role that does not run a subsystem does not mount its routes. Readers fetch writers' unflushed rows over `POST /internal/v1/buffer` (`query.writer_endpoints` + `query.internal_auth_token`); a writer returns every buffered row in the window (no timestamp cutoff: late rows are buffered beside new ones). With an object store, `OwnershipRegistry` scopes compaction and retention to locally produced blocks so a shard never retires a peer's data — except the compactor, which is the single authority for the bucket and retires the sources it merges (`ObjectCatalog::publish_with_retirements`); a writer or reader that sees a block leave the manifest drops only its own staged/cache copy (`BlockStore::discard_local`), never the bucket object, because the compactor's grace period or retention already owns deletion. Alerts evaluate only on `all` and on a `reader` with `server.alert_evaluator = true`; a routing config that cannot be built aborts startup instead of running with no dispatcher.
+- **Reader partial results**: an answer that may miss a writer's unflushed rows carries `x-parqtel-incomplete: true` and `warnings` (writer unreachable or truncated, buffer overflow, stale catalog view, endpoints that never ask writers). Alerts on a reader do not resolve on incomplete data. Writers keep flushed rows for `storage::writer_linger_secs` (three catalog intervals, at most 10 minutes), the same window every node remembers merged-away block names for.
+- **Per-principal limits**: `query.max_queries_per_principal` and `query.max_bytes_per_principal` (off by default; counts records decoded from blocks only).
 - **Docs**: `docs/development/diagrams.md` indexes the SVG architecture diagrams (the docs use no Mermaid runtime); `make docs-check` (script `scripts/checks/check_docs.py`) validates links, anchors, quoted paths and OpenAPI/router coverage.
 
 ## Code Conventions
@@ -110,15 +112,40 @@ Layered via Figment (priority: CLI > env > TOML > defaults):
 
 ## API Endpoints
 
-- **Ingestion**: gRPC `:4317` (OTLP default; all three collector services) + HTTP `/v1/metrics`, `/v1/logs`, `/v1/traces` (content negotiation: protobuf + JSON) + the `/json` ingest handlers (`/v1/metrics/json`, `/v1/logs/json`, `/v1/traces/json`)
-- **Query**: `/api/v1/query`, `/api/v1/query_range`, `/api/v1/labels`, `/api/v1/label/__name__/values`, `/api/v1/label/:name/values`, `/api/v1/logs`, `/v1/logs/count`, `/v1/logs/fields`, `/v1/logs/field_values`, `/v1/correlate`, `/v1/traces/search`
+- **Ingestion**: gRPC `:4317` (OTLP default; all three collector services) + HTTP `/v1/metrics`, `/v1/logs`, `/v1/traces` (content negotiation: protobuf + JSON) + the `/json` ingest handlers (`/v1/metrics/json`, `/v1/logs/json`, `/v1/traces/json`) + Prometheus remote write `/api/v1/write`
+- **Query**: `/api/v1/query`, `/api/v1/query_range` (also under `/promql` and `/parql`), `/api/v1/query_exemplars`, `/api/v1/series`, `/api/v1/metadata`, `/api/v1/sql`, `/api/v1/logs/{stream,tail}`, `/api/v1/labels`, `/api/v1/label/__name__/values`, `/api/v1/label/:name/values`, `/api/v1/logs`, `/v1/logs/count`, `/v1/logs/fields`, `/v1/logs/field_values`, `/v1/correlate`, `/v1/traces/search`
 - **Alerts**: `/api/v1/alerts`, `/api/v1/rules`, `/api/v1/alerts/:id/{acknowledge,resolve}`, `/api/v1/alerts/routes`, `/api/v1/alerts/silences`
 - **Alert rules**: `/api/v1/rules`, `/api/v1/recording_rules`, `/api/v1/pipelines`
 - **Saved searches**: `/api/v1/saved_searches`, `/api/v1/saved_searches/:id`
 - **PQL pipelines**: `/v1/search`, `/api/v1/pipelines`
 - **Correlation**: `/v1/correlate`
+- **Dashboards**: `/api/v1/dashboards`, `/api/v1/dashboards/:id`, `/api/v1/dashboards/:id/render`
+- **Internal** (writers, token required): `/internal/v1/buffer`
 - **Grafana SimpleJSON**: `/search`, `/query`, `/annotations`, `/tag-keys`, `/tag-values`
 - **Ops**: `/health`, `/ready`, `/metrics`, `/oas`, `/ui`, `/debug/pprof/{profile,summary,memory}`, `/api/v1/stats` (storage/buffer/config snapshot), `/api/v1/ingest_rates` (live per-signal rates: current + 60s/5m/15m averages, gap_secs spike/gap detection, per-second sparkline history via `history_secs` param — default 180s, max 900s in-memory wheel)
+
+## Documentation Ships With The Code
+
+Every change updates the documentation it affects **in the same pull request**. A code change with stale docs is not done.
+
+| If the change touches | Update |
+|---|---|
+| Config keys, defaults, env vars, CLI flags | `docs/operations/configuration.md`, and the Helm values or Compose files that expose them |
+| HTTP routes, parameters, response fields, headers | `docs/api/openapi.yaml`, `docs/reference/api.md` |
+| Query language or ingestion behaviour | the matching page in `docs/guides/` |
+| MCP tools or their environment | `docs/guides/mcp.md` |
+| `/metrics` names, failure modes, limits | `docs/operations/troubleshooting.md`, `docs/operations/known-issues.md` |
+| Disk format, upgrade or rollback behaviour | `docs/operations/upgrading-to-1.0.md` |
+| Components, data flow, storage layout, crate dependencies, release pipeline | `docs/development/architecture.md` and the SVG in `docs/assets/diagrams/` (rules in `docs/development/diagrams.md`; render it and look at it) |
+| Facts or conventions agents rely on | this file |
+
+Before pushing:
+
+1. Search the docs for the old name, default or behaviour (`grep -rn "<old>" README.md docs deploy AGENTS.md`) and fix every hit.
+2. Run `make docs-check`.
+3. In the PR description, list the docs updated, or state why none are affected.
+
+`make docs-check` checks links, anchors, quoted paths and route coverage. It cannot tell whether the text is true, so that is checked by reading it against the code.
 
 ## Git and Pull Requests
 
@@ -139,6 +166,9 @@ Layered via Figment (priority: CLI > env > TOML > defaults):
 
 - **Lint**: fmt + clippy with `-D warnings`
 - **Test**: All workspace tests + doc tests
+- **SQL off**: build without the default `sql` feature
+- **Parity Matrix**: function parity matrix is up to date
+- **Docs Check** and **Release Metadata**: `make docs-check`, version agreement across release sites
 - **MSRV**: Checks minimum supported Rust version (1.95 matrix — see Key Facts)
 - **Security**: `cargo-audit` (installed via `taiki-e/install-action`, `--deny warnings`) + Trivy filesystem scan
 - **Helm**: Lint chart with multiple value files

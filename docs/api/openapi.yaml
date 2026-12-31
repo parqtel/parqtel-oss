@@ -4,6 +4,7 @@ info:
   description: |
     Ultra-lightweight SRE observability engine — streaming OpenTelemetry metrics, logs, and traces into compressed Parquet.
     Exposes Prometheus-compatible query API, Grafana SimpleJSON datasource, alerting engine, and pipeline management.
+    Query response headers: `x-parqtel-incomplete: true` marks a successful result that may be missing rows (for example, after an incomplete reader-to-writer fan-out). Successful JSON object responses also append the reasons to top-level `warnings`; NDJSON streams can report them in `warning` records. `x-parqtel-truncated: true` reports scan truncation on routes that mark it, separately from a result limit. `x-parqtel-missing-blocks: true` reports an indexed block read failure; the check is process-wide and can also mark a concurrent query.
   version: "0.6.3"
   license:
     name: Apache-2.0
@@ -37,6 +38,12 @@ tags:
     description: Cross-signal correlation and trace search
 
 components:
+  parameters:
+    QueryExplain:
+      name: explain
+      in: query
+      schema: {type: boolean, default: false}
+      description: Adds scan and evaluation costs to `data.explain`.
   schemas:
     QueryCost:
       type: object
@@ -445,6 +452,10 @@ components:
         status:
           type: string
           enum: [success, error]
+        warnings:
+          type: array
+          items: {type: string}
+          description: Warnings such as step alignment, output limits or incomplete scans.
         data:
           $ref: "#/components/schemas/PrometheusData"
 
@@ -457,11 +468,28 @@ components:
       properties:
         resultType:
           type: string
-          enum: [vector, matrix]
+          enum: [vector, matrix, scalar]
         result:
-          type: array
-          items:
-            $ref: "#/components/schemas/TimeSeries"
+          description: >
+            An array of series for vector and matrix results. For a scalar (PromQL
+            only; ParqtelQL returns a vector), one `[timestamp, "value"]` pair.
+          oneOf:
+            - type: array
+              title: Series (vector and matrix)
+              items:
+                $ref: "#/components/schemas/TimeSeries"
+            - type: array
+              title: Sample (scalar)
+              minItems: 2
+              maxItems: 2
+              items:
+                oneOf:
+                  - type: number
+                  - type: string
+        explain:
+          allOf:
+            - $ref: "#/components/schemas/QueryCost"
+          description: Optional scan and evaluation costs plus metric-specific counters.
         totalSeriesCount:
           type: integer
         volumeSummary:
@@ -481,13 +509,13 @@ components:
           type: array
           description: >
             Single sample `[timestamp, "value"]`. Present for instant queries
-            (resultType=vector); omitted for range queries.
+            (resultType=vector).
+          minItems: 2
+          maxItems: 2
           items:
-            type: array
-            items:
-              oneOf:
-                - type: number
-                - type: string
+            oneOf:
+              - type: number
+              - type: string
         values:
           type: array
           items:
@@ -1849,8 +1877,9 @@ paths:
       tags: [Query]
       summary: Instant query, PromQL language
       operationId: queryInstantPromql
-      description: Same as `/api/v1/query` with the PromQL language forced for this request.
+      description: Same as `/api/v1/query`, with PromQL as the route language when overrides are enabled.
       parameters:
+        - $ref: "#/components/parameters/QueryExplain"
         - name: query
           in: query
           required: true
@@ -1883,8 +1912,9 @@ paths:
       tags: [Query]
       summary: Instant query, ParQL language
       operationId: queryInstantParql
-      description: Same as `/api/v1/query` with the ParQL language forced for this request.
+      description: Same as `/api/v1/query`, with ParQL as the route language when overrides are enabled.
       parameters:
+        - $ref: "#/components/parameters/QueryExplain"
         - name: query
           in: query
           required: true
@@ -1917,8 +1947,9 @@ paths:
       tags: [Query]
       summary: Range query, PromQL language
       operationId: queryRangePromql
-      description: Same as `/api/v1/query_range` with the PromQL language forced for this request.
+      description: Same as `/api/v1/query_range`, with PromQL as the route language when overrides are enabled.
       parameters:
+        - $ref: "#/components/parameters/QueryExplain"
         - name: query
           in: query
           required: true
@@ -1968,8 +1999,9 @@ paths:
       tags: [Query]
       summary: Range query, ParQL language
       operationId: queryRangeParql
-      description: Same as `/api/v1/query_range` with the ParQL language forced for this request.
+      description: Same as `/api/v1/query_range`, with ParQL as the route language when overrides are enabled.
       parameters:
+        - $ref: "#/components/parameters/QueryExplain"
         - name: query
           in: query
           required: true
@@ -2319,6 +2351,67 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+    post:
+      tags: [Query]
+      summary: Series matching selectors (form or URL)
+      operationId: seriesPost
+      description: >-
+        Combines `match[]` selectors from the URL and form body; at least one
+        is required. For `start`, `end` and `limit`, the last occurrence wins.
+      parameters:
+        - name: match[]
+          in: query
+          schema:
+            type: array
+            items: {type: string}
+          style: form
+          explode: true
+        - name: start
+          in: query
+          schema: {type: number}
+        - name: end
+          in: query
+          schema: {type: number}
+        - name: limit
+          in: query
+          schema: {type: integer}
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                match[]:
+                  type: array
+                  items: {type: string}
+                start: {type: number}
+                end: {type: number}
+                limit: {type: integer}
+            encoding:
+              match[]:
+                style: form
+                explode: true
+      responses:
+        "200":
+          description: Label sets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: {type: string, enum: [success]}
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: {type: string}
+        "400":
+          description: Missing or malformed selectors or invalid bounds or limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/status/buildinfo:
     get:
       tags: [Query]
@@ -2564,8 +2657,10 @@ paths:
             default: desc
           description: >-
             `score` ranks a ParqtelQL AND search by BM25 over its words and
-            phrases and adds `data.scores`. It reads every record in the range
-            that meets the field clauses; `volume_summary` is null.
+            phrases and adds `data.scores`. `volume_summary` is null.
+            Put every filter in `query`; `severity_min` and `search`
+            are not accepted. The optional word index can avoid decoding
+            nonwinning rows. `count=false` does not change ranked mode.
         - name: severity_min
           in: query
           schema:
@@ -2617,11 +2712,23 @@ paths:
                           $ref: "#/components/schemas/LogEntry"
                       total_matched:
                         type: integer
+                        nullable: true
+                        description: Matches found by the scan; null with `count=false`.
                       truncated:
                         type: boolean
+                        description: More matches than the result limit; absent with `count=false`.
+                      scores:
+                        type: array
+                        items: {type: number}
+                        description: BM25 scores parallel to `logs`; only with `order=score`.
+                      explain:
+                        type: object
+                        nullable: true
+                        description: QueryCost fields plus log-specific counters; null unless requested.
                       volume_summary:
                         type: array
-                        description: Bucketed ingestion volume for the query range (60 buckets).
+                        nullable: true
+                        description: Bucketed match volume (60 buckets); null with `count=false` or `order=score`.
                         items:
                           type: integer
                       language:
@@ -3517,6 +3624,8 @@ paths:
                       type:
                         type: string
                         enum: [rows, table]
+                      explain:
+                        $ref: "#/components/schemas/QueryCost"
                       columns:
                         type: array
                         items: { type: string }
@@ -3550,10 +3659,11 @@ paths:
       tags: [Logs]
       summary: Chunked NDJSON log results
       description: >
-        Streams the same log search as /api/v1/logs as newline-delimited JSON.
-        The range is split into 5-minute slices (each capped by `limit`), so
-        the server's working set is bounded by a slice rather than the full
-        result set.
+        Streams log records as newline-delimited JSON. The range is split into
+        up to 5-minute slices in chronological order, with `limit` and `order`
+        applied independently in each slice. The per-slice limit is clamped to
+        1–10,000. The stream does not return counts, scores or explain data, and
+        can emit `warning` records for incomplete slices.
       operationId: streamLogs
       parameters:
         - name: query

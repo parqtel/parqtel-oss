@@ -30,13 +30,14 @@ network is not trusted. TLS and scoped bearer tokens are available if needed.
 ## Deliberate non-goals
 
 - No replication or sharding in edge mode itself. Those exist as separate
-  Helm topologies (see below). There is no writer fencing on a shared bucket;
-  give every writer a unique `server.node_id`.
+  Helm topologies (see below). On a shared bucket, give every writer a unique
+  `server.node_id` and run one compactor.
 - No per-tenant isolation. Use one instance per team/dataset if that matters.
-- No DataFusion/SQL surface. PromQL, ParqtelQL, and the API are the contract.
+- The default build includes read-only SQL on the `all` role; a sharded reader
+  does not mount that endpoint.
 - The console is a query/alert surface, not a full dashboard builder. Use
   Grafana for durable production dashboards.
-- No GCS/Azure object storage. S3-compatible endpoints only.
+- Object storage is optional; the bucket is S3-compatible, Azure Blob or GCS.
 
 ## When to leave edge mode
 
@@ -47,7 +48,7 @@ Two multi-node shapes are implemented in the Helm chart:
   shared state.
 - [Sharded writers and readers](deployment.md#sharded-writers-and-stateless-readers)
   (`mode: sharded`): `server.role` splits writer, reader and compactor over
-  one S3 bucket. Use it when ingest outgrows one disk or reads outgrow one pod.
+  one object store. Use it when ingest outgrows one disk or reads outgrow one pod.
 
 Outside Kubernetes, the same roles can be run by hand with `--role`, an
 object store, and `query.writer_endpoints` on the readers.

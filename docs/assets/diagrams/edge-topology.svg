@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 360" role="img" aria-labelledby="edge-title edge-desc">
   <title id="edge-title">Parqtel edge topology</title>
-  <desc id="edge-desc">Animated single-node topology: OTLP producers and Grafana or MCP clients connect to one Parqtel process that owns a local Parquet data directory and optional S3 upload.</desc>
+  <desc id="edge-desc">OTLP producers and Grafana or MCP clients connect to one Parqtel process with a local Parquet data directory and optional object storage.</desc>
   <defs>
     <style>
       .bg{fill:#fff}.node{fill:#fff;stroke:#64748b;stroke-width:1.2}.hot{fill:#ecfeff;stroke:#0891b2;stroke-width:1.5}
@@ -41,7 +41,7 @@
 
   <rect class="ext" x="646" y="200" width="226" height="92" rx="12"/>
   <text x="664" y="226" class="h">OPTIONAL COLD TIER</text>
-  <text x="664" y="250" class="t">S3 / MinIO</text>
+  <text x="664" y="250" class="t">S3 / MinIO · GCS · Azure</text>
   <text x="664" y="270" class="s">shared catalog · read cache</text>
   <text x="664" y="286" class="s">not required for edge mode</text>
 

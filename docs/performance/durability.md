@@ -16,12 +16,13 @@ A flush and the WAL must agree, or a crash duplicates or loses data:
 4. the **commit file** is advanced to that snapshot
 5. segments below the commit are deleted
 
-The commit file is the single source of truth and advances **after** the rename:
+The commit file advances **after** the rename and durable index update. At
+startup, recovery also checks WAL ranges recorded in blocks already on disk:
 
 | crash after | result |
 |---|---|
 | (1)/(2) | replayed, nothing on disk — correct |
-| (3) rename, before (4) | block exists but is not committed, so it is not indexed; the WAL still holds the rows and replay rewrites them. The orphan is invisible → one copy |
+| (3) rename, before (4) | startup can reconcile the durable block and use its WAL range to skip frames it already covers; uncovered frames are replayed |
 | (4) commit, before (5) | rows covered; replay skips at or below the commit → discarded, not duplicated |
 
 Advancing the commit *before* the rename could lose a block — the one failure a
@@ -224,10 +225,11 @@ change is what produced 0.932 s — without it the whole idea was a regression.
 ### The correctness point: when the buffer is drained
 
 The memory-buffer drain moved from the service into `run_flush_job`, and now
-happens only after the block is **durable**. Draining when a flush was merely
-*scheduled* would leave rows in neither the buffer nor any block — invisible to
-every query until the encode landed. This is the easiest thing in the change to
-get wrong and the hardest to notice, so
+happens only after the block is **durable and query-visible**. Draining when a
+flush was merely *scheduled* would leave rows in neither the buffer nor any
+block. In an object-store deployment, a writer with reader fan-out enabled
+also keeps recently flushed rows for readers that do not yet list the block.
+This is the easiest thing in the change to get wrong and the hardest to notice, so
 `test_background_flush_keeps_rows_visible_throughout` drives the real service and
 asserts rows stay in the buffer until a block file exists, then leave it.
 
@@ -260,6 +262,18 @@ encode happened inline.
 
 Pinned by `test_flush_worker_refuses_to_start_without_a_wal` and
 `test_flush_worker_starts_with_a_wal`.
+
+## Object-store recovery
+
+The catalog, not a bucket listing, determines which remote blocks are live.
+Publishers hold a lease, and a process that loses it cannot publish more
+catalog changes. A compactor records the sources it replaces in the merged
+block's footer; recovery uses that provenance so an interrupted publish does
+not make both generations live. Retired objects remain readable while the
+catalog still lists them and for a further five minutes after removal is
+observed. The local WAL remains necessary; publishing a block is not the same
+as acknowledging an ingest request. See
+[Object storage](../operations/object-storage.md#compaction-and-retention).
 
 ## Block index size: measured
 

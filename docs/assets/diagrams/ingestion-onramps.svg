@@ -41,7 +41,7 @@
   <g class="pulse2"><rect class="node" x="724" y="166" width="234" height="58" rx="8"/><text x="738" y="188" class="t">WAL</text><text x="738" y="206" class="s">sync mode · replay on start</text></g>
   <g class="pulse3"><rect class="node" x="724" y="236" width="234" height="58" rx="8"/><text x="738" y="258" class="t">Rotator</text><text x="738" y="276" class="s">sharded metrics</text>
     <text x="738" y="290" class="s">serial logs + traces</text></g>
-  <g class="pulse4"><rect class="sink" x="724" y="306" width="234" height="58" rx="8"/><text x="738" y="328" class="t">Parquet blocks</text><text x="738" y="346" class="s">series/log index · S3 publish</text></g>
+  <g class="pulse4"><rect class="sink" x="724" y="306" width="234" height="58" rx="8"/><text x="738" y="328" class="t">Parquet blocks</text><text x="738" y="346" class="s">indexes · optional upload</text></g>
 
   <path class="flow" d="M270 125 H322"/>
   <path class="flow" d="M270 195 H322"/>

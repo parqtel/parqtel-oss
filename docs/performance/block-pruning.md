@@ -2,6 +2,17 @@
 
 What a scan can skip before it decodes a page.
 
+## Block-level filters
+
+Each metric and log block can have a `.filter` sidecar that rules the block out
+before Parquet is opened. A metric filter holds metric names and label pairs.
+A log filter holds body trigrams, trace ids and attribute pairs. A filter is a
+hint: a missing, mismatched or checksum-failing file leaves the block eligible,
+and a match still needs the row data. Log blocks can also have a `.terms`
+word index, used only by ranked search; a missing index is a fallback to scanning,
+not a negative match. [Query explain](../reference/api.md#query-cost-and-incomplete-results)
+reports pruned and unindexed blocks.
+
 ## Metric-name pruning uses statistics first
 
 Bloom filters on `metric_name` were first added on the premise that
@@ -68,10 +79,10 @@ cargo run --release -p parqtel-core --example bench_bloom
 
 ## Bloom filters on the metric-name column
 
-Row-group statistics only narrow on **time**. A metrics block interleaves every
-metric it holds, so a query for one metric found every row group overlapping the
-window and decoded all of them — pruning could only ever help a *range* query,
-never a *selectivity* query, which is the common case in an SRE tool.
+Before metric-name pruning, a query for one metric could decode all row groups
+overlapping its time window. This benchmark measures the benefit of adding
+the bloom filter to that time-only path, not the incremental benefit once
+metric-name statistics are also checked.
 
 Bloom filters on `metric_name` and `service_name` answer "could this row group
 contain this value?" without decoding a page.
@@ -111,18 +122,17 @@ condition that cannot be evaluated keeps the row group:
 - the column absent from the schema.
 
 So the worst case is exactly the behaviour that existed before bloom filters.
-Pinned by `bloom_pruning_never_drops_a_row_group_that_contains_the_metric`,
-`bloom_pruning_reduces_the_row_groups_read`,
-`bloom_pruning_drops_everything_for_an_absent_metric`,
-`bloom_pruning_fails_open_when_no_filter_exists` and
-`bloom_pruning_fails_open_for_an_unknown_column`.
+Pinned by `metric_pruning_never_drops_a_row_group_that_contains_the_metric`,
+`metric_pruning_drops_everything_for_an_absent_metric`,
+`metric_pruning_fails_open_with_neither_statistics_nor_filter` and
+`metric_pruning_fails_open_for_an_unknown_column`.
 
 ### Backwards compatibility
 
 The page index is loaded with `PageIndexPolicy::Optional`, not `Required`:
 blocks written before this change have no page index and must still be
-readable. `bloom_pruning_fails_open_when_no_filter_exists` writes a block with
-the *old* writer properties and asserts every row group is kept.
+readable. `metric_pruning_fails_open_with_neither_statistics_nor_filter`
+checks that every candidate row group is kept.
 
 ### Why `service_name` has no bloom conjunct
 

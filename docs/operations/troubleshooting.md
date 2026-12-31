@@ -26,7 +26,7 @@ PARQTEL__TELEMETRY__LOG_LEVEL=debug parqtel serve
 - **Tip:** Ensure your system clocks are synchronized via NTP.
 
 ### WAL Recovery
-If Parqtel crashed, it might be recovering from the Write-Ahead Log (WAL). Startup logs `WAL replay: ...` error lines (`WAL replay: re-ingest failed`, `WAL replay: bad record`, `WAL replay failed`) only when replay hits a problem.
+If Parqtel crashed, it recovers from the Write-Ahead Log (WAL) at startup. Each signal logs one `WAL replay complete` line with `signal`, `records`, `skipped`, `truncated_bytes` and `elapsed_ms`. A non-zero `truncated_bytes` means a torn tail was cut off. If a signal's replay fails, startup stops with `<signal> WAL replay failed`.
 
 ## 2. Query Failures
 
@@ -64,9 +64,9 @@ block retired just before the query read it can raise it once.
   (three of the writer's `catalog_interval_secs`, at most 10 minutes);
 - a writer's query buffer overflowed for that time range, less than one block
   duration ago (`parqtel_buffer_dropped_total` rises);
-- the endpoint does not read writers at all. On a reader that is SQL, the live
+- the endpoint does not read writers at all. On a reader that includes the live
   tail, the metric, label and field lists, and a search that does not name its
-  metric.
+  metric. SQL is not mounted on readers.
 
 The log export (`/api/v1/logs/stream`) adds a `{"warning": "..."}` line instead,
 and MCP tools copy `warnings` into their results. A Grafana SimpleJSON `/query`
@@ -74,9 +74,16 @@ answer gets one extra empty series named `WARNING, results may be incomplete: ..
 its `/search` and `/tag-keys` lists carry only the header, and the reader logs the
 reasons.
 
-An alert rule evaluated on incomplete data can still become pending or fire, but
-does not resolve. `parqtel_alert_evals_incomplete_total` counts those
-evaluations; alert on it, because a writer that stays down holds alerts open.
+An alert rule evaluated on incomplete data can still become pending or fire,
+but cannot resolve an already-fired alert. `parqtel_alert_evals_incomplete_total`
+counts those evaluations; alert on it, because a writer that stays down can
+hold alerts open.
+
+If one authenticated client is slow while others are not, check its
+per-principal scan and query limits. Excess work waits and the query deadline
+includes the wait. An HTTP 400 mentioning `query.max_bytes_per_principal`
+means its concurrent queries hit the decoded-record budget: narrow the query
+or retry when other queries using that identity finish.
 
 | Metric | What it tells you |
 |--------|-------------------|
@@ -87,6 +94,11 @@ evaluations; alert on it, because a writer that stays down holds alerts open.
 | `parqtel_scan_blocks_total` | Blocks scanned across all signals |
 | `parqtel_scan_rows_considered_total` / `parqtel_scan_rows_returned_total` | Rows read vs rows kept — the ratio shows how well the series table and row-group pruning are working |
 | `parqtel_scan_footer_cache_hits_total` / `parqtel_scan_footer_cache_misses_total` | Footer cache effectiveness |
+| `parqtel_scan_footer_cache_bytes` / `parqtel_scan_index_cache_bytes` | Estimated memory used by cached footers and parsed indexes, respectively |
+| `parqtel_scan_footer_cache_budget_bytes` / `parqtel_scan_index_cache_budget_bytes` | Their independent memory budgets |
+| `parqtel_scan_footer_load_seconds_total` / `parqtel_scan_index_estimated_bytes_total` | Time loading footers and indexes, and estimated index bytes loaded |
+| `parqtel_scan_background_slots_in_use` / `parqtel_scan_background_slots_limit` | In-use and available budget for dedicated alert-evaluation scans |
+| `parqtel_rollup_queries_total` / `parqtel_rollup_rows_read_total` | Queries that read rollups, and bucket rows read |
 | `parqtel_block_index_blocks{signal}` | Blocks in the in-memory index per signal |
 | `parqtel_compaction_backlog_blocks{signal,level}` | Metric blocks by level (`l0`, `l1`, `l2`, `normalized`). Metrics only: logs and traces backlog is not measured, so use `parqtel_block_index_blocks` for their totals. A growing `l0` means compaction is behind |
 | `parqtel_compaction_oldest_uncompacted_seconds{signal}` | Age of the oldest unmerged metric L0 block (`signal="metrics"` only), `0` when none. Alert on this for compaction lag |

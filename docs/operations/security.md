@@ -78,6 +78,14 @@ not.
 The OTLP gRPC listener is outside HTTP middleware. A token cannot protect
 `:4317`; use a TLS-terminating proxy, a service mesh, or a private listener.
 
+Set `query.max_scans_per_principal`, `query.max_queries_per_principal` and
+`query.max_bytes_per_principal` to limit each authenticated token name or OIDC
+subject in one process. All three default to `0` (unlimited). Scan and query
+limits queue excess work; the decoded-record budget rejects a query that
+would exceed it. This is not a hard RSS cap. Use different token names for
+clients that need separate limits. MCP uses one upstream identity for all its
+callers; its token does not authenticate them.
+
 ## OIDC
 
 ```toml
@@ -228,7 +236,8 @@ exposes process/buffer counts. Restrict all three with a NetworkPolicy.
 
 - OTLP gRPC has no token authentication.
 - No per-query row-level authorization; the dataset boundary is the process.
-- No writer fencing for object storage. Give each writer a unique `node_id` and run one
+- Object storage leases fence catalog publication per writer identity and for
+  the single compactor. Give each writer a unique `node_id` and run one
   compactor per prefix.
 - Audit covers configuration mutations, not queries.
 - Only `[alerting.routing]` receivers expand `${VAR}` and `{env:VAR}` at startup. Other

@@ -11,6 +11,7 @@ The UI query builder's label-value autocomplete must never enumerate a
 high-cardinality label (tens of thousands of distinct values). It asks the
 server for a bounded top-N of *recent* values, and narrows server-side as
 the user types (`/api/v1/label/<name>/values?limit=10&match=<prefix>`).
+These measurements are of the buffered path.
 
 ### Worst case: 100,000 distinct `user_id` values (300K buffered points)
 
@@ -22,20 +23,13 @@ the user types (`/api/v1/label/<name>/values?limit=10&match=<prefix>`).
 
 - Bounded autocomplete is **~13,000× faster** than full enumeration and sends
   **10,000× less data** per keystroke.
-- Implementation: `MemoryBuffer::recent_label_values` walks each series'
-  points newest-first (points append in ingest order) and stops at the
-  limit; the executor's `recent_label_values` layers the in-memory buffer
-  (freshest) over the newest blocks' flush-time `label_values` index,
-  bounded to the last 5 blocks. No full-history scan ever happens.
-- The flush-time per-field index is capped at 10K values per label at write
-  time (`MAX_VALUES_PER_FIELD`), so even cold (buffer-drained) lookups are
-  bounded; the API clamps `limit` to 100.
-- Unit tests: `parqtel-core/src/buffer.rs` (`recent_label_values_*`) and
-  `parqtel-query/src/executor/` (`test_recent_label_values_*`) cover
-  bounded-count, newest-first ordering, prefix filtering, and graceful
-  degradation when blocks lack the index.
-  bounded-count, newest-first ordering, prefix filtering, and graceful
-  degradation when blocks lack the index.
+- The executor takes values from the in-memory buffer first, then fills the
+  remaining slots from the signal's shared label-value dictionary. This path
+  does not scan historical Parquet blocks or the writers' buffers.
+- The dictionary caps each field at 10,000 values (`MAX_LABEL_VALUES_PER_FIELD`).
+  The autocomplete path clamps the result limit to 1–100.
+- `recent_label_values_*` and `test_recent_label_values_*` cover bounding the
+  result and filtering by prefix.
 - Live validation: `make test-builder` (99 query-shape checks) and
   `make test-builder-ui` (headless-browser builder E2E, includes asserting
   the `user_id` dropdown shows exactly ≤ 10 of ~3,400 live values and that
@@ -59,9 +53,9 @@ magnitude.
 A *prepared* query now moves all of it to a one-time `new()`:
 `PreparedLogQuery`, `PreparedPredicate`, `PreparedSpanQuery` and
 `PreparedRowPredicate` hold compiled regexes, lowercased needles and resolved
-severity thresholds, then match rows through `&self`. Substring tests use an
-allocation-free ASCII-case-folded `contains_ci`, so no per-row lowercase is
-needed at all (`(?i)` wildcard regexes already match the raw body).
+severity thresholds, then match rows through `&self`. Substring tests use
+prepared case-insensitive needles with an ASCII fast path and support for
+non-ASCII case folding. Wildcard regexes use `(?i)` against the raw body.
 
 The old `log_matches` / `log_matches_predicate` / `span_matches` /
 `row_matches_pred` entry points remain as thin wrappers that prepare and match
@@ -91,11 +85,7 @@ asserted in prose:
   the same-named attribute, only `*` setting the wildcard flag, severity
   mapping to `severity_number`).
 - `predicate_composition_semantics_are_pinned` — AND/OR/NOT trees through the
-  predicate API. These are separate because `parse_search` deliberately does
-  **not** flatten a top-level `OR`: it falls back to an unconstrained query, so
-  a search string containing `OR` matches everything. That is pre-existing
-  behaviour, which is why composition is pinned where the handlers actually
-  evaluate it.
+  predicate API. Normal log search also applies grouped filters.
 - `regex_patterns_are_compiled_once_per_query` — the compiled-pattern count is
   a property of the query, not of the row count.
 - `contains_ci_matches_lowercase_contains` — the allocation-free replacement
@@ -278,6 +268,20 @@ to 16 MB — a 10× under-report caused entirely by the warm-up.
 ```bash
 cargo run --release -p parqtel-query --example bench_query_memory
 ```
+
+## Scan budgets and query costs
+
+`explain=true` reports pruning, rows decoded, read and evaluation time. `scan_us`
+sums slot time across threads; `read_us` is elapsed time with at least one slot
+held. A row decoded in two passes counts twice. For ranked logs, fallback counters
+separate a missing word index from a predicate the index cannot answer.
+
+`count=false` on timestamp-ordered log queries can stop once no unread block can
+improve the returned page. It does not produce a match count. `preaggregated=true`
+is an opt-in five-minute step grid for eligible expressions; it is separate from
+the rollup measured below. See the
+[HTTP API reference](../reference/api.md#query-cost-and-incomplete-results)
+for warnings and limits.
 
 ## Range queries over rollups
 

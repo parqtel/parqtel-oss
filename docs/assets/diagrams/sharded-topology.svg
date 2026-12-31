@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 640" role="img" aria-labelledby="shard-title shard-desc">
   <title id="shard-title">Parqtel sharded topology</title>
-  <desc id="shard-desc">Animated diagram of one chart rendering four workloads: collectors fan OTLP out to a writer StatefulSet whose pods keep one PVC each and publish Parquet blocks to a shared bucket with a compare-and-swap catalog; a reader Deployment (with an HPA) serves queries from the bucket and fetches buffered rows from every writer over the internal buffer endpoint; a single compactor merges level-zero and level-one blocks and applies retention, retiring only its own blocks.</desc>
+  <desc id="shard-desc">Collectors distribute OTLP across a writer StatefulSet that publishes Parquet blocks to a shared object store. A reader Deployment serves queries from the catalog and asks each configured writer for buffered rows. An optional reader-shaped workload evaluates alerts. The compactor runs compaction and retention subject to block ownership.</desc>
   <defs>
     <linearGradient id="s-teal" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#2dd4bf"/><stop offset="1" stop-color="#38bdf8"/>
@@ -39,7 +39,7 @@
   <g class="pulse">
     <rect class="node" x="42" y="90" width="424" height="46" rx="9"/>
     <text x="56" y="110" class="t">OTel Collector / SDKs</text>
-    <text x="56" y="127" class="s">OTLP gRPC :4317 · HTTP · Kafka — fan out to every writer</text>
+    <text x="56" y="127" class="s">Distribute OTLP exports across writer pods.</text>
   </g>
 
   <rect class="zone2" x="24" y="166" width="460" height="194" rx="14"/>
@@ -52,7 +52,7 @@
   <g class="pulse3">
     <rect class="node" x="42" y="278" width="424" height="66" rx="9"/>
     <text x="56" y="300" class="t">parqtel-writer-1</text>
-    <text x="56" y="318" class="s">own PVC · own WAL chain · own buffer tail</text>
+    <text x="56" y="318" class="s">own WAL chain · briefly retains flushed rows</text>
   </g>
 
   <rect class="zone" x="24" y="376" width="460" height="184" rx="14"/>
@@ -69,7 +69,7 @@
   </g>
 
   <rect class="bucket" x="540" y="56" width="436" height="244" rx="16"/>
-  <text x="558" y="80" class="h">S3-COMPATIBLE BUCKET</text>
+  <text x="558" y="80" class="h">OBJECT STORE · S3 / MinIO · GCS · AZURE</text>
   <rect class="ghost" x="558" y="92" width="120" height="40" rx="7"/>
   <text x="570" y="110" class="s">m_l0_*.parquet</text>
   <text x="570" y="124" class="s">one per flush</text>
@@ -81,13 +81,13 @@
   <text x="834" y="124" class="s">2-hour window</text>
   <rect class="node" x="558" y="148" width="400" height="58" rx="9"/>
   <text x="572" y="170" class="t">_catalog/manifest.json</text>
-  <text x="572" y="188" class="s">compare-and-swap publish · create-only uploads</text>
-  <text x="558" y="228" class="s">readers materialise a bounded LRU cache per block</text>
-  <text x="558" y="246" class="s">cache_bytes caps disk · the open block is never evicted</text>
-  <text x="558" y="268" class="s">a reader polls, adopts unseen keys, reads through the cache</text>
+  <text x="572" y="188" class="s">snapshot + committed publisher deltas</text>
+  <text x="558" y="228" class="s">dataset claim binds the prefix to one dataset</text>
+  <text x="558" y="246" class="s">a reader polls the catalog and adopts listed keys</text>
+  <text x="558" y="268" class="s">small blocks cached whole · large blocks read by range</text>
 
   <rect class="zone2" x="540" y="316" width="436" height="244" rx="14"/>
-  <text x="558" y="340" class="h">READER · DEPLOYMENT + HPA</text>
+  <text x="558" y="340" class="h">READER · DEPLOYMENT · OPTIONAL HPA</text>
   <g class="pulse">
     <rect class="node" x="558" y="350" width="400" height="58" rx="9"/>
     <text x="572" y="372" class="t">Scan bucket blocks</text>
@@ -96,12 +96,12 @@
   <g class="pulse2">
     <rect class="hot" x="558" y="420" width="400" height="58" rx="9"/>
     <text x="572" y="442" class="t">POST /internal/v1/buffer</text>
-    <text x="572" y="460" class="s">bearer token · buffered rows in the window</text>
+    <text x="572" y="460" class="s">bearer token · window + candidate block names</text>
   </g>
   <g class="pulse3">
     <rect class="node" x="558" y="490" width="400" height="58" rx="9"/>
     <text x="572" y="512" class="t">Merge · dedupe · evaluate</text>
-    <text x="572" y="530" class="s">serves /api/v1/query · /ui · MCP · alerts when enabled</text>
+    <text x="572" y="530" class="s">serves query API and UI; MCP uses the API</text>
   </g>
 
   <path class="flow" d="M120 150 V166"/>
@@ -112,9 +112,6 @@
 
   <text x="492" y="240" class="s">publish</text>
   <text x="768" y="312" class="s">read</text>
-  <text x="522" y="364" class="s">buffer rows</text>
-  <text x="492" y="424" class="s">compact</text>
-
-  <text x="24" y="592" class="s">one binary, four roles: all (default), writer, reader, compactor — a role that does not run a subsystem does not mount its routes</text>
-  <text x="24" y="612" class="s">a reader needs query.writer_endpoints to see unflushed rows; without a reachable writer it answers from the bucket and logs a warning</text>
+  <text x="24" y="585" class="s">One binary: all (default), writer, reader, compactor. The chart can add one reader-shaped alert evaluator.</text>
+  <text x="24" y="605" class="s">query.writer_endpoints enables fan-out; a failed writer request yields an incomplete answer with a warning.</text>
 </svg>
