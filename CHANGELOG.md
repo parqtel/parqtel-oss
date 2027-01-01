@@ -166,6 +166,7 @@ Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 - keep shipped presets from false alarms once functions are computed
 - make SQL mode return rows on busy servers
 - show SQL times locally, plot rows as points, hide alert hints
+- show label suggestions on the first keystroke after a page load
 
 #### Performance
 
