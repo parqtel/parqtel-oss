@@ -45,8 +45,13 @@ CHUNK = 50_000
 # The server keeps this many exemplars by default (`ingest.max_exemplars`).
 MAX_EXEMPLARS = 100_000
 HISTOGRAM = "harness_latency_seconds"
-# Measured on the harness data at 1 M records; only for --plan.
-BYTES_PER_LOG, BYTES_PER_POINT, ITEMS_PER_SEC = 16, 4, 100_000
+# Only for --plan. Measured with a release build of `b65f851` on the harness data over 10,000
+# series, one Apple M1. Blocks and indexes, WAL excluded, 2 M then 20 M of each record: 17.5
+# then 16.5 B a log, 12.8 then 12.5 B a span, 10.3 B a point both times; seeding at 322,000
+# log-and-span items/s and 516,000 points/s at 20 M. The values are rounded up from the larger
+# of the two. ITEMS_PER_SEC is kept below both rates. The WAL (about 0.6 GB at both sizes) is
+# not counted.
+BYTES_PER_LOG, BYTES_PER_SPAN, BYTES_PER_POINT, ITEMS_PER_SEC = 18, 13, 11, 300_000
 
 
 class Dataset:
@@ -499,11 +504,11 @@ def main():
     args = parser.parse_args()
     if args.points and (args.series < 200 or args.points < 2 * args.series):
         parser.error("metrics need at least 200 series and 2 points per series")
-    disk = args.logs * 2 * BYTES_PER_LOG + args.points * BYTES_PER_POINT
+    disk = args.logs * (BYTES_PER_LOG + BYTES_PER_SPAN) + args.points * BYTES_PER_POINT
     hours = (2 * args.logs + args.points) / ITEMS_PER_SEC / 3600
     print(
         f"logs={args.logs:,} spans={args.logs:,} points={args.points:,} series={args.series:,}\n"
-        f"estimate (extrapolated from 1 M records): data {disk / 1e9:.0f} GB, "
+        f"estimate (upper bound from 2 M and 20 M records): data {disk / 1e9:.0f} GB, "
         f"with compaction headroom {2 * disk / 1e9:.0f} GB, ingest {hours:.1f} h"
     )
     if args.plan:

@@ -213,9 +213,9 @@ measured maximum.
 
 ## Not tested
 
-- 100 M, 1 B and 10 B records. `qualify.py --plan` estimates 360 GB of data,
-  720 GB with compaction headroom and 83 hours of ingest for 10 B of each
-  signal; this machine has about 10 GB free.
+- 100 M, 1 B and 10 B records. The two 10 B runs need about 610 GB and 210 GB
+  of disk with compaction headroom (see [the machine](#the-machine)); this
+  machine has about 13 GB free.
 - A rolling upgrade from 0.6.3 was tested once on MinIO, for log records only
   ([upgrading](../operations/upgrading-to-1.0.md)); the sharded rollback above
   covers log records only too.
@@ -257,7 +257,51 @@ measured maximum.
 
 ## To finish qualification
 
-A machine with at least 720 GB of free disk, then:
+### The machine
+
+The two runs are separate and can use one machine in turn. Sizes come from two
+runs of the same harness data, 2 M and 20 M of each record, on a release build
+of `b65f851` on an 8-core M1:
+
+| Bytes in blocks and indexes (WAL excluded) | 2 M | 20 M |
+|---|---:|---:|
+| a log | 17.5 | 16.5 |
+| a span | 12.8 | 12.5 |
+| a metric point | 10.3 | 10.3 |
+| WAL on disk at the end, all signals | 0.57 GB | 0.59 GB |
+
+Bytes per record held or fell slightly as the count grew. The WAL kept only the
+newest segments, up to its commit point, at both sizes, so it does not grow with
+the data. Seeding ran at 322,000 log-and-span items a second and 516,000 points
+a second at 20 M. Nothing at 100 M or above has been measured, so the sizes
+below scale the larger of the two figures linearly, and the runs themselves are
+the check.
+
+| | Logs run (10 B logs + 10 B spans) | Metrics run (10 B points, 100,000 series) |
+|---|---|---|
+| Blocks and indexes, measured rate scaled | about 300 GB | about 100 GB |
+| With 2x for compaction | about 610 GB | about 210 GB |
+| Seeding at 300,000 items/s | about 19 h | about 9 h |
+
+| Resource | Minimum | Why |
+|---|---|---|
+| Disk | 1 TB free on one local NVMe volume: about 610 GB measured-and-scaled for the logs run with compaction headroom, the WAL (about 0.6 GB), and a provisioning margin of about 60% for growth the 20 M run cannot show (not a measured size) | compaction writes a merged block before it deletes its sources |
+| CPU | 16 cores | 8 query workers at concurrency 8, plus seeding, compaction and the loaded pass's `otlp_load` on the same host |
+| Memory | 32 GB | peak RSS was 1.2 to 2.3 GB at 10 M; caches, the query buffer and compaction grow with the data, and the page cache holds warm blocks |
+| OS | Linux x86_64 or arm64 with Rust 1.88 or newer and Python 3; the release build directory took 3.6 GB here | `cargo build --release` and the runner |
+| Network | none for the runs | the client runs on the same host, which meets "same-region" |
+| Time | about 2 days for both runs in turn | seeding, then 3 warm runs, a cold pass and a loaded pass per run |
+
+A cloud instance with local NVMe fits. For example, AWS lists `i4i.4xlarge` at
+16 vCPU, 128 GiB and one 3,750 GB Nitro SSD, which fits both runs with room to
+spare; `m6id.4xlarge` (16 vCPU, 64 GiB, one 950 GB NVMe SSD) holds both runs'
+measured-and-scaled sizes but only part of the 1 TB margin
+([AWS storage optimized](https://aws.amazon.com/ec2/instance-types/storage-optimized/),
+[AWS M6i](https://aws.amazon.com/ec2/instance-types/m6i/), read 2027-01-01).
+Network-attached volumes change the cold-read numbers, so the report must name
+the disk type.
+
+Then:
 
 ```bash
 cargo build --release -p parqtel-server --bin parqtel
