@@ -168,6 +168,7 @@ Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 - show SQL times locally, plot rows as points, hide alert hints
 - show label suggestions on the first keystroke after a page load
 - keep the dropdown waiting while a typed label prefix has no match yet
+- keep SQL chart axes inside the data and the canvas
 
 #### Performance
 
