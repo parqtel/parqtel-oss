@@ -26,6 +26,7 @@ mod unsupported;
 pub use exemplars::query_exemplars;
 pub use format::{format_query, parse_query};
 pub use labels::{list_label_names, list_label_values, list_metric_names, metric_metadata, series};
+pub(crate) use logs::run_log_query;
 pub use logs::{list_log_field_values, list_log_fields, query_logs, query_logs_count};
 pub use metrics::{
     query_instant, query_instant_parql, query_instant_promql, query_range, query_range_parql,

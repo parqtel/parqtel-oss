@@ -18,7 +18,7 @@ pub struct DashboardPanel {
     pub title: String,
     /// `metrics` or `logs`.
     pub signal: String,
-    /// PromQL/ParQL for metrics, ParqtelQL selector for logs.
+    /// PromQL/ParQL for metrics; for logs, ParqtelQL or a braced selector.
     pub query: String,
     /// Range-query step in seconds (metrics only).
     #[serde(default = "default_step")]
