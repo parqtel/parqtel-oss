@@ -138,12 +138,9 @@ async fn render_panel(
             })?)
         }
         "logs" => {
-            let (_, matchers) = parqtel_query::parse_selector(&panel.query)?;
-            let result = state
-                .inner
-                .query_executor
-                .query_logs(start_ns, end_ns, matchers, panel.limit, true, None, None)
-                .await?;
+            let result =
+                super::query::run_log_query(state, &panel.query, start_ns, end_ns, panel.limit)
+                    .await?;
             Ok(serde_json::to_value(result).map_err(|e| {
                 parqtel_core::Error::Internal(format!("serialising panel result: {e}"))
             })?)

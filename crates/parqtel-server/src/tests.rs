@@ -1596,6 +1596,95 @@ async fn count_false_matches_selectors_like_a_counted_query() {
 }
 
 #[tokio::test]
+async fn an_unbraced_quoted_filter_narrows_every_log_endpoint() {
+    let state = AppState::default_for_tests().await;
+    let logs = |service: &str, n: u64| {
+        let records: Vec<_> = (0..n)
+            .map(|i| {
+                serde_json::json!({"timeUnixNano": ((i + 1) * 1_000_000_000).to_string(),
+                "body": {"stringValue": format!("{service} {i}")}})
+            })
+            .collect();
+        serde_json::json!({"resource": {"attributes": [
+            {"key": "service.name", "value": {"stringValue": service}}]},
+            "scopeLogs": [{"logRecords": records}]})
+    };
+    let payload = serde_json::json!({"resourceLogs": [logs("api", 3), logs("web", 5)]});
+    state
+        .inner
+        .log_ingestion_service
+        .ingest_json(bytes::Bytes::from(payload.to_string()))
+        .await
+        .unwrap();
+    let dashboard = serde_json::json!({"name": "d", "panels": [
+        {"title": "p", "signal": "logs", "query": "service.name=\"api\""}]});
+    let app = build_router(state);
+    let json = |res: axum::response::Response| async {
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+    };
+
+    // `service.name="api"`, `service="api"`, `service.name=api` and the braced form.
+    for (query, want) in [
+        ("service.name%3D%22api%22", 3),
+        ("service%3D%22api%22", 3),
+        ("service.name%3Dapi", 3),
+        ("%7Bservice.name%3D%22api%22%7D", 3),
+        ("service.name%3D%22none%22", 0),
+    ] {
+        for count in ["true", "false"] {
+            let uri = format!("/api/v1/logs?query={query}&start=0&end=100&count={count}");
+            let res = app
+                .clone()
+                .oneshot(Request::get(&uri).body(Body::empty()).unwrap());
+            let body = json(res.await.unwrap()).await;
+            assert_eq!(
+                body["data"]["logs"].as_array().unwrap().len(),
+                want,
+                "{uri}: {body}"
+            );
+        }
+        let uri = format!("/v1/logs/count?query={query}&start=0&end=100");
+        let res = app
+            .clone()
+            .oneshot(Request::get(&uri).body(Body::empty()).unwrap());
+        let body = json(res.await.unwrap()).await;
+        let total: u64 = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["count"].as_u64().unwrap())
+            .sum();
+        assert_eq!(total, want as u64, "{uri}: {body}");
+    }
+
+    let request = Request::post("/api/v1/dashboards")
+        .header("content-type", "application/json")
+        .body(Body::from(dashboard.to_string()))
+        .unwrap();
+    let created = json(app.clone().oneshot(request).await.unwrap()).await;
+    let uri = format!(
+        "/api/v1/dashboards/{}/render?start=0&end=100",
+        created["data"]["id"].as_str().unwrap()
+    );
+    let body = json(
+        app.clone()
+            .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    let panel = &body["data"]["panels"][0];
+    assert_eq!(
+        panel["result"]["logs"].as_array().unwrap().len(),
+        3,
+        "{panel}"
+    );
+}
+
+#[tokio::test]
 async fn order_score_ranks_by_term_weight() {
     let state = AppState::default_for_tests().await;
     let records: Vec<_> = [

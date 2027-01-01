@@ -1693,11 +1693,9 @@ async function renderEvidence(a,body){
   lPanel.appendChild(lList);
   try{
     const svc=(a.labels||{})['service.name']||'';
-    // The log field is `service.name` — plain `service` only exists on the derived RED
-    // metrics, so this filter silently matched nothing before. severity_min=0 is a no-op
-    // filter that switches the server onto the predicate path which honors field matchers.
+    // The log field is `service.name`: plain `service` only exists on the derived RED metrics.
     const q=svc?`service.name="${svc}"`:'{}';
-    const r=await fetch(`/api/v1/logs?query=${encodeURIComponent(q)}&start=${s}&end=${e}&limit=50&order=desc${svc?'&severity_min=0':''}`);
+    const r=await fetch(`/api/v1/logs?query=${encodeURIComponent(q)}&start=${s}&end=${e}&limit=50&order=desc`);
     const j=await r.json();const logs=Array.isArray(j.data)?j.data:(j.data||{}).logs||[];
     if(logs.length){
       logs.forEach(l=>{

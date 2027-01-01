@@ -96,15 +96,12 @@ pub async fn query_logs(
     let limit = params.limit.unwrap_or(1000).min(10000);
     let order_desc = params.order.as_deref() != Some("asc");
 
-    // ParqtelQL dispatch: an explicit selector shape (`{...}` or
-    // `key="value"` with quoted values) uses the legacy matcher path;
-    // everything else — bare terms, field:value, severity>=, ranges —
-    // parses leniently as a ParqtelQL search (bare words search bodies,
-    // matching the ClickStack-style search-box contract).
+    // ParqtelQL dispatch: a braced selector (`{...}`) or an empty query uses
+    // the label-matcher path; everything else, including `key="value"`,
+    // parses as a ParqtelQL search. Without braces the matcher parser reads
+    // `key="value"` as a metric name with no matchers, which matches every log.
     let q_trim = params.query.trim();
-    let selector_shape = q_trim.starts_with('{')
-        || (q_trim.contains("=\"") && !q_trim.contains(' '))
-        || q_trim.is_empty();
+    let selector_shape = q_trim.starts_with('{') || q_trim.is_empty();
     if params.order.as_deref() == Some("score") {
         if selector_shape || params.severity_min.is_some() || params.search.is_some() {
             return map_error(parqtel_core::Error::Validation(
@@ -309,6 +306,36 @@ async fn latest(
     }
 }
 
+/// Runs a log query the way `GET /api/v1/logs` reads it: a braced selector or
+/// an empty query as label matchers, anything else as ParqtelQL.
+///
+/// Without braces the matcher parser would read `service="api"` as a metric
+/// name with no matchers, and the answer would then cover every log.
+pub(crate) async fn run_log_query(
+    state: &AppState,
+    query: &str,
+    start_ns: i64,
+    end_ns: i64,
+    limit: usize,
+) -> parqtel_core::Result<parqtel_query::LogQueryResult> {
+    let query = query.trim();
+    let executor = &state.inner.query_executor;
+    if query.starts_with('{') || query.is_empty() {
+        let matchers = match query {
+            "" => Vec::new(),
+            braced => parqtel_query::parse_selector(braced)?.1,
+        };
+        executor
+            .query_logs(start_ns, end_ns, matchers, limit, true, None, None)
+            .await
+    } else {
+        let search = parqtel_query::logql::parse_search(query);
+        executor
+            .search_logs(start_ns, end_ns, &search, limit, true)
+            .await
+    }
+}
+
 /// Handler for GET /v1/logs/count.
 pub async fn query_logs_count(
     State(state): State<AppState>,
@@ -325,20 +352,10 @@ pub async fn query_logs_count(
         }
     };
 
-    let (_, matchers) = match parqtel_query::parse_selector(&params.query) {
-        Ok(res) => res,
-        Err(e) => return map_error(e),
-    };
-
     let start_ns = (params.start * 1_000_000_000.0) as i64;
     let end_ns = (params.end * 1_000_000_000.0) as i64;
 
-    match state
-        .inner
-        .query_executor
-        .query_logs(start_ns, end_ns, matchers, 0, true, None, None)
-        .await
-    {
+    match run_log_query(&state, &params.query, start_ns, end_ns, 0).await {
         Ok(result) => {
             let warnings = truncation_warnings(result.scanned_blocks, result.truncated_blocks);
             let truncated = result.truncated_blocks;

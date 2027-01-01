@@ -181,8 +181,10 @@ GET /api/v1/logs?query=<ParqtelQL>&start=<unix_s>&end=<unix_s>&limit=500
 `query`, `start` and `end` are required. `limit` defaults to 1000 and is capped
 at 10000. `order=asc|desc` (default `desc`), `severity_min=<1-24>` (OTLP
 severity number) and `search=<text>` add a severity floor and a body term.
-An empty query, `{}`, or a selector such as `{service_name="api"}` is read as a
-label-matcher selector, not as ParqtelQL.
+An empty query, `{}`, or a braced selector such as `{service_name="api"}` is read
+as a label-matcher selector, not as ParqtelQL. Without braces, `service="api"` is
+a ParqtelQL field filter. `/v1/logs/count` and log panels on dashboards read the
+query the same way.
 
 **Terms** (case-insensitive body search):
 
