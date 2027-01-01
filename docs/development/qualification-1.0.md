@@ -95,10 +95,12 @@ times they are labelled with.
 | `scripts/checks/live_reader.py` (MinIO) | 0 wrong answers in 8,250 queries during ingest |
 | `scripts/checks/backfill_interrupted.py` | 5 of 5 SIGKILLs part way through rebuilding 40 log index files; every search total unchanged, all 40 rebuilt, no `.tmp` left |
 | `scripts/checks/paused_compactor.py` (MinIO) | a compactor stopped with SIGSTOP while a second took the lease and committed a merge. The first was then resumed with the second also paused, inside its lease, and with unmerged blocks in a closed window: it reported the lease lost and failed `/ready`, and for two renewal intervals the lease head and the listed blocks did not change. A third compactor beside a live one exited with "another live process". The reader returned all 30,000 records once at every step |
+| `scripts/checks/replay_after_merge.py` | a SIGKILL with 3,000 unflushed log records after a merge, in two layouts; the check restarts the server cleanly once before the merge, because a running server did not merge the gapped window within 5 minutes (unexplained). Contiguous: the 9,000-row merge kept its WAL range, 3,000 records replayed, no warning. Gapped (window A, then B, then A): the 6,000-row merge of A has no WAL range and the restart warns "no WAL range", yet it replayed only the 3,000 unflushed records. Both returned 12,000 of 12,000 records once. The warning after a merge of committed, gapped spans is a false alarm; it stays, because a block with no range can also be legacy or copied-in data that the server cannot check |
 
-The last two checks and `scripts/checks/sharded_rollback.py` ran a release build
-of `b65f851`, whose code `main` holds unchanged at `545192b`. The other rows were
-measured on earlier commits and not repeated.
+`backfill_interrupted.py`, `paused_compactor.py` and `scripts/checks/sharded_rollback.py`
+ran a release build of `b65f851`, whose code `main` holds unchanged at `545192b`;
+`replay_after_merge.py` ran the same binary (log compaction is unchanged since). The
+other rows were measured on earlier commits and not repeated.
 
 ## Upgrade and rollback
 
