@@ -16,6 +16,7 @@ build cannot reach a registry or the release page.
 
 - filter logs by an unbraced key="value" query
 - promote a lone metric L0 block once its two-hour window closes
+- skip sum and avg groups that mix floats and native histograms
 <!-- changelog:auto-end -->
 
 ## [0.7.0] - 2027-01-01
