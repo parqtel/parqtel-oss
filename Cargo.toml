@@ -117,11 +117,12 @@ strip = "symbols"
 panic = "unwind"
 opt-level = 3
 
-# Release binaries published by .github/workflows/release.yml.
-# Fat LTO + one codegen unit: smallest binary, slowest build. Tag builds only.
+# Release binaries published by .github/workflows/release.yml. Thin LTO with
+# one codegen unit: with fat LTO over the default SQL build (DataFusion), the
+# linux/arm64 runner stopped responding while linking, twice, in the first
+# v0.7.0 release run.
 [profile.release-dist]
 inherits = "release"
-lto = "fat"
 codegen-units = 1
 
 # `debug = 2` for every dependency costs ~11% of a cold build, 1.6 GB of target
