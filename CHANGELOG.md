@@ -51,6 +51,7 @@ Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 - say in explain why blocks were read the slower way
 - per-principal budget for decoded records
 - correlate tool, API token and object store status
+- one query bar with a language switch and recent label suggestions
 
 #### Bug Fixes
 
