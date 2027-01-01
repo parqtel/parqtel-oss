@@ -20,7 +20,12 @@ _No unreleased changes._
 Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 [upgrading from 0.6.3](docs/operations/upgrading-to-1.0.md) first.
 
-
+- SQL is enabled by default. Metrics, Logs and Traces share a query bar with
+  a language switch; label-key suggestions use the last hour of data.
+- Native Azure Blob and Google Cloud Storage join S3-compatible object storage.
+- Readers flag incomplete results when data may be missing; alert rules now
+  compute aggregations, rates and increases instead of using raw values.
+- Releases publish a separate MCP image for Linux amd64 and arm64.
 
 #### Upgrade notes
 
@@ -1383,7 +1388,6 @@ each. They are recorded deliberately rather than left to be discovered.
 - Initial internal release.
 
 [Unreleased]: https://github.com/parqtel/parqtel-oss/compare/v0.7.0...HEAD
-[0.7.0]: https://github.com/parqtel/parqtel-oss/compare/v0.7.0...v0.7.0
 [0.7.0]: https://github.com/parqtel/parqtel-oss/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/parqtel/parqtel-oss/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/parqtel/parqtel-oss/compare/v0.6.1...v0.6.2
