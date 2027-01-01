@@ -1271,6 +1271,62 @@ impl MemoryBuffer {
         labels.into_iter().collect()
     }
 
+    /// Label names on unflushed metric points in `[start_ns, end_ns]`.
+    pub async fn metric_label_names_in(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+    ) -> std::collections::BTreeSet<String> {
+        let _lost = self.report_lost(SignalType::Metrics, None, start_ns, end_ns);
+        let mut names = std::collections::BTreeSet::new();
+        // A label set repeats on every point of its series; look at each once.
+        let mut visited: std::collections::HashSet<usize, ahash::RandomState> = Default::default();
+        for map in self.metrics.iter() {
+            let map = map.read().await;
+            for slot in map.values() {
+                let inside = |t: i64| t >= start_ns && t <= end_ns;
+                // Points arrive roughly in time order: a slot whose first and
+                // last are inside the window needs one visit per series.
+                if slot.points.first().is_some_and(|p| inside(p.timestamp_ns))
+                    && slot.points.last().is_some_and(|p| inside(p.timestamp_ns))
+                {
+                    for set in &slot.series {
+                        names.extend(set.keys().cloned());
+                    }
+                    continue;
+                }
+                for point in &slot.points {
+                    if inside(point.timestamp_ns) && visited.insert(point.labels.addr()) {
+                        names.extend(point.labels.keys().cloned());
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    /// Attribute names on unflushed log records in `[start_ns, end_ns]`.
+    pub async fn log_label_names_in(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+    ) -> std::collections::BTreeSet<String> {
+        let _lost = self.report_lost(SignalType::Logs, None, start_ns, end_ns);
+        let mut names = std::collections::BTreeSet::new();
+        let mut visited: std::collections::HashSet<usize, ahash::RandomState> = Default::default();
+        for log in &self.logs.read().await.rows {
+            if log.timestamp_ns < start_ns || log.timestamp_ns > end_ns {
+                continue;
+            }
+            for set in [&log.attributes, &log.resource_attributes] {
+                if visited.insert(set.addr()) {
+                    names.extend(set.keys().cloned());
+                }
+            }
+        }
+        names
+    }
+
     /// Empties the metric buffer and hands the value back for the caller to
     /// hand to [`Self::offload_drop`].
     ///

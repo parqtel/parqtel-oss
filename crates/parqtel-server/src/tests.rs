@@ -1055,6 +1055,71 @@ async fn an_alert_rule_computes_a_lone_counter_function() {
     assert!((rate - increase / 300.0).abs() < 0.01, "{rate}");
 }
 
+/// The console's suggestions: one signal's label names, from a recent window.
+#[tokio::test]
+async fn labels_can_be_listed_for_one_signal_and_window() {
+    let state = setup_test_state_from(temp_config()).await;
+    let buffer = state.inner.query_executor.memory_buffer();
+    let now = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+    let hour = 3_600_000_000_000i64;
+    let point = |label: &str, timestamp_ns| parqtel_core::DataPoint {
+        timestamp_ns,
+        value: parqtel_core::MetricValue::Double(1.0),
+        labels: parqtel_core::LabelSet::try_from_iter([(label, "x")]).unwrap(),
+    };
+    buffer
+        .push_metrics("m", &[point("stale", now - 2 * hour), point("fresh", now)])
+        .await;
+    let app = crate::router::build_router(state);
+    let names = |query: String| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/labels?{query}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            (status, json["data"].clone())
+        }
+    };
+    let window = format!(
+        "start={}&end={}",
+        (now - hour) / 1_000_000_000,
+        now / 1_000_000_000 + 1
+    );
+    assert_eq!(
+        names(format!("signal=metrics&{window}")).await.1,
+        serde_json::json!(["fresh"])
+    );
+    assert_eq!(
+        names(format!("signal=logs&{window}")).await.1,
+        serde_json::json!([])
+    );
+    // Without a signal the listing is unchanged: everything, whatever its age.
+    let all = names(window).await.1;
+    let mut all: Vec<&str> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    all.sort_unstable();
+    assert_eq!(all, ["fresh", "stale"]);
+    assert_eq!(
+        names("signal=spans".into()).await.0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
 /// Grafana SimpleJSON has only its series list to carry the warning.
 #[tokio::test]
 async fn a_simplejson_answer_names_what_is_missing() {

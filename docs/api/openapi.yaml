@@ -2534,8 +2534,28 @@ paths:
   /api/v1/labels:
     get:
       tags: [Query]
-      summary: List all label names
+      summary: List label names
       operationId: listLabels
+      description: >-
+        Without `signal`, every indexed label name of metrics and logs, whatever
+        its age. With `signal`, that signal's names on blocks and unflushed rows
+        overlapping `[start, end]`; block names are not filtered row by row, so a
+        name can come from shortly before `start`.
+      parameters:
+        - name: signal
+          in: query
+          required: false
+          schema: { type: string, enum: [metrics, logs] }
+        - name: start
+          in: query
+          required: false
+          description: Unix seconds; used with `signal`.
+          schema: { type: number }
+        - name: end
+          in: query
+          required: false
+          description: Unix seconds; used with `signal`.
+          schema: { type: number }
       responses:
         "200":
           description: Label names

@@ -51,6 +51,7 @@ Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 - say in explain why blocks were read the slower way
 - per-principal budget for decoded records
 - correlate tool, API token and object store status
+- one query bar with a language switch and recent label suggestions
 
 #### Bug Fixes
 
@@ -165,6 +166,9 @@ Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 - keep shipped presets from false alarms once functions are computed
 - make SQL mode return rows on busy servers
 - show SQL times locally, plot rows as points, hide alert hints
+- show label suggestions on the first keystroke after a page load
+- keep the dropdown waiting while a typed label prefix has no match yet
+- keep SQL chart axes inside the data and the canvas
 
 #### Performance
 
