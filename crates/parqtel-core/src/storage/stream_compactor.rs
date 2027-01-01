@@ -1304,12 +1304,25 @@ fn collect_candidate_groups(
                     || (block.row_count as u64) < spec.max_rewrite_rows
             });
             let mut blocks = small;
+            let lone_level_zero =
+                blocks.len() == 1 && compaction_level(&blocks[0].path, spec.signal) == 0;
             // A lone L0 left beside large L1 blocks would never compact: the L2
             // pass ignores L0. Let it absorb the smallest L1 once.
-            if blocks.len() == 1 && compaction_level(&blocks[0].path, spec.signal) == 0 {
+            if lone_level_zero {
                 blocks.extend(large.into_iter().min_by_key(|block| block.row_count));
             }
-            if blocks.len() < 2 {
+            // A lone L0 with nothing beside it is rewritten on its own once its
+            // two-hour window has closed too. Otherwise a slow source leaves
+            // every flush at level zero for good, and the level-two pass, which
+            // ignores L0, never folds it either. Waiting for the wider window
+            // leaves a writer's recent lone block alone and costs no copy while
+            // newer blocks may still arrive beside it.
+            let promote = lone_level_zero
+                && spec.signal == SignalType::Metrics
+                && *spec.levels.start() == 0
+                && completed_bucket(blocks[0].start_timestamp_ns, LEVEL_TWO_WINDOW_NS, now_ns)
+                    .is_some();
+            if blocks.len() < 2 && !promote {
                 return None;
             }
             blocks.sort_by_key(|block| block.start_timestamp_ns);
@@ -3098,14 +3111,15 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             compression: "uncompressed".into(),
             row_group_size: 2,
+            compaction_max_level_one_merges_per_pass: 8,
             ..Default::default()
         };
 
         // Two L0 blocks per writer. The "a" pair shares one completed
         // five-minute bucket so the compactor merges across writers; the "b"
-        // blocks sit alone in older buckets and stay as each writer's live
-        // block. No two blocks share a completed two-hour window afterwards, so
-        // the L1 -> L2 pass has nothing to merge.
+        // blocks sit alone in older two-hour windows that have closed, so each
+        // is promoted to L1 on its own. No two blocks share a completed
+        // two-hour window afterwards, so the L1 -> L2 pass has nothing to merge.
         let window_start = completed_two_hour_window();
         let merged_ts = window_start + 10 * 60 * 1_000_000_000;
         let older = window_start - LEVEL_TWO_WINDOW_NS;
@@ -3190,15 +3204,29 @@ mod tests {
         let completed = compact_metrics_levels_once_scoped(&index, &store, &config, &ownership)
             .await
             .unwrap();
-        assert_eq!(completed, 1, "only the cross-writer L0 pair merges");
+        assert_eq!(
+            completed, 3,
+            "the cross-writer L0 pair merges and each lone settled L0 is promoted"
+        );
 
         let l1 = {
             let idx = index.read().await;
+            assert!(
+                idx.blocks
+                    .iter()
+                    .all(|block| metric_compaction_level(&block.path) == 1),
+                "no L0 block is left behind"
+            );
             idx.blocks
                 .iter()
-                .find(|block| metric_compaction_level(&block.path) == 1)
+                .find(|block| {
+                    read_compacted_sources(&block.path)
+                        .unwrap()
+                        .iter()
+                        .any(|path| path.to_string_lossy() == "m_l0_writer0_a.parquet")
+                })
                 .cloned()
-                .expect("compactor must produce an L1 block")
+                .expect("compactor must produce the cross-writer L1 block")
         };
         assert!(l1.path.exists(), "the L1 output is written to the data dir");
         assert_eq!(l1.row_count, 8, "both sources' rows survive the merge");
