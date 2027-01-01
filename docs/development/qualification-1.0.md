@@ -1,8 +1,9 @@
 # 1.0 qualification report
 
 **Verdict: not qualified for 1.0.** The 10 B log and 10 B metric point latency
-gates have not been measured. The [latency](#latency) results and the recovery
-rehearsal below ran on commit `64ff08e` (the `v0.7.0` release), release build,
+gates have not been measured. The [latency](#latency) results, the recovery
+rehearsal and the [fixed-load run](#fixed-load-while-blocks-compact) below ran
+on commit `64ff08e` (the `v0.7.0` release), release build,
 on one Apple M1 (8 cores, 8 GB, local disk) on 2027-01-01, with load averages of
 10 to 75 around the runs. Every other result is from earlier commits on
 2026-12-31 and has not been repeated on `64ff08e`.
@@ -17,7 +18,7 @@ All 11 CI checks passed on `64ff08e`.
 | Interactive metrics, 10 B points | **not measured** | at reduced scale the 24-hour dashboard passes under [mixed ingest](#the-dashboard-without-pre-aggregation) only with `preaggregated=true` |
 | Correlation drill-down under 1 s | passes with 10 M logs and spans | `exemplar_to_logs`: worst p95 468 ms idle, 553 ms under load |
 | Correctness | no unexplained differences in the checks below | one known rollback difference |
-| Ingestion | short runs only | see [ingest rates](#ingest-rates) |
+| Ingestion | partly | 200,000 items/s held for 21 minutes while blocks compact; the stable maximum per signal comes from short runs ([ingest rates](#ingest-rates)) |
 | Elasticity | partly | scale and reader checks pass; see [not tested](#not-tested) |
 | Migration and rollback | partly | single node checked; sharded rollback not tested |
 | Storage contracts | partly | emulators and a one-node Ceph; GCS in part, no live cloud provider |
@@ -159,6 +160,27 @@ not show that a rate holds while blocks compact.
 
 Refused batches get `UNAVAILABLE`, which OTLP clients retry.
 
+### Fixed load while blocks compact
+
+`scripts/checks/sustained_ingest.py --rate 200000 --minutes 20` on `64ff08e`:
+`otlp_load ... mixed` at 200,000 items a second for 21 minutes on a fresh
+server, with compaction every 60 seconds instead of the default 300 for metrics
+and 3,600 for logs, so merges ran during the test.
+
+| Result | Value |
+|---|---:|
+| accepted, whole run and slowest minute | 200,000 items/s |
+| refused batches, rejected requests, dropped buffer rows | 0 |
+| delay until searchable, 1,183 probes | p50 8 ms, p95 18 ms, max 33 ms |
+| peak memory (RSS) | 1,236 MB |
+| unmerged metric blocks | rose to 76–99, then fell to 12–28 at each merge |
+| buffered rows | 0.4 M to 2.2 M |
+
+The unmerged metric block count rose and fell in a cycle of about 4.5 minutes
+and did not climb from one cycle to the next. 21 minutes does not show that
+this holds for hours, and the rate is the one the latency runs used, not a
+measured maximum.
+
 ## Not tested
 
 - 100 M, 1 B and 10 B records. `qualify.py --plan` estimates 360 GB of data,
@@ -179,8 +201,11 @@ Refused batches get `UNAVAILABLE`, which OTLP clients retry.
   [troubleshooting](../operations/troubleshooting.md)).
 - Rows that overflow the query buffer are missing until their block is
   published. Answers say so (`x-parqtel-incomplete`) but cannot return them.
-- Records with equal timestamps can be chosen differently before and after a
-  flush.
+- Records with equal timestamps are chosen differently before and after a
+  flush. Reproduced on `64ff08e`: five log records with one timestamp, asked
+  for the newest two, return the first two to arrive while unflushed and the
+  last two once flushed. Unflushed rows break ties by arrival order, block scans
+  by their reverse.
 - Severity, trace ID and span ID have no postings, by choice: block counts and
   columns cover severity, and trace ID lists cost about 3.2 bytes a record. Dense
   bitmaps are built in memory, not stored.
@@ -193,8 +218,6 @@ Refused batches get `UNAVAILABLE`, which OTLP clients retry.
 - Disk has no tier for range-read chunks, and unfinished multipart uploads need a
   bucket lifecycle rule.
 - Storage has no tenant, dataset or partition keys.
-
-The item on equal timestamps comes from reading the code and has no reproducing test.
 
 ## To finish qualification
 
