@@ -222,7 +222,7 @@ header{height:48px;flex-shrink:0;background:var(--bg-void);border-bottom:1px sol
 .ovw-onboard .ovw-sec-title{margin:0 0 8px;}
 /* RESPONSIVE */
 @media(max-width:1024px){#metrics-inspector{width:280px;}#alert-detail{width:45%;}.slide-over{width:100%;max-width:400px;}#ovw-mid{grid-template-columns:1fr;}}
-@media(max-width:768px){header{padding:0 8px;gap:6px;}#kb-hints{display:none!important;}#facets-panel{position:absolute;inset:0;width:100%;z-index:30;}.nav-tab{padding:3px 6px;font-size:9px;}#builder-bar{flex-wrap:wrap;}#alert-detail{width:100%;}#search-wrap{max-width:200px;}.nav-tab{padding:3px 6px;font-size:10px;}#toolbar{flex-wrap:wrap;height:auto;padding:6px 8px;}#quick-ranges{flex-wrap:wrap;}#alert-detail{position:absolute;inset:0;width:100%;z-index:30;}.slide-over{width:100%;}#metrics-inspector{width:100%;position:absolute;inset:0;z-index:30;}.ovw-wrap{padding:16px 12px 24px;}}
+@media(max-width:768px){header{padding:0 8px;gap:6px;}#kb-hints{display:none!important;}#facets-panel{position:absolute;inset:0;width:100%;z-index:30;}.nav-tab{padding:3px 6px;font-size:9px;}#builder-bar{flex-wrap:wrap;}#alert-detail{width:100%;}.nav-tab{padding:3px 6px;font-size:10px;}#toolbar{flex-wrap:wrap;height:auto;padding:6px 8px;}#quick-ranges{flex-wrap:wrap;}#alert-detail{position:absolute;inset:0;width:100%;z-index:30;}.slide-over{width:100%;}#metrics-inspector{width:100%;position:absolute;inset:0;z-index:30;}.ovw-wrap{padding:16px 12px 24px;}}
 /* FOCUS VISIBLE */
 :focus-visible{outline:2px solid var(--border-focus);outline-offset:2px;}
 [role="tab"][aria-selected="true"]{color:var(--accent);}
@@ -300,16 +300,15 @@ header{height:48px;flex-shrink:0;background:var(--bg-void);border-bottom:1px sol
 .nav-badge.crit{background:var(--err);color:#fff;}
 .nav-badge.warn{background:var(--warn);color:#000;}
 .nav-badge.ok{background:#10b981;color:#000;}
-#search-wrap{flex:1;max-width:500px;position:relative;}
+#querybar{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-start;flex-shrink:0;padding:8px 12px;background:var(--bg-void);border-bottom:1px solid var(--border-subtle);}
+#querybar[hidden]{display:none;}
+#search-wrap{flex:1 1 240px;min-width:0;position:relative;}
+#querybar .preset-btn,#querybar #btn-run{height:32px;}
 #search-box{height:32px;background:var(--bg-surface);border:1px solid var(--border-default);border-radius:6px;display:flex;align-items:center;}
 #search-box:focus-within{border-color:var(--border-focus);}
 #search-clear{background:none;border:none;color:var(--text-muted);cursor:pointer;font-size:14px;padding:0 8px;display:none;flex-shrink:0;line-height:1;}
 #search-clear:hover{color:var(--text-primary);}
 #search-box.has-value #search-clear{display:block;}
-#search-sig{font-size:9px;padding:2px 5px;border-radius:3px;margin-left:8px;flex-shrink:0;font-family:var(--mono);font-weight:700;text-transform:uppercase;letter-spacing:.05em;}
-#search-sig.metrics{color:var(--c0);background:rgba(6,182,212,.08);border:1px solid rgba(6,182,212,.2);}
-#search-sig.logs{color:var(--c2);background:rgba(139,92,246,.08);border:1px solid rgba(139,92,246,.2);}
-#search-sig.traces{color:var(--c1);background:rgba(37,99,235,.08);border:1px solid rgba(37,99,235,.2);}
 #search-input{color:var(--text-primary);caret-color:var(--accent);width:100%;background:transparent;border:none;outline:none;padding:0 10px;font-family:var(--mono);font-size:12px;}
 #ac-drop{display:none;position:absolute;top:calc(100% + 3px);left:0;right:0;background:var(--bg-surface);border:1px solid var(--border-default);border-radius:6px;z-index:200;max-height:260px;overflow-y:auto;box-shadow:0 8px 24px rgba(0,0,0,.6);}
 #ac-drop.open{display:block;}
@@ -421,19 +420,24 @@ header{height:48px;flex-shrink:0;background:var(--bg-void);border-bottom:1px sol
 .af-chip[data-st="RESOLVED"]{border-color:var(--text-muted);color:var(--text-muted);}
 .af-chip[data-st="SUPPRESSED"]{border-color:var(--debug);color:var(--debug);}
 #alert-search{background:var(--bg-surface);border:1px solid var(--border-default);border-radius:4px;color:var(--text-primary);font-size:11px;padding:3px 8px;font-family:var(--mono);width:160px;margin-left:auto;}
-.sql-lang{display:flex;gap:10px;align-items:center;border:1px solid var(--border-default);border-radius:6px;padding:2px 8px;margin-left:8px;font-size:11px;color:var(--text-secondary);}
-.sql-lang legend{font-size:10px;color:var(--text-muted);padding:0 4px;}
-.sql-lang label{cursor:pointer;display:flex;gap:4px;align-items:center;}
+.sql-lang{display:flex;height:32px;border:1px solid var(--border-default);border-radius:6px;padding:2px;gap:2px;}
+.sql-lang legend{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);}
+.sql-lang label{position:relative;display:flex;cursor:pointer;}
+.sql-lang input{position:absolute;opacity:0;pointer-events:none;}
+.sql-lang span{display:flex;align-items:center;padding:0 10px;border-radius:4px;font-size:11px;font-weight:700;color:var(--text-secondary);}
+.sql-lang input:checked+span{background:var(--bg-raised);color:var(--accent);}
+.sql-lang input:focus-visible+span{outline:2px solid var(--border-focus);}
+.sql-lang input:disabled+span{color:var(--text-muted);cursor:not-allowed;opacity:.6;}
 .sql-unavail{font-size:11px;color:var(--warn);margin-left:8px;}
 .sql-lang[hidden],.sql-unavail[hidden],.sql-chart[hidden]{display:none;}
 #sql-ws{flex:1;min-height:0;display:none;flex-direction:column;gap:8px;padding:12px 16px;overflow:auto;}
 body.sql-on #sql-ws{display:flex;}
+body.sql-on #sql-input{display:block;}
 body.sql-on #search-wrap,body.sql-on #metrics-ctrls,body.sql-on #btn-build,body.sql-on #builder-bar,body.sql-on #severity-bar,body.sql-on #workspace{display:none!important;}
 .sql-top{display:flex;gap:12px;flex-wrap:wrap;align-items:flex-start;flex:0 0 auto;}
-.sql-editor{flex:1 1 360px;display:flex;flex-direction:column;gap:4px;}
-.sql-side{flex:0 1 260px;display:flex;flex-direction:column;gap:6px;}
+.sql-side{display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap;}
 .sql-lab,.sql-range-hint,.sql-hint{font-size:11px;color:var(--text-muted);}
-.sql-input{min-height:110px;font-family:var(--mono);font-size:12px;background:var(--bg-surface);color:var(--text-primary);border:1px solid var(--border-default);border-radius:6px;padding:8px;resize:vertical;}
+.sql-input{display:none;flex:1 1 240px;min-width:0;min-height:88px;font-family:var(--mono);font-size:12px;background:var(--bg-surface);color:var(--text-primary);border:1px solid var(--border-default);border-radius:6px;padding:8px;resize:vertical;}
 .sql-input:focus{outline:2px solid var(--border-focus);outline-offset:2px;}
 .sql-schema{font-size:11px;font-family:var(--mono);color:var(--text-secondary);}
 .sql-schema ul{list-style:none;padding-left:8px;}
@@ -478,15 +482,6 @@ body.sql-on #search-wrap,body.sql-on #metrics-ctrls,body.sql-on #btn-build,body.
     </svg>
     <svg width="74" height="24" viewBox="118 0 310 100" role="img" aria-label="parqtel" style="display:block"><path transform='translate(122 4) scale(0.12048)' fill="#F8FAFC" d="M3.1 773.2C1.1 771.5 1.1 771.5 0.9 487.0C0.8 330.5 1.1 201.7 1.5 200.8C2.6 198.0 5.0 197.8 31.3 197.7C53.5 197.6 56.4 197.8 57.5 199.3C59.0 201.4 60.1 231.6 59.4 256.7C58.9 279.5 60.3 281.3 67.5 266.9C79.5 243.1 104.9 218.5 129.0 207.4C160.4 192.8 205.6 190.1 244.0 200.5C331.5 224.2 381.6 310.8 371.0 420.1C364.3 488.7 326.4 549.8 273.5 577.2C221.1 604.4 142.8 604.4 96.7 577.2C94.6 576.0 92.6 575.0 92.4 575.0C92.1 575.0 90.0 573.7 87.7 572.2C85.4 570.6 81.0 567.6 77.9 565.6C74.8 563.5 70.5 560.1 68.4 557.9C64.6 554.0 61.7 553.0 60.5 555.1C60.1 555.7 59.7 604.8 59.5 664.3C59.2 766.9 59.1 772.4 57.4 773.7C54.3 775.9 5.9 775.5 3.1 773.2ZM1458.4 773.8C1456.6 773.4 1454.9 772.3 1454.6 771.5C1454.3 770.6 1454.0 717.8 1454.0 654.1C1453.9 556.1 1453.7 538.1 1452.5 537.6C1450.6 536.9 1446.9 540.1 1442.4 546.1C1437.7 552.6 1420.2 568.4 1411.3 574.2C1385.3 591.4 1354.2 599.2 1317.5 597.7C1255.2 595.1 1213.9 572.5 1178.2 521.3C1152.3 484.1 1138.9 415.1 1147.5 363.5C1153.1 330.3 1164.7 297.6 1177.8 278.2C1178.8 276.7 1181.9 272.2 1184.6 268.1C1199.4 245.7 1231.4 219.6 1255.3 210.3C1258.7 209.0 1263.9 207.0 1266.9 205.8C1272.3 203.7 1273.9 203.3 1295.4 198.5C1346.1 187.4 1407.3 198.9 1442.9 226.2C1453.0 233.9 1453.5 233.5 1453.7 216.6C1454.0 197.2 1451.6 198.6 1482.8 197.9C1508.6 197.4 1511.2 197.6 1513.0 200.9C1513.7 202.4 1514.0 284.7 1514.0 486.7C1514.0 769.9 1514.0 770.5 1512.0 772.5C1509.8 774.7 1465.6 775.8 1458.4 773.8ZM543.0 597.4C504.6 590.1 491.1 584.0 472.9 566.0C457.9 551.1 451.7 539.3 447.9 518.3C439.8 473.1 460.2 434.7 501.5 417.4C511.9 413.0 528.2 408.2 538.0 406.5C543.2 405.6 550.2 404.2 553.5 403.5C564.7 401.0 606.7 396.7 647.5 394.0C689.7 391.2 691.9 390.9 694.1 388.1C696.6 385.0 696.9 304.2 694.5 279.8C692.2 255.3 685.6 239.5 672.0 226.0C664.9 218.8 662.6 217.3 650.7 212.0C630.0 202.8 589.4 203.0 549.0 212.6C532.8 216.4 504.0 226.3 489.8 233.0C482.4 236.5 479.6 236.1 478.4 231.5C477.3 227.0 480.0 223.7 487.0 221.2C490.5 220.0 493.9 218.5 494.6 218.0C495.2 217.4 498.4 216.1 501.6 215.0C504.8 213.9 509.8 212.1 512.5 211.1C571.9 188.5 658.8 187.3 703.5 208.6C728.0 220.2 744.3 238.2 751.8 262.0C756.6 277.2 756.9 287.3 757.0 424.3C757.0 548.1 757.0 548.1 759.5 559.2C762.4 572.2 765.6 577.3 773.5 581.7C781.0 585.8 793.7 586.2 804.1 582.6C816.0 578.5 820.1 579.3 818.6 585.3C816.1 595.2 770.9 601.4 746.0 595.1C718.6 588.3 700.8 568.3 699.5 542.7C698.9 531.8 696.0 532.1 687.2 544.3C668.7 569.8 637.0 588.4 601.0 595.1C589.8 597.1 550.0 598.7 543.0 597.4ZM2093.5 597.3C2038.8 590.8 2022.0 584.8 1989.2 560.2C1957.6 536.5 1933.2 497.6 1923.5 455.0C1917.1 426.8 1916.0 382.1 1921.3 360.0C1922.6 354.2 1924.1 347.5 1924.5 345.2C1924.9 342.8 1926.5 337.1 1928.1 332.7C1929.7 328.2 1931.0 323.9 1931.0 323.2C1931.0 321.2 1936.3 309.2 1944.2 293.5C1967.6 246.7 2006.1 214.8 2056.0 201.1C2076.7 195.4 2080.5 194.9 2101.5 194.3C2153.1 193.1 2192.9 207.3 2221.6 237.2C2249.5 266.3 2265.1 303.4 2266.6 344.5C2267.1 357.6 2266.9 360.8 2265.8 362.4C2264.0 364.7 2257.0 364.8 2098.7 364.9C1987.9 365.0 1987.9 365.0 1985.3 367.6C1980.3 372.6 1983.5 437.8 1990.1 466.5C2003.3 523.7 2031.0 559.9 2075.0 577.3C2090.1 583.2 2126.5 586.8 2144.5 584.1C2147.8 583.6 2155.2 582.4 2161.0 581.6C2182.4 578.4 2217.5 565.0 2239.3 551.7C2245.8 547.7 2248.3 547.8 2250.5 552.1C2253.0 556.9 2251.1 559.1 2238.6 565.9C2199.4 587.2 2156.4 598.2 2114.4 597.9C2104.5 597.8 2095.2 597.5 2093.5 597.3ZM2421.0 597.4C2386.5 593.1 2365.0 578.7 2355.6 553.7C2349.4 537.2 2349.7 549.8 2349.3 320.5C2348.8 59.2 2349.3 5.5 2352.4 3.4C2355.2 1.6 2406.1 -0.5 2409.1 1.0C2410.1 1.6 2411.2 3.5 2411.5 5.3C2411.8 7.0 2412.1 130.4 2412.3 279.5C2412.6 550.5 2412.6 550.5 2415.2 558.8C2423.1 583.8 2444.5 591.6 2477.2 581.4C2488.1 578.0 2491.2 579.0 2489.6 585.6C2487.7 592.9 2444.6 600.3 2421.0 597.4ZM896.0 593.1C891.0 591.7 891.2 599.6 891.1 394.9C890.9 202.0 890.9 202.0 893.3 199.6C895.6 197.3 895.8 197.3 919.3 197.1C943.8 196.9 950.1 197.6 951.6 200.8C952.1 201.7 952.7 225.2 953.0 253.0C953.4 296.4 953.7 303.5 955.0 303.5C955.8 303.5 957.0 302.4 957.7 301.0C958.4 299.6 961.6 292.9 965.0 286.0C973.2 269.1 988.0 246.1 999.3 232.9C1033.1 193.4 1093.1 180.0 1112.3 207.8C1116.4 213.6 1116.2 228.9 1112.0 241.0C1106.2 257.5 1102.7 258.7 1090.6 248.8C1086.3 245.3 1080.8 240.8 1078.2 238.7C1058.3 222.6 1035.9 223.1 1012.9 240.2C996.2 252.6 980.6 273.6 970.4 297.5C969.2 300.2 966.4 306.8 964.2 312.0C962.0 317.2 958.7 327.6 956.8 335.0L953.5 348.5L953.0 469.2C952.5 583.3 952.4 590.0 950.7 591.7C948.8 593.6 901.8 594.8 896.0 593.1ZM1779.0 592.9C1770.6 591.9 1755.5 587.7 1749.6 584.8C1747.5 583.7 1743.9 582.2 1741.8 581.4C1728.4 576.7 1703.3 555.1 1692.6 539.1C1683.2 525.0 1674.2 502.5 1672.6 489.0C1672.2 486.0 1671.3 479.0 1670.5 473.5C1669.4 465.4 1669.2 440.5 1669.5 344.0C1669.7 242.7 1669.5 224.2 1668.4 222.2C1667.0 220.0 1667.0 220.0 1636.4 220.0C1600.3 220.0 1601.0 220.2 1601.0 209.0C1601.0 195.9 1603.4 194.2 1619.8 195.8C1626.8 196.5 1667.7 196.9 1737.5 196.9C1861.5 196.9 1848.7 195.5 1847.7 209.0C1846.8 220.8 1850.5 220.0 1799.0 220.0C1758.6 220.0 1755.2 220.1 1753.8 221.8C1751.4 224.5 1750.2 436.4 1752.5 453.1C1757.5 489.0 1771.0 508.3 1796.2 515.2C1804.8 517.5 1828.6 518.7 1836.7 517.2C1843.1 516.1 1846.1 517.3 1847.1 521.5C1848.5 527.3 1854.2 548.6 1856.5 556.5C1864.6 584.7 1864.5 584.3 1862.6 586.3C1856.8 592.1 1806.4 596.0 1779.0 592.9ZM1342.5 586.1C1382.9 582.7 1419.5 561.6 1443.9 527.6C1454.5 512.9 1453.7 521.0 1454.0 419.0C1454.3 279.3 1453.5 249.6 1449.4 245.1C1437.2 231.5 1400.7 213.0 1378.5 209.1C1374.7 208.4 1368.3 207.2 1364.3 206.4C1340.4 201.7 1306.0 207.3 1285.3 219.1C1268.6 228.6 1249.2 249.5 1239.2 268.5C1230.7 284.9 1219.1 319.6 1217.5 334.0C1217.1 337.0 1216.2 343.3 1215.4 348.0C1205.2 407.9 1215.9 485.2 1240.7 529.5C1247.4 541.4 1249.6 544.5 1258.5 553.9C1283.1 579.7 1307.4 589.0 1342.5 586.1ZM203.1 583.1C231.3 576.0 259.7 552.9 274.9 524.7C301.2 475.7 306.3 454.6 306.4 393.0C306.4 342.6 302.9 321.2 288.5 285.0C264.8 225.4 217.9 197.2 161.0 208.4C130.0 214.4 104.6 230.8 84.6 257.5C80.2 263.4 66.0 287.9 66.0 289.6C66.0 289.9 64.6 293.4 62.8 297.3L59.7 304.5L59.8 418.9C59.9 481.8 60.2 534.2 60.6 535.2C61.3 537.4 77.0 551.5 85.4 557.3C118.9 580.7 168.9 591.7 203.1 583.1ZM610.0 582.0C650.0 570.2 676.3 550.3 692.1 520.1C695.5 513.6 695.5 513.6 695.8 459.8C696.1 397.5 696.7 401.4 686.7 402.4C683.8 402.7 674.5 403.2 666.0 403.5C562.8 407.3 529.5 419.7 513.7 460.0C508.0 474.8 505.9 497.2 508.5 515.5C513.5 550.4 530.9 571.9 562.0 582.2C573.2 585.9 597.3 585.8 610.0 582.0ZM2204.8 352.4C2206.8 351.0 2207.0 350.1 2207.0 341.2C2207.0 295.0 2192.6 252.6 2169.0 229.0C2140.0 200.0 2086.4 195.7 2050.4 219.5C2042.2 224.9 2025.5 242.1 2019.6 251.0C2016.9 255.1 2014.0 259.6 2013.0 261.0C2002.9 276.2 1992.2 308.7 1986.0 343.3C1983.8 355.2 1971.4 354.0 2095.4 354.0C2190.8 354.0 2202.8 353.8 2204.8 352.4ZM1615.7 190.3C1614.1 188.8 1615.3 186.9 1620.6 182.8C1641.1 167.2 1653.8 152.5 1662.8 134.0C1674.8 109.3 1680.5 85.0 1681.7 53.5C1682.1 41.3 1682.6 37.1 1683.8 35.8C1685.9 33.3 1754.0 33.0 1756.0 35.5C1757.5 37.3 1757.5 64.6 1756.0 73.2C1746.3 129.5 1721.0 164.1 1677.3 180.9C1662.3 186.7 1618.7 193.4 1615.7 190.3Z"/></svg>
   </div>
-  <div id="search-wrap">
-    <div id="search-box"><span id="search-sig" class="metrics">MTR</span><input type="text" id="search-input" autocomplete="off" spellcheck="false" placeholder="metric_name{} or service=&quot;name&quot;"><button id="search-clear" title="Clear search (Esc)" aria-label="Clear search">✕</button></div>
-    <div id="ac-drop"></div>
-  </div>
-  <fieldset id="sql-lang" class="sql-lang" hidden><legend>Query language</legend>
-    <label><input type="radio" name="sql-lang" id="sql-r-native" value="native"> Native</label>
-    <label><input type="radio" name="sql-lang" id="sql-r-sql" value="sql"> SQL</label>
-  </fieldset>
-  <span id="sql-unavail" class="sql-unavail" hidden>SQL is not available on this server <button id="sql-native" class="corr-btn" type="button">Use native search</button></span>
   <nav class="nav-tabs" id="signal-tabs" role="tablist" aria-label="Signal type">
     <button class="nav-tab active" data-sig="overview" role="tab" aria-selected="true" aria-controls="view-overview"><svg class="tab-ic"><use href="#i-zoom-out"/></svg> Overview</button>
     <button class="nav-tab" data-sig="metrics" role="tab" aria-selected="false" aria-controls="view-metrics"><svg class="tab-ic"><use href="#i-activity"/></svg> Metrics</button>
@@ -503,6 +498,20 @@ body.sql-on #search-wrap,body.sql-on #metrics-ctrls,body.sql-on #btn-build,body.
     <svg width="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
   </button>
 </header>
+<div id="querybar">
+  <fieldset id="sql-lang" class="sql-lang"><legend>Query language</legend>
+    <label><input type="radio" name="sql-lang" id="sql-r-native" value="native"><span id="lang-native">PromQL</span></label>
+    <label id="lang-sql-label"><input type="radio" name="sql-lang" id="sql-r-sql" value="sql"><span>SQL</span></label>
+  </fieldset>
+  <div id="search-wrap">
+    <div id="search-box"><input type="text" id="search-input" aria-label="Query" autocomplete="off" spellcheck="false" placeholder="metric_name{} or service=&quot;name&quot;"><button id="search-clear" title="Clear search (Esc)" aria-label="Clear search">✕</button></div>
+    <div id="ac-drop"></div>
+  </div>
+  <textarea id="sql-input" class="sql-input" aria-label="SQL query" spellcheck="false" rows="4" aria-describedby="sql-hint sql-range-hint" placeholder="SELECT … FROM metrics, logs or traces"></textarea>
+  <button id="btn-build" class="preset-btn" aria-pressed="false" title="Toggle guided builder (metrics only)" style="display:none;">Builder</button>
+  <button id="btn-run" title="Run (Ctrl/⌘+Enter)">Run</button>
+  <span id="sql-unavail" class="sql-unavail" hidden>SQL is not available on this server <button id="sql-native" class="corr-btn" type="button">Use native search</button></span>
+</div>
 <div id="toolbar">
   <div id="quick-ranges" style="display:flex;gap:4px;">
     <button class="preset-btn" id="btn-zoom-out" aria-label="Zoom out time range" title="Zoom out 2×">«</button>
@@ -523,16 +532,10 @@ body.sql-on #search-wrap,body.sql-on #metrics-ctrls,body.sql-on #btn-build,body.
     <select id="sel-refresh" class="toolbar-select"><option value="0">Off</option><option value="10000" selected>10s</option><option value="30000">30s</option><option value="60000">1m</option><option value="300000">5m</option></select>
   </div>
   <div style="flex:1"></div>
-  <button id="btn-build" class="preset-btn" aria-pressed="false" title="Toggle guided builder (metrics only)" style="display:none;">Builder</button>
-  <button id="btn-run">RUN_QUERY</button>
 </div>
 <section id="sql-ws" aria-label="SQL query workspace">
   <div class="sql-top">
-    <div class="sql-editor">
-      <label for="sql-input" class="sql-lab">SQL query</label>
-      <textarea id="sql-input" class="sql-input" spellcheck="false" rows="5" aria-describedby="sql-hint sql-range-hint" placeholder="SELECT … FROM metrics, logs or traces"></textarea>
-      <p id="sql-range-hint" class="sql-range-hint">The selected time range applies to every table. A query reads all of its rows, up to a server limit, before LIMIT applies.</p>
-    </div>
+    <p id="sql-range-hint" class="sql-range-hint">The selected time range applies to every table. A query reads all of its rows, up to a server limit, before LIMIT applies.</p>
     <div class="sql-side">
       <details class="sql-schema"><summary>Tables &amp; columns</summary><div id="sql-schema-body"></div></details>
       <details class="sql-schema"><summary>Starred SQL</summary><div id="sql-star-body"></div></details>
@@ -1053,6 +1056,7 @@ function bldSync(){
   btn.style.display=ST.sig==='metrics'?'':'none';
   btn.classList.toggle('active',!!ST.metrics.builder);btn.setAttribute('aria-pressed',String(!!ST.metrics.builder));
   if(!bldVisible())return;
+  loadKeys('metrics',_bld.metric).then(fresh=>{if(fresh)bldSync();});
   // function select (once)
   const fns=$('bld-fn');
   if(!fns.options.length){
@@ -1068,9 +1072,18 @@ function bldSync(){
   else if(cur&&names.includes(cur))sel.value=cur;
   else if(_bld.metric&&_bld.metric!=='(no metrics indexed)'){const o=document.createElement('option');o.value=_bld.metric;o.textContent=_bld.metric;sel.appendChild(o);sel.value=_bld.metric;}
   _bld.metric=sel.value;
-  bldRenderArgs();
-  bldRenderFilters();
+  /* A data refresh must not replace the field being typed in: update its key list in place. */
+  if(bar.contains(document.activeElement)&&/^(INPUT|SELECT)$/.test(document.activeElement.tagName))bldRefreshKeys();
+  else{bldRenderArgs();bldRenderFilters();}
   bldPreview();
+}
+function bldRefreshKeys(){
+  const keys=keysFor('metrics',_bld.metric);
+  $('bld-filters').querySelectorAll('.bld-filter select:first-child').forEach(sel=>{
+    if(sel===document.activeElement)return;
+    const cur=sel.value;
+    sel.replaceChildren(...[...new Set([...keys,cur].filter(Boolean))].map(k=>new Option(k,k,false,k===cur)));
+  });
 }
 function bldRenderArgs(){
   const host=$('bld-fargs');host.innerHTML='';
@@ -1102,7 +1115,7 @@ function bldRenderArgs(){
     const inp=document.createElement('select');
     const oNone=document.createElement('option');oNone.value='';oNone.textContent='(none)';inp.appendChild(oNone);
     const oAll=document.createElement('option');oAll.value='*';oAll.textContent='(all labels)';inp.appendChild(oAll);
-    const grpOpts=[...new Set([...ST.server.labels,_bld.grouping].filter(Boolean))];
+    const grpOpts=[...new Set([...keysFor('metrics',_bld.metric),_bld.grouping].filter(Boolean))];
     grpOpts.forEach(l=>{const o=document.createElement('option');o.value=l;o.textContent=l;inp.appendChild(o);});
     inp.onchange=()=>{_bld.grouping=inp.value;bldPreview();};
     if(_bld.grouping&&[...inp.options].some(o=>o.value===_bld.grouping))inp.value=_bld.grouping;
@@ -1134,7 +1147,7 @@ function bldRenderFilters(){
     const key=document.createElement('select');
     // Keep the filter's key selectable even if the label list hasn't
     // arrived yet (a parsed key must not render as a blank select).
-    const keyOpts=[...new Set([...ST.server.labels,f.key].filter(Boolean))];
+    const keyOpts=[...new Set([...keysFor('metrics',_bld.metric),f.key].filter(Boolean))];
     keyOpts.forEach(l=>{const o=document.createElement('option');o.value=l;o.textContent=l;if(l===f.key)o.selected=true;key.appendChild(o);});
     key.onchange=()=>{_bld.filters[i].key=key.value;_bld.filters[i].val='';bldRenderFilters();bldPreview();};
     const op=document.createElement('select');['=','!=','=~','!~'].forEach(o=>{const opt=document.createElement('option');opt.value=o;opt.textContent=o;if(o===f.op)opt.selected=true;op.appendChild(opt);});
@@ -1205,8 +1218,8 @@ function bldPreview(){
   tx($('bld-hc-note'),q?'':'select metric + function');
 }
 $('btn-build').onclick=()=>{ST.metrics.builder=!ST.metrics.builder;if(ST.metrics.builder){/* Reverse-parse the typed query so its metric + label filters survive into the builder (they were dropped before). */bldParse((E.qIn.value||'').trim());/* If metric names/labels haven't arrived yet, fetch them now so the dropdowns aren't blank. */if(!ST.server.names.length||!ST.server.labels.length){prefetch().then(()=>bldSync()).catch(()=>{});}}else{const q=bldPromQL();if(q){E.qIn.value=q;updateSearchClear();runQuery();}}bldSync();};
-$('bld-metric').onchange=()=>{_bld.metric=$('bld-metric').value;bldPreview();};
-$('bld-add-filter').onclick=()=>{_bld.filters.push({key:ST.server.labels[0]||'service_name',op:'=',val:''});bldRenderFilters();bldPreview();};
+$('bld-metric').onchange=()=>{_bld.metric=$('bld-metric').value;bldSync();};
+$('bld-add-filter').onclick=()=>{_bld.filters.push({key:keysFor('metrics',_bld.metric)[0]||'service.name',op:'=',val:''});bldRenderFilters();bldPreview();};
 
 /* ═══ LOG FACETS ═══ */
 async function loadFacets(){
@@ -1263,9 +1276,11 @@ function showWarn(msg){tx(E.bannerTxt,msg);E.banner.classList.add('visible');E.b
 function showError(msg){tx(E.bannerTxt,msg);E.banner.classList.add('visible');E.banner.style.cssText='display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid rgba(248,113,113,.3);background:rgba(248,113,113,.07);padding:5px 16px;font-size:11px;font-family:var(--mono);color:var(--err);';setStatus(false);}
 
 /* QUERY */
-async function runQuery(){if(sqlMode()&&SQL.cap!==false)return;if(ST.sig==='alerts'||ST.sig==='overview')return;E.lb.classList.add('on');closeBanner();showSkeleton(ST.sig);updateUrl();if(E.tFrom.value&&E.tTo.value){ST.range.startNs=new Date(E.tFrom.value).getTime()*1e6;ST.range.endNs=new Date(E.tTo.value).getTime()*1e6;}if(!ST.range.startNs||!ST.range.endNs||ST.range.startNs>=ST.range.endNs)setRange(ST.range.presetMin||360,false);const step=computeStep();const raw=(E.qIn.value||'').trim();try{if(ST.sig==='metrics')await queryMetrics(raw,step);else if(ST.sig==='logs')await queryLogs(raw);else if(ST.sig==='traces')await queryTraces(raw);renderHistogram();}catch(e){if(e.name==='AbortError')return;if(!raw){setStatus(true);renderMetrics();return;}showError(e.message);}finally{E.lb.classList.remove('on');}}
+const ran={};
+/* `refresh` re-runs what was last run: a half-typed query must not replace the results. */
+async function runQuery(refresh){if(sqlMode()&&SQL.cap!==false)return;if(ST.sig==='alerts'||ST.sig==='overview')return;E.lb.classList.add('on');closeBanner();showSkeleton(ST.sig);if(refresh!==true)updateUrl();if(E.tFrom.value&&E.tTo.value){ST.range.startNs=new Date(E.tFrom.value).getTime()*1e6;ST.range.endNs=new Date(E.tTo.value).getTime()*1e6;}if(!ST.range.startNs||!ST.range.endNs||ST.range.startNs>=ST.range.endNs)setRange(ST.range.presetMin||360,false);const step=computeStep();const raw=refresh===true&&ST.sig in ran?ran[ST.sig]:(E.qIn.value||'').trim();ran[ST.sig]=raw;try{if(ST.sig==='metrics')await queryMetrics(raw,step);else if(ST.sig==='logs')await queryLogs(raw);else if(ST.sig==='traces')await queryTraces(raw);renderHistogram();}catch(e){if(e.name==='AbortError')return;if(!raw){setStatus(true);renderMetrics();return;}showError(e.message);}finally{E.lb.classList.remove('on');}}
 function showSkeleton(sig){if(sig==='metrics'){E.chartArea.innerHTML='<div class="skel skel-chart"></div>';E.legend.innerHTML='';E.tblCanvas.innerHTML='';}else if(sig==='logs'){E.logsScroll.innerHTML='<div style="padding:12px"><div class="skel skel-row"></div><div class="skel skel-row" style="width:92%"></div><div class="skel skel-row" style="width:97%"></div><div class="skel skel-row" style="width:88%"></div><div class="skel skel-row" style="width:95%"></div><div class="skel skel-row" style="width:90%"></div><div class="skel skel-row" style="width:93%"></div></div>';}else if(sig==='traces'){$('trace-chart').innerHTML='<div style="padding:12px"><div class="skel skel-row"></div><div class="skel skel-row" style="width:85%"></div><div class="skel skel-row" style="width:95%"></div><div class="skel skel-row" style="width:80%"></div><div class="skel skel-row" style="width:90%"></div></div>';}}
-async function queryMetrics(raw,step){const start=ST.range.startNs/1e9,end=ST.range.endNs/1e9;let q=raw;if(q&&!q.includes('{')&&!q.includes('(')&&q!=='{}')q=q+'{}';if(!q||q==='{}'){if(ST.server.names.length>0){q=ST.server.names[0];if(!raw)E.qIn.value=q;}else{await prefetch();if(ST.server.names.length>0){q=ST.server.names[0];if(!raw)E.qIn.value=q;}else{ST.metrics.result=[];renderMetrics();return;}}}const url=`/api/v1/query_range?query=${encodeURIComponent(q)}&start=${start}&end=${end}&step=${Math.max(1,Math.floor(step))}s`;const res=await apiFetch(url);if(res.status!=='success'){throw new Error(res.error||'Query failed');}const data=res.data||{};ST.metrics.result=data.result||[];ST.metrics.total=data.totalSeriesCount||ST.metrics.result.length;ST.metrics.volSummary=data.volumeSummary||null;setStatus(true);renderMetrics();}
+async function queryMetrics(raw,step){const start=ST.range.startNs/1e9,end=ST.range.endNs/1e9;let q=raw;if(q&&!q.includes('{')&&!q.includes('(')&&q!=='{}')q=q+'{}';if(!q||q==='{}'){if(ST.server.names.length>0){q=ST.server.names[0];if(!raw&&!E.qIn.value)E.qIn.value=q;}else{await prefetch();if(ST.server.names.length>0){q=ST.server.names[0];if(!raw&&!E.qIn.value)E.qIn.value=q;}else{ST.metrics.result=[];renderMetrics();return;}}}const url=`/api/v1/query_range?query=${encodeURIComponent(q)}&start=${start}&end=${end}&step=${Math.max(1,Math.floor(step))}s`;const res=await apiFetch(url);if(res.status!=='success'){throw new Error(res.error||'Query failed');}const data=res.data||{};ST.metrics.result=data.result||[];ST.metrics.total=data.totalSeriesCount||ST.metrics.result.length;ST.metrics.volSummary=data.volumeSummary||null;setStatus(true);renderMetrics();}
 async function queryLogs(raw){const start=ST.range.startNs/1e9,end=ST.range.endNs/1e9;const q=(raw||'{}').trim();let url=`/api/v1/logs?query=${encodeURIComponent(q)}&start=${start}&end=${end}&limit=2000&order=desc`;
   /* Selector-shaped filters (`key="v"` / `{...}`) take a legacy path that skips field
      predicates for buffered (not yet flushed) logs and silently returns everything.
@@ -1467,15 +1482,63 @@ function injectFilter(token){let cur=(E.qIn.value||'').trim();if(ST.sig==='metri
 /* AUTOCOMPLETE */
 let acIdx=-1,acList=[];
 async function prefetch(){try{const r=await fetch('/api/v1/label/__name__/values');if(r.ok){const j=await r.json();ST.server.names=(j.data||[]).sort();tx($('srv-count'),ST.server.names.length);if(ST.sig==='overview')tx($('ovw-metrics-val'),ST.server.names.length.toLocaleString());}}catch{}try{{const j=await sharedJson('/api/v1/labels',SHARED_MS);if(j){ST.server.labels=(j.data||[]).filter(l=>l!=='__name__');if(ST.sig==='metrics'&&ST.metrics.builder)bldSync();}}}catch{}}
+/* Label keys seen in the last hour: of one metric, or of a whole signal. Refreshed at most once a minute. */
+const recent={};
+function keysFor(sig,metric){return (recent[metric&&'m:'+metric]||{}).keys||(recent[sig]||{}).keys||[];}
+async function loadKeys(sig,metric){
+  if(sig!=='metrics'&&sig!=='logs')return false;
+  const id=metric?'m:'+metric:sig,c=recent[id]||(recent[id]={at:0,keys:null});
+  if(Date.now()-c.at<60000)return metric&&!c.keys?loadKeys(sig):false;
+  c.at=Date.now();
+  const end=Math.ceil(Date.now()/1000),range=`start=${end-3600}&end=${end}`;
+  try{
+    const r=await fetch(metric?`/api/v1/series?match[]=${encodeURIComponent(metric)}&${range}&limit=1000`:`/api/v1/labels?signal=${sig}&${range}`);
+    if(!r.ok)throw new Error(r.status);
+    const data=(await r.json()).data||[];
+    const keys=metric?[...new Set(data.flatMap(Object.keys))].sort():data;
+    /* A metric with no series in the hour keeps the signal-wide list. */
+    c.keys=!metric||keys.length?keys.filter(l=>l!=='__name__'):null;
+    return c.keys?true:loadKeys(sig);
+  }catch{return metric?loadKeys(sig):(c.at=0,false);}
+}
+/* The word at the cursor, and what may be typed there: a metric name, a label key, or nothing. */
+function acContext(sig){
+  const raw=E.qIn.value,at=E.qIn.selectionStart??raw.length,before=raw.slice(0,at);
+  const word=/[A-Za-z_][\w.:]*$|$/.exec(before)[0],head=before.slice(0,before.length-word.length);
+  const ctx={start:at-word.length,end:at,word,kind:'',metric:''};
+  if(sig==='metrics'){
+    const open=/([A-Za-z_:][\w.:]*)\s*\{[^{}]*$/.exec(head);
+    ctx.metric=open?open[1]:(raw.match(/[A-Za-z_:][\w.:]*/g)||[]).find(t=>ST.server.names.includes(t))||'';
+  }
+  if((head.match(/"/g)||[]).length%2)return ctx;
+  const prev=head.trimEnd().slice(-1);
+  if(sig==='logs'){if(!/[=~<>:!]/.test(prev))ctx.kind='key';return ctx;}
+  if(/\b(by|without)\s*\([^)]*$/.test(head))ctx.kind='group';
+  else if(head.lastIndexOf('{')>head.lastIndexOf('}')){if(prev==='{'||prev===',')ctx.kind='key';}
+  else if(head.lastIndexOf('[')<=head.lastIndexOf(']'))ctx.kind='metric';
+  return ctx;
+}
 function showAC(){const raw=E.qIn.value,dd=E.acDrop;dd.innerHTML='';acList=[];acIdx=-1;
 if(!raw){const sv=savedViews()[ST.sig]||[];if(sv.length){const ssec=document.createElement('div');const shdr=document.createElement('div');shdr.className='ac-hdr';shdr.textContent='Starred views';ssec.appendChild(shdr);sv.forEach(v=>{const it=document.createElement('div');it.className='ac-item';const t=document.createElement('span');t.textContent=v.name;const ty=document.createElement('span');ty.className='ac-type';ty.textContent='saved';it.append(t,ty);it.onclick=(e)=>{e.stopPropagation();closeAC();openSavedView(ST.sig,v);};ssec.appendChild(it);});dd.appendChild(ssec);}}
-if(ST.sig==='traces'){const traceHints=['(paste a trace_id to search)','(leave empty for recent traces)'];if(!raw){const sec=document.createElement('div');const hdr=document.createElement('div');hdr.className='ac-hdr';hdr.textContent='Traces';sec.appendChild(hdr);traceHints.forEach(h=>{const it=document.createElement('div');it.className='ac-item';it.style.color='var(--text-muted)';it.textContent=h;sec.appendChild(it);});dd.appendChild(sec);dd.classList.add('open');}else{dd.classList.remove('open');}return;}const inBrace=raw.includes('{');const partial=(inBrace?raw.split(/[{,]/).pop().trim().split('=')[0]:raw).toLowerCase();let src,hdrText,typText;if(ST.sig==='logs'){src=['service_name','k8s_namespace','k8s_pod_name','severity_text','body','trace_id'];hdrText='Log Fields';typText='field';}else{src=!inBrace?ST.server.names:ST.server.labels;hdrText=!inBrace?'Metrics':'Labels';typText=!inBrace?'metric':'key';}const matches=src.filter(n=>!partial||n.toLowerCase().includes(partial)).slice(0,12);if(!matches.length){if(!raw&&dd.children.length){dd.classList.add('open');}else{dd.classList.remove('open');}return;}const sec=document.createElement('div');const hdr=document.createElement('div');hdr.className='ac-hdr';hdr.textContent=hdrText;sec.appendChild(hdr);matches.forEach(m=>{acList.push(m);const it=document.createElement('div');it.className='ac-item';it.dataset.aci=acList.length-1;const txt=document.createElement('span');txt.textContent=m;const typ=document.createElement('span');typ.className='ac-type';typ.textContent=typText;it.append(txt,typ);sec.appendChild(it);});dd.appendChild(sec);dd.classList.add('open');}
+if(ST.sig==='traces'){const traceHints=['(paste a trace_id to search)','(leave empty for recent traces)'];if(!raw){const sec=document.createElement('div');const hdr=document.createElement('div');hdr.className='ac-hdr';hdr.textContent='Traces';sec.appendChild(hdr);traceHints.forEach(h=>{const it=document.createElement('div');it.className='ac-item';it.style.color='var(--text-muted)';it.textContent=h;sec.appendChild(it);});dd.appendChild(sec);dd.classList.add('open');}else{dd.classList.remove('open');}return;}const c=acContext(ST.sig),partial=c.word.toLowerCase();
+const sig=ST.sig;if(c.kind!=='metric'&&c.kind)loadKeys(sig,c.metric).then(fresh=>{if(!fresh||ST.sig!==sig||document.activeElement!==E.qIn||!E.acDrop.classList.contains('open'))return;
+  /* Keep the arrow-key selection across the re-render. */
+  const i=acIdx;showAC();acIdx=Math.min(i,acList.length-1);E.acDrop.querySelectorAll('.ac-item').forEach((el,n)=>el.classList.toggle('sel',n===acIdx));});
+let src=[],hdrText='',typText='';
+if(c.kind==='metric'){src=ST.server.names;hdrText='Metrics';typText='metric';}
+else if(c.kind){src=sig==='logs'?[...new Set(['service','severity',...keysFor('logs')])]:keysFor('metrics',c.metric);hdrText=c.metric&&(recent['m:'+c.metric]||{}).keys?`Labels of ${c.metric}, last hour`:'Labels from the last hour';typText='label';}
+const matches=src.filter(n=>!partial||n.toLowerCase().includes(partial)).slice(0,12);if(!matches.length){if(!raw&&dd.children.length){dd.classList.add('open');}else{dd.classList.remove('open');}return;}const sec=document.createElement('div');const hdr=document.createElement('div');hdr.className='ac-hdr';hdr.textContent=hdrText;sec.appendChild(hdr);matches.forEach(m=>{acList.push(m);const it=document.createElement('div');it.className='ac-item';it.dataset.aci=acList.length-1;const txt=document.createElement('span');txt.textContent=m;const typ=document.createElement('span');typ.className='ac-type';typ.textContent=typText;it.append(txt,typ);sec.appendChild(it);});dd.appendChild(sec);dd.classList.add('open');}
 function closeAC(){E.acDrop.classList.remove('open');acIdx=-1;}
-function selAC(item){const raw=E.qIn.value,inBrace=raw.includes('{');if(inBrace){const p=Math.max(raw.lastIndexOf('{'),raw.lastIndexOf(','));E.qIn.value=raw.slice(0,p+1)+item+'=';}else{E.qIn.value=item;}closeAC();E.qIn.focus();}
+function selAC(item){
+  const raw=E.qIn.value,c=acContext(ST.sig);
+  const add=item+(c.kind==='key'&&!/^\s*[=!~<>:]/.test(raw.slice(c.end))?'=':'');
+  E.qIn.value=raw.slice(0,c.start)+add+raw.slice(c.end);
+  closeAC();E.qIn.focus();E.qIn.setSelectionRange(c.start+add.length,c.start+add.length);updateSearchClear();
+}
 E.qIn.addEventListener('focus',showAC);E.qIn.addEventListener('input',()=>{showAC();updateSearchClear();clearPreset();});
 function updateSearchClear(){$('search-box').classList.toggle('has-value',!!E.qIn.value);}
 $('search-clear').addEventListener('click',()=>{E.qIn.value='';updateSearchClear();closeAC();runQuery();E.qIn.focus();});
-E.qIn.addEventListener('keydown',e=>{if(!E.acDrop.classList.contains('open')){if(e.key==='Enter'){e.preventDefault();runQuery();}return;}if(e.key==='ArrowDown'){e.preventDefault();acIdx=Math.min(acIdx+1,acList.length-1);}else if(e.key==='ArrowUp'){e.preventDefault();acIdx=Math.max(acIdx-1,-1);}else if(e.key==='Enter'||e.key==='Tab'){e.preventDefault();if(acIdx>=0)selAC(acList[acIdx]);else{closeAC();if(e.key==='Enter')runQuery();}return;}else if(e.key==='Escape'){closeAC();return;}E.acDrop.querySelectorAll('.ac-item').forEach((el,ii)=>el.classList.toggle('sel',ii===acIdx));});
+E.qIn.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();closeAC();runQuery();return;}if(!E.acDrop.classList.contains('open')){if(e.key==='Enter'){e.preventDefault();runQuery();}return;}if(e.key==='ArrowDown'){e.preventDefault();acIdx=Math.min(acIdx+1,acList.length-1);}else if(e.key==='ArrowUp'){e.preventDefault();acIdx=Math.max(acIdx-1,-1);}else if(e.key==='Enter'||e.key==='Tab'){e.preventDefault();if(acIdx>=0)selAC(acList[acIdx]);else{closeAC();if(e.key==='Enter')runQuery();}return;}else if(e.key==='Escape'){closeAC();return;}E.acDrop.querySelectorAll('.ac-item').forEach((el,ii)=>el.classList.toggle('sel',ii===acIdx));});
 E.acDrop.addEventListener('click',e=>{const it=e.target.closest('.ac-item');if(it)selAC(acList[+it.dataset.aci]);});
 document.addEventListener('click',e=>{if(!E.qIn.contains(e.target)&&!E.acDrop.contains(e.target))closeAC();});
 /* ═══ ALERT CONSOLE ═══ */
@@ -2147,14 +2210,15 @@ function switchSig(sig,fromUrl=false){
   E.mCtrls.style.display=sig==='metrics'?'flex':'none';
   E.kbHints.classList.toggle('visible',sig==='alerts');
   $('toolbar').style.display=sig==='alerts'||sig==='overview'?'none':'flex';
+  $('querybar').hidden=!SQL_SIGS.includes(sig);
+  if(SQL_SIGS.includes(sig))tx($('lang-native'),LANG[sig]);
+  $('sql-r-native').parentElement.title=sig==='metrics'?'PromQL-compatible (ParQL)':'';
   $('volume-histogram').style.display=sig==='alerts'||sig==='traces'||sig==='overview'?'none':'block';
   // Context-aware search: clear value, update placeholder + signal badge
   if(!fromUrl){E.qIn.value='';updateSearchClear();}
-  const ph={overview:'Type to search — or pick a view',metrics:'metric_name{} or service="name"',logs:'service="name" or severity="ERROR"',traces:'trace_id or leave empty for recent',alerts:''};
+  const ph={overview:'Type to search — or pick a view',metrics:'metric_name{} or service="name"',logs:'service="name" or severity="ERROR"',traces:'Trace ID, or leave empty for recent',alerts:''};
   E.qIn.setAttribute('placeholder',ph[sig]||'');
-  const sigBadge=$('search-sig');sigBadge.className=sig;
-  const sigTxt={overview:'OVR',metrics:'MTR',logs:'LOG',traces:'TRC',alerts:'ALT'};sigBadge.textContent=sigTxt[sig]||'';
-  if(typeof bldSync==='function')bldSync();
+    if(typeof bldSync==='function')bldSync();
   if(sig==='alerts'){pollAlerts();setupAlertPolling();}
   if(!fromUrl)updateUrl();
   if(sig==='alerts')switchAlertView(ST.alerts.subView,true);
@@ -2235,7 +2299,7 @@ document.addEventListener('keydown',e=>{
 });
 
 /* REFRESH */
-function setupRefresh(){if(ST.refreshTmr)clearInterval(ST.refreshTmr);const ms=+E.selRef.value;if(ms>0)ST.refreshTmr=setInterval(()=>{if(ST.range.presetMin)setRange(ST.range.presetMin,false);runQuery();},ms);}
+function setupRefresh(){if(ST.refreshTmr)clearInterval(ST.refreshTmr);const ms=+E.selRef.value;if(ms>0)ST.refreshTmr=setInterval(()=>{if(ST.range.presetMin)setRange(ST.range.presetMin,false);runQuery(true);},ms);}
 E.selRef.addEventListener('change',setupRefresh);
 E.selStep.addEventListener('change',computeStep);
 
@@ -2277,6 +2341,7 @@ $('help-modal').addEventListener('click',e=>{if(e.target.id==='help-modal')$('he
 
 /* ═══ SQL WORKSPACE ═══ */
 const SQL_SIGS=['metrics','logs','traces'];
+const LANG={metrics:'PromQL',logs:'ParqtelQL',traces:'Trace ID'};
 const SQL_PAGE=50;
 const SQL_EX_ROWS=100;
 const SQL_EX={metrics:'SELECT timestamp_ns, metric_name, value_float, value_int FROM metrics ORDER BY timestamp_ns DESC LIMIT 100',logs:'SELECT timestamp_ns, severity_text, service_name, body FROM logs ORDER BY timestamp_ns DESC LIMIT 100',traces:'SELECT start_time_ns, span_name, service_name, duration_ns, trace_id FROM traces ORDER BY start_time_ns DESC LIMIT 100'};
@@ -2298,11 +2363,12 @@ function syncSql(){
     if(sqlMode()){if(!SQL.seeded[sig]){SQL.seeded[sig]=1;if(!SQL.draft[sig])SQL.draft[sig]=SQL_EX[sig];}ta.value=SQL.draft[sig];}
   }
   document.body.classList.toggle('sql-on',ws);
-  $('sql-lang').hidden=!(SQL_SIGS.includes(sig)&&SQL.cap===true);
+  $('sql-r-sql').disabled=SQL.cap!==true;
+  $('lang-sql-label').title=SQL.cap===false?'SQL is not available on this server':'';
   $('sql-r-sql').checked=sqlMode();$('sql-r-native').checked=!sqlMode();
   $('sql-unavail').hidden=!(sqlMode()&&SQL.cap===false);
   const blank=!ta.value.trim();
-  $('btn-run').textContent=ws?'Run SQL':'RUN_QUERY';
+  $('btn-run').textContent=ws?'Run SQL':'Run';
   $('btn-run').disabled=ws&&blank;
   tx($('sql-hint'),ws&&blank?'Enter a SQL query to run.':'');
   document.querySelectorAll('#signal-tabs [data-sig]').forEach(t=>{const s=t.dataset.sig;if(SQL_SIGS.includes(s))t.setAttribute('aria-controls',ws&&s===sig?'sql-ws':'view-'+s);});

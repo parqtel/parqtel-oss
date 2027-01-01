@@ -65,7 +65,7 @@ HTTP request bodies may be gzip-compressed; the gRPC server accepts gzip too.
 | GET | `/api/v1/status/walreplay` | Not supported: returns HTTP 500 `unavailable` |
 | GET | `/api/v1/status/tsdb` | Not supported: returns HTTP 500 `unavailable` |
 | POST | `/api/v1/sql` | Read-only SQL over `metrics`, `logs` and `traces`; only on role `all` with the `sql` build feature |
-| GET | `/api/v1/labels` | List all label names |
+| GET | `/api/v1/labels` | List all label names; `signal=metrics\|logs` with `start` and `end` lists one signal's names in that window |
 | GET | `/api/v1/label/__name__/values` | List metric names |
 | GET | `/api/v1/label/:name/values` | List values for a label |
 | GET | `/api/v1/metadata` | Metric name to `type`, `help` and `unit` (`metric`, `limit`, `limit_per_metric`) |
@@ -77,6 +77,10 @@ range. In the console's SQL mode, an example query that is over the limit runs
 on a shorter recent range when that still returns the same newest rows, and any
 other query over the limit offers shorter ranges to run. The console shows
 result timestamps in local time; the API returns UTC.
+
+The console has one query bar for `PromQL` (metrics), `ParqtelQL` (logs) or a
+trace ID, each switchable to SQL. Its label suggestions and builder lists come
+from the last hour of data; for a named metric, from that metric's series.
 
 Instant queries use a 5-minute lookback (`query.lookback_delta_ns`, default
 `300000000000`). Range steps run from `start` up to and including `end` if it

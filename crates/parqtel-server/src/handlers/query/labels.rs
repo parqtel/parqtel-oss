@@ -185,13 +185,46 @@ pub async fn list_metric_names(
 }
 
 /// Handler for GET /api/v1/labels.
-pub async fn list_label_names(State(state): State<AppState>) -> Response {
-    let names = state.inner.query_executor.list_labels(None).await;
+///
+/// `signal=metrics|logs` lists that signal's names in `[start, end]` only.
+/// Without it the response is every indexed name of both, as before.
+pub async fn list_label_names(
+    State(state): State<AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+) -> Response {
+    let pairs: Vec<(String, String)> = form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let bad = |msg: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"status": "error", "errorType": "bad_data", "error": msg})),
+        )
+            .into_response()
+    };
+    let signal = match pairs.iter().rev().find(|(k, _)| k == "signal") {
+        None => None,
+        Some((_, v)) if v == "metrics" => Some(parqtel_core::SignalType::Metrics),
+        Some((_, v)) if v == "logs" => Some(parqtel_core::SignalType::Logs),
+        Some((_, v)) => return bad(format!("invalid signal: {v}")),
+    };
+    let executor = &state.inner.query_executor;
+    let names: Vec<String> = match signal {
+        None => executor.list_labels(None).await.into_iter().collect(),
+        Some(signal) => match parse_match_params(&pairs) {
+            Ok((_, start_ns, end_ns)) => executor
+                .label_names_in(signal, start_ns, end_ns)
+                .await
+                .into_iter()
+                .collect(),
+            Err(e) => return bad(e),
+        },
+    };
     (
         StatusCode::OK,
         Json(PrometheusResponse {
             status: "success".into(),
-            data: names.into_iter().collect::<Vec<_>>(),
+            data: names,
             warnings: Vec::new(),
         }),
     )

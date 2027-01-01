@@ -1,8 +1,8 @@
 //! Metric and label-name / label-value discovery.
 
 use super::QueryExecutor;
-use parqtel_core::Scanner;
-use std::collections::HashSet;
+use parqtel_core::{Scanner, SignalType};
+use std::collections::{BTreeSet, HashSet};
 
 impl QueryExecutor {
     /// Returns a list of all known metric names.
@@ -58,6 +58,32 @@ impl QueryExecutor {
         // Include labels from in-memory buffer
         for n in self.buffer.label_names().await {
             names.insert(n);
+        }
+        names
+    }
+
+    /// Label names of one signal's data in `[start_ns, end_ns]`: the names
+    /// listed by every block overlapping the window, plus unflushed rows. Blocks
+    /// are not read, so a name can come from just before the window.
+    pub async fn label_names_in(
+        &self,
+        signal: SignalType,
+        start_ns: i64,
+        end_ns: i64,
+    ) -> BTreeSet<String> {
+        self.mark_without_writers("the label list");
+        let (index, mut names) = match signal {
+            SignalType::Logs => (
+                &self.log_index,
+                self.buffer.log_label_names_in(start_ns, end_ns).await,
+            ),
+            _ => (
+                &self.index,
+                self.buffer.metric_label_names_in(start_ns, end_ns).await,
+            ),
+        };
+        for block in index.read().await.query(start_ns, end_ns, None) {
+            names.extend(block.label_names);
         }
         names
     }
