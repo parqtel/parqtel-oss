@@ -64,8 +64,8 @@ jobs:
         with:
           targets: ${{ matrix.target }}
           cache-key: release-dist-${{ matrix.target }}
-      # release-dist = fat LTO + 1 codegen unit (Cargo.toml). Local/CI builds
-      # use the faster thin-LTO `release` profile.
+      # release-dist = thin LTO + 1 codegen unit (Cargo.toml). Local/CI builds
+      # use the faster `release` profile (16 codegen units).
       - name: Build
         run: cargo build --profile release-dist --locked -p parqtel-server --target ${{ matrix.target }}
       - name: Package

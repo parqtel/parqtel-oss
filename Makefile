@@ -86,7 +86,7 @@ build: | tools ## Debug build (auto-fetches protoc into .tools/ if missing)
 release: | tools ## Optimised release build (thin LTO, stripped — fast)
 	cargo build --release
 
-release-dist: | tools ## Shipped-artifact build (fat LTO, matches .github/workflows/release.yml)
+release-dist: | tools ## Shipped-artifact build (one codegen unit, matches .github/workflows/release.yml)
 	cargo build --profile release-dist -p parqtel-server
 
 test: | tools ## Run all workspace tests

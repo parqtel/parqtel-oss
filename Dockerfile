@@ -51,7 +51,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Build dependencies only (cached unless Cargo.toml/lock change).
 # `--release` here is the thin-LTO profile from Cargo.toml (fast); the published
-# tarballs use `--profile release-dist` (fat LTO) instead.
+# tarballs use `--profile release-dist` (one codegen unit) instead.
 # Cache mounts keep the cargo registry / git index / target between runs so
 # incremental CI builds don't re-download or recompile from scratch.
 COPY --link --from=planner /app/recipe.json recipe.json
@@ -117,7 +117,7 @@ RUN collect-runtime-libs /usr/local/bin/parqtel /usr/local/bin/healthcheck
 
 
 # ── Stage 5: Release image from prebuilt binaries ───────────────────────────
-# release.yml builds fat-LTO binaries natively, one runner per architecture
+# release.yml builds release-dist binaries natively, one runner per architecture
 # (`--profile release-dist`), then passes them here as the `dist` build
 # context. Reusing them removes a second full compile from the release path:
 # under buildx, linux/arm64 compiles through QEMU, which turned `docker-publish`
