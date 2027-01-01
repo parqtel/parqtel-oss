@@ -93,9 +93,9 @@ def run(binary, layout, tail):
             deadline = time.time() + 360  # a small block may wait for the block-duration timer
             while time.time() < deadline and blocks_on_disk() <= before:
                 time.sleep(0.2)
-        # shortcut: a live process left the gapped window unmerged for 5+ minutes
-        # while a fresh one merges it on its first pass; restart cleanly here
-        # until that is explained, so the check reaches the state it tests.
+        # The last block holds exactly max_rows_per_block rows, and a block only
+        # closes when the next batch would overflow it or its 30-minute timer
+        # fires. A clean stop flushes it now, so the merge can run.
         server.terminate()
         server.wait()
         server = h.start_server(binary, str(work), port)
