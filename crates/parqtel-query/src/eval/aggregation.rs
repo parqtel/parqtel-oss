@@ -375,6 +375,22 @@ impl<'a> Evaluator<'a> {
         // `by(b,a)` select the same pairs and must hash identically, and the
         // list has to be in a canonical order for that.
         let grouping = normalize_grouping(&agg.grouping);
+        // `sum` and `avg` skip a group that mixes float and histogram samples (engine.go
+        // aggregation: "encountered a mix of histograms and floats"), so its float total is not
+        // an answer. Only consulted when the input has a histogram form at all.
+        let mixed: ahash::AHashSet<u64> = if matches!(
+            agg.op,
+            AggregationOp::Sum | AggregationOp::Avg
+        ) && self.hist_data.is_some()
+        {
+            self.eval_hist_expr(&agg.expr, ctx)?
+                .unwrap_or_default()
+                .iter()
+                .map(|(labels, _)| grouping_fingerprint(labels, &grouping))
+                .collect()
+        } else {
+            ahash::AHashSet::new()
+        };
         let mut groups: ahash::AHashMap<u64, Vec<f64>> = ahash::AHashMap::new();
         let mut group_order: Vec<u64> = Vec::new();
         // Groups with any member whose metric name a Drop node removed: their output keeps the marker.
@@ -441,6 +457,9 @@ impl<'a> Evaluator<'a> {
             let Some(vals) = groups.get(key) else {
                 continue;
             };
+            if mixed.contains(key) {
+                continue;
+            }
             let labels = match cache.get(key) {
                 Some(l) => crate::ast::SharedLabels::clone(l),
                 None => continue,

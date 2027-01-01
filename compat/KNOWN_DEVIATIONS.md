@@ -11,12 +11,12 @@ fails the run.
 - Fixed: a set operator's membership set includes the native-histogram series of each operand, and `count` /
   `group` over `and`, `or` and `unless` count the histogram series they keep, so `count(limitk(..) and http_requests)`
   and `count(m and m)` match Prometheus (the four `limit.test` cases pass).
-- Still wrong: `eval` returns a float vector, so a top-level `m and m` and `sum(m and m)` carry only the float
-  series. Measured: `sum(m and m)` over one float and one histogram series is 1. Prometheus skips a group that mixes
-  floats and histograms and adds a warning annotation, so it returns nothing there; Parqtel returns the float.
-  `eval_hist_expr` does produce the histogram side of `and`, `or`, `unless` and `sum(m or m)` (1 series each in the
-  unit test), but nothing at the top level merges it into the result. `count`, `group`, `limitk` and `limit_ratio`
-  over a set operator do count the histogram series.
+- Fixed (#128): `sum` and `avg` skip a group that mixes float and histogram samples, on both the float and the
+  histogram side, as Prometheus does (engine.go aggregation, `hasFloat && hasHistogram`). `sum(m)`, `sum(m and m)`
+  and `avg(m)` over one float and one histogram series now return nothing; grouped apart, each series still sums.
+  Prometheus also adds a warning annotation there; Parqtel emits no annotations (#121).
+- Still different: a top-level `m and m` returns only the float series in the float vector; the histogram series
+  is evaluated apart and is not merged into that response.
 - `limitk` and `limit_ratio` over a selector, or over `and`, `or` or `unless`, add each native-histogram series as a
   presence-only `1.0` entry, so `sum(limitk(10, m))` adds 1 for every histogram series. `count` and `group` are
   unaffected.

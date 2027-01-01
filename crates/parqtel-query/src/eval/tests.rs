@@ -3638,8 +3638,35 @@ fn set_operators_count_native_histogram_series() {
     assert_eq!(count("sum(limitk(10, m))"), Some(2.0));
     // limitk over a set operator keeps the histogram series the operator keeps.
     assert_eq!(count("count(limitk(10, m and m))"), Some(2.0));
-    // The float vector of a set operator carries only the float series (the histogram travels apart).
-    assert_eq!(count("sum(m and m)"), Some(1.0));
+    // A `sum` or `avg` group that mixes a float and a histogram is skipped, as Prometheus does (#128).
+    assert_eq!(count("sum(m and m)"), None);
+    assert_eq!(count("sum(m or m)"), None);
+    assert_eq!(count("sum(m)"), None);
+    assert_eq!(count("avg(m)"), None);
+    // Grouped apart, the float series is alone in its group and still sums.
+    let groups = |q: &str| {
+        let e = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
+        ev.eval(&e, ctx)
+            .unwrap()
+            .series
+            .iter()
+            .map(|(l, v)| (l.get("series").map(|s| s.to_string()), *v))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        groups("sum by (series) (m and m)"),
+        vec![(Some("f".into()), 1.0)]
+    );
+    assert_eq!(groups("sum by (series) (m)"), vec![(Some("f".into()), 1.0)]);
+    // The histogram side skips the mixed group too, so histogram_count(sum(m)) is empty; grouped
+    // apart, the histogram series still sums.
+    let hists = |q: &str| {
+        let e = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
+        ev.eval_hist_expr(&e, ctx).unwrap().map_or(0, |h| h.len())
+    };
+    assert_eq!(hists("sum(m)"), 0);
+    assert_eq!(hists("sum(m and m)"), 0);
+    assert_eq!(hists("sum by (series) (m)"), 1);
 }
 
 /// `limit_ratio` keeps the series Prometheus keeps: the offset is `xxh64` of the default (`stringlabels`)

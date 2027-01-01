@@ -520,6 +520,19 @@ impl<'a> Evaluator<'a> {
                 let Some(inner) = self.eval_hist_expr(&a.expr, ctx)? else {
                     return Ok(None);
                 };
+                // A group that also holds a float sample is skipped on both sides (engine.go
+                // aggregation: hasFloat && hasHistogram).
+                let floats: std::collections::HashSet<Vec<(String, String)>> = self
+                    .eval(&a.expr, ctx)?
+                    .series
+                    .iter()
+                    .map(|(labels, _)| {
+                        group_labels(labels, &a.grouping)
+                            .iter()
+                            .map(|(k, v)| (k.to_string(), v.to_string()))
+                            .collect()
+                    })
+                    .collect();
                 let mut groups: HistGroups = BTreeMap::new();
                 for (labels, h) in inner {
                     let key_labels = group_labels(&labels, &a.grouping);
@@ -534,7 +547,10 @@ impl<'a> Evaluator<'a> {
                         .push(h);
                 }
                 let mut out = Vec::new();
-                for (_, (labels, members)) in groups {
+                for (key, (labels, members)) in groups {
+                    if floats.contains(&key) {
+                        continue;
+                    }
                     let mut iter = members.iter();
                     let Some(first) = iter.next() else { continue };
                     // Histograms with different custom bounds cannot be summed; upstream drops them.
