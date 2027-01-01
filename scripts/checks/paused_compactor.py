@@ -45,7 +45,9 @@ from scale_cycle import Node, send, settle  # noqa: E402
 
 # Log merge windows are 30 minutes; records from an hour ago sit in a closed one.
 AGO_SECS = 3600
-INTERVAL = 2
+# A lease is taken over after three missed renewals; B is paused for about two
+# intervals while A runs alone, so this leaves one interval of margin.
+INTERVAL = 3
 
 
 def read_json(path):
@@ -197,26 +199,36 @@ def main():
         print(f"  ok  compactor-b committed a merge: {len(merged(log_keys(after_b)))} merged blocks listed")
         settle(reader, base_ns, acked, "after compactor-b's merge")
 
+        # B is paused too, for less than its lease takes to expire, so nothing
+        # B does can change the catalog while A runs. More blocks in the closed
+        # window give a resumed A something it would merge.
+        for batch in range(args.batches, args.batches + 6):
+            ids = send(Client(writer.url, None), base_ns, batch)
+            assert ids, "the writer refused a batch"
+            acked |= ids
+        wait_for("the new blocks to be published",
+                 lambda: len(log_keys(state()) - merged(log_keys(state()))) >= 2, 60)
+        b.process.send_signal(signal.SIGSTOP)
+        before = state()
+        lease = pathlib.Path(args.minio_data) / bucket / prefix / "_catalog" / "leases" / "compactor"
+        head_before = read_json(lease)
         a.process.send_signal(signal.SIGCONT)
-        wait_for("compactor-a to report the lease lost", lambda: lease_lost(a), 30)
+        paused_at = time.time()
+        wait_for("compactor-a to report the lease lost", lambda: lease_lost(a), INTERVAL)
         if ready(a):
             raise SystemExit("FAIL: compactor-a still reports ready after losing its lease")
-        print("  ok  compactor-a resumed: lease lost, /ready 503")
-
-        # Let A run several intervals; anything it would publish lands by then.
-        before = state()
-        time.sleep(8 * INTERVAL)
-        final = state()
-        extra = log_keys(final) - log_keys(before) - merged(log_keys(final))
-        if extra:
-            raise SystemExit(f"FAIL: blocks published after the resume that are not merges: {extra}")
-        # Deltas only B can have committed: the lease head is B's since the takeover.
-        root = pathlib.Path(args.minio_data) / bucket / prefix / "_catalog" / "deltas"
-        staged_by_a = [d.name for d in root.glob("*.json")
-                       if (read_json(d) or {}).get("publisher") == "compactor"
-                       and d.name not in final[1].get("compactor", set())
-                       and d.name not in after_b[1].get("compactor", set())]
-        print(f"  ..  {len(staged_by_a)} compactor deltas staged but never committed")
+        # A runs alone for the rest of two intervals, still inside B's lease.
+        time.sleep(max(0.0, 2 * INTERVAL - (time.time() - paused_at)))
+        head_after, after = read_json(lease), state()
+        b.process.send_signal(signal.SIGCONT)
+        if head_after != head_before:
+            raise SystemExit("FAIL: the compactor lease head changed while only compactor-a ran")
+        if log_keys(after) != log_keys(before):
+            raise SystemExit(f"FAIL: the catalog changed while only compactor-a ran: "
+                             f"+{log_keys(after) - log_keys(before)} -{log_keys(before) - log_keys(after)}")
+        print("  ok  compactor-a resumed alone: lease lost, /ready 503, "
+              "lease head and listed blocks unchanged")
+        settle(reader, base_ns, acked, "after compactor-a resumed alone")
         log_a = pathlib.Path(a.dir, "server.log").read_text(errors="ignore")
         if "lease taken by another process" not in log_a:
             raise SystemExit("FAIL: compactor-a never logged losing its lease")

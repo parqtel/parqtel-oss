@@ -94,7 +94,7 @@ times they are labelled with.
 | `scripts/checks/scale_cycle.py` (MinIO) | 1 to 3 to 1 readers, a writer removed and a writer killed: no record lost or repeated |
 | `scripts/checks/live_reader.py` (MinIO) | 0 wrong answers in 8,250 queries during ingest |
 | `scripts/checks/backfill_interrupted.py` | 5 of 5 SIGKILLs part way through rebuilding 40 log index files; every search total unchanged, all 40 rebuilt, no `.tmp` left |
-| `scripts/checks/paused_compactor.py` (MinIO) | a compactor stopped with SIGSTOP while a second took the lease (after 6.2 s) and committed a merge; resumed, the first reported the lease lost, failed `/ready` and published nothing; a third compactor beside a live one exited with "another live process"; the reader returned all 24,000 records once at every step |
+| `scripts/checks/paused_compactor.py` (MinIO) | a compactor stopped with SIGSTOP while a second took the lease and committed a merge. The first was then resumed with the second also paused, inside its lease, and with unmerged blocks in a closed window: it reported the lease lost and failed `/ready`, and for two renewal intervals the lease head and the listed blocks did not change. A third compactor beside a live one exited with "another live process". The reader returned all 30,000 records once at every step |
 
 The last two checks and `scripts/checks/sharded_rollback.py` ran a release build
 of `b65f851`, whose code `main` holds unchanged at `545192b`. The other rows were
