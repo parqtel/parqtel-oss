@@ -91,4 +91,6 @@ Stop the new version and start 0.6.3 on the same data.
   names.
 - With object storage, stop every new node before starting 0.6.3 nodes.
   Objects under `_catalog/leases/` are ignored by 0.6.3 and can be removed.
-  Rollback of a sharded deployment has not been tested.
+  A sharded rollback in this order was tested on MinIO with log records
+  (`scripts/checks/sharded_rollback.py`): every record written before and after
+  it was returned once.

@@ -19,8 +19,8 @@ All 11 CI checks passed on `64ff08e`.
 | Correlation drill-down under 1 s | passes with 10 M logs and spans | `exemplar_to_logs`: worst p95 468 ms idle, 553 ms under load |
 | Correctness | no unexplained differences in the checks below | one known rollback difference |
 | Ingestion | partly | 200,000 items/s held for 21 minutes while blocks compact; the stable maximum per signal comes from short runs ([ingest rates](#ingest-rates)) |
-| Elasticity | partly | scale and reader checks pass; see [not tested](#not-tested) |
-| Migration and rollback | partly | single node checked; sharded rollback not tested |
+| Elasticity | partly | scale, reader, paused-compactor and racing-compactor checks pass; see [not tested](#not-tested) |
+| Migration and rollback | partly | single node and a sharded rollback to 0.6.3 checked; upgrade to the 1.0 candidate not yet run |
 | Storage contracts | partly | emulators and a one-node Ceph; GCS in part, no live cloud provider |
 | SearchBench parity | not started | a competitive target that does not block release |
 
@@ -93,6 +93,12 @@ times they are labelled with.
 | `scripts/demo/correlation_workflows.py` | all three investigations give the known answer |
 | `scripts/checks/scale_cycle.py` (MinIO) | 1 to 3 to 1 readers, a writer removed and a writer killed: no record lost or repeated |
 | `scripts/checks/live_reader.py` (MinIO) | 0 wrong answers in 8,250 queries during ingest |
+| `scripts/checks/backfill_interrupted.py` | 5 of 5 SIGKILLs part way through rebuilding 40 log index files; every search total unchanged, all 40 rebuilt, no `.tmp` left |
+| `scripts/checks/paused_compactor.py` (MinIO) | a compactor stopped with SIGSTOP while a second took the lease and committed a merge. The first was then resumed with the second also paused, inside its lease, and with unmerged blocks in a closed window: it reported the lease lost and failed `/ready`, and for two renewal intervals the lease head and the listed blocks did not change. A third compactor beside a live one exited with "another live process". The reader returned all 30,000 records once at every step |
+
+The last two checks and `scripts/checks/sharded_rollback.py` ran a release build
+of `b65f851`, whose code `main` holds unchanged at `545192b`. The other rows were
+measured on earlier commits and not repeated.
 
 ## Upgrade and rollback
 
@@ -103,6 +109,14 @@ After rolling back to 0.6.3, with a tenth more
 written by the new version, one query differed: the non-ASCII term returned 0 of
 221, which is the 0.6.3 bug fixed here. The command exits 1 for that reason.
 Order of work: [upgrading from 0.6.3](../operations/upgrading-to-1.0.md).
+
+`scripts/checks/sharded_rollback.py` on MinIO, against the published 0.6.3
+binary (checksum verified): two writers, a compactor and a reader on the new
+build took 16,000 log records, including a merged block. Every node was stopped
+and the same nodes started on 0.6.3. The 0.6.3 reader returned all 16,000 once;
+0.6.3 writers then took 6,000 more, and the reader returned all 22,000 once the
+writers had stopped. It does not read while 0.6.3 writers still hold unflushed
+rows, which 0.6.3 readers are known to miss.
 
 A recovery rehearsal also ran on `64ff08e`:
 `harness.py --from-bin <published v0.7.0 binary> --count 200000`. The published
@@ -123,6 +137,7 @@ reports success. All results are local emulators or a local Ceph, none a live cl
 | MinIO (S3) | pass |
 | Azurite (Azure), generated account | pass |
 | `fake-gcs-server` (GCS), earlier commit | ignores create preconditions: reads, writes and the startup refusal only |
+| `fsouza/fake-gcs-server` 1.56.0, on `64ff08e` | rejects the client's uploads (`invalid uploadType`), so conditional writes to GCS remain untested |
 | Ceph RGW 19.2.9, one in-memory OSD | pass, and `scripts/checks/scale_cycle.py` passes on it |
 
 `scripts/bench/live_s3.py` runs a capped test against a real bucket. It has not
@@ -186,12 +201,11 @@ measured maximum.
 - 100 M, 1 B and 10 B records. `qualify.py --plan` estimates 360 GB of data,
   720 GB with compaction headroom and 83 hours of ingest for 10 B of each
   signal; this machine has about 10 GB free.
-- Rollback of a sharded deployment. A rolling upgrade from 0.6.3 was tested once
-  on MinIO, for log records only
-  ([upgrading](../operations/upgrading-to-1.0.md)).
-- A backfill killed part way. Unit tests cover missing, damaged and stale filter
-  files, and each file is written to a temporary name and renamed.
-- A paused old leader and racing compactors as separate processes.
+- A rolling upgrade from 0.6.3 was tested once on MinIO, for log records only
+  ([upgrading](../operations/upgrading-to-1.0.md)); the sharded rollback above
+  covers log records only too.
+- Conditional writes on GCS: no local emulator both accepts the client's uploads
+  and honours create preconditions, and no live bucket was used.
 - Metrics and duplicate spans in the live reader check, and several readers.
 
 ## Known limits
