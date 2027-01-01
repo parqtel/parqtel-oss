@@ -213,9 +213,8 @@ measured maximum.
 
 ## Not tested
 
-- 100 M, 1 B and 10 B records. `qualify.py --plan` estimates 360 GB of data,
-  720 GB with compaction headroom and 83 hours of ingest for 10 B of each
-  signal; this machine has about 10 GB free.
+- 100 M, 1 B and 10 B records. The two 10 B runs need about 980 GB and 200 GB
+  of disk (see [the machine](#the-machine)); this machine has about 14 GB free.
 - A rolling upgrade from 0.6.3 was tested once on MinIO, for log records only
   ([upgrading](../operations/upgrading-to-1.0.md)); the sharded rollback above
   covers log records only too.
@@ -257,7 +256,40 @@ measured maximum.
 
 ## To finish qualification
 
-A machine with at least 720 GB of free disk, then:
+### The machine
+
+The two runs are separate and can use one machine in turn. Sizes come from a
+2 M-record run of the same harness data on a release build of `b65f851`, scaled
+linearly: 36 bytes a log, 13 a span and 10 a point in blocks and indexes, with
+seeding at 352,000 log-and-span items a second and 585,000 points a second on an
+8-core M1. Nothing at 100 M or above has been measured, so the sizes are
+estimates and the runs themselves are the check.
+
+| | Logs run (10 B logs + 10 B spans) | Metrics run (10 B points, 100,000 series) |
+|---|---|---|
+| Blocks and indexes | about 490 GB | about 100 GB |
+| Free disk, with 2x for compaction | **1 TB** | **200 GB** |
+| Seeding at 300,000 items/s | about 19 h | about 9 h |
+
+| Resource | Minimum | Why |
+|---|---|---|
+| Disk | 1.2 TB free on one local NVMe volume (1 TB for the logs run, plus the WAL, which held 0.5 GB at the end of the 2 M run, and headroom) | compaction writes a merged block before it deletes its sources |
+| CPU | 16 cores | 8 query workers at concurrency 8, plus seeding, compaction and the loaded pass's `otlp_load` on the same host |
+| Memory | 32 GB | peak RSS was 1.2 to 2.3 GB at 10 M; caches, the query buffer and compaction grow with the data, and the page cache holds warm blocks |
+| OS | Linux x86_64 or arm64 with Rust 1.88 or newer and Python 3; the release build directory took 3.6 GB here | `cargo build --release` and the runner |
+| Network | none for the runs | the client runs on the same host, which meets "same-region" |
+| Time | about 2 days for both runs in turn | seeding, then 3 warm runs, a cold pass and a loaded pass per run |
+
+A cloud instance with local NVMe fits. For example, AWS lists `i4i.4xlarge` at
+16 vCPU, 128 GiB and one 3,750 GB Nitro SSD, which fits both runs;
+`m6id.4xlarge` (16 vCPU, 64 GiB, one 950 GB NVMe SSD) fits the metrics run but is
+short for the logs run
+([AWS storage optimized](https://aws.amazon.com/ec2/instance-types/storage-optimized/),
+[AWS M6i](https://aws.amazon.com/ec2/instance-types/m6i/), read 2027-01-01).
+Network-attached volumes change the cold-read numbers, so the report must name
+the disk type.
+
+Then:
 
 ```bash
 cargo build --release -p parqtel-server --bin parqtel
