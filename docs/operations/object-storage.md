@@ -129,7 +129,7 @@ store that ignores them.
 | In-memory | every `cargo test` | full contract |
 | MinIO (S3 API) | local container | full contract |
 | Azurite (Azure API) | local container, generated account | full contract |
-| `tustvold/fake-gcs-server` (`fsouza/fake-gcs-server` rejects the client's uploads) | local container, `PARQTEL_CONTRACT_UNCONDITIONAL=1` | ignores create preconditions, so only reads, writes and the startup refusal are checked |
+| `tustvold/fake-gcs-server` (`fsouza/fake-gcs-server`, 1.56.0 included, rejects the client's uploads) | local container, `PARQTEL_CONTRACT_UNCONDITIONAL=1` | ignores create preconditions, so only reads, writes and the startup refusal are checked; conditional writes on GCS are untested |
 | Ceph RGW 19.2.9 | local container, one in-memory OSD, no authentication between daemons | full contract and the scale cycle |
 | AWS S3, Azure, GCS | live services | **not tested** |
 
