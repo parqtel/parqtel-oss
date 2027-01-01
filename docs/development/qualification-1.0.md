@@ -1,12 +1,13 @@
 # 1.0 qualification report
 
 **Verdict: not qualified for 1.0.** The 10 B log and 10 B metric point latency
-gates have not been measured. Results below ran on commit `2dae367`, release
-build, on one Apple M1 (8 cores, 8 GB, local disk) on 2026-12-31, unless a
-section names an earlier commit. The machine was also in use: load averages of 9
-to 16 and about 4 GB of swap around the runs.
+gates have not been measured. The [latency](#latency) results and the recovery
+rehearsal below ran on commit `64ff08e` (the `v0.7.0` release), release build,
+on one Apple M1 (8 cores, 8 GB, local disk) on 2027-01-01, with load averages of
+10 to 75 around the runs. Every other result is from earlier commits on
+2026-12-31 and has not been repeated on `64ff08e`.
 
-All 11 CI checks passed on `028d53c`, the commit of the 10 M latency columns.
+All 11 CI checks passed on `64ff08e`.
 
 ## Gates
 
@@ -14,7 +15,7 @@ All 11 CI checks passed on `028d53c`, the commit of the 10 M latency columns.
 |---|---|---|
 | Interactive logs, 10 B | **not measured** | passes at 10 M only |
 | Interactive metrics, 10 B points | **not measured** | at reduced scale the 24-hour dashboard passes under [mixed ingest](#the-dashboard-without-pre-aggregation) only with `preaggregated=true` |
-| Correlation drill-down under 1 s | passes with 10 M logs and spans | `exemplar_to_logs`: worst p95 499 ms idle, 980 ms under load |
+| Correlation drill-down under 1 s | passes with 10 M logs and spans | `exemplar_to_logs`: worst p95 468 ms idle, 553 ms under load |
 | Correctness | no unexplained differences in the checks below | one known rollback difference |
 | Ingestion | short runs only | see [ingest rates](#ingest-rates) |
 | Elasticity | partly | scale and reader checks pass; see [not tested](#not-tested) |
@@ -30,45 +31,41 @@ over every file in `deploy/helm/parqtel/ci/` passed.
 ## Latency
 
 `scripts/bench/qualify.py`, gates and method from
-`scripts/bench/qualification.json` (three runs, concurrency 1 and 8). Both runs
-are reduced scale, so the runner reports `not a qualification`. The loaded
-columns repeat the warm passes while `otlp_load ... mixed` sends 200,000 items a
-second over OTLP/gRPC; both loads held that rate with no refused batch. The 10 M
-columns ran on `028d53c` (the higher of an idle-only and a loaded run), the one
-day columns on `2dae367`. Both are commits of pull request #201,
-whose code reached `main` as a rebased pull request. Worst warm p95:
+`scripts/bench/qualification.json`. Both runs are reduced scale, so the runner
+reports `not a qualification`. The loaded columns repeat the warm passes while
+`otlp_load ... mixed` sends 200,000 items a second over OTLP/gRPC; both loads
+held that rate with no refused batch. The query gates show the worst p95 of
+three warm runs at concurrency 8:
 
 | Gate | 10 M, idle | 10 M, loaded | One day, idle | One day, loaded | Limit |
 |---|---:|---:|---:|---:|---:|
-| trace lookup | 20 ms | 167 ms | — | — | 1 s |
-| newest 100 filtered logs | 147 ms | 298 ms | — | — | 1 s |
-| selective text | 42 ms | 135 ms | — | — | 1 s |
-| indexed count | 211 ms | 509 ms | — | — | 1 s |
-| exact metric selector | 4 ms | 10 ms | 2 ms | 5 ms | 1 s |
-| one-hour rate over 100 series | 18 ms | 108 ms | 14 ms | 21 ms | 1 s |
-| 24-hour dashboard, `preaggregated=true` | 118 ms | 409 ms | 302 ms | 421 ms | 1 s |
-| trace to logs, from a known trace id | 380 ms | 776 ms | — | — | 1 s |
-| exemplar to logs | 499 ms | 980 ms | — | — | 1 s |
-| delay until searchable | 7 ms | 24 ms | 17 ms | 15 ms | 2 s |
+| trace lookup | 20 ms | 164 ms | — | — | 1 s |
+| newest 100 filtered logs | 129 ms | 218 ms | — | — | 1 s |
+| selective text | 60 ms | 71 ms | — | — | 1 s |
+| indexed count | 223 ms | 288 ms | — | — | 1 s |
+| exact metric selector | 4 ms | 9 ms | 2 ms | 3 ms | 1 s |
+| one-hour rate over 100 series | 14 ms | 26 ms | 22 ms | 26 ms | 1 s |
+| 24-hour dashboard, `preaggregated=true` | 105 ms | 247 ms | 318 ms | 387 ms | 1 s |
+| trace to logs, from a known trace id | 343 ms | 591 ms | — | — | 1 s |
+| exemplar to logs | 468 ms | 553 ms | — | — | 1 s |
+
+Delay until searchable is a separate probe, run once per condition: for 30
+seconds it writes a marked log record and searches for it, while writing 500 log
+records every 0.1 s. It writes logs even on the metrics-only day, so its day
+columns measure log search on that node, not metrics:
+
+| Probe | 10 M, idle | 10 M, loaded | One day, idle | One day, loaded | Limit |
+|---|---:|---:|---:|---:|---:|
+| delay until searchable, p95 | 9 ms | 19 ms | 10 ms | 16 ms | 2 s |
 
 10 M means 10 M logs, 10 M spans and 10 M metric points; one day means 57.6 M
 points. Both used 10,000 series against a frozen target of 100,000. The 10 M
 metric data spans about 4 h, so only the day columns test a full day.
 
-The machine's load average was 10 to 13 during the `028d53c` runs, and those
-figures are higher than the earlier ones. To separate the code from the machine,
-the loaded 10 M run was then repeated alternately on the two commits:
-
-| Loaded worst p95 | `2dae367` | `028d53c` | `2dae367` |
-|---|---:|---:|---:|
-| newest 100 filtered logs | 297 ms | 260 ms | 220 ms |
-| indexed count | 367 ms | 398 ms | 378 ms |
-| 24-hour dashboard | 353 ms | 281 ms | 298 ms |
-| exemplar to logs | 870 ms | 798 ms | 839 ms |
-
-No gate differs beyond the spread of the two runs of the same build by more than
-a few tens of milliseconds. Exemplar to logs came within 20 ms of its 1 s limit
-in one run (980 ms).
+The slowest query under load was trace to logs, at 591 ms. The machine's load
+average was 75 when the 10 M run started and 10 to 21 after it. Each figure is
+from one run of the runner, on a busy machine, so a difference from an earlier
+report is not evidence that the code changed speed.
 
 ## The dashboard without pre-aggregation
 
@@ -98,12 +95,20 @@ times they are labelled with.
 
 ## Upgrade and rollback
 
+Measured on an earlier commit, not repeated:
 `scripts/bench/harness.py --from-bin <0.6.3 binary> --count 200000`: every
 answer matched after upgrading (the baseline was built from the `v0.6.3` tag).
 After rolling back to 0.6.3, with a tenth more
 written by the new version, one query differed: the non-ASCII term returned 0 of
 221, which is the 0.6.3 bug fixed here. The command exits 1 for that reason.
 Order of work: [upgrading from 0.6.3](../operations/upgrading-to-1.0.md).
+
+A recovery rehearsal also ran on `64ff08e`:
+`harness.py --from-bin <published v0.7.0 binary> --count 200000`. The published
+binary and the build under test both come from `64ff08e`, so this checks that a
+second build can take over and hand back a data directory; it does not test an
+upgrade. Neither phase had a failed query. The upgrade and rollback check must
+run against the 1.0 candidate.
 
 ## Storage backends
 
