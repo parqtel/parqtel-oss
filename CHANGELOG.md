@@ -11,10 +11,115 @@ build cannot reach a registry or the release page.
 
 ## [Unreleased]
 
+<!-- changelog:auto-start -->
+_No unreleased changes._
+<!-- changelog:auto-end -->
+
+## [0.7.0] - 2027-01-01
+
 Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 [upgrading from 0.6.3](docs/operations/upgrading-to-1.0.md) first.
 
-<!-- changelog:auto-start -->
+- SQL is enabled by default. Metrics, Logs and Traces share a query bar with
+  a language switch; label-key suggestions use the last hour of data.
+- Native Azure Blob and Google Cloud Storage join S3-compatible object storage.
+- Readers flag incomplete results when data may be missing; alert rules now
+  compute aggregations, rates and increases instead of using raw values.
+- Releases publish a separate MCP image for Linux amd64 and arm64.
+
+#### Upgrade notes
+
+- In log and trace search, `severity<X` and `severity<=X` behaved as
+  `severity>=X`, and `severity>X` included `X`. They now mean what they say, and
+  a comparison with `FATAL` means 21 and above, so saved queries and alerts
+  that use them return different rows.
+- A `stats` table may hold at most 4,000,000 values (groups times time buckets
+  times aggregations); a larger one fails.
+- With object storage, a retired block is deleted from the bucket only after it
+  has been out of the catalog for five minutes.
+- A `writer` keeps flushed rows for three `catalog_interval_secs` so readers can
+  still get them, and they count toward the buffer limits.
+- A writer killed before uploading a block now rebuilds it from the write-ahead
+  log instead of refusing to start.
+- The server builds now use one jemalloc arena per CPU instead of four, which
+  roughly halved peak memory under concurrent metric queries in our test.
+  `_RJEM_MALLOC_CONF` still overrides it at run time.
+- In log pipelines, `body`, `severity`, `severity_number`, `timestamp_ns` and
+  `trace_id` are always the record's own fields. An attribute of the same name
+  no longer replaces them; `attr.<name>` still reads it.
+- `GET /api/v1/logs/tail` now matches `body_contains` ignoring case, as
+  `/api/v1/logs` does.
+- Each slice of `GET /api/v1/logs/stream` is now bounded by
+  `query.timeout_secs`; a slice over it ends the stream with an error line.
+- In metric pipelines `__name__` is always the metric's name; a label or
+  attribute called `__name__` no longer replaces it.
+- Log and metric pipelines over more blocks than `query.max_scan_blocks` now fail instead
+  of answering from part of the range.
+- `logs.term_index = true` (off by default) writes a word index beside each log
+  block, which speeds up ranked, phrase and proximity search.
+- `"a b"~N` searches for those words in order with at most `N` between them.
+- Log and metric blocks gain a small `.parquet.filter` file, used to skip
+  blocks without opening them. Blocks without one still read as before, and
+  a missing or damaged file is written again in the background at startup.
+- `query.max_series` now limits only the series a query returns, and a cut
+  result warns. Before, it also dropped input series, so `sum`, `count` and
+  joins over more than 1,000 series returned wrong values without a warning,
+  in dashboards and in alert rules. Queries now read every matching series and
+  fail with HTTP 400 past `query.max_raw_samples` (5 million). Grouped or `topk`
+  queries that build more than `query.max_series` times
+  `query.max_samples_per_series` points (10 million) fail the same way.
+- Queries over freshly ingested metrics no longer copy every unflushed sample
+  first, so they are much closer in speed to queries after a restart.
+- Metric queries scan each block once instead of twice and hold samples per
+  series, so long ranges over many series use less CPU.
+- A query made only of instant selectors, such as `sum by (env) (x)` over a
+  day, reads one sample a series a step instead of all of them, and only those
+  count against `query.max_raw_samples`.
+- A query that times out, or whose client goes away, now stops reading
+  blocks. Before, its reads ran to the end and kept their scan slots.
+- A query that could not find an indexed block now says so in the
+  `x-parqtel-missing-blocks` header instead of returning less without a sign.
+- `/api/v1/query` and `query_range` accept `explain=true`.
+- Delta sums and histograms are now added into cumulative
+  values at ingest; before, each delta was read as a cumulative value. Data
+  already stored is unchanged.
+- Ingest failures that are not the payload's fault now answer gRPC
+  `UNAVAILABLE` and HTTP 503 instead of `INVALID_ARGUMENT` and 500, so
+  collectors retry them instead of dropping the batch.
+- Summary metrics are stored as `name{quantile}`, `name_sum` and `name_count`,
+  as in Prometheus. Querying `name` returned the sum before; data already
+  stored keeps that form.
+- Metric queries no longer count blocks with no matching series against
+  `query.max_scan_blocks`, so selective queries over long ranges truncate less.
+- `/api/v1/logs` accepts `order=score` for BM25-ranked search.
+- With object storage, a second process using a writer's `server.node_id`, or a
+  second compactor, now refuses to start. After an unclean shutdown, startup
+  waits three `catalog_interval_secs` (15 s by default).
+- Fixed: with a relative data directory (the default, `data`), blocks could not
+  be read back after a restart, so flushed data was missing from queries. The
+  files were not deleted and are readable again after upgrading.
+- Log and trace search now ignore case for non-ASCII letters, so such terms can
+  match more records than before.
+- `/v1/correlate` changed: it matches OTLP trace ids and dotted resource names,
+  accepts `traces` as a target, constrains inferred matches by namespace and
+  environment, keeps the records nearest the anchor, adds `inferred` and
+  `truncated` to the response, and rejects an unknown `target_signal` with 400.
+- Readers now return late and out-of-order rows still buffered on a writer, and
+  up to 1 000 000 rows per writer instead of 10 000. Readers and writers of this
+  and the previous version can be mixed during a rolling upgrade.
+- A query over more than `query.max_scan_blocks` blocks now drops the oldest
+  blocks instead of the newest.
+- Counts by severity and service come from the block index for new log blocks
+  that fall inside one histogram bucket, without opening them.
+- Log blocks whose skip index rules out a trace id, attribute or body term no
+  longer count against `query.max_scan_blocks`.
+- `/api/v1/logs?count=false` returns the latest matches without counting and
+  stops reading once they are settled.
+- `/api/v1/logs?explain=true` reports the rows, blocks and time a search used.
+- Metric exemplars are kept (`ingest.max_exemplars`, newest 100 000 per ingest
+  node) and served by `/api/v1/query_exemplars`.
+- `object_store.provider` selects `s3` (default), `azure` or `gcs`.
+
 #### Features
 
 - enable SQL by default and move MSRV to 1.95
@@ -234,100 +339,6 @@ Upgrading from 0.6.3 changes some results, defaults and API behaviour; read
 
 - publish the parqtel-mcp-parqtel image
 - scan the MCP image with Trivy
-<!-- changelog:auto-end -->
-
-#### Upgrade notes
-
-- In log and trace search, `severity<X` and `severity<=X` behaved as
-  `severity>=X`, and `severity>X` included `X`. They now mean what they say, and
-  a comparison with `FATAL` means 21 and above, so saved queries and alerts
-  that use them return different rows.
-- A `stats` table may hold at most 4,000,000 values (groups times time buckets
-  times aggregations); a larger one fails.
-- With object storage, a retired block is deleted from the bucket only after it
-  has been out of the catalog for five minutes.
-- A `writer` keeps flushed rows for three `catalog_interval_secs` so readers can
-  still get them, and they count toward the buffer limits.
-- A writer killed before uploading a block now rebuilds it from the write-ahead
-  log instead of refusing to start.
-- The server builds now use one jemalloc arena per CPU instead of four, which
-  roughly halved peak memory under concurrent metric queries in our test.
-  `_RJEM_MALLOC_CONF` still overrides it at run time.
-- In log pipelines, `body`, `severity`, `severity_number`, `timestamp_ns` and
-  `trace_id` are always the record's own fields. An attribute of the same name
-  no longer replaces them; `attr.<name>` still reads it.
-- `GET /api/v1/logs/tail` now matches `body_contains` ignoring case, as
-  `/api/v1/logs` does.
-- Each slice of `GET /api/v1/logs/stream` is now bounded by
-  `query.timeout_secs`; a slice over it ends the stream with an error line.
-- In metric pipelines `__name__` is always the metric's name; a label or
-  attribute called `__name__` no longer replaces it.
-- Log and metric pipelines over more blocks than `query.max_scan_blocks` now fail instead
-  of answering from part of the range.
-- `logs.term_index = true` (off by default) writes a word index beside each log
-  block, which speeds up ranked, phrase and proximity search.
-- `"a b"~N` searches for those words in order with at most `N` between them.
-- Log and metric blocks gain a small `.parquet.filter` file, used to skip
-  blocks without opening them. Blocks without one still read as before, and
-  a missing or damaged file is written again in the background at startup.
-- `query.max_series` now limits only the series a query returns, and a cut
-  result warns. Before, it also dropped input series, so `sum`, `count` and
-  joins over more than 1,000 series returned wrong values without a warning,
-  in dashboards and in alert rules. Queries now read every matching series and
-  fail with HTTP 400 past `query.max_raw_samples` (5 million). Grouped or `topk`
-  queries that build more than `query.max_series` times
-  `query.max_samples_per_series` points (10 million) fail the same way.
-- Queries over freshly ingested metrics no longer copy every unflushed sample
-  first, so they are much closer in speed to queries after a restart.
-- Metric queries scan each block once instead of twice and hold samples per
-  series, so long ranges over many series use less CPU.
-- A query made only of instant selectors, such as `sum by (env) (x)` over a
-  day, reads one sample a series a step instead of all of them, and only those
-  count against `query.max_raw_samples`.
-- A query that times out, or whose client goes away, now stops reading
-  blocks. Before, its reads ran to the end and kept their scan slots.
-- A query that could not find an indexed block now says so in the
-  `x-parqtel-missing-blocks` header instead of returning less without a sign.
-- `/api/v1/query` and `query_range` accept `explain=true`.
-- Delta sums and histograms are now added into cumulative
-  values at ingest; before, each delta was read as a cumulative value. Data
-  already stored is unchanged.
-- Ingest failures that are not the payload's fault now answer gRPC
-  `UNAVAILABLE` and HTTP 503 instead of `INVALID_ARGUMENT` and 500, so
-  collectors retry them instead of dropping the batch.
-- Summary metrics are stored as `name{quantile}`, `name_sum` and `name_count`,
-  as in Prometheus. Querying `name` returned the sum before; data already
-  stored keeps that form.
-- Metric queries no longer count blocks with no matching series against
-  `query.max_scan_blocks`, so selective queries over long ranges truncate less.
-- `/api/v1/logs` accepts `order=score` for BM25-ranked search.
-- With object storage, a second process using a writer's `server.node_id`, or a
-  second compactor, now refuses to start. After an unclean shutdown, startup
-  waits three `catalog_interval_secs` (15 s by default).
-- Fixed: with a relative data directory (the default, `data`), blocks could not
-  be read back after a restart, so flushed data was missing from queries. The
-  files were not deleted and are readable again after upgrading.
-- Log and trace search now ignore case for non-ASCII letters, so such terms can
-  match more records than before.
-- `/v1/correlate` changed: it matches OTLP trace ids and dotted resource names,
-  accepts `traces` as a target, constrains inferred matches by namespace and
-  environment, keeps the records nearest the anchor, adds `inferred` and
-  `truncated` to the response, and rejects an unknown `target_signal` with 400.
-- Readers now return late and out-of-order rows still buffered on a writer, and
-  up to 1 000 000 rows per writer instead of 10 000. Readers and writers of this
-  and the previous version can be mixed during a rolling upgrade.
-- A query over more than `query.max_scan_blocks` blocks now drops the oldest
-  blocks instead of the newest.
-- Counts by severity and service come from the block index for new log blocks
-  that fall inside one histogram bucket, without opening them.
-- Log blocks whose skip index rules out a trace id, attribute or body term no
-  longer count against `query.max_scan_blocks`.
-- `/api/v1/logs?count=false` returns the latest matches without counting and
-  stops reading once they are settled.
-- `/api/v1/logs?explain=true` reports the rows, blocks and time a search used.
-- Metric exemplars are kept (`ingest.max_exemplars`, newest 100 000 per ingest
-  node) and served by `/api/v1/query_exemplars`.
-- `object_store.provider` selects `s3` (default), `azure` or `gcs`.
 
 ## [0.6.3] - 2026-12-25
 
@@ -1376,7 +1387,8 @@ each. They are recorded deliberately rather than left to be discovered.
 
 - Initial internal release.
 
-[Unreleased]: https://github.com/parqtel/parqtel-oss/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/parqtel/parqtel-oss/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/parqtel/parqtel-oss/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/parqtel/parqtel-oss/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/parqtel/parqtel-oss/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/parqtel/parqtel-oss/compare/v0.6.0...v0.6.1

@@ -5,7 +5,7 @@ info:
     Ultra-lightweight SRE observability engine — streaming OpenTelemetry metrics, logs, and traces into compressed Parquet.
     Exposes Prometheus-compatible query API, Grafana SimpleJSON datasource, alerting engine, and pipeline management.
     Query response headers: `x-parqtel-incomplete: true` marks a successful result that may be missing rows (for example, after an incomplete reader-to-writer fan-out). Successful JSON object responses also append the reasons to top-level `warnings`; NDJSON streams can report them in `warning` records. `x-parqtel-truncated: true` reports scan truncation on routes that mark it, separately from a result limit. `x-parqtel-missing-blocks: true` reports an indexed block read failure; the check is process-wide and can also mark a concurrent query.
-  version: "0.6.3"
+  version: "0.7.0"
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0

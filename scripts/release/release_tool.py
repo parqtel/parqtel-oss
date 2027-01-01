@@ -328,7 +328,12 @@ def check_changelog(text: str, tag: str | None, problems: list[str]) -> None:
     elif text.index(MARK_START) > text.index(MARK_END):
         problems.append("CHANGELOG.md: changelog auto markers are out of order")
 
-    refs = {match.group("version"): match.group("url") for match in LINK_RE.finditer(text)}
+    refs: dict[str, str] = {}
+    for match in LINK_RE.finditer(text):
+        name = match.group("version")
+        if name in refs:
+            problems.append(f"CHANGELOG.md: duplicate link for {name}")
+        refs[name] = match.group("url")
     newest = str(released[0]["version"])
     unreleased_ref = refs.get("Unreleased")
     if not unreleased_ref:
@@ -588,7 +593,8 @@ def changelog_prepare(version: str, date: str, dry_run: bool = False) -> None:
         + text[int(unreleased["end"]) :]
     )
 
-    releases = [version] + [str(section["version"]) for section in release_versions(new_text)]
+    # new_text already holds the new section, so it is the newest release here.
+    releases = [str(section["version"]) for section in release_versions(new_text)]
     new_text = write_refs(new_text, releases)
 
     if dry_run:
