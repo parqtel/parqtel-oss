@@ -14,6 +14,12 @@ use std::collections::BTreeMap;
 /// keeps its address from being reused.
 pub(super) type MemberMemo = Vec<(usize, Grouping, Vec<(crate::ast::SharedLabels, u64, bool)>)>;
 
+/// An expression's float result and its histogram result (`None` when it has no histogram form).
+pub(super) type BothChannels = (
+    InstantVector,
+    Option<Vec<(crate::ast::SharedLabels, crate::ast::HistSample)>>,
+);
+
 /// Canonical form of a grouping: the `By` label list sorted and deduplicated.
 ///
 /// Sorting happens once per aggregation rather than once per series per step,
@@ -247,7 +253,58 @@ impl<'a> Evaluator<'a> {
         agg: &AggregationExpr,
         ctx: EvalContext,
     ) -> Result<InstantVector> {
+        if self.mixes_channels(agg) {
+            return Ok(self.eval_sum_both(agg, ctx)?.0);
+        }
         let v = self.eval(&agg.expr, ctx)?;
+        self.aggregate(agg, v, &ahash::AHashSet::new(), ctx)
+    }
+
+    /// `sum` or `avg` with histogram data loaded: the float and histogram results each skip a
+    /// group the other channel also holds, so both channels of the input are needed.
+    pub(super) fn mixes_channels(&self, agg: &AggregationExpr) -> bool {
+        matches!(agg.op, AggregationOp::Sum | AggregationOp::Avg) && self.hist_data.is_some()
+    }
+
+    /// The float and histogram results of `expr`, evaluating each channel of a nested
+    /// `sum`/`avg` chain once. Evaluating them apart made every level run both channels of its
+    /// input again, doubling the work per level.
+    pub(super) fn eval_both(&self, expr: &Expr, ctx: EvalContext) -> Result<BothChannels> {
+        match expr {
+            Expr::Paren(inner) => self.eval_both(inner, ctx),
+            Expr::Aggregation(agg) if matches!(agg.op, AggregationOp::Sum | AggregationOp::Avg) => {
+                self.eval_sum_both(agg, ctx)
+            }
+            _ => Ok((self.eval(expr, ctx)?, self.eval_hist_expr(expr, ctx)?)),
+        }
+    }
+
+    /// Both channels of a `sum`/`avg`: each skips a group the other channel also holds.
+    pub(super) fn eval_sum_both(
+        &self,
+        agg: &AggregationExpr,
+        ctx: EvalContext,
+    ) -> Result<BothChannels> {
+        let (v, hists) = self.eval_both(&agg.expr, ctx)?;
+        let grouping = normalize_grouping(&agg.grouping);
+        let mixed: ahash::AHashSet<u64> = hists
+            .iter()
+            .flatten()
+            .map(|(labels, _)| grouping_fingerprint(labels, &grouping))
+            .collect();
+        let hist_out = hists.map(|hists| self.sum_histograms(agg, hists, &v));
+        Ok((self.aggregate(agg, v, &mixed, ctx)?, hist_out))
+    }
+
+    /// Aggregates an evaluated input. `mixed` holds the grouping fingerprints that `sum` and
+    /// `avg` skip because the group also has histogram samples.
+    fn aggregate(
+        &self,
+        agg: &AggregationExpr,
+        v: InstantVector,
+        mixed: &ahash::AHashSet<u64>,
+        ctx: EvalContext,
+    ) -> Result<InstantVector> {
         // count and group read only sample presence, so a selector's native histogram samples
         // count as samples too (the float vector does not carry them).
         let v = match (&*agg.expr, agg.op) {
@@ -375,22 +432,6 @@ impl<'a> Evaluator<'a> {
         // `by(b,a)` select the same pairs and must hash identically, and the
         // list has to be in a canonical order for that.
         let grouping = normalize_grouping(&agg.grouping);
-        // `sum` and `avg` skip a group that mixes float and histogram samples (engine.go
-        // aggregation: "encountered a mix of histograms and floats"), so its float total is not
-        // an answer. Only consulted when the input has a histogram form at all.
-        let mixed: ahash::AHashSet<u64> = if matches!(
-            agg.op,
-            AggregationOp::Sum | AggregationOp::Avg
-        ) && self.hist_data.is_some()
-        {
-            self.eval_hist_expr(&agg.expr, ctx)?
-                .unwrap_or_default()
-                .iter()
-                .map(|(labels, _)| grouping_fingerprint(labels, &grouping))
-                .collect()
-        } else {
-            ahash::AHashSet::new()
-        };
         let mut groups: ahash::AHashMap<u64, Vec<f64>> = ahash::AHashMap::new();
         let mut group_order: Vec<u64> = Vec::new();
         // Groups with any member whose metric name a Drop node removed: their output keeps the marker.
@@ -457,6 +498,8 @@ impl<'a> Evaluator<'a> {
             let Some(vals) = groups.get(key) else {
                 continue;
             };
+            // `sum` and `avg` skip a group that mixes float and histogram samples (engine.go
+            // aggregation: "encountered a mix of histograms and floats").
             if mixed.contains(key) {
                 continue;
             }

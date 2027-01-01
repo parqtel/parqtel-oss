@@ -4,6 +4,11 @@ use super::Evaluator;
 use crate::ast::*;
 use parqtel_core::{Error, Result};
 
+#[cfg(test)]
+thread_local! {
+    static SELECTOR_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The newest sample a series' rollup buckets can show at or before `at`, with
 /// the width of its bucket: a bucket keeps only its first and last sample.
 /// Prometheus's stale marker (`model/value` `StaleNaN`): a NaN with this exact bit pattern ends a
@@ -91,6 +96,12 @@ impl<'a> Evaluator<'a> {
         )
     }
 
+    /// Float selector reads on this thread. Test hook for evaluation-cost checks.
+    #[cfg(test)]
+    pub(crate) fn selector_reads() -> u64 {
+        SELECTOR_READS.with(std::cell::Cell::get)
+    }
+
     pub(super) fn eval_selector(
         &self,
         sel: &SelectorExpr,
@@ -106,6 +117,8 @@ impl<'a> Evaluator<'a> {
         sel: &SelectorExpr,
         ctx: EvalContext,
     ) -> Result<(InstantVector, Vec<i64>)> {
+        #[cfg(test)]
+        SELECTOR_READS.with(|n| n.set(n.get() + 1));
         let ctx = ctx.at(self.resolve_at(sel.at_ns, ctx.ts_ns));
         let mut times: Vec<i64> = Vec::new();
         let mut out = Vec::new();
