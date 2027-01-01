@@ -1488,8 +1488,12 @@ function keysFor(sig,metric){return (recent[metric&&'m:'+metric]||{}).keys||(rec
 async function loadKeys(sig,metric){
   if(sig!=='metrics'&&sig!=='logs')return false;
   const id=metric?'m:'+metric:sig,c=recent[id]||(recent[id]={at:0,keys:null});
+  if(c.p)return c.p;
   if(Date.now()-c.at<60000)return metric&&!c.keys?loadKeys(sig):false;
   c.at=Date.now();
+  return c.p=fetchKeys(sig,metric,c).finally(()=>{c.p=null;});
+}
+async function fetchKeys(sig,metric,c){
   const end=Math.ceil(Date.now()/1000),range=`start=${end-3600}&end=${end}`;
   try{
     const r=await fetch(metric?`/api/v1/series?match[]=${encodeURIComponent(metric)}&${range}&limit=1000`:`/api/v1/labels?signal=${sig}&${range}`);
@@ -1521,13 +1525,13 @@ function acContext(sig){
 function showAC(){const raw=E.qIn.value,dd=E.acDrop;dd.innerHTML='';acList=[];acIdx=-1;
 if(!raw){const sv=savedViews()[ST.sig]||[];if(sv.length){const ssec=document.createElement('div');const shdr=document.createElement('div');shdr.className='ac-hdr';shdr.textContent='Starred views';ssec.appendChild(shdr);sv.forEach(v=>{const it=document.createElement('div');it.className='ac-item';const t=document.createElement('span');t.textContent=v.name;const ty=document.createElement('span');ty.className='ac-type';ty.textContent='saved';it.append(t,ty);it.onclick=(e)=>{e.stopPropagation();closeAC();openSavedView(ST.sig,v);};ssec.appendChild(it);});dd.appendChild(ssec);}}
 if(ST.sig==='traces'){const traceHints=['(paste a trace_id to search)','(leave empty for recent traces)'];if(!raw){const sec=document.createElement('div');const hdr=document.createElement('div');hdr.className='ac-hdr';hdr.textContent='Traces';sec.appendChild(hdr);traceHints.forEach(h=>{const it=document.createElement('div');it.className='ac-item';it.style.color='var(--text-muted)';it.textContent=h;sec.appendChild(it);});dd.appendChild(sec);dd.classList.add('open');}else{dd.classList.remove('open');}return;}const c=acContext(ST.sig),partial=c.word.toLowerCase();
-const sig=ST.sig;if(c.kind!=='metric'&&c.kind)loadKeys(sig,c.metric).then(fresh=>{if(!fresh||ST.sig!==sig||document.activeElement!==E.qIn||!E.acDrop.classList.contains('open'))return;
+const sig=ST.sig;if(c.kind!=='metric'&&c.kind)loadKeys(sig,c.metric).then(fresh=>{if(ST.sig!==sig||document.activeElement!==E.qIn||!E.acDrop.classList.contains('open'))return;if(!fresh){if(E.acDrop.querySelector('.ac-wait'))closeAC();return;}
   /* Keep the arrow-key selection across the re-render. */
   const i=acIdx;showAC();acIdx=Math.min(i,acList.length-1);E.acDrop.querySelectorAll('.ac-item').forEach((el,n)=>el.classList.toggle('sel',n===acIdx));});
 let src=[],hdrText='',typText='';
 if(c.kind==='metric'){src=ST.server.names;hdrText='Metrics';typText='metric';}
 else if(c.kind){src=sig==='logs'?[...new Set(['service','severity',...keysFor('logs')])]:keysFor('metrics',c.metric);hdrText=c.metric&&(recent['m:'+c.metric]||{}).keys?`Labels of ${c.metric}, last hour`:'Labels from the last hour';typText='label';}
-const matches=src.filter(n=>!partial||n.toLowerCase().includes(partial)).slice(0,12);if(!matches.length){if(!raw&&dd.children.length){dd.classList.add('open');}else{dd.classList.remove('open');}return;}const sec=document.createElement('div');const hdr=document.createElement('div');hdr.className='ac-hdr';hdr.textContent=hdrText;sec.appendChild(hdr);matches.forEach(m=>{acList.push(m);const it=document.createElement('div');it.className='ac-item';it.dataset.aci=acList.length-1;const txt=document.createElement('span');txt.textContent=m;const typ=document.createElement('span');typ.className='ac-type';typ.textContent=typText;it.append(txt,typ);sec.appendChild(it);});dd.appendChild(sec);dd.classList.add('open');}
+const matches=src.filter(n=>!partial||n.toLowerCase().includes(partial)).slice(0,12);if(!matches.length){if(!src.length&&(c.kind==='key'||c.kind==='group')&&(recent[c.metric?'m:'+c.metric:sig]||{}).p){const w=document.createElement('div');w.className='ac-hdr ac-wait';w.textContent='Loading labels…';dd.appendChild(w);dd.classList.add('open');}else if(!raw&&dd.children.length){dd.classList.add('open');}else{dd.classList.remove('open');}return;}const sec=document.createElement('div');const hdr=document.createElement('div');hdr.className='ac-hdr';hdr.textContent=hdrText;sec.appendChild(hdr);matches.forEach(m=>{acList.push(m);const it=document.createElement('div');it.className='ac-item';it.dataset.aci=acList.length-1;const txt=document.createElement('span');txt.textContent=m;const typ=document.createElement('span');typ.className='ac-type';typ.textContent=typText;it.append(txt,typ);sec.appendChild(it);});dd.appendChild(sec);dd.classList.add('open');}
 function closeAC(){E.acDrop.classList.remove('open');acIdx=-1;}
 function selAC(item){
   const raw=E.qIn.value,c=acContext(ST.sig);
