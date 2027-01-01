@@ -68,6 +68,19 @@ average was 75 when the 10 M run started and 10 to 21 after it. Each figure is
 from one run of the runner, on a busy machine, so a difference from an earlier
 report is not evidence that the code changed speed.
 
+## Scope for 1.0
+
+Decided by the maintainer on 2027-01-01. None of these relaxes a release gate in
+the project brief; each says how a requirement outside the gates, or a condition
+on one, is reported.
+
+| Item | Decision for 1.0 |
+|---|---|
+| 24-hour metrics dashboard gate | Passes on the `preaggregated=true` result. The report states that condition; the raw path is measured and reported separately (below) |
+| Cost-based plan choice | A [known limit](#known-limits). It is a brief requirement (section 07), not a listed release gate |
+| Tenant and dataset keys | 1.0 is single-tenant. Storage has no tenant keys, so tenant leaks are not tested and the correctness gate is claimed for one tenant only; see [known limits](#known-limits) |
+| PromQL issues #119 to #129 | #119 and #125 were already fixed and are closed with HTTP evidence. #128 (a `sum`/`avg` group mixing floats and native histograms returned the float total) is fixed in #224. #120 to #124, #126, #127 and #129 stay open as known limits, listed in `compat/KNOWN_DEVIATIONS.md` or their issues |
+
 ## The dashboard without pre-aggregation
 
 Measured on `27392fb`, not repeated: without `preaggregated=true` the 24-hour
@@ -233,7 +246,14 @@ measured maximum.
   across the query paths, so it is met only in part.
 - Disk has no tier for range-read chunks, and unfinished multipart uploads need a
   bucket lifecycle rule.
-- Storage has no tenant, dataset or partition keys.
+- Storage has no tenant, dataset or partition keys, so 1.0 is single-tenant:
+  auth scopes datasets by token, but every dataset shares one store.
+- Open PromQL differences: no warning or info annotations (#121),
+  exponential-schema native histograms and their counter-reset hint (#120,
+  #122), start timestamps (#123, #127), the default ParQL endpoint rejecting a
+  selector with only `__name__` (#126), and no explanation for an empty `_bucket`
+  answer when classic series are off (#129). #124 is a compatibility-harness
+  artefact, not a product difference.
 
 ## To finish qualification
 
