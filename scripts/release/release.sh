@@ -174,11 +174,12 @@ if git diff --cached --quiet; then
   exit 1
 fi
 
+# Single-quoted backticks: inside double quotes the shell would run them.
 git commit --quiet -m "chore(release): v$next" -m "Release $next.
 
 The body of this release, and its GitHub release notes, come from the
-CHANGELOG.md [$next] section. Verification: `python3
-scripts/release/release_tool.py check` and `scripts/release/verify-release.sh`."
+CHANGELOG.md [$next] section. Verification: "'`python3
+scripts/release/release_tool.py check` and `scripts/release/verify-release.sh`.'
 
 git tag -a "v$next" -m "v$next"
 
