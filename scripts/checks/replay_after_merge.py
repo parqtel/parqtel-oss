@@ -113,25 +113,42 @@ def run(binary, layout, tail):
             print(f"  ..  [{layout}] {pathlib.Path(x["path"]).name[:40]}  rows={x["row_count"]}"
                   f"  wal_range={x.get("wal_range")}")
 
+        merged_name = pathlib.Path(merged[0]["path"]).name
+        merged_range = merged[0].get("wal_range")
         write(tail, b)
         server.send_signal(signal.SIGKILL)
         server.wait()
+        # server.log is appended by every start; judge only what this one wrote.
+        log_path = work / "server.log"
+        offset = log_path.stat().st_size
         server = h.start_server(binary, str(work), port)
 
         want = {f"{i + 1:016x}" for i in range(written)}
         span = written / 10_000 + 5
         ids, rows = listed(client, [(a - 70, a + span), (b - 70, b + span)])
-        log = (work / "server.log").read_text(errors="ignore")
+        with open(log_path, "rb") as f:
+            f.seek(offset)
+            log = f.read().decode(errors="ignore")
         warned = [line for line in log.splitlines() if "no WAL range" in line]
-        replayed = [line for line in log.splitlines() if "recovered telemetry" in line]
+        replayed = [line for line in log.splitlines()
+                    if "recovered telemetry" in line and 'signal="logs"' in line]
+        counts = [int(line.split("records=")[-1].split()[0]) for line in replayed]
         missing, extra, twice = want - ids, ids - want, rows - len(ids)
         print(f"  ..  [{layout}] blocks with no WAL range: {untagged or 'none'}")
-        print(f"  ..  [{layout}] replay: {[line.split('records=')[-1] for line in replayed]} records;"
+        print(f"  ..  [{layout}] after the kill: replayed {counts} log records;"
               f" 'no WAL range' warning: {'yes' if warned else 'no'}")
         print(f"  ..  [{layout}] returned {len(ids)} ids in {rows} rows of {written}; missing"
               f" {len(missing)}, unexpected {len(extra)}, duplicate rows {twice}")
-        if layout == "gapped" and not untagged:
-            raise SystemExit("FAIL [gapped]: the merge kept a WAL range; layout did not gap")
+        gapped = layout == "gapped"
+        if gapped != (merged_range is None):
+            raise SystemExit(f"FAIL [{layout}]: merge wal_range={merged_range}, expected"
+                             f" {'none' if gapped else 'a range'}")
+        if counts != [tail]:
+            raise SystemExit(f"FAIL [{layout}]: replayed {counts} log records, expected [{tail}]")
+        if gapped != bool(warned):
+            raise SystemExit(f"FAIL [{layout}]: warning {'missing' if gapped else 'unexpected'}")
+        if gapped and merged_name not in warned[-1]:
+            raise SystemExit(f"FAIL [gapped]: the warning did not name {merged_name}")
         if missing or extra or twice:
             raise SystemExit(f"FAIL [{layout}]: the restart lost or repeated rows")
         ok = True
