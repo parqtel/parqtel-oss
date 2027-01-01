@@ -3638,8 +3638,84 @@ fn set_operators_count_native_histogram_series() {
     assert_eq!(count("sum(limitk(10, m))"), Some(2.0));
     // limitk over a set operator keeps the histogram series the operator keeps.
     assert_eq!(count("count(limitk(10, m and m))"), Some(2.0));
-    // The float vector of a set operator carries only the float series (the histogram travels apart).
-    assert_eq!(count("sum(m and m)"), Some(1.0));
+    // A `sum` or `avg` group that mixes a float and a histogram is skipped, as Prometheus does (#128).
+    assert_eq!(count("sum(m and m)"), None);
+    assert_eq!(count("sum(m or m)"), None);
+    assert_eq!(count("sum(m)"), None);
+    assert_eq!(count("avg(m)"), None);
+    // Grouped apart, the float series is alone in its group and still sums.
+    let groups = |q: &str| {
+        let e = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
+        ev.eval(&e, ctx)
+            .unwrap()
+            .series
+            .iter()
+            .map(|(l, v)| (l.get("series").map(|s| s.to_string()), *v))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        groups("sum by (series) (m and m)"),
+        vec![(Some("f".into()), 1.0)]
+    );
+    assert_eq!(groups("sum by (series) (m)"), vec![(Some("f".into()), 1.0)]);
+    // The histogram side skips the mixed group too, so histogram_count(sum(m)) is empty; grouped
+    // apart, the histogram series still sums.
+    let hists = |q: &str| {
+        let e = crate::parser::parse_expr_in(q, crate::lang::QueryLanguage::PromQl).unwrap();
+        ev.eval_hist_expr(&e, ctx).unwrap().map_or(0, |h| h.len())
+    };
+    assert_eq!(hists("sum(m)"), 0);
+    assert_eq!(hists("sum(m and m)"), 0);
+    assert_eq!(hists("sum by (series) (m)"), 1);
+}
+
+/// Each channel of a nested `sum`/`avg` is evaluated once per step. Evaluating the float and
+/// histogram channels apart made every level re-run both channels of its input: 2^depth reads.
+#[test]
+fn nested_sums_over_histogram_data_read_the_selector_once() {
+    const S: i64 = 1_000_000_000;
+    let labels = |s: &str| {
+        crate::ast::shared_labels(
+            parqtel_core::LabelSet::try_from_iter([("series".to_string(), s.to_string())]).unwrap(),
+        )
+    };
+    let hist = crate::ast::HistSample {
+        timestamp_ns: 10 * S,
+        count: 1.0,
+        sum: 1.0,
+        boundaries: vec![1.0],
+        counts: vec![1.0, 0.0],
+        exp: None,
+    };
+    let mut hist_data = crate::ast::HistData::new();
+    hist_data.insert("m".into(), vec![(labels("h"), vec![hist])]);
+    let mut data = SeriesData::new();
+    data.insert("m".into(), vec![(labels("f"), vec![(10 * S, 1.0)])]);
+    let ev = Evaluator::new(&data).with_hist_data(&hist_data);
+    let ctx = EvalContext {
+        ts_ns: 10 * S,
+        range_ns: 0,
+        offset_ns: 0,
+        subquery_step_ns: None,
+    };
+    let depth = 16;
+    let q = format!(
+        "{}m{}",
+        "sum by (series) (".repeat(depth),
+        ")".repeat(depth)
+    );
+    let e = crate::parser::parse_expr_in(&q, crate::lang::QueryLanguage::PromQl).unwrap();
+    let before = Evaluator::selector_reads();
+    let out = ev.eval(&e, ctx).unwrap();
+    let reads = Evaluator::selector_reads() - before;
+    assert_eq!(reads, 1, "float selector reads for {depth} nested sums");
+    // Grouped by series, the float series is alone in its group and survives every level.
+    assert_eq!(out.series.len(), 1);
+    assert_eq!(out.series[0].1, 1.0);
+    assert_eq!(
+        ev.eval_hist_expr(&e, ctx).unwrap().map_or(0, |h| h.len()),
+        1
+    );
 }
 
 /// `limit_ratio` keeps the series Prometheus keeps: the offset is `xxh64` of the default (`stringlabels`)

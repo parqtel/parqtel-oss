@@ -405,6 +405,59 @@ fn anchored_hist(
 }
 
 impl<'a> Evaluator<'a> {
+    /// `sum`/`avg` of the histogram input `inner`, skipping a group that `floats` (the float
+    /// input) also holds (engine.go aggregation: hasFloat && hasHistogram).
+    pub(super) fn sum_histograms(
+        &self,
+        a: &crate::ast::AggregationExpr,
+        inner: Vec<(SharedLabels, HistSample)>,
+        floats: &super::InstantVector,
+    ) -> Vec<(SharedLabels, HistSample)> {
+        let key_of = |labels: &SharedLabels| -> Vec<(String, String)> {
+            group_labels(labels, &a.grouping)
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let float_keys: std::collections::HashSet<Vec<(String, String)>> = floats
+            .series
+            .iter()
+            .map(|(labels, _)| key_of(labels))
+            .collect();
+        let mut groups: HistGroups = BTreeMap::new();
+        for (labels, h) in inner {
+            let key_labels = group_labels(&labels, &a.grouping);
+            let key: Vec<(String, String)> = key_labels
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            groups
+                .entry(key)
+                .or_insert_with(|| (key_labels, Vec::new()))
+                .1
+                .push(h);
+        }
+        let mut out = Vec::new();
+        for (key, (labels, members)) in groups {
+            if float_keys.contains(&key) {
+                continue;
+            }
+            let mut iter = members.iter();
+            let Some(first) = iter.next() else { continue };
+            // Histograms with different custom bounds cannot be summed; upstream drops them.
+            let Some(total) = iter.try_fold(first.clone(), |acc, h| acc.add(h)) else {
+                continue;
+            };
+            let total = if a.op == AggregationOp::Avg {
+                total.mul(1.0 / members.len() as f64)
+            } else {
+                total
+            };
+            out.push((shared_labels(labels), total));
+        }
+        out
+    }
+
     /// Histogram-valued result of `expr`, or `None` when `expr` has no histogram form (the caller
     /// then uses the float path). Each entry is one series.
     pub(super) fn eval_hist_expr(
@@ -517,38 +570,10 @@ impl<'a> Evaluator<'a> {
                 ))
             }
             Expr::Aggregation(a) if matches!(a.op, AggregationOp::Sum | AggregationOp::Avg) => {
-                let Some(inner) = self.eval_hist_expr(&a.expr, ctx)? else {
+                if self.hist_data.is_none() {
                     return Ok(None);
-                };
-                let mut groups: HistGroups = BTreeMap::new();
-                for (labels, h) in inner {
-                    let key_labels = group_labels(&labels, &a.grouping);
-                    let key: Vec<(String, String)> = key_labels
-                        .iter()
-                        .map(|(k, v)| (k.to_string(), v.to_string()))
-                        .collect();
-                    groups
-                        .entry(key)
-                        .or_insert_with(|| (key_labels, Vec::new()))
-                        .1
-                        .push(h);
                 }
-                let mut out = Vec::new();
-                for (_, (labels, members)) in groups {
-                    let mut iter = members.iter();
-                    let Some(first) = iter.next() else { continue };
-                    // Histograms with different custom bounds cannot be summed; upstream drops them.
-                    let Some(total) = iter.try_fold(first.clone(), |acc, h| acc.add(h)) else {
-                        continue;
-                    };
-                    let total = if a.op == AggregationOp::Avg {
-                        total.mul(1.0 / members.len() as f64)
-                    } else {
-                        total
-                    };
-                    out.push((shared_labels(labels), total));
-                }
-                Ok(Some(out))
+                Ok(self.eval_sum_both(a, ctx)?.1)
             }
             // `a and b`, `a unless b`: the left histograms whose match key the right side has (or
             // lacks), floats or histograms on the right alike.
