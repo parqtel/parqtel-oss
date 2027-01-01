@@ -309,8 +309,8 @@ It has been run against a local MinIO only. No live provider has been measured.
 ## What has not been measured
 
 No run at 100 M, 1 B or 10 B records exists. The development machine has about
-13 GB of free disk, while the runner estimates up to about 490 GB of data for
-10 B logs and spans and 100 GB for 10 B points (from 2 M and 20 M records), so the 10 B
+13 GB of free disk, while the runner estimates about 310 GB of data for 10 B logs
+and spans and 110 GB for 10 B points (from 2 M and 20 M records), so the 10 B
 log and 10 B metric point latency targets are unverified, and nothing here
 extrapolates to them. The machine they need is in
 [the qualification report](../development/qualification-1.0.md#the-machine).

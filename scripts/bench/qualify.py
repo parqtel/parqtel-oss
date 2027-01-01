@@ -46,12 +46,12 @@ CHUNK = 50_000
 MAX_EXEMPLARS = 100_000
 HISTOGRAM = "harness_latency_seconds"
 # Only for --plan. Measured with a release build of `b65f851` on the harness data over 10,000
-# series, one Apple M1. Blocks and indexes, 2 M then 20 M of each record: 36 then 19 B a log,
-# 12.8 then 12.5 B a span, 10.3 B a point both times; seeding at 322,000 log-and-span items/s
-# and 516,000 points/s at 20 M. The values are the smaller run's, the larger bound, since only
-# two sizes were measured. ITEMS_PER_SEC is kept below both rates. The WAL is not counted; it
-# stayed near 0.5 GB at both sizes.
-BYTES_PER_LOG, BYTES_PER_SPAN, BYTES_PER_POINT, ITEMS_PER_SEC = 36, 13, 10, 300_000
+# series, one Apple M1. Blocks and indexes, WAL excluded, 2 M then 20 M of each record: 17.5
+# then 16.5 B a log, 12.8 then 12.5 B a span, 10.3 B a point both times; seeding at 322,000
+# log-and-span items/s and 516,000 points/s at 20 M. The values are rounded up from the larger
+# of the two. ITEMS_PER_SEC is kept below both rates. The WAL (about 0.6 GB at both sizes) is
+# not counted.
+BYTES_PER_LOG, BYTES_PER_SPAN, BYTES_PER_POINT, ITEMS_PER_SEC = 18, 13, 11, 300_000
 
 
 class Dataset:
