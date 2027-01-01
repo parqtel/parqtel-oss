@@ -45,10 +45,12 @@ CHUNK = 50_000
 # The server keeps this many exemplars by default (`ingest.max_exemplars`).
 MAX_EXEMPLARS = 100_000
 HISTOGRAM = "harness_latency_seconds"
-# Only for --plan. Measured with a release build of `b65f851` on the harness data, 2 M logs,
-# 2 M spans and 2 M points over 10,000 series, one Apple M1: blocks and indexes took 36 B a
-# log, 13 B a span and 10 B a point, and seeding ran at 352,000 log-and-span items/s and
-# 585,000 points/s. ITEMS_PER_SEC is kept below both. The WAL is not counted.
+# Only for --plan. Measured with a release build of `b65f851` on the harness data over 10,000
+# series, one Apple M1. Blocks and indexes, 2 M then 20 M of each record: 36 then 19 B a log,
+# 12.8 then 12.5 B a span, 10.3 B a point both times; seeding at 322,000 log-and-span items/s
+# and 516,000 points/s at 20 M. The values are the smaller run's, the larger bound, since only
+# two sizes were measured. ITEMS_PER_SEC is kept below both rates. The WAL is not counted; it
+# stayed near 0.5 GB at both sizes.
 BYTES_PER_LOG, BYTES_PER_SPAN, BYTES_PER_POINT, ITEMS_PER_SEC = 36, 13, 10, 300_000
 
 
@@ -506,7 +508,7 @@ def main():
     hours = (2 * args.logs + args.points) / ITEMS_PER_SEC / 3600
     print(
         f"logs={args.logs:,} spans={args.logs:,} points={args.points:,} series={args.series:,}\n"
-        f"estimate (extrapolated from 2 M records): data {disk / 1e9:.0f} GB, "
+        f"estimate (upper bound from 2 M and 20 M records): data {disk / 1e9:.0f} GB, "
         f"with compaction headroom {2 * disk / 1e9:.0f} GB, ingest {hours:.1f} h"
     )
     if args.plan:

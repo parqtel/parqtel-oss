@@ -213,8 +213,9 @@ measured maximum.
 
 ## Not tested
 
-- 100 M, 1 B and 10 B records. The two 10 B runs need about 980 GB and 200 GB
-  of disk (see [the machine](#the-machine)); this machine has about 14 GB free.
+- 100 M, 1 B and 10 B records. The two 10 B runs need up to about 1 TB and
+  200 GB of disk (see [the machine](#the-machine)); this machine has about 13 GB
+  free.
 - A rolling upgrade from 0.6.3 was tested once on MinIO, for log records only
   ([upgrading](../operations/upgrading-to-1.0.md)); the sharded rollback above
   covers log records only too.
@@ -258,22 +259,33 @@ measured maximum.
 
 ### The machine
 
-The two runs are separate and can use one machine in turn. Sizes come from a
-2 M-record run of the same harness data on a release build of `b65f851`, scaled
-linearly: 36 bytes a log, 13 a span and 10 a point in blocks and indexes, with
-seeding at 352,000 log-and-span items a second and 585,000 points a second on an
-8-core M1. Nothing at 100 M or above has been measured, so the sizes are
-estimates and the runs themselves are the check.
+The two runs are separate and can use one machine in turn. Sizes come from two
+runs of the same harness data, 2 M and 20 M of each record, on a release build
+of `b65f851` on an 8-core M1:
+
+| Bytes in blocks and indexes | 2 M | 20 M |
+|---|---:|---:|
+| a log | 36 | 19 |
+| a span | 12.8 | 12.5 |
+| a metric point | 10.3 | 10.3 |
+| WAL on disk at the end | 0.52 GB | 0.53 GB |
+
+Log bytes fell as the count grew, and span and point bytes held. The WAL kept
+only the newest segments, up to its commit point, at both sizes, so it does not
+grow with the data. Seeding ran at 322,000 log-and-span items a second and
+516,000 points a second at 20 M. Nothing at 100 M or above has been measured, so
+the sizes below scale the 20 M figures, with the 2 M figures as the upper bound,
+and the runs themselves are the check.
 
 | | Logs run (10 B logs + 10 B spans) | Metrics run (10 B points, 100,000 series) |
 |---|---|---|
-| Blocks and indexes | about 490 GB | about 100 GB |
-| Free disk, with 2x for compaction | **1 TB** | **200 GB** |
+| Blocks and indexes, 20 M rate (2 M rate) | about 310 GB (490 GB) | about 100 GB |
+| Free disk, with 2x for compaction, upper bound | **1 TB** | **200 GB** |
 | Seeding at 300,000 items/s | about 19 h | about 9 h |
 
 | Resource | Minimum | Why |
 |---|---|---|
-| Disk | 1.2 TB free on one local NVMe volume (1 TB for the logs run, plus the WAL, which held 0.5 GB at the end of the 2 M run, and headroom) | compaction writes a merged block before it deletes its sources |
+| Disk | 1.2 TB free on one local NVMe volume: the logs run's 1 TB upper bound, the WAL (about 0.5 GB, not growing with the data) and headroom | compaction writes a merged block before it deletes its sources |
 | CPU | 16 cores | 8 query workers at concurrency 8, plus seeding, compaction and the loaded pass's `otlp_load` on the same host |
 | Memory | 32 GB | peak RSS was 1.2 to 2.3 GB at 10 M; caches, the query buffer and compaction grow with the data, and the page cache holds warm blocks |
 | OS | Linux x86_64 or arm64 with Rust 1.88 or newer and Python 3; the release build directory took 3.6 GB here | `cargo build --release` and the runner |
