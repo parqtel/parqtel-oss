@@ -3100,6 +3100,51 @@ mod tests {
         );
     }
 
+    /// A lone metric L0 is offered on its own exactly when its two-hour window
+    /// closes: not a nanosecond before, even though its five-minute window
+    /// closed long ago.
+    #[test]
+    fn a_lone_level_zero_block_is_offered_only_once_its_two_hour_window_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let window = 1_800_000_000 * 1_000_000_000 / LEVEL_TWO_WINDOW_NS * LEVEL_TWO_WINDOW_NS;
+        let block = write_metrics_block(
+            dir.path(),
+            "m_l0_lone.parquet",
+            window + 10 * 60 * 1_000_000_000,
+            (0, 4),
+            true,
+        );
+        let mut index = BlockIndex::new(dir.path());
+        index.add(block);
+        let skipped = BTreeSet::new();
+        let ownership = OwnershipRegistry::compactor();
+        ownership.set_unsettled(Default::default());
+        let groups = |now_ns| {
+            collect_candidate_groups(
+                &index,
+                now_ns,
+                &GroupSpec {
+                    signal: SignalType::Metrics,
+                    window_ns: LEVEL_ONE_WINDOW_NS,
+                    levels: 0..=1,
+                    fan_in: MAX_MERGE_FAN_IN,
+                    skipped: &skipped,
+                    require_lower_source: false,
+                    ownership: Some(&ownership),
+                    max_rewrite_rows: u64::MAX,
+                },
+            )
+        };
+        let closes = window + LEVEL_TWO_WINDOW_NS;
+        assert!(
+            groups(closes - 1).is_empty(),
+            "offered before its two-hour window closed"
+        );
+        let offered = groups(closes);
+        assert_eq!(offered.len(), 1, "a settled lone L0 must be offered");
+        assert_eq!(offered[0].1.len(), 1);
+    }
+
     /// R-2 end-to-end: two writers and one compactor share the object catalog.
     /// The compactor merges a cross-writer L0 pair, retires those sources in the
     /// manifest, and a subsequent writer catalog tick cannot resurrect them.
