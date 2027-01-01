@@ -524,6 +524,43 @@ async fn large_level_one_is_left_alone_and_a_lone_level_zero_is_absorbed() {
     assert_eq!(count_prefix(&idx, "m_l1_"), 1);
 }
 
+/// Flushes from a slow, steady source each start in their own five-minute
+/// window. Each is then alone in its window with nothing to merge with, and
+/// must still leave level zero rather than stay there for good.
+#[tokio::test]
+async fn a_level_zero_block_alone_in_its_window_still_compacts() {
+    let _guard = crate::storage::COMPACTION_BUDGET_TEST.lock().await;
+    let dir = tempdir().unwrap();
+    let start: i64 = 1_000_000_000 * 1_000;
+    let five_minutes: i64 = 5 * 60 * 1_000_000_000;
+    let mut index = BlockIndex::new(dir.path());
+    for i in 0..3 {
+        add_budget_block(
+            &mut index,
+            dir.path(),
+            &format!("m_l0_{i}.parquet"),
+            start + i * 3 * five_minutes,
+            1,
+        );
+    }
+    // Each pass merges at most two L0 groups; three passes clear three blocks.
+    let mut index = index;
+    for _ in 0..3 {
+        let shared = run_level_pass(dir.path(), index, 10, 0).await;
+        index = match Arc::try_unwrap(shared) {
+            Ok(lock) => lock.into_inner(),
+            Err(_) => panic!("the pass kept a handle to the index"),
+        };
+    }
+    assert_eq!(
+        count_prefix(&index, "m_l0_"),
+        0,
+        "a lone L0 in a closed window must not stay at level zero"
+    );
+    assert_eq!(count_prefix(&index, "m_l1_"), 3);
+    assert_eq!(index.blocks.iter().map(|b| b.row_count).sum::<usize>(), 3);
+}
+
 /// Several L1 blocks in one two-hour window, however large, fold into one L2.
 /// They sit in different five-minute windows so the L0 to L1 loop leaves them.
 #[tokio::test]

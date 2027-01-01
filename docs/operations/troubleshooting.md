@@ -102,7 +102,7 @@ or retry when other queries using that identity finish.
 | `parqtel_rollup_queries_total` / `parqtel_rollup_rows_read_total` | Queries that read rollups, and bucket rows read |
 | `parqtel_block_index_blocks{signal}` | Blocks in the in-memory index per signal |
 | `parqtel_compaction_backlog_blocks{signal,level}` | Metric blocks by level (`l0`, `l1`, `l2`, `normalized`). Metrics only: logs and traces backlog is not measured, so use `parqtel_block_index_blocks` for their totals. A growing `l0` means compaction is behind |
-| `parqtel_compaction_oldest_uncompacted_seconds{signal}` | Age of the oldest unmerged metric L0 block (`signal="metrics"` only), `0` when none. Alert on this for compaction lag |
+| `parqtel_compaction_oldest_uncompacted_seconds{signal}` | Age of the oldest unmerged metric L0 block (`signal="metrics"` only), `0` when none. Alert on this for compaction lag. An L0 block alone in its 5-minute window (a sparse source) is promoted to L1 only once its 2-hour window has closed, so on a quiet server this age can reach about 2 hours plus the compaction interval without meaning compaction is behind |
 | `parqtel_object_store_get_requests_total{kind}` / `parqtel_object_store_get_bytes_total` | GETs by kind (`block` cache fills, `catalog` manifest reads), and block-fill bytes |
 | `parqtel_object_store_put_requests_total` / `parqtel_object_store_put_bytes_total` | Block PUTs that succeeded, and their bytes |
 | `parqtel_catalog_manifest_bytes` | Size of the last catalog manifest read |
