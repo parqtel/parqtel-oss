@@ -2416,12 +2416,13 @@ function drawLineChart(area,xs,series,hidden,points){
   let yMin=Infinity,yMax=-Infinity;
   series.forEach((s,i)=>{if(hidden.has(i))return;s.ys.forEach(y=>{if(y!==null){yMin=Math.min(yMin,y);yMax=Math.max(yMax,y);}});});
   if(!isFinite(yMin)){yMin=0;yMax=1;}
-  const yPad=(yMax-yMin)*0.1||1;yMin-=yPad;yMax+=yPad;const yRange=yMax-yMin;
+  const yPad=(yMax-yMin)*0.1||1;yMin=yMin>=0?Math.max(0,yMin-yPad):yMin-yPad;yMax+=yPad;const yRange=yMax-yMin;
   const toX=t=>pad.l+(t-xMin)/xRange*cW,toY=v=>pad.t+(1-(v-yMin)/yRange)*cH;
   ctx.strokeStyle='rgba(255,255,255,.06)';ctx.lineWidth=0.5;ctx.fillStyle='#94A3B8';ctx.textAlign='right';
   for(let i=0;i<=4;i++){const y=pad.t+cH*i/4;ctx.beginPath();ctx.moveTo(pad.l,y);ctx.lineTo(pad.l+cW,y);ctx.stroke();ctx.fillText((yMax-yRange*i/4).toPrecision(4),pad.l-6,y+3);}
   ctx.textAlign='center';const step=Math.max(1,Math.floor(xs.length/Math.min(xs.length,6)));
-  for(let i=0;i<xs.length;i+=step)ctx.fillText(new Date(xs[i]).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'}),toX(xs[i]),H-6);
+  /* Keep the end labels inside the canvas, and drop any that would then overlap. */
+  let right=-Infinity;for(let i=0;i<xs.length;i+=step){const t=new Date(xs[i]).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'}),half=ctx.measureText(t).width/2,x=Math.min(Math.max(toX(xs[i]),half),W-half);if(x-half<right+8)continue;right=x+half;ctx.fillText(t,x,H-6);}
   series.forEach((s,i)=>{if(hidden.has(i))return;ctx.strokeStyle=s.color;ctx.lineWidth=2;ctx.lineJoin='round';ctx.beginPath();let pen=false;s.ys.forEach((y,j)=>{if(y===null){pen=false;return;}const x=toX(xs[j]),py=toY(y);if(points){ctx.moveTo(x+2,py);ctx.arc(x,py,2,0,2*Math.PI);return;}if(pen)ctx.lineTo(x,py);else ctx.moveTo(x,py);pen=true;});ctx.stroke();});
   area.appendChild(canvas);
   return{pad,xMin,xRange,yMin,yRange,cW,cH,series,xs};
